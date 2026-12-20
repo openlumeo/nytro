@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pyrattle"
+version = "1.0.0"
+description = "Formally verified, proof-carrying, bounds-elided native Python kernels with CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0 OR MIT" }
+
+[project.scripts]
+pyrattle = "pyrattle._cli:main_cli"
+pyrattle-check = "pyrattle._cli:main_check"
+pyrattle-mcp = "pyrattle._cli:main_mcp"
+pyrattle-serve = "pyrattle.serve:main"
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+pyrattle = ["_bin/*"]

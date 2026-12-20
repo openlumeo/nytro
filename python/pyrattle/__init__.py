@@ -1,0 +1,654 @@
+"""PyRattle Python Package (`import pyrattle`).
+
+Provides the `@pyrattle.verified` JIT/AOT decorator that:
+1. Parses, hygienically inlines `@verified` helper functions, and optimizes via `PyVIR` + `AEgraph`.
+2. Verifies memory safety, `i64`/`i32` overflow absence, division non-zero, Higham SIMD bounds,
+   2D shapes, GPU race-freedom, and non-vacuous specs via Tier-0 Flux + foundational `pyrattle-check`.
+3. Caches compiled `.abi3.so` + `.pyrcert` + `.pyvir` + `.smt2` under a zero-TCB Proof-CAS:
+   every cache hit replays `.pyrcert` through `pyrattle-check` (completeness + witness binding)
+   and validates the embedded `__pyrattle_manifest__()` SHA-256 hash inside `.abi3.so`.
+4. Returns the raw CPython `METH_FASTCALL` C function directly (ZERO Python wrapper overhead!).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import inspect
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sysconfig
+import textwrap
+from typing import Any, Dict, Generic, List, Optional, Sequence, Set, TypeVar
+
+__version__ = "1.0.0"
+
+T = TypeVar("T")
+
+
+class Slice(Generic[T]):
+    """Read-only zero-copy contiguous 1D buffer slice (`Slice[f64|f32|i64|i32|u8]`)."""
+
+
+class MutSlice(Generic[T]):
+    """Exclusive mutable zero-copy 1D buffer slice protected by the Active Borrow Registry."""
+
+
+class Slice2D(Generic[T]):
+    """Read-only zero-copy C-contiguous 2D matrix/tensor (`Slice2D[f64|f32|i64|i32|u8]`)."""
+
+
+class MutSlice2D(Generic[T]):
+    """Exclusive mutable zero-copy C-contiguous 2D tensor protected by the Active Borrow Registry."""
+
+
+class Slice3D(Generic[T]):
+    """Read-only zero-copy C-contiguous 3D tensor (`Slice3D[f64|f32|i64|i32|u8]`, shape `[D0, D1, D2]`)."""
+
+
+class MutSlice3D(Generic[T]):
+    """Exclusive mutable zero-copy C-contiguous 3D tensor protected by the Active Borrow Registry."""
+
+
+# Scalar type & cast aliases compatible with both runtime Python and PyRattle static types
+f64 = float
+f32 = float
+f16 = float
+i64 = int
+i32 = int
+i8 = int
+u8 = int
+
+# Builtin math & parallel loop aliases so editors & static type checkers resolve them cleanly
+exp = math.exp
+log = math.log
+tanh = math.tanh
+sin = math.sin
+cos = math.cos
+sqrt = math.sqrt
+prange = range
+
+
+def rows(mat: Any) -> int:
+    """Return number of rows (`shape[0]`) of a `Slice2D` or `MutSlice2D`."""
+    return int(mat.shape[0])
+
+
+def cols(mat: Any) -> int:
+    """Return number of columns (`shape[1]`) of a `Slice2D` or `MutSlice2D`."""
+    return int(mat.shape[1])
+
+
+def dim0(t: Any) -> int:
+    """Return axis-0 length (`shape[0]`) of a `Slice3D` or `MutSlice3D`."""
+    return int(t.shape[0])
+
+
+def dim1(t: Any) -> int:
+    """Return axis-1 length (`shape[1]`) of a `Slice3D` or `MutSlice3D`."""
+    return int(t.shape[1])
+
+
+def dim2(t: Any) -> int:
+    """Return axis-2 length (`shape[2]`) of a `Slice3D` or `MutSlice3D`."""
+    return int(t.shape[2])
+
+
+def requires(cond: Any) -> None:
+    """Static precondition marker (verified at compile time & enforced at Python boundary)."""
+
+
+def ensures(cond: Any) -> None:
+    """Static postcondition marker (formally proved by PyRattle verifier)."""
+
+
+def invariant(cond: Any) -> None:
+    """Inductive `while`-loop invariant (proved at entry & preserved across iterations)."""
+
+
+def decreases(measure: Any) -> None:
+    """Well-founded `while`-loop termination measure (proved >= 0 and strictly decreasing)."""
+
+
+def all_in(buf: Any, lo: int, hi: int) -> bool:
+    """Flux liquid element refinement: every element of `buf` lies in `[lo, hi]`."""
+    return True
+
+
+def shape_2d(buf: Any, rows: int, cols: int) -> bool:
+    """2D row-major matrix shape contract (`len(buf) == rows * cols`)."""
+    return True
+
+
+def gpu_grid(n: Any) -> bool:
+    """Parallel GPU grid marker proving zero cross-thread WAW/WAR/RAW data races."""
+    return True
+
+
+def fp_reassoc_tol(tol: float) -> bool:
+    """Explicit Higham IEEE-754 relative error tolerance enabling verified 4-lane SIMD reduction."""
+    return True
+
+
+class VerificationError(Exception):
+    """Raised at `@verified` decoration time when PyRattle rejects an unsafe or gaming kernel."""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "VERIFY_FAIL",
+        line: Optional[int] = None,
+        col: Optional[int] = None,
+        counterexample: Optional[str] = None,
+        raw_json: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.line = line
+        self.col = col
+        self.counterexample = counterexample
+        self.raw_json = raw_json
+
+
+# Metadata registry keyed by the returned native C function object (avoids Python wrapper overhead!)
+_REGISTRY: Dict[Any, Dict[str, Any]] = {}
+
+
+def _pkg_dir() -> str:
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _repo_root() -> str:
+    return os.path.dirname(os.path.dirname(_pkg_dir()))
+
+
+def _bin_path(name: str) -> str:
+    env_key = f"PYRATTLE_{name.upper().replace('-', '_')}_BIN"
+    if env_key in os.environ:
+        return os.environ[env_key]
+    for candidate in (
+        os.path.join(_pkg_dir(), "_bin", name),
+        os.path.join(_repo_root(), "target", "release", name),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    which = shutil.which(name)
+    if which:
+        return which
+    raise FileNotFoundError(
+        f"PyRattle binary `{name}` not found in `_bin/`, `{_repo_root()}/target/release/`, or PATH. "
+        f"Run `cargo build --release` in {_repo_root()}."
+    )
+
+
+def _runtime_lib_path() -> str:
+    if "PYRATTLE_RUNTIME_LIB" in os.environ:
+        return os.environ["PYRATTLE_RUNTIME_LIB"]
+    for candidate in (
+        os.path.join(_pkg_dir(), "_bin", "libpyrattle_runtime.a"),
+        os.path.join(_repo_root(), "target", "release", "libpyrattle_runtime.a"),
+    ):
+        if os.path.isfile(candidate):
+            return candidate
+    raise FileNotFoundError(
+        f"PyRattle runtime staticlib `libpyrattle_runtime.a` not found. "
+        f"Run `cargo build --release` in {_repo_root()}."
+    )
+
+
+def _python_include_dir() -> str:
+    if os.environ.get("PYRATTLE_PYTHON_INCLUDE"):
+        return os.environ["PYRATTLE_PYTHON_INCLUDE"]
+    inc = sysconfig.get_path("include")
+    if inc and os.path.isfile(os.path.join(inc, "Python.h")):
+        return inc
+    for cand in (
+        "/opt/homebrew/opt/python@3.11/Frameworks/Python.framework/Versions/3.11/include/python3.11",
+        "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Headers",
+    ):
+        if os.path.isfile(os.path.join(cand, "Python.h")):
+            return cand
+    return ""
+
+
+def _default_cache_dir() -> str:
+    if os.environ.get("PYRATTLE_CACHE_DIR"):
+        return os.environ["PYRATTLE_CACHE_DIR"]
+    repo_cache = os.path.join(_repo_root(), "build", "jit_cache")
+    if os.path.isdir(os.path.join(_repo_root(), "crates")):
+        return repo_cache
+    return os.path.join(os.path.expanduser("~"), ".cache", "pyrattle")
+
+
+def _normalize_fn_source(fn: Any) -> str:
+    raw = textwrap.dedent(inspect.getsource(fn))
+    lines = raw.splitlines()
+    def_idx = 0
+    for idx, ln in enumerate(lines):
+        if ln.lstrip().startswith("def "):
+            def_idx = idx
+            break
+    body = "\n".join(lines[def_idx:])
+    return "@verified\n" + body + "\n"
+
+
+def _collect_helper_sources(
+    target_fn: Any,
+    target_src: str,
+    explicit_helpers: Optional[Sequence[Any]],
+) -> List[str]:
+    """Discovers `@verified` helper functions referenced by `target_fn` (explicit or via globals/closure)."""
+    scope: Dict[str, Any] = {}
+    if hasattr(target_fn, "__globals__") and isinstance(target_fn.__globals__, dict):
+        scope.update(target_fn.__globals__)
+    if getattr(target_fn, "__closure__", None) and getattr(target_fn, "__code__", None):
+        for name, cell in zip(target_fn.__code__.co_freevars, target_fn.__closure__):
+            try:
+                scope[name] = cell.cell_contents
+            except ValueError:
+                pass
+    if explicit_helpers:
+        for h in explicit_helpers:
+            if h in _REGISTRY:
+                scope[_REGISTRY[h]["function"]] = h
+
+    seen: Set[str] = {target_fn.__name__}
+    ordered_srcs: List[str] = []
+
+    def visit(src: str, extra_objs: Optional[Sequence[Any]] = None) -> None:
+        cand_objs: List[Any] = list(extra_objs or [])
+        for ident in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", src):
+            if ident in seen:
+                continue
+            obj = scope.get(ident)
+            if obj is not None and obj in _REGISTRY:
+                cand_objs.append(obj)
+        for obj in cand_objs:
+            meta = _REGISTRY.get(obj)
+            if not meta:
+                continue
+            hname = meta["function"]
+            if hname in seen:
+                continue
+            seen.add(hname)
+            hsrc = meta["source"]
+            # Depth-first so callee helper definitions appear cleanly before callers
+            visit(hsrc)
+            ordered_srcs.append(hsrc)
+
+    visit(target_src, explicit_helpers)
+    return ordered_srcs
+
+
+def _load_and_verify_so(
+    mod_key: str,
+    fn_name: str,
+    fn_source: str,
+    so_path: str,
+    cert_path: str,
+    pyvir_path: str,
+    smt2_path: str,
+    cache_hit: bool,
+) -> Any:
+    # ZERO CACHE TCB: Always replay `.pyrcert` through the standalone foundational `pyrattle-check`!
+    checker = _bin_path("pyrattle-check")
+    chk = subprocess.run(
+        [checker, cert_path, "--pyvir", pyvir_path],
+        capture_output=True,
+        text=True,
+    )
+    if chk.returncode != 0:
+        raise VerificationError(
+            f"Independent pyrattle-check rejected certificate for `{fn_name}`: {chk.stderr.strip()}",
+            code="CERT_CHECK_FAILED",
+        )
+
+    spec = importlib.util.spec_from_file_location(mod_key, so_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Failed to load compiled PyRattle extension: {so_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mf = mod.__pyrattle_manifest__()
+    cert_text = open(cert_path, "r", encoding="utf-8").read()
+    expected_line = f"PYVIR_SHA256 {mf['pyvir_sha256']}"
+    if expected_line not in cert_text:
+        raise VerificationError(
+            f"Binary-to-certificate SHA-256 mismatch for `{fn_name}`!",
+            code="BINARY_CERT_MISMATCH",
+        )
+
+    native_fn = getattr(mod, fn_name)
+    _REGISTRY[native_fn] = {
+        "module": mod_key,
+        "mod": mod,
+        "function": fn_name,
+        "backend": mf.get("backend", "c11"),
+        "source": fn_source,
+        "pyvir_sha256": mf["pyvir_sha256"],
+        "cache_hit": cache_hit,
+        "so_path": so_path,
+        "cert_path": cert_path,
+        "pyvir_path": pyvir_path,
+        "smt2_path": smt2_path,
+        "checker_output": chk.stdout.strip(),
+    }
+    return native_fn
+
+
+def verified(
+    fn: Any = None,
+    *,
+    cache_dir: Optional[str] = None,
+    audit: bool = True,
+    helpers: Optional[Sequence[Any]] = None,
+    backend: Optional[str] = None,
+    target: Optional[str] = None,
+) -> Any:
+    """Compile, formally verify, proof-check, and load a Python function as a native `.abi3.so` kernel."""
+
+    def decorator(target_fn: Any) -> Any:
+        single_src = _normalize_fn_source(target_fn)
+        helper_srcs = _collect_helper_sources(target_fn, single_src, helpers)
+        bundle_src = "\n".join(helper_srcs + [single_src])
+
+        be = (backend or target or os.environ.get("PYRATTLE_BACKEND") or "c").strip().lower()
+        if be in ("rust", "rs"):
+            be_norm = "rust"
+        elif be in ("metal", "gpu", "mps"):
+            be_norm = "metal"
+        else:
+            be_norm = "c"
+
+        fn_name = target_fn.__name__
+        src_hash = hashlib.sha256(f"{be_norm}\n{bundle_src}".encode("utf-8")).hexdigest()[:12]
+        mod_key = f"pyr_{fn_name}_{src_hash}"
+
+        cdir = cache_dir or _default_cache_dir()
+        os.makedirs(cdir, exist_ok=True)
+        so_path = os.path.join(cdir, f"{mod_key}.abi3.so")
+        cert_path = os.path.join(cdir, f"{mod_key}.pyrcert")
+        pyvir_path = os.path.join(cdir, f"{mod_key}.pyvir")
+        smt2_path = os.path.join(cdir, f"{mod_key}.smt2")
+
+        # Fast zero-TCB cache hit: replay cert via foundational `pyrattle-check` and load `.abi3.so`!
+        if os.path.exists(so_path) and os.path.exists(cert_path) and os.path.exists(pyvir_path):
+            try:
+                return _load_and_verify_so(
+                    mod_key,
+                    fn_name,
+                    single_src,
+                    so_path,
+                    cert_path,
+                    pyvir_path,
+                    smt2_path,
+                    cache_hit=True,
+                )
+            except VerificationError:
+                pass
+
+        rt_lib = ""
+        if be_norm == "rust":
+            rt_lib = _runtime_lib_path()
+        else:
+            try:
+                rt_lib = _runtime_lib_path()
+            except FileNotFoundError:
+                rt_lib = ""
+
+        if audit:
+            mcp_bin = _bin_path("pyrattle-mcp")
+            req_args: Dict[str, Any] = {
+                "module_name": mod_key,
+                "source": bundle_src,
+                "out_dir": cdir,
+                "backend": be_norm,
+                "python_include": _python_include_dir(),
+            }
+            if rt_lib:
+                req_args["runtime_lib"] = rt_lib
+            req = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "pyrattle_build",
+                    "arguments": req_args,
+                },
+            }
+            proc = subprocess.run(
+                [mcp_bin],
+                input=json.dumps(req) + "\n",
+                capture_output=True,
+                text=True,
+            )
+            if proc.returncode != 0 or not proc.stdout.strip():
+                raise VerificationError(f"pyrattle-mcp failed: {proc.stderr.strip()}")
+            resp = json.loads(proc.stdout.strip())["result"]
+            payload = json.loads(resp["content"][0]["text"])
+            if resp["isError"]:
+                findings = payload.get("findings") or []
+                first = findings[0] if findings else {}
+                raise VerificationError(
+                    first.get("message") or payload.get("message") or str(payload),
+                    code=first.get("code") or payload.get("status", "VERIFY_FAIL"),
+                    line=payload.get("line"),
+                    col=payload.get("col"),
+                    counterexample=payload.get("counterexample"),
+                    raw_json=payload,
+                )
+        else:
+            py_tmp = os.path.join(cdir, f"{mod_key}.py")
+            with open(py_tmp, "w", encoding="utf-8") as f:
+                f.write(bundle_src)
+            cli = _bin_path("pyrattle")
+            cmd = [cli, "build", py_tmp, "--out-dir", cdir, "--backend", be_norm]
+            if rt_lib:
+                cmd.extend(["--runtime-lib", rt_lib])
+            py_inc = _python_include_dir()
+            if py_inc:
+                cmd.extend(["--python-include", py_inc])
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0:
+                err_txt = res.stderr.strip()
+                parsed = None
+                for ln in reversed(err_txt.splitlines()):
+                    if ln.startswith("{") and ln.endswith("}"):
+                        try:
+                            parsed = json.loads(ln)
+                            break
+                        except json.JSONDecodeError:
+                            pass
+                if parsed:
+                    raise VerificationError(
+                        parsed.get("message", err_txt),
+                        code=parsed.get("code", "VERIFY_FAIL"),
+                        line=parsed.get("line"),
+                        col=parsed.get("col"),
+                        counterexample=parsed.get("counterexample"),
+                        raw_json=parsed,
+                    )
+                raise VerificationError(err_txt)
+
+        return _load_and_verify_so(
+            mod_key,
+            fn_name,
+            single_src,
+            so_path,
+            cert_path,
+            pyvir_path,
+            smt2_path,
+            cache_hit=False,
+        )
+
+    if fn is not None:
+        return decorator(fn)
+    return decorator
+
+
+def manifest(fn: Any) -> Dict[str, Any]:
+    """Return cryptographic manifest, paths, and cache-hit status for a `@verified` function."""
+    if fn not in _REGISTRY:
+        raise KeyError("Function was not compiled with `@pyrattle.verified`")
+    return dict(_REGISTRY[fn])
+
+
+def verify_certificate(fn: Any) -> str:
+    """Re-run standalone zero-compiler-trust `pyrattle-check` on a `@verified` function."""
+    m = manifest(fn)
+    chk = subprocess.run(
+        [_bin_path("pyrattle-check"), m["cert_path"], "--pyvir", m["pyvir_path"]],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return chk.stdout.strip()
+
+
+def read_certificate(fn: Any) -> str:
+    """Return the raw `.pyrcert` formal proof certificate text for a `@verified` function."""
+    return open(manifest(fn)["cert_path"], "r", encoding="utf-8").read()
+
+
+def read_pyvir(fn: Any) -> str:
+    """Return the canonical frozen `PyVIR` IR text for a `@verified` function."""
+    return open(manifest(fn)["pyvir_path"], "r", encoding="utf-8").read()
+
+
+def read_smt2(fn: Any) -> str:
+    """Return the exported Tier-1 SMT-LIB2 obligations for a `@verified` function."""
+    return open(manifest(fn)["smt2_path"], "r", encoding="utf-8").read()
+
+
+def metal_info(fn: Any) -> Dict[str, Any]:
+    """Return Apple Silicon Metal GPU runtime telemetry for a `@verified(target='metal')` function."""
+    m = manifest(fn)
+    mod = m.get("mod")
+    if mod is None or not hasattr(mod, "__pyrattle_metal_info__"):
+        return {
+            "available": False,
+            "device": "none (not built with metal backend)",
+            "dispatches": 0,
+            "batch_commits": 0,
+            "zero_copy_binds": 0,
+            "pinned_hits": 0,
+            "pinned_count": 0,
+            "cpu_fallbacks": 0,
+            "gpu_kernels": [],
+        }
+    return mod.__pyrattle_metal_info__()
+
+
+class metal_pin:
+    """Context manager pinning 16 KiB-aligned NumPy buffers to persistent zero-copy Metal `MTLBuffer`s.
+
+    Each pinned buffer receives an RAII `PyCapsule` handle with a C finalizer: exiting the
+    context manager releases ONLY this block's handles (safe under nested or concurrent threads!),
+    and even abandoned handles auto-release their `Py_buffer` locks upon Python GC.
+    """
+
+    def __init__(self, target: Any, *arrays: Any) -> None:
+        if target in _REGISTRY:
+            target = _REGISTRY[target].get("mod")
+        self._mod = target
+        self._arrays = arrays
+        self._tokens: List[Any] = []
+
+    def __enter__(self) -> "metal_pin":
+        pin_fn = getattr(self._mod, "__pyrattle_metal_pin__", None)
+        self._tokens = []
+        if pin_fn is not None:
+            for arr in self._arrays:
+                pin_target = arr
+                if getattr(arr, "nbytes", 0) % 16384 != 0 and hasattr(arr, "ctypes"):
+                    arr_ptr = arr.ctypes.data
+                    arr_nb = arr.nbytes
+                    base = getattr(arr, "base", None)
+                    while base is not None:
+                        if (
+                            hasattr(base, "ctypes")
+                            and base.ctypes.data == arr_ptr
+                            and getattr(base, "nbytes", 0) >= arr_nb
+                            and getattr(base, "nbytes", 0) % 16384 == 0
+                        ):
+                            pin_target = base
+                            break
+                        base = getattr(base, "base", None)
+                tok = pin_fn(pin_target)
+                if tok is not None:
+                    self._tokens.append(tok)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        unpin_fn = getattr(self._mod, "__pyrattle_metal_unpin__", None)
+        if unpin_fn is not None:
+            for tok in self._tokens:
+                unpin_fn(tok)
+        self._tokens = []
+        return False
+
+
+class metal_batch:
+    """Context manager batching verified Metal GPU kernels into a single `MTLCommandBuffer`.
+
+    Usage:
+        with pyrattle.metal_batch(mod):
+            mod.rmsnorm_2d_f32(...)
+            mod.q4_0_gemv_f32(...)
+            mod.flash_attn_gqa_decode_f32(...)
+    Enqueues all kernels with zero intermediate CPU/GPU syncs and commits once on exit.
+    Transparent no-op on CPU-only or headless hosts.
+    """
+
+    def __init__(self, *targets: Any) -> None:
+        mods = []
+        for t in targets:
+            if t in _REGISTRY:
+                t = _REGISTRY[t].get("mod")
+            if t is not None and t not in mods:
+                mods.append(t)
+        self._mods = mods
+
+    def __enter__(self) -> "metal_batch":
+        for m in self._mods:
+            fn = getattr(m, "__pyrattle_metal_batch_begin__", None)
+            if fn is not None:
+                fn()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        for m in reversed(self._mods):
+            fn = getattr(m, "__pyrattle_metal_batch_end__", None)
+            if fn is not None:
+                fn()
+        return False
+
+
+def aligned_empty(shape: Any, dtype: Any = "float32", align: int = 16384) -> Any:
+    """Allocate a 16 KiB Apple Silicon page-aligned NumPy array for zero-copy Metal GPU binds."""
+    import numpy as np
+
+    dt = np.dtype(dtype)
+    if isinstance(shape, int):
+        shape = (shape,)
+    nbytes = 1
+    for d in shape:
+        nbytes *= int(d)
+    nbytes *= dt.itemsize
+    pad_bytes = ((nbytes + align - 1) // align) * align if nbytes > 0 else align
+    raw = np.empty(pad_bytes + align, dtype=np.uint8)
+    off = (align - (raw.ctypes.data % align)) % align
+    aligned_page = raw[off : off + pad_bytes]
+    count = nbytes // dt.itemsize if dt.itemsize > 0 else 0
+    return np.frombuffer(aligned_page, dtype=dt, count=count).reshape(shape)
+
+
+def doctor(*, run_self_test: bool = True) -> Dict[str, Any]:
+    """Run PyRattle environment diagnostics and optional live compile+check self-test."""
+    from pyrattle.doctor import doctor as _doctor
+
+    return _doctor(run_self_test=run_self_test)

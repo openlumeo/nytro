@@ -1,0 +1,188 @@
+"""Standalone Formally-Verified LLM Inference, GGUF Loader & QLoRA Subpackage (`pyrattle.llm`).
+
+Works 100% standalone from an installed `pyrattle` wheel (`pip install pyrattle`) with zero
+external dependencies beyond NumPy:
+  - `build_verified_llm_kernels(backend="auto")` — compiles (once, cached in Proof-CAS) and
+    independently audits the 20-kernel verified LLM `.abi3.so` via `pyrattle-check`.
+  - `load_verified_gguf(gguf_path, ...)` — loads real Meta Llama-3 / 3.1 / 3.2, Qwen2.5, or
+    Mistral GGUF v2/v3 checkpoints (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, `F32`) directly into
+    verified GPU-pinned buffers.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import importlib.machinery
+import importlib.util
+import os
+import platform
+import subprocess
+import sysconfig
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+import pyrattle
+
+_LAZY_EXPORTS: Dict[str, str] = {
+    "GGML_TYPE_F16": "pyrattle.llm.gguf_loader",
+    "GGML_TYPE_F32": "pyrattle.llm.gguf_loader",
+    "GGML_TYPE_Q4_0": "pyrattle.llm.gguf_loader",
+    "GGML_TYPE_Q4_1": "pyrattle.llm.gguf_loader",
+    "GGML_TYPE_Q4_K": "pyrattle.llm.gguf_loader",
+    "GGML_TYPE_Q6_K": "pyrattle.llm.gguf_loader",
+    "GGML_TYPE_Q8_0": "pyrattle.llm.gguf_loader",
+    "GGUFReader": "pyrattle.llm.gguf_loader",
+    "GGUFTokenizer": "pyrattle.llm.gguf_loader",
+    "LazyGGUFEmbedding": "pyrattle.llm.gguf_loader",
+    "convert_tensor_to_pyrattle_q4_0": "pyrattle.llm.gguf_loader",
+    "convert_tensor_to_pyrattle_q4_k": "pyrattle.llm.gguf_loader",
+    "convert_tensor_to_pyrattle_q6_k": "pyrattle.llm.gguf_loader",
+    "convert_tensor_to_pyrattle_q8_0": "pyrattle.llm.gguf_loader",
+    "dequant_ggml_rows": "pyrattle.llm.gguf_loader",
+    "load_verified_llama3_from_gguf": "pyrattle.llm.gguf_loader",
+    "repack_gguf_q4_0_to_pyrattle": "pyrattle.llm.gguf_loader",
+    "write_synthetic_llama3_gguf": "pyrattle.llm.gguf_loader",
+    "SpeculativeStats": "pyrattle.llm.speculative",
+    "VerifiedSpeculativeDecoder": "pyrattle.llm.speculative",
+    "LLaMA3Config": "pyrattle.llm.verified_llama",
+    "VerifiedLLaMA3Model": "pyrattle.llm.verified_llama",
+    "VerifiedQLoRALinear": "pyrattle.llm.verified_llama",
+    "VerifiedQLoRATransformer": "pyrattle.llm.verified_llama",
+    "dequant_q4_0_ref": "pyrattle.llm.verified_llama",
+    "dequant_q4_k_ref": "pyrattle.llm.verified_llama",
+    "dequant_q6_k_ref": "pyrattle.llm.verified_llama",
+    "dequant_q8_0_ref": "pyrattle.llm.verified_llama",
+    "pack_q4_0": "pyrattle.llm.verified_llama",
+    "pack_q4_k": "pyrattle.llm.verified_llama",
+    "pack_q6_k": "pyrattle.llm.verified_llama",
+    "pack_q8_0": "pyrattle.llm.verified_llama",
+    "precompute_rope_freqs": "pyrattle.llm.verified_llama",
+    "sample_next_token": "pyrattle.llm.verified_llama",
+}
+
+
+def __getattr__(name: str) -> Any:
+    mod_name = _LAZY_EXPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod = importlib.import_module(mod_name)
+    val = getattr(mod, name)
+    globals()[name] = val
+    return val
+
+
+def locate_llm_kernels_source() -> Path:
+    """Locate `ml_llama3_verified.py` (bundled in installed wheel OR repo `examples/`)."""
+    packaged = Path(__file__).resolve().parent / "ml_llama3_verified.py"
+    if packaged.is_file():
+        return packaged
+    repo_ex = Path(__file__).resolve().parent.parent.parent.parent / "examples" / "ml_llama3_verified.py"
+    if repo_ex.is_file():
+        return repo_ex
+    raise FileNotFoundError(
+        "Could not locate `ml_llama3_verified.py` inside `pyrattle.llm` or repository `examples/`."
+    )
+
+
+def build_verified_llm_kernels(
+    backend: Optional[str] = None,
+    *,
+    cache_dir: Optional[str] = None,
+) -> Tuple[Any, str, str, Dict[str, Any]]:
+    """Build (or load cached) verified LLM `.abi3.so` and audit it with `pyrattle-check`.
+
+    Returns `(mod, cert_path, pyvir_path, proof_meta)`.
+    """
+    be = backend or ("metal" if (platform.system() == "Darwin" and platform.machine() == "arm64") else "c")
+    src_path = locate_llm_kernels_source()
+    src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()[:16]
+
+    base = Path(cache_dir or os.environ.get("PYRATTLE_CACHE_DIR", str(Path.home() / ".cache" / "pyrattle")))
+    out_dir = base / "llm" / f"{pyrattle.__version__}_{src_hash}" / be
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    so_path = out_dir / "ml_llama3_verified.abi3.so"
+    cert_path = out_dir / "ml_llama3_verified.pyrcert"
+    pyvir_path = out_dir / "ml_llama3_verified.pyvir"
+
+    if not (so_path.is_file() and cert_path.is_file() and pyvir_path.is_file()):
+        cli = pyrattle._bin_path("pyrattle")
+        rt = pyrattle._runtime_lib_path()
+        cmd = [cli, "build", str(src_path), "--out-dir", str(out_dir), "--backend", be, "--runtime-lib", rt]
+        py_inc = sysconfig.get_path("include") or ""
+        if py_inc and os.path.isfile(os.path.join(py_inc, "Python.h")):
+            cmd.extend(["--python-include", py_inc])
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Failed to build verified LLM kernels ({be}):\n{proc.stdout}\n{proc.stderr}")
+
+    loader = importlib.machinery.ExtensionFileLoader("ml_llama3_verified", str(so_path))
+    spec = importlib.util.spec_from_loader("ml_llama3_verified", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+
+    from pyrattle.serve import audit_proof_certificate
+
+    proof_meta = audit_proof_certificate(str(cert_path), str(pyvir_path), mod)
+    return mod, str(cert_path), str(pyvir_path), proof_meta
+
+
+def load_verified_gguf(
+    gguf_path: str,
+    *,
+    backend: Optional[str] = None,
+    max_seq_len: int = 512,
+    lm_head_quant: str = "auto",
+    verbose: bool = True,
+) -> Tuple[Any, Any, Any, Dict[str, Any]]:
+    """One-call standalone loader: builds/audits verified kernels & loads a GGUF checkpoint."""
+    from pyrattle.llm.gguf_loader import load_verified_llama3_from_gguf
+
+    mod, _cert, _pyvir, proof_meta = build_verified_llm_kernels(backend=backend)
+    model, tok, reader = load_verified_llama3_from_gguf(
+        gguf_path, mod, max_seq_len=max_seq_len, lm_head_quant=lm_head_quant, verbose=verbose
+    )
+    return model, tok, reader, proof_meta
+
+
+__all__ = [
+    "LLaMA3Config",
+    "VerifiedLLaMA3Model",
+    "VerifiedQLoRALinear",
+    "VerifiedQLoRATransformer",
+    "VerifiedSpeculativeDecoder",
+    "SpeculativeStats",
+    "GGUFReader",
+    "GGUFTokenizer",
+    "LazyGGUFEmbedding",
+    "GGML_TYPE_F32",
+    "GGML_TYPE_F16",
+    "GGML_TYPE_Q4_0",
+    "GGML_TYPE_Q4_1",
+    "GGML_TYPE_Q8_0",
+    "GGML_TYPE_Q4_K",
+    "GGML_TYPE_Q6_K",
+    "pack_q4_0",
+    "dequant_q4_0_ref",
+    "pack_q8_0",
+    "dequant_q8_0_ref",
+    "pack_q4_k",
+    "dequant_q4_k_ref",
+    "pack_q6_k",
+    "dequant_q6_k_ref",
+    "precompute_rope_freqs",
+    "sample_next_token",
+    "dequant_ggml_rows",
+    "repack_gguf_q4_0_to_pyrattle",
+    "convert_tensor_to_pyrattle_q4_0",
+    "convert_tensor_to_pyrattle_q8_0",
+    "convert_tensor_to_pyrattle_q4_k",
+    "convert_tensor_to_pyrattle_q6_k",
+    "load_verified_llama3_from_gguf",
+    "write_synthetic_llama3_gguf",
+    "locate_llm_kernels_source",
+    "build_verified_llm_kernels",
+    "load_verified_gguf",
+]

@@ -1,0 +1,21 @@
+[package]
+name = "pyrattle-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PyRattle v0 compiler: Python @verified subset -> Frozen PyVIR -> Tier-0 Flux Verifier (.pyrcert + .smt2) -> Bounds-Elided Rust + CPython abi3 .so"
+
+[lib]
+name = "pyrattle_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pyrattle"
+path = "src/main.rs"
+
+[[bin]]
+name = "pyrattle-mcp"
+path = "src/bin/pyrattle_mcp.rs"
+
+[dependencies]
+pyrattle-checker = { path = "../pyrattle-checker" }
