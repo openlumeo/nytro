@@ -95,6 +95,8 @@ def verify_wheel_archive(wheel_path: Path) -> None:
             assert mode & 0o111 == 0o111, f"{exe} missing executable bits: {oct(mode)}"
         assert "pyrattle/_bin/libpyrattle_runtime.a" in names
         assert "pyrattle/autograd.py" in names
+        assert "pyrattle/doctor.py" in names
+        assert "pyrattle/hf_patch.py" in names
         assert "pyrattle/torch_bridge.py" in names
         assert "pyrattle/torch_nn.py" in names
         assert "pyrattle/serve.py" in names
@@ -168,9 +170,10 @@ from pyrattle import (
 pkg_file = os.path.realpath(pyrattle.__file__)
 venv_real = os.path.realpath(venv_root)
 assert pkg_file.startswith(venv_real), f"pyrattle imported outside venv: {pkg_file}"
-assert pyrattle.__version__ == "1.0.0"
-from pyrattle import f16, i8, sin, cos, invariant, decreases
+assert pyrattle.__version__ == "1.1.0"
+from pyrattle import f16, i8, sin, cos, invariant, decreases, Tuple, doctor, patch_huggingface
 assert callable(f16) and callable(i8) and callable(sin) and callable(cos) and callable(invariant) and callable(decreases)
+assert callable(doctor) and callable(patch_huggingface) and Tuple is not None
 import pyrattle.torch_bridge as _tb
 assert os.path.realpath(_tb.__file__).startswith(venv_real), f"torch_bridge outside venv: {_tb.__file__}"
 import pyrattle.llm as _pllm
@@ -362,7 +365,16 @@ r_mcp = subprocess.run(
     check=True,
 )
 mcp_info = json.loads(r_mcp.stdout.strip())["result"]["serverInfo"]
-assert mcp_info["name"] == "pyrattle-mcp" and mcp_info["version"] == "1.0.0"
+assert mcp_info["name"] == "pyrattle-mcp" and mcp_info["version"] == "1.1.0"
+r_doc = subprocess.run(
+    [str(venv_bin / "pyrattle"), "doctor", "--no-self-test", "--json"],
+    cwd=str(tmp_dir),
+    capture_output=True,
+    text=True,
+    check=True,
+)
+doc_info = json.loads(r_doc.stdout)
+assert doc_info["healthy"] is True and doc_info["version"] == "1.1.0", f"Unexpected doctor output: {doc_info}"
 r_srv = subprocess.run(
     [str(venv_bin / "pyrattle-serve"), "--help"],
     cwd=str(tmp_dir),
@@ -370,10 +382,11 @@ r_srv = subprocess.run(
     text=True,
     check=True,
 )
-assert "--port" in r_srv.stdout
+assert "--port" in r_srv.stdout and "--slots" in r_srv.stdout
 print(
     f"  [PASS] Installed console scripts verified from /tmp (zero rustc): "
-    f"`pyrattle build` (zero flags), `pyrattle-check` (bound), `pyrattle-mcp` (v{mcp_info['version']}), `pyrattle-serve --help`"
+    f"`pyrattle build` (zero flags), `pyrattle doctor` (HEALTHY), `pyrattle-check` (bound), "
+    f"`pyrattle-mcp` (v{mcp_info['version']}), `pyrattle-serve --help`"
 )
 '''
 
@@ -452,7 +465,7 @@ def main() -> None:
             raise SystemExit(res.returncode)
         print(res.stdout.strip())
 
-    print("\nALL V1.0.0 ZERO-RUSTC SELF-CONTAINED WHEEL & STANDALONE INSTALL TESTS PASSED!")
+    print("\nALL V1.1.0 ZERO-RUSTC SELF-CONTAINED WHEEL & STANDALONE INSTALL TESTS PASSED!")
 
 
 if __name__ == "__main__":

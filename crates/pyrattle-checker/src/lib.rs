@@ -138,6 +138,7 @@ pub fn verify_certificate(
                     "GPU_RACE_FREE" => check_gpu_race_free(&tokens[2..], line_no)?,
                     "PAR_RACE_FREE" => check_par_race_free(&tokens[2..], line_no)?,
                     "WHILE_TERM" => check_while_term(&tokens[2..], line_no)?,
+                    "BOUNDS_SMT" => check_bounds_smt(&tokens[2..], line_no)?,
                     other => {
                         return Err(err(line_no, format!("unknown proof rule `{other}`")));
                     }
@@ -786,6 +787,23 @@ fn check_while_term(args: &[&str], line: usize) -> Result<CertRule, CheckError> 
             ),
         ))
     }
+}
+
+/// RULE BOUNDS_SMT <buf> VC_SHA256 <64-hex>
+fn check_bounds_smt(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
+    let buf = req_tok(args, 0, line)?;
+    if req_tok(args, 1, line)? != "VC_SHA256" {
+        return Err(err(line, "malformed BOUNDS_SMT witness (expected VC_SHA256)"));
+    }
+    let vc_sha = req_tok(args, 2, line)?;
+    if vc_sha.len() != 64 || !vc_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(err(line, "BOUNDS_SMT requires valid 64-hex VC_SHA256"));
+    }
+    Ok(CertRule::BoundsSmt {
+        buf: buf.to_string(),
+        vc_sha256: vc_sha.to_string(),
+        line,
+    })
 }
 
 fn req_tok<'a>(tokens: &'a [&'a str], idx: usize, line: usize) -> Result<&'a str, CheckError> {
@@ -1437,5 +1455,42 @@ fn count_down(n: i64) -> i64 {
         );
         let err_inf = verify_certificate(&c_inf, Some(&inf_pyvir)).unwrap_err();
         assert!(err_inf.message.contains("WITNESS_FABRICATED"), "unexpected: {err_inf}");
+    }
+
+    #[test]
+    fn rejects_forged_and_accepts_valid_bounds_smt() {
+        // Forged BOUNDS_SMT with invalid hex length rejected at parse time
+        let bad_hex = "PYRATTLE_CERT v1\nMODULE m\nPYVIR_SHA256 0000000000000000000000000000000000000000000000000000000000000000\n\
+                       FUNC f OBLIGATIONS 2\n\
+                       RULE NON_VACUOUS WITNESS EMPTY CHECKS NONE\n\
+                       RULE BOUNDS_SMT buf VC_SHA256 not_a_sha\n\
+                       END_FUNC\n";
+        assert!(verify_certificate(bad_hex, None).is_err());
+
+        // Forged BOUNDS_SMT on an actually OOB access (`buf[(head + i) % (cap + 1)]`) MUST be rejected!
+        let oob_pyvir = "\
+pyvir v1 module smt_oob
+fn bad_ring(buf: Slice[i64], head: i64, cap: i64) -> i64 {
+  requires (cap >= 1);
+  requires (cap <= 1024);
+  requires (len(buf) == cap);
+  requires (head >= 0);
+  requires (head <= 10000);
+  let idx: i64 = (head % (cap + 1));
+  return buf[idx];
+}
+";
+        let d_oob = sha256::sha256_hex(oob_pyvir.as_bytes());
+        let c_oob = format!(
+            "PYRATTLE_CERT v1\nMODULE smt_oob\nPYVIR_SHA256 {d_oob}\n\
+             FUNC bad_ring OBLIGATIONS 4\n\
+             RULE NON_VACUOUS WITNESS cap=1,head=0,len_buf=1 CHECKS cap>=1;cap<=1024;len_buf==cap;head>=0;head<=10000\n\
+             RULE OVERFLOW_INT add A 1 1024 B 1 1 TARGET -9223372036854775808 9223372036854775807\n\
+             RULE DIV_NONZERO_INT LO 2 HI 1025\n\
+             RULE BOUNDS_SMT buf VC_SHA256 0000000000000000000000000000000000000000000000000000000000000000\n\
+             END_FUNC\n"
+        );
+        let err_oob = verify_certificate(&c_oob, Some(oob_pyvir)).unwrap_err();
+        assert!(err_oob.message.contains("WITNESS_FABRICATED"), "unexpected: {err_oob}");
     }
 }

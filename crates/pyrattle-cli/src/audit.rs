@@ -470,6 +470,14 @@ fn inspect_stmts(
                 }
                 inspect_expr(e, used_vars, accesses);
             }
+            Stmt::ReturnTuple(es, _) => {
+                for e in es {
+                    if !matches!(e, Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _)) {
+                        *non_trivial_returns += 1;
+                    }
+                    inspect_expr(e, used_vars, accesses);
+                }
+            }
             _ => {}
         }
     }

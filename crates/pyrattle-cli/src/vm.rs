@@ -102,6 +102,7 @@ pub enum VmVal {
     Slice3DI32(Vec<i32>, usize, usize, usize),
     Slice3DI8(Vec<i8>, usize, usize, usize),
     Slice3DU8(Vec<u8>, usize, usize, usize),
+    Tuple(Vec<VmVal>),
     Void,
 }
 
@@ -543,6 +544,13 @@ fn exec_stmt(
                 None => VmVal::Void,
             };
             Ok(Flow::Return(v))
+        }
+        Stmt::ReturnTuple(exprs, _) => {
+            let mut vals = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                vals.push(eval_expr(e, env)?);
+            }
+            Ok(Flow::Return(VmVal::Tuple(vals)))
         }
     }
 }
@@ -1845,6 +1853,10 @@ fn vmval_to_json(v: &VmVal) -> String {
         VmVal::Slice3DU8(arr, d0, d1, d2) => {
             let s: Vec<String> = arr.iter().map(|x| x.to_string()).collect();
             format!("{{\"d0\":{d0},\"d1\":{d1},\"d2\":{d2},\"data\":[{}]}}", s.join(","))
+        }
+        VmVal::Tuple(vals) => {
+            let s: Vec<String> = vals.iter().map(vmval_to_json).collect();
+            format!("[{}]", s.join(","))
         }
     }
 }

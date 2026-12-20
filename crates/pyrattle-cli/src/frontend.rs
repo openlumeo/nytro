@@ -525,9 +525,38 @@ impl Parser {
             }
         }
         self.expect(TokKind::RParen)?;
+        let mut ret_tuple = Vec::new();
         let ret_ty = if matches!(self.peek().kind, TokKind::Arrow) {
             self.bump();
-            self.parse_type()?
+            if matches!(&self.peek().kind, TokKind::Ident(s) if s == "Tuple" || s == "tuple") {
+                let tsp = self.bump().span;
+                self.expect(TokKind::LBracket)?;
+                while !matches!(self.peek().kind, TokKind::RBracket | TokKind::Eof) {
+                    let elem_ty = self.parse_type()?;
+                    if elem_ty.is_any_slice() || elem_ty == Ty::Void {
+                        return Err(ParseError {
+                            span: tsp,
+                            message: format!("Tuple return element must be scalar, got `{elem_ty}`"),
+                        });
+                    }
+                    ret_tuple.push(elem_ty);
+                    if matches!(self.peek().kind, TokKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(TokKind::RBracket)?;
+                if ret_tuple.len() < 2 {
+                    return Err(ParseError {
+                        span: tsp,
+                        message: "Tuple return type requires at least 2 element types".into(),
+                    });
+                }
+                Ty::Void
+            } else {
+                self.parse_type()?
+            }
         } else {
             Ty::Void
         };
@@ -550,6 +579,7 @@ impl Parser {
             name,
             params,
             ret_ty,
+            ret_tuple,
             requires,
             ensures,
             body,
@@ -650,7 +680,40 @@ impl Parser {
                 self.eat_newlines();
                 return Ok(Stmt::Return(None, sp));
             }
+            // Support parenthesized `return (e0, e1, ...)` AND unparenthesized `return e0, e1, ...`
+            if matches!(self.peek().kind, TokKind::LParen) {
+                let saved = self.pos;
+                self.bump();
+                if let Ok(first) = self.parse_expr() {
+                    if matches!(self.peek().kind, TokKind::Comma) {
+                        let mut elems = vec![first];
+                        while matches!(self.peek().kind, TokKind::Comma) {
+                            self.bump();
+                            if matches!(self.peek().kind, TokKind::RParen) {
+                                break;
+                            }
+                            elems.push(self.parse_expr()?);
+                        }
+                        self.expect(TokKind::RParen)?;
+                        self.eat_newlines();
+                        return Ok(Stmt::ReturnTuple(elems, sp));
+                    }
+                }
+                self.pos = saved;
+            }
             let e = self.parse_expr()?;
+            if matches!(self.peek().kind, TokKind::Comma) {
+                let mut elems = vec![e];
+                while matches!(self.peek().kind, TokKind::Comma) {
+                    self.bump();
+                    if matches!(self.peek().kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
+                        break;
+                    }
+                    elems.push(self.parse_expr()?);
+                }
+                self.eat_newlines();
+                return Ok(Stmt::ReturnTuple(elems, sp));
+            }
             self.eat_newlines();
             return Ok(Stmt::Return(Some(e), sp));
         }

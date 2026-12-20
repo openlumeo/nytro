@@ -13,8 +13,10 @@
 //!   1. A machine-checkable `.pyrcert` certificate independently verified by `pyrattle-checker`.
 //!   2. Standard `.smt2` (SMT-LIB2) verification conditions for Tier-1 `cvc5`/Carcara replay.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
 use pyrattle_checker::sha256::sha256_hex;
 
@@ -316,6 +318,8 @@ struct FluxEnv {
     shapes_2d: HashMap<String, (String, String)>,
     /// Optional GPU parallel grid upper-bound var from `requires(gpu_grid(n))`.
     gpu_grid_var: Option<String>,
+    /// Active pure integer `let` expression bindings for Tier-1 SMT VC reconstruction.
+    expr_defs: HashMap<String, Expr>,
 }
 
 impl FluxEnv {
@@ -328,7 +332,13 @@ impl FluxEnv {
             fp_reassoc_tol: None,
             shapes_2d: HashMap::new(),
             gpu_grid_var: None,
+            expr_defs: HashMap::new(),
         }
+    }
+
+    fn invalidate_expr_def(&mut self, var: &str) {
+        self.expr_defs.remove(var);
+        self.expr_defs.retain(|_, rhs| !expr_mentions_var(rhs, var));
     }
 
     fn join_from(&mut self, a: &FluxEnv, b: &FluxEnv, mutated: &[String]) {
@@ -337,6 +347,7 @@ impl FluxEnv {
         // that holds on BOTH branches!
         let existing_nodes = self.graph.nodes.clone();
         for name in mutated {
+            self.invalidate_expr_def(name);
             let Some(ty) = self.types.get(name).copied() else {
                 continue;
             };
@@ -1030,7 +1041,7 @@ impl<'a> FnVerifier<'a> {
     ) -> Result<(), VerifyError> {
         for (idx, stmt) in stmts.iter().enumerate() {
             match stmt {
-                Stmt::Return(_, _) | Stmt::Break(_) => {
+                Stmt::Return(_, _) | Stmt::ReturnTuple(_, _) | Stmt::Break(_) => {
                     self.verify_stmt(env, stmt, None)?;
                     return Ok(());
                 }
@@ -1196,6 +1207,10 @@ impl<'a> FnVerifier<'a> {
                         ));
                     }
                     env.graph.close();
+                    env.invalidate_expr_def(name);
+                    if !expr_mentions_var(value, name) {
+                        env.expr_defs.insert(name.clone(), value.clone());
+                    }
                 } else if resolved_ty.is_float() {
                     env.f64_signs.insert(name.clone(), val_f64);
                 }
@@ -1221,6 +1236,7 @@ impl<'a> FnVerifier<'a> {
                     return Ok(());
                 }
                 if var_ty.is_int() {
+                    env.invalidate_expr_def(name);
                     let (cur_lo, cur_hi) = env.graph.interval(name);
                     let (r_lo, r_hi) = rhs_int.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                     match op {
@@ -1360,6 +1376,7 @@ impl<'a> FnVerifier<'a> {
                 // Build loop body Flux environment with automatic Tier-0 liquid bounds:
                 // `start <= var < end` (including `min(ii + B, m)` tiled upper bounds!)
                 let mut body_env = env.clone();
+                body_env.invalidate_expr_def(var);
                 body_env.types.insert(var.clone(), Ty::I64);
                 self.all_var_types.insert(var.clone(), Ty::I64);
                 body_env.graph.forget_and_set_interval(var, st_lo, (end_hi - 1).max(st_lo));
@@ -1483,6 +1500,7 @@ impl<'a> FnVerifier<'a> {
                     if name == *var {
                         continue;
                     }
+                    env.invalidate_expr_def(&name);
                     let Some(ty) = env.types.get(&name).copied() else {
                         continue;
                     };
@@ -1543,6 +1561,7 @@ impl<'a> FnVerifier<'a> {
                 let mut body_env = env.clone();
                 let has_loop_specs = !invariants.is_empty() || decreases.is_some();
                 for v in &mutated {
+                    body_env.invalidate_expr_def(v);
                     if body_env.types.get(v).map(|t| t.is_int()).unwrap_or(false) {
                         if has_loop_specs {
                             // 100% sound inductive widening: only proved `invariant(...)` clauses constrain mutated vars!
@@ -1672,6 +1691,7 @@ impl<'a> FnVerifier<'a> {
 
                 // 6. Post-loop: mutated vars widened conservatively, then assume invariants + !cond
                 for v in &mutated {
+                    env.invalidate_expr_def(v);
                     if env.types.get(v).map(|t| t.is_int()).unwrap_or(false) {
                         if has_loop_specs {
                             env.graph.forget_and_set_interval(v, i64::MIN as i128, i64::MAX as i128);
@@ -1730,9 +1750,40 @@ impl<'a> FnVerifier<'a> {
                 Ok(())
             }
             Stmt::Return(expr_opt, span) => {
+                if !self.func.ret_tuple.is_empty() {
+                    return Err(self.fail(
+                        "RETURN_TUPLE_ARITY",
+                        *span,
+                        format!(
+                            "function `{}` declares Tuple return of arity {}, cannot return single value",
+                            self.func.name,
+                            self.func.ret_tuple.len()
+                        ),
+                        None,
+                    ));
+                }
                 if let Some(expr) = expr_opt {
                     let (rty, rint, rf64) = self.verify_expr(env, expr, *span)?;
                     self.check_ensures(rty, rint, rf64, *span)?;
+                }
+                Ok(())
+            }
+            Stmt::ReturnTuple(exprs, span) => {
+                if exprs.len() != self.func.ret_tuple.len() {
+                    return Err(self.fail(
+                        "RETURN_TUPLE_ARITY",
+                        *span,
+                        format!(
+                            "function `{}` expects Tuple of arity {}, got {}",
+                            self.func.name,
+                            self.func.ret_tuple.len(),
+                            exprs.len()
+                        ),
+                        None,
+                    ));
+                }
+                for expr in exprs {
+                    let _ = self.verify_expr(env, expr, *span)?;
                 }
                 Ok(())
             }
@@ -2392,6 +2443,21 @@ impl<'a> FnVerifier<'a> {
             }
         }
 
+        // 5. Tier-1 Z3 SMT Escalation: discharge nonlinear / modulo / strided bounds via QF_NIA
+        //    and bind the exact VC SHA-256 into `.pyrcert` for independent `pyrattle-check` replay!
+        if let Some((vc_full, vc_push_body)) = build_bounds_smt_vc(env, buf, index) {
+            if run_z3_unsat(&vc_full) {
+                let vc_sha = sha256_hex(vc_full.as_bytes());
+                self.rules.push(format!("RULE BOUNDS_SMT {buf} VC_SHA256 {vc_sha}"));
+                let _ = writeln!(
+                    &mut self.smt2_buf,
+                    "; VC BOUNDS_SMT {buf} at line {} sha256={vc_sha}\n(push 1)\n{vc_push_body}(check-sat)\n(pop 1)",
+                    span.line
+                );
+                return Ok(());
+            }
+        }
+
         let ce = format!(
             "cannot prove 0 <= {} < len({buf}) (derived index interval={:?}, min len({buf})={len_lo})",
             index.format_canonical(),
@@ -2916,7 +2982,7 @@ fn collect_assigned_vars(stmts: &[Stmt], out: &mut Vec<String>) {
 fn block_always_exits(stmts: &[Stmt]) -> bool {
     stmts
         .iter()
-        .any(|s| matches!(s, Stmt::Return(_, _) | Stmt::Break(_) | Stmt::Continue(_)))
+        .any(|s| matches!(s, Stmt::Return(_, _) | Stmt::ReturnTuple(_, _) | Stmt::Break(_) | Stmt::Continue(_)))
 }
 
 /// Detects a pure single-accumulator f64 summation loop eligible for Higham-proved 4-lane SIMD:
@@ -3680,4 +3746,270 @@ fn collect_expr_vars(expr: &Expr, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+fn expr_mentions_var(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Var(v, _) => v == target,
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_mentions_var(lhs, target) || expr_mentions_var(rhs, target)
+        }
+        Expr::UnaryOp { expr, .. } => expr_mentions_var(expr, target),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_mentions_var(a, target)),
+        Expr::Index { index, .. } => expr_mentions_var(index, target),
+        Expr::Index2D { row, col, .. } => {
+            expr_mentions_var(row, target) || expr_mentions_var(col, target)
+        }
+        Expr::Index3D { i0, i1, i2, .. } => {
+            expr_mentions_var(i0, target)
+                || expr_mentions_var(i1, target)
+                || expr_mentions_var(i2, target)
+        }
+        _ => false,
+    }
+}
+
+fn expr_to_smt_int(
+    env: &FluxEnv,
+    expr: &Expr,
+    syms: &mut BTreeSet<String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match expr {
+        Expr::Int(v, _) => Some(smt_int(*v as i128)),
+        Expr::Var(v, _) => {
+            if let Some(def) = env.expr_defs.get(v) {
+                if let Some(expanded) = expr_to_smt_int(env, def, syms, depth + 1) {
+                    return Some(expanded);
+                }
+            }
+            syms.insert(v.clone());
+            Some(v.clone())
+        }
+        Expr::Len(b, _) => {
+            let n = format!("len_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        Expr::Rows(b, _) => {
+            let n = format!("rows_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        Expr::Cols(b, _) => {
+            let n = format!("cols_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        Expr::Dim0(b, _) => {
+            let n = format!("dim0_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        Expr::Dim1(b, _) => {
+            let n = format!("dim1_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        Expr::Dim2(b, _) => {
+            let n = format!("dim2_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        Expr::UnaryOp { op: UnaryOp::Neg, expr, .. } => {
+            Some(format!("(- {})", expr_to_smt_int(env, expr, syms, depth + 1)?))
+        }
+        Expr::BinOp { op, lhs, rhs, .. } => {
+            let ls = expr_to_smt_int(env, lhs, syms, depth + 1)?;
+            let rs = expr_to_smt_int(env, rhs, syms, depth + 1)?;
+            match op {
+                BinOp::Add => Some(format!("(+ {ls} {rs})")),
+                BinOp::Sub => Some(format!("(- {ls} {rs})")),
+                BinOp::Mul => Some(format!("(* {ls} {rs})")),
+                BinOp::FloorDiv => {
+                    let l_lo = eval_measure_lo(env, lhs)?;
+                    let r_lo = eval_measure_lo(env, rhs)?;
+                    if l_lo >= 0 && r_lo >= 1 {
+                        Some(format!("(div {ls} {rs})"))
+                    } else {
+                        None
+                    }
+                }
+                BinOp::Mod => {
+                    let l_lo = eval_measure_lo(env, lhs)?;
+                    let r_lo = eval_measure_lo(env, rhs)?;
+                    if l_lo >= 0 && r_lo >= 1 {
+                        Some(format!("(mod {ls} {rs})"))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn build_bounds_smt_vc(env: &FluxEnv, buf: &str, index: &Expr) -> Option<(String, String)> {
+    let mut syms: BTreeSet<String> = BTreeSet::new();
+    let len_node = format!("len_{buf}");
+    syms.insert(len_node.clone());
+    let idx_smt = expr_to_smt_int(env, index, &mut syms, 0)?;
+
+    let mut added = true;
+    for _ in 0..2 {
+        if !added {
+            break;
+        }
+        added = false;
+        for (a, b, c) in &env.graph.sum_le {
+            if syms.contains(a) || syms.contains(b) || syms.contains(c) {
+                added |= syms.insert(a.clone());
+                added |= syms.insert(b.clone());
+                added |= syms.insert(c.clone());
+            }
+        }
+        for (lhs, rhs, fac, _) in &env.graph.mul_le {
+            let fac_in = match fac {
+                MulFactor::Var(fv) => syms.contains(fv),
+                MulFactor::Const(_) => false,
+            };
+            if syms.contains(lhs) || syms.contains(rhs) || fac_in {
+                added |= syms.insert(lhs.clone());
+                added |= syms.insert(rhs.clone());
+                if let MulFactor::Var(fv) = fac {
+                    added |= syms.insert(fv.clone());
+                }
+            }
+        }
+    }
+
+    let mut full = String::new();
+    let _ = writeln!(&mut full, "(set-logic QF_NIA)");
+    for s in &syms {
+        let _ = writeln!(&mut full, "(declare-const {s} Int)");
+    }
+
+    let mut asserts: BTreeSet<String> = BTreeSet::new();
+    for s in &syms {
+        let (lo, hi) = env.graph.interval(s);
+        if lo > i64::MIN as i128 / 2 {
+            asserts.insert(format!("(assert (>= {s} {}))", smt_int(lo)));
+        }
+        if hi < i64::MAX as i128 / 2 {
+            asserts.insert(format!("(assert (<= {s} {}))", smt_int(hi)));
+        }
+    }
+    for u in &syms {
+        for v in &syms {
+            if u != v {
+                if let Some(d) = env.graph.max_diff(u, v) {
+                    if d > i64::MIN as i128 / 2 && d < i64::MAX as i128 / 2 {
+                        asserts.insert(format!("(assert (<= (- {u} {v}) {}))", smt_int(d)));
+                    }
+                }
+            }
+        }
+    }
+    for (a, b, c) in &env.graph.sum_le {
+        if syms.contains(a) && syms.contains(b) && syms.contains(c) {
+            asserts.insert(format!("(assert (<= (+ {a} {b}) {c}))"));
+        }
+    }
+    for (lhs, rhs, fac, is_eq) in &env.graph.mul_le {
+        let fac_s = match fac {
+            MulFactor::Var(fv) if syms.contains(fv) => fv.clone(),
+            MulFactor::Const(c) => smt_int(*c),
+            _ => continue,
+        };
+        if syms.contains(lhs) && syms.contains(rhs) {
+            let op_s = if *is_eq { "=" } else { "<=" };
+            asserts.insert(format!("(assert ({op_s} {lhs} (* {rhs} {fac_s})))"));
+        }
+    }
+    for a in &asserts {
+        let _ = writeln!(&mut full, "{a}");
+    }
+    let goal = format!("(assert (not (and (>= {idx_smt} 0) (< {idx_smt} {len_node}))))");
+    let _ = writeln!(&mut full, "{goal}");
+    let _ = writeln!(&mut full, "(check-sat)");
+
+    let mut push_body = String::new();
+    let rename = |expr_s: &str| -> String {
+        let mut out = String::with_capacity(expr_s.len() + 32);
+        let bytes = expr_s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+                let st = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let tok = &expr_s[st..i];
+                if syms.contains(tok) {
+                    out.push_str("_smt_");
+                }
+                out.push_str(tok);
+            } else {
+                out.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+        out
+    };
+    for s in &syms {
+        let _ = writeln!(&mut push_body, "(declare-const _smt_{s} Int)");
+    }
+    for a in &asserts {
+        let _ = writeln!(&mut push_body, "{}", rename(a));
+    }
+    let _ = writeln!(&mut push_body, "{}", rename(&goal));
+
+    Some((full, push_body))
+}
+
+fn find_z3_bin() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRATTLE_SMT_SOLVER") {
+        if !p.trim().is_empty() && std::path::Path::new(&p).is_file() {
+            return Some(p);
+        }
+    }
+    for cand in ["/opt/homebrew/bin/z3", "/usr/local/bin/z3", "/usr/bin/z3"] {
+        if std::path::Path::new(cand).is_file() {
+            return Some(cand.to_string());
+        }
+    }
+    if Command::new("z3").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        return Some("z3".to_string());
+    }
+    None
+}
+
+fn run_z3_unsat(smt2: &str) -> bool {
+    let Some(z3) = find_z3_bin() else {
+        return false;
+    };
+    let Ok(mut child) = Command::new(z3)
+        .args(["-in", "-T:2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(smt2.as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout).trim() == "unsat"
 }

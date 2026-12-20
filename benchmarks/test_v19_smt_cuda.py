@@ -51,6 +51,7 @@ ALL_14_EXAMPLES = [
     "ml_llm_quant",
     "ml_llama3_verified",
     "verified_while_demos",
+    "verified_v11_expressiveness",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""
@@ -191,7 +192,7 @@ def main() -> None:
         # =====================================================================
         # Gate 1: Independent Z3 SMT-LIB 2.6 Audit Across ALL 14 Modules
         # =====================================================================
-        print("[Gate 1/4] Independent external SMT audit across all 14 verified modules...")
+        print(f"[Gate 1/4] Independent external SMT audit across all {len(ALL_14_EXAMPLES)} verified modules...")
         smt_solver = _find_z3()
         if smt_solver is None and args.require_smt:
             raise RuntimeError("No SMT solver (z3/cvc5) found and --require-smt was passed")
@@ -255,11 +256,11 @@ def main() -> None:
                 f"Z3 failed to reject tampered SMT VC! stdout={bad_chk.stdout} stderr={bad_chk.stderr}"
             )
             print(
-                f"  PASS: 14/14 modules ({total_obligations} obligations, {total_vcs}/{total_vcs} SMT-LIB2 VCs `unsat` via `{os.path.basename(smt_solver)}`) + tampered VC rejected"
+                f"  PASS: {len(ALL_14_EXAMPLES)}/{len(ALL_14_EXAMPLES)} modules ({total_obligations} obligations, {total_vcs}/{total_vcs} SMT-LIB2 VCs `unsat` via `{os.path.basename(smt_solver)}`) + tampered VC rejected"
             )
         else:
             print(
-                f"  PASS: 14/14 modules ({total_obligations} obligations, {total_vcs} SMT-LIB2 VCs emitted & structurally checked; no external solver in PATH)"
+                f"  PASS: {len(ALL_14_EXAMPLES)}/{len(ALL_14_EXAMPLES)} modules ({total_obligations} obligations, {total_vcs} SMT-LIB2 VCs emitted & structurally checked; no external solver in PATH)"
             )
 
         # =====================================================================

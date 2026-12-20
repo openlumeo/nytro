@@ -120,9 +120,16 @@ fn emit_rust_function(
             Ty::Void => {}
         }
     }
-    let ret_sig = match func.ret_ty {
-        Ty::Void => String::new(),
-        t => format!(" -> {}", rust_scalar(t)),
+    for (idx, &t) in func.ret_tuple.iter().enumerate() {
+        c_params.push(format!("_pyr_ret_{idx}: *mut {}", rust_scalar(t)));
+    }
+    let ret_sig = if !func.ret_tuple.is_empty() {
+        String::new()
+    } else {
+        match func.ret_ty {
+            Ty::Void => String::new(),
+            t => format!(" -> {}", rust_scalar(t)),
+        }
     };
 
     let _ = writeln!(out, "#[unsafe(no_mangle)]");
@@ -505,6 +512,15 @@ fn emit_rust_stmts(
                 } else {
                     let _ = writeln!(out, "{pad}return;");
                 }
+            }
+            Stmt::ReturnTuple(exprs, _) => {
+                for (idx, e) in exprs.iter().enumerate() {
+                    let tgt = func.ret_tuple.get(idx).copied().unwrap_or(Ty::I64);
+                    let s = emit_rust_expr(e, var_types, in_par);
+                    let coerced = coerce_expr(&s, infer_expr_ty(e, var_types), tgt);
+                    let _ = writeln!(out, "{pad}unsafe {{ *_pyr_ret_{idx} = {coerced}; }}");
+                }
+                let _ = writeln!(out, "{pad}return;");
             }
         }
     }

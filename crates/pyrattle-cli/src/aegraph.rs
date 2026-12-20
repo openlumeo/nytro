@@ -93,6 +93,11 @@ fn opt_stmts(
             Stmt::Return(Some(e), _) => {
                 *e = opt_expr(e.clone(), stats, seen);
             }
+            Stmt::ReturnTuple(es, _) => {
+                for e in es.iter_mut() {
+                    *e = opt_expr(e.clone(), stats, seen);
+                }
+            }
             _ => {}
         }
     }

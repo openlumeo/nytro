@@ -163,9 +163,16 @@ fn emit_c_function(
             Ty::Void => {}
         }
     }
-    let ret_ty_s = match func.ret_ty {
-        Ty::Void => "void",
-        t => c_scalar(t),
+    for (idx, &t) in func.ret_tuple.iter().enumerate() {
+        c_params.push(format!("{} * restrict _pyr_ret_{idx}", c_scalar(t)));
+    }
+    let ret_ty_s = if !func.ret_tuple.is_empty() {
+        "void"
+    } else {
+        match func.ret_ty {
+            Ty::Void => "void",
+            t => c_scalar(t),
+        }
     };
     let param_str = if c_params.is_empty() {
         "void".to_string()
@@ -508,6 +515,15 @@ fn emit_c_stmts(
                 } else {
                     let _ = writeln!(out, "{pad}return;");
                 }
+            }
+            Stmt::ReturnTuple(exprs, _) => {
+                for (idx, e) in exprs.iter().enumerate() {
+                    let tgt = func.ret_tuple.get(idx).copied().unwrap_or(Ty::I64);
+                    let s = emit_c_expr(e, var_types);
+                    let coerced = coerce_c_expr(&s, infer_expr_ty(e, var_types), tgt);
+                    let _ = writeln!(out, "{pad}*_pyr_ret_{idx} = {coerced};");
+                }
+                let _ = writeln!(out, "{pad}return;");
             }
         }
     }

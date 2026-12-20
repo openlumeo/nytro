@@ -274,6 +274,16 @@ fn inline_stmts(
                     out.push(Stmt::Return(None, *span));
                 }
             }
+            Stmt::ReturnTuple(exprs, span) => {
+                let mut new_exprs = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    let mut prefix = Vec::new();
+                    let new_e = inline_expr(e, helpers, counter, &mut prefix)?;
+                    out.extend(prefix);
+                    new_exprs.push(new_e);
+                }
+                out.push(Stmt::ReturnTuple(new_exprs, *span));
+            }
         }
     }
     Ok(out)
@@ -464,7 +474,7 @@ fn lower_helper_stmts(
                 });
                 break; // Unreachable statements after unconditional return
             }
-            Stmt::Return(None, _) => break,
+            Stmt::Return(None, _) | Stmt::ReturnTuple(_, _) => break,
             Stmt::Let { name, ty, value, .. } => {
                 let mapped = rename.get(name).cloned().unwrap_or_else(|| name.clone());
                 out.push(Stmt::Let {
@@ -703,6 +713,11 @@ fn collect_user_calls_stmts(
                 collect_user_calls_stmts(else_body, fn_map, out);
             }
             Stmt::Return(Some(e), _) => collect_user_calls_expr(e, fn_map, out),
+            Stmt::ReturnTuple(es, _) => {
+                for e in es {
+                    collect_user_calls_expr(e, fn_map, out);
+                }
+            }
             _ => {}
         }
     }

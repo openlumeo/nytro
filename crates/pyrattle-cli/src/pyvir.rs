@@ -363,6 +363,7 @@ pub enum Stmt {
     Break(Span),
     Continue(Span),
     Return(Option<Expr>, Span),
+    ReturnTuple(Vec<Expr>, Span),
 }
 
 #[derive(Clone, Debug)]
@@ -377,6 +378,7 @@ pub struct Function {
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: Ty,
+    pub ret_tuple: Vec<Ty>,
     pub requires: Vec<(Expr, Span)>,
     pub ensures: Vec<(Expr, Span)>,
     pub body: Vec<Stmt>,
@@ -426,12 +428,18 @@ impl Module {
                 .iter()
                 .map(|p| format!("{}: {}", p.name, p.ty))
                 .collect();
+            let ret_str = if !f.ret_tuple.is_empty() {
+                let ts: Vec<String> = f.ret_tuple.iter().map(|t| t.to_string()).collect();
+                format!("Tuple[{}]", ts.join(", "))
+            } else {
+                f.ret_ty.to_string()
+            };
             let _ = writeln!(
                 &mut out,
                 "fn {}({}) -> {} {{",
                 f.name,
                 params.join(", "),
-                f.ret_ty
+                ret_str
             );
             for (r, _) in &f.requires {
                 let _ = writeln!(&mut out, "  requires {};", r.format_canonical());
@@ -547,6 +555,10 @@ fn write_stmts(out: &mut String, stmts: &[Stmt], indent: usize) {
                 } else {
                     let _ = writeln!(out, "{pad}return;");
                 }
+            }
+            Stmt::ReturnTuple(exprs, _) => {
+                let parts: Vec<String> = exprs.iter().map(|e| e.format_canonical()).collect();
+                let _ = writeln!(out, "{pad}return ({});", parts.join(", "));
             }
         }
     }

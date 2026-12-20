@@ -10,8 +10,12 @@
 //!    sign abstract interpreter, and checks in lockstep that EVERY popped `.pyrcert` witness
 //!    is **mathematically entailed** by `.pyvir`'s semantic state at that exact program point.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::process::{Command, Stdio};
 
+use crate::sha256::sha256_hex;
 use crate::{CheckError, err};
 
 const INF: i128 = 1i128 << 100;
@@ -134,6 +138,11 @@ pub enum CertRule {
         delta_max: i128,
         line: usize,
     },
+    BoundsSmt {
+        buf: String,
+        vc_sha256: String,
+        line: usize,
+    },
     AegraphRewrite {
         #[allow(dead_code)]
         kind: String,
@@ -164,6 +173,7 @@ impl CertRule {
             CertRule::GpuRaceFree { .. } => "GPU_RACE_FREE",
             CertRule::ParRaceFree { .. } => "PAR_RACE_FREE",
             CertRule::WhileTerm { .. } => "WHILE_TERM",
+            CertRule::BoundsSmt { .. } => "BOUNDS_SMT",
             CertRule::AegraphRewrite { .. } => "AEGRAPH_REWRITE",
         }
     }
@@ -187,6 +197,7 @@ impl CertRule {
             | CertRule::GpuRaceFree { line, .. }
             | CertRule::ParRaceFree { line, .. }
             | CertRule::WhileTerm { line, .. }
+            | CertRule::BoundsSmt { line, .. }
             | CertRule::AegraphRewrite { line, .. } => *line,
         }
     }
@@ -338,6 +349,7 @@ enum VStmt {
     Break,
     Continue,
     Return { value: Option<VExpr>, line: usize },
+    ReturnTuple { values: Vec<VExpr>, line: usize },
 }
 
 #[derive(Clone, Debug)]
@@ -513,7 +525,21 @@ fn parse_block(
             continue;
         }
         if let Some(ret) = line.strip_prefix("return ") {
-            let expr = parse_expr(ret.trim_end_matches(';').trim(), ln)?;
+            let r_s = ret.trim_end_matches(';').trim();
+            if r_s.starts_with('(') && r_s.ends_with(')') && parens_match_outer(r_s) {
+                let inner = &r_s[1..r_s.len() - 1];
+                let parts = split_top_commas(inner);
+                if parts.len() >= 2 {
+                    let mut values = Vec::with_capacity(parts.len());
+                    for p in parts {
+                        values.push(parse_expr(p, ln)?);
+                    }
+                    stmts.push(VStmt::ReturnTuple { values, line: ln });
+                    *i += 1;
+                    continue;
+                }
+            }
+            let expr = parse_expr(r_s, ln)?;
             stmts.push(VStmt::Return { value: Some(expr), line: ln });
             *i += 1;
             continue;
@@ -973,6 +999,7 @@ struct AuditEnv {
     fp_reassoc_tol: Option<f64>,
     shapes_2d: HashMap<String, (String, String)>,
     gpu_grid_var: Option<String>,
+    expr_defs: HashMap<String, VExpr>,
 }
 
 impl AuditEnv {
@@ -985,12 +1012,19 @@ impl AuditEnv {
             fp_reassoc_tol: None,
             shapes_2d: HashMap::new(),
             gpu_grid_var: None,
+            expr_defs: HashMap::new(),
         }
+    }
+
+    fn invalidate_expr_def(&mut self, var: &str) {
+        self.expr_defs.remove(var);
+        self.expr_defs.retain(|_, rhs| !vexpr_mentions_var(rhs, var));
     }
 
     fn join_from(&mut self, a: &AuditEnv, b: &AuditEnv, mutated: &[String]) {
         let existing_nodes = self.dbm.nodes.clone();
         for name in mutated {
+            self.invalidate_expr_def(name);
             let Some(&ty) = self.types.get(name) else { continue };
             if ty.is_int() {
                 let (alo, ahi) = a.dbm.interval(name);
@@ -1350,7 +1384,7 @@ fn audit_block_collecting_leaves(
 ) -> Result<(), CheckError> {
     for (idx, stmt) in stmts.iter().enumerate() {
         match stmt {
-            VStmt::Return { .. } | VStmt::Break => {
+            VStmt::Return { .. } | VStmt::ReturnTuple { .. } | VStmt::Break => {
                 audit_stmt(env, stmt, ensures, None, cur, saw_higham)?;
                 return Ok(());
             }
@@ -1574,6 +1608,10 @@ fn audit_stmt(
                     }
                 }
                 env.dbm.close();
+                env.invalidate_expr_def(name);
+                if !vexpr_mentions_var(value, name) {
+                    env.expr_defs.insert(name.clone(), value.clone());
+                }
             } else if rty.is_float() {
                 env.f64_signs.insert(name.clone(), vfs);
             }
@@ -1601,6 +1639,7 @@ fn audit_stmt(
                 return Ok(());
             }
             if vty.is_int() {
+                env.invalidate_expr_def(name);
                 let (cur_lo, cur_hi) = env.dbm.interval(name);
                 let (r_lo, r_hi) = r_iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                 match op.as_str() {
@@ -1749,6 +1788,7 @@ fn audit_stmt(
             let max_iters = ((end_hi - st_lo).max(0) + step_i - 1) / step_i;
 
             let mut body_env = env.clone();
+            body_env.invalidate_expr_def(var);
             body_env.types.insert(var.clone(), VTy::I64);
             body_env.dbm.forget_and_set(var, st_lo, (end_hi - 1).max(st_lo));
             for ub in extract_upper_lins(end) {
@@ -1889,6 +1929,7 @@ fn audit_stmt(
                 if name == *var {
                     continue;
                 }
+                env.invalidate_expr_def(&name);
                 let Some(&ty) = env.types.get(&name) else { continue };
                 if ty.is_int() {
                     let (pre_lo, pre_hi) = env.dbm.interval(&name);
@@ -1937,6 +1978,7 @@ fn audit_stmt(
             let mut body_env = env.clone();
             let has_loop_specs = !invariants.is_empty() || decreases.is_some();
             for v in &mutated {
+                body_env.invalidate_expr_def(v);
                 if body_env.types.get(v).map(|t| t.is_int()).unwrap_or(false) {
                     if has_loop_specs {
                         body_env.dbm.forget_and_set(v, i64::MIN as i128, i64::MAX as i128);
@@ -2069,6 +2111,7 @@ fn audit_stmt(
             }
 
             for v in &mutated {
+                env.invalidate_expr_def(v);
                 if env.types.get(v).map(|t| t.is_int()).unwrap_or(false) {
                     if has_loop_specs {
                         env.dbm.forget_and_set(v, i64::MIN as i128, i64::MAX as i128);
@@ -2127,6 +2170,12 @@ fn audit_stmt(
             if let Some(expr) = value {
                 let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
                 bind_ensures(ensures, rty, r_iv, r_fs, *line, cur)?;
+            }
+            Ok(())
+        }
+        VStmt::ReturnTuple { values, line } => {
+            for expr in values {
+                let _ = audit_expr(env, expr, *line, cur)?;
             }
             Ok(())
         }
@@ -2782,6 +2831,42 @@ fn bind_bounds(
                     *rln,
                     format!(
                         "WITNESS_FABRICATED: BOUNDS_2D `{buf}` is NOT entailed by PyVIR shape_2d/indices at line {line}"
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        CertRule::BoundsSmt { buf: rbuf, vc_sha256, line: rln } => {
+            if rbuf != buf {
+                return Err(err(
+                    *rln,
+                    format!(
+                        "WITNESS_MISMATCH: expected bounds proof for `{buf}` at PyVIR line {line}, found BOUNDS_SMT `{rbuf}`"
+                    ),
+                ));
+            }
+            let Some(act_vc) = build_bounds_smt_vc_audit(env, buf, index) else {
+                return Err(err(
+                    *rln,
+                    format!(
+                        "WITNESS_FABRICATED: cannot reconstruct SMT bounds VC for `{buf}` at PyVIR line {line}"
+                    ),
+                ));
+            };
+            let act_sha = sha256_hex(act_vc.as_bytes());
+            if act_sha != *vc_sha256 {
+                return Err(err(
+                    *rln,
+                    format!(
+                        "WITNESS_FABRICATED: BOUNDS_SMT `{buf}` VC_SHA256 mismatch at PyVIR line {line} (cert={vc_sha256}, actual={act_sha})"
+                    ),
+                ));
+            }
+            if !run_z3_unsat_audit(&act_vc) {
+                return Err(err(
+                    *rln,
+                    format!(
+                        "WITNESS_FABRICATED: BOUNDS_SMT `{buf}` VC at PyVIR line {line} NOT proved unsat by independent Z3"
                     ),
                 ));
             }
@@ -3881,7 +3966,7 @@ fn negate_cmp(e: &VExpr) -> Option<VExpr> {
 fn block_always_exits(stmts: &[VStmt]) -> bool {
     stmts
         .iter()
-        .any(|s| matches!(s, VStmt::Return { .. } | VStmt::Break | VStmt::Continue))
+        .any(|s| matches!(s, VStmt::Return { .. } | VStmt::ReturnTuple { .. } | VStmt::Break | VStmt::Continue))
 }
 
 fn collect_assigned_vars(stmts: &[VStmt], out: &mut Vec<String>) {
@@ -4237,4 +4322,245 @@ fn collect_vexpr_vars(expr: &VExpr, out: &mut Vec<String>) {
         }
         _ => {}
     }
+}
+
+fn smt_int_audit(v: i128) -> String {
+    if v < 0 {
+        format!("(- {})", -v)
+    } else {
+        v.to_string()
+    }
+}
+
+fn vexpr_mentions_var(expr: &VExpr, target: &str) -> bool {
+    match expr {
+        VExpr::Var(v) => v == target,
+        VExpr::BinOp { lhs, rhs, .. } => {
+            vexpr_mentions_var(lhs, target) || vexpr_mentions_var(rhs, target)
+        }
+        VExpr::UnaryNeg(e) | VExpr::UnaryNot(e) => vexpr_mentions_var(e, target),
+        VExpr::Call { args, .. } => args.iter().any(|a| vexpr_mentions_var(a, target)),
+        VExpr::Index { index, .. } => vexpr_mentions_var(index, target),
+        VExpr::Index2D { row, col, .. } => {
+            vexpr_mentions_var(row, target) || vexpr_mentions_var(col, target)
+        }
+        VExpr::Index3D { i0, i1, i2, .. } => {
+            vexpr_mentions_var(i0, target)
+                || vexpr_mentions_var(i1, target)
+                || vexpr_mentions_var(i2, target)
+        }
+        _ => false,
+    }
+}
+
+fn vexpr_to_smt_int(
+    env: &AuditEnv,
+    expr: &VExpr,
+    syms: &mut BTreeSet<String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 6 {
+        return None;
+    }
+    match expr {
+        VExpr::Int(v) => Some(smt_int_audit(*v)),
+        VExpr::Var(v) => {
+            if let Some(def) = env.expr_defs.get(v) {
+                if let Some(expanded) = vexpr_to_smt_int(env, def, syms, depth + 1) {
+                    return Some(expanded);
+                }
+            }
+            syms.insert(v.clone());
+            Some(v.clone())
+        }
+        VExpr::Len(b) => {
+            let n = format!("len_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        VExpr::Rows(b) => {
+            let n = format!("rows_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        VExpr::Cols(b) => {
+            let n = format!("cols_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        VExpr::Dim0(b) => {
+            let n = format!("dim0_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        VExpr::Dim1(b) => {
+            let n = format!("dim1_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        VExpr::Dim2(b) => {
+            let n = format!("dim2_{b}");
+            syms.insert(n.clone());
+            Some(n)
+        }
+        VExpr::UnaryNeg(inner) => {
+            Some(format!("(- {})", vexpr_to_smt_int(env, inner, syms, depth + 1)?))
+        }
+        VExpr::BinOp { op, lhs, rhs } => {
+            let ls = vexpr_to_smt_int(env, lhs, syms, depth + 1)?;
+            let rs = vexpr_to_smt_int(env, rhs, syms, depth + 1)?;
+            match op.as_str() {
+                "+" => Some(format!("(+ {ls} {rs})")),
+                "-" => Some(format!("(- {ls} {rs})")),
+                "*" => Some(format!("(* {ls} {rs})")),
+                "//" => {
+                    let l_lo = eval_measure_lo_audit(env, lhs)?;
+                    let r_lo = eval_measure_lo_audit(env, rhs)?;
+                    if l_lo >= 0 && r_lo >= 1 {
+                        Some(format!("(div {ls} {rs})"))
+                    } else {
+                        None
+                    }
+                }
+                "%" => {
+                    let l_lo = eval_measure_lo_audit(env, lhs)?;
+                    let r_lo = eval_measure_lo_audit(env, rhs)?;
+                    if l_lo >= 0 && r_lo >= 1 {
+                        Some(format!("(mod {ls} {rs})"))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn build_bounds_smt_vc_audit(env: &AuditEnv, buf: &str, index: &VExpr) -> Option<String> {
+    let mut syms: BTreeSet<String> = BTreeSet::new();
+    let len_node = format!("len_{buf}");
+    syms.insert(len_node.clone());
+    let idx_smt = vexpr_to_smt_int(env, index, &mut syms, 0)?;
+
+    let mut added = true;
+    for _ in 0..2 {
+        if !added {
+            break;
+        }
+        added = false;
+        for (a, b, c) in &env.dbm.sum_le {
+            if syms.contains(a) || syms.contains(b) || syms.contains(c) {
+                added |= syms.insert(a.clone());
+                added |= syms.insert(b.clone());
+                added |= syms.insert(c.clone());
+            }
+        }
+        for (lhs, rhs, fac, _) in &env.dbm.mul_le {
+            let fac_in = match fac {
+                MulFactor::Var(fv) => syms.contains(fv),
+                MulFactor::Const(_) => false,
+            };
+            if syms.contains(lhs) || syms.contains(rhs) || fac_in {
+                added |= syms.insert(lhs.clone());
+                added |= syms.insert(rhs.clone());
+                if let MulFactor::Var(fv) = fac {
+                    added |= syms.insert(fv.clone());
+                }
+            }
+        }
+    }
+
+    let mut full = String::new();
+    let _ = writeln!(&mut full, "(set-logic QF_NIA)");
+    for s in &syms {
+        let _ = writeln!(&mut full, "(declare-const {s} Int)");
+    }
+
+    let mut asserts: BTreeSet<String> = BTreeSet::new();
+    for s in &syms {
+        let (lo, hi) = env.dbm.interval(s);
+        if lo > i64::MIN as i128 / 2 {
+            asserts.insert(format!("(assert (>= {s} {}))", smt_int_audit(lo)));
+        }
+        if hi < i64::MAX as i128 / 2 {
+            asserts.insert(format!("(assert (<= {s} {}))", smt_int_audit(hi)));
+        }
+    }
+    for u in &syms {
+        for v in &syms {
+            if u != v {
+                if let Some(d) = env.dbm.max_diff(u, v) {
+                    if d > i64::MIN as i128 / 2 && d < i64::MAX as i128 / 2 {
+                        asserts.insert(format!("(assert (<= (- {u} {v}) {}))", smt_int_audit(d)));
+                    }
+                }
+            }
+        }
+    }
+    for (a, b, c) in &env.dbm.sum_le {
+        if syms.contains(a) && syms.contains(b) && syms.contains(c) {
+            asserts.insert(format!("(assert (<= (+ {a} {b}) {c}))"));
+        }
+    }
+    for (lhs, rhs, fac, is_eq) in &env.dbm.mul_le {
+        let fac_s = match fac {
+            MulFactor::Var(fv) if syms.contains(fv) => fv.clone(),
+            MulFactor::Const(c) => smt_int_audit(*c),
+            _ => continue,
+        };
+        if syms.contains(lhs) && syms.contains(rhs) {
+            let op_s = if *is_eq { "=" } else { "<=" };
+            asserts.insert(format!("(assert ({op_s} {lhs} (* {rhs} {fac_s})))"));
+        }
+    }
+    for a in &asserts {
+        let _ = writeln!(&mut full, "{a}");
+    }
+    let _ = writeln!(&mut full, "(assert (not (and (>= {idx_smt} 0) (< {idx_smt} {len_node}))))");
+    let _ = writeln!(&mut full, "(check-sat)");
+    Some(full)
+}
+
+fn find_z3_bin_audit() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRATTLE_SMT_SOLVER") {
+        if !p.trim().is_empty() && std::path::Path::new(&p).is_file() {
+            return Some(p);
+        }
+    }
+    for cand in ["/opt/homebrew/bin/z3", "/usr/local/bin/z3", "/usr/bin/z3"] {
+        if std::path::Path::new(cand).is_file() {
+            return Some(cand.to_string());
+        }
+    }
+    if Command::new("z3").arg("--version").output().map(|o| o.status.success()).unwrap_or(false) {
+        return Some("z3".to_string());
+    }
+    None
+}
+
+fn run_z3_unsat_audit(smt2: &str) -> bool {
+    let Some(z3) = find_z3_bin_audit() else {
+        return false;
+    };
+    let Ok(mut child) = Command::new(z3)
+        .args(["-in", "-T:2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(smt2.as_bytes());
+    }
+    let Ok(out) = child.wait_with_output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout).trim() == "unsat"
 }

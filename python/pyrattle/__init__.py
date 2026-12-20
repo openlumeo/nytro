@@ -23,9 +23,9 @@ import shutil
 import subprocess
 import sysconfig
 import textwrap
-from typing import Any, Dict, Generic, List, Optional, Sequence, Set, TypeVar
+from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 T = TypeVar("T")
 
@@ -652,3 +652,23 @@ def doctor(*, run_self_test: bool = True) -> Dict[str, Any]:
     from pyrattle.doctor import doctor as _doctor
 
     return _doctor(run_self_test=run_self_test)
+
+
+def patch_huggingface(
+    model: Any,
+    *,
+    backend: str = "auto",
+    patch_rmsnorm: bool = True,
+    patch_mlp: bool = True,
+    patch_gelu: bool = True,
+) -> Any:
+    """1-line HuggingFace Transformers hardener (No-Proof-No-Patch)."""
+    from pyrattle.hf_patch import patch_huggingface as _patch_hf
+
+    return _patch_hf(
+        model,
+        backend=backend,
+        patch_rmsnorm=patch_rmsnorm,
+        patch_mlp=patch_mlp,
+        patch_gelu=patch_gelu,
+    )
