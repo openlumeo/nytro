@@ -143,6 +143,11 @@ pub enum CertRule {
         vc_sha256: String,
         line: usize,
     },
+    FpFinite {
+        #[allow(dead_code)]
+        sources: usize,
+        line: usize,
+    },
     AegraphRewrite {
         #[allow(dead_code)]
         kind: String,
@@ -174,6 +179,7 @@ impl CertRule {
             CertRule::ParRaceFree { .. } => "PAR_RACE_FREE",
             CertRule::WhileTerm { .. } => "WHILE_TERM",
             CertRule::BoundsSmt { .. } => "BOUNDS_SMT",
+            CertRule::FpFinite { .. } => "FP_FINITE",
             CertRule::AegraphRewrite { .. } => "AEGRAPH_REWRITE",
         }
     }
@@ -198,6 +204,7 @@ impl CertRule {
             | CertRule::ParRaceFree { line, .. }
             | CertRule::WhileTerm { line, .. }
             | CertRule::BoundsSmt { line, .. }
+            | CertRule::FpFinite { line, .. }
             | CertRule::AegraphRewrite { line, .. } => *line,
         }
     }
@@ -339,6 +346,7 @@ enum VExpr {
 #[derive(Clone, Debug)]
 enum VStmt {
     Let { name: String, ty: Option<VTy>, value: VExpr, line: usize },
+    LocalArray { name: String, elem: VElem, len: usize, #[allow(dead_code)] line: usize },
     AugAssign { name: String, op: String, value: VExpr, line: usize },
     IndexAssign { buf: String, index: VExpr, value: VExpr, line: usize },
     Index2DAssign { buf: String, row: VExpr, col: VExpr, value: VExpr, line: usize },
@@ -382,7 +390,11 @@ fn parse_pyvir_module(text: &str) -> Result<Vec<VFn>, CheckError> {
             i += 1;
             let mut requires = Vec::new();
             let mut ensures = Vec::new();
-            let body = parse_block(&lines, &mut i, Some((&mut requires, &mut ensures)), ln)?;
+            let (body, ended_else) =
+                parse_block(&lines, &mut i, Some((&mut requires, &mut ensures)), ln)?;
+            if ended_else {
+                return Err(err(ln, "unexpected `} else {` closing PyVIR function"));
+            }
             fns.push(VFn {
                 name,
                 start_line: ln,
@@ -477,7 +489,7 @@ fn parse_block(
     i: &mut usize,
     mut specs: Option<(&mut Vec<(VExpr, usize)>, &mut Vec<(VExpr, usize)>)>,
     open_ln: usize,
-) -> Result<Vec<VStmt>, CheckError> {
+) -> Result<(Vec<VStmt>, bool), CheckError> {
     let mut stmts = Vec::new();
     while *i < lines.len() {
         let (ln, line) = lines[*i];
@@ -487,11 +499,11 @@ fn parse_block(
         }
         if line == "}" {
             *i += 1;
-            return Ok(stmts);
+            return Ok((stmts, false));
         }
         if line == "} else {" {
             // Caller (`if`) handles `} else {`
-            return Ok(stmts);
+            return Ok((stmts, true));
         }
         if let Some(req) = line.strip_prefix("requires ") {
             let expr = parse_expr(req.trim_end_matches(';').trim(), ln)?;
@@ -506,6 +518,44 @@ fn parse_block(
             if let Some((_, enss)) = specs.as_mut() {
                 enss.push((expr, ln));
             }
+            *i += 1;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("local_array ") {
+            let trimmed = rest.trim_end_matches(';').trim();
+            let (name_s, ty_s) = trimmed
+                .split_once(':')
+                .ok_or_else(|| err(ln, "malformed PyVIR `local_array` declaration"))?;
+            let ty_s = ty_s.trim();
+            let (elem_s, len_br) = ty_s
+                .split_once('[')
+                .ok_or_else(|| err(ln, "malformed PyVIR `local_array` type"))?;
+            let len_s = len_br
+                .strip_suffix(']')
+                .ok_or_else(|| err(ln, "malformed PyVIR `local_array` length"))?;
+            let elem = match elem_s.trim() {
+                "f64" => VElem::F64,
+                "f32" => VElem::F32,
+                "f16" => VElem::F16,
+                "i64" => VElem::I64,
+                "i32" => VElem::I32,
+                "i8" => VElem::I8,
+                "u8" => VElem::U8,
+                other => return Err(err(ln, format!("unknown `local_array` elem `{other}`"))),
+            };
+            let len: usize = len_s
+                .trim()
+                .parse()
+                .map_err(|_| err(ln, "invalid `local_array` length"))?;
+            if !(1..=65536).contains(&len) {
+                return Err(err(ln, "local_array length out of 1..=65536"));
+            }
+            stmts.push(VStmt::LocalArray {
+                name: name_s.trim().to_string(),
+                elem,
+                len,
+                line: ln,
+            });
             *i += 1;
             continue;
         }
@@ -576,7 +626,10 @@ fn parse_block(
                 None
             };
             *i += 1;
-            let body = parse_block(lines, i, None, ln)?;
+            let (body, ended_else) = parse_block(lines, i, None, ln)?;
+            if ended_else {
+                return Err(err(ln, "unexpected `} else {` closing PyVIR `for` block"));
+            }
             stmts.push(VStmt::ForRange {
                 var: var.trim().to_string(),
                 start,
@@ -612,7 +665,10 @@ fn parse_block(
                 }
                 break;
             }
-            let body = parse_block(lines, i, None, ln)?;
+            let (body, ended_else) = parse_block(lines, i, None, ln)?;
+            if ended_else {
+                return Err(err(ln, "unexpected `} else {` closing PyVIR `while` block"));
+            }
             stmts.push(VStmt::While { cond, invariants, decreases, body, line: ln });
             continue;
         }
@@ -620,10 +676,14 @@ fn parse_block(
             let cond_s = rest.trim_end_matches('{').trim();
             let cond = parse_expr(cond_s, ln)?;
             *i += 1;
-            let then_body = parse_block(lines, i, None, ln)?;
-            let else_body = if *i < lines.len() && lines[*i].1 == "} else {" {
+            let (then_body, ended_else) = parse_block(lines, i, None, ln)?;
+            let else_body = if ended_else && *i < lines.len() && lines[*i].1 == "} else {" {
                 *i += 1;
-                parse_block(lines, i, None, ln)?
+                let (eb, eb_else) = parse_block(lines, i, None, ln)?;
+                if eb_else {
+                    return Err(err(ln, "unexpected `} else {` closing PyVIR `else` block"));
+                }
+                eb
             } else {
                 Vec::new()
             };
@@ -1000,6 +1060,7 @@ struct AuditEnv {
     shapes_2d: HashMap<String, (String, String)>,
     gpu_grid_var: Option<String>,
     expr_defs: HashMap<String, VExpr>,
+    finite_vars: HashSet<String>,
 }
 
 impl AuditEnv {
@@ -1013,6 +1074,7 @@ impl AuditEnv {
             shapes_2d: HashMap::new(),
             gpu_grid_var: None,
             expr_defs: HashMap::new(),
+            finite_vars: HashSet::new(),
         }
     }
 
@@ -1025,6 +1087,9 @@ impl AuditEnv {
         let existing_nodes = self.dbm.nodes.clone();
         for name in mutated {
             self.invalidate_expr_def(name);
+            if !(a.finite_vars.contains(name) && b.finite_vars.contains(name)) {
+                self.finite_vars.remove(name);
+            }
             let Some(&ty) = self.types.get(name) else { continue };
             if ty.is_int() {
                 let (alo, ahi) = a.dbm.interval(name);
@@ -1475,10 +1540,26 @@ fn audit_stmt(
 ) -> Result<(), CheckError> {
     match stmt {
         VStmt::Break | VStmt::Continue => Ok(()),
+        VStmt::LocalArray { name, elem, len, .. } => {
+            let len_node = format!("len_{name}");
+            env.types.insert(name.clone(), VTy::MutSlice(*elem));
+            env.dbm.forget_and_set(&len_node, *len as i128, *len as i128);
+            env.dbm.close();
+            if matches!(elem, VElem::F64 | VElem::F32 | VElem::F16) {
+                env.finite_vars.insert(name.clone());
+            }
+            Ok(())
+        }
         VStmt::Let { name, ty, value, line } => {
             let (vty, viv, vfs) = audit_expr(env, value, *line, cur)?;
+            let rhs_finite = is_vexpr_finite(env, value);
             let rty = ty.unwrap_or(vty);
             env.types.insert(name.clone(), rty);
+            if rhs_finite {
+                env.finite_vars.insert(name.clone());
+            } else {
+                env.finite_vars.remove(name);
+            }
             if rty.is_int() {
                 let (lo, hi) = viv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                 // Derive Euclidean floor-division quotient bound BEFORE overwriting `name` in DBM!
@@ -1625,6 +1706,9 @@ fn audit_stmt(
                 .ok_or_else(|| err(*line, format!("unbound variable `{name}` in PyVIR")))?;
             let (_, r_iv, r_fs) = audit_expr(env, value, *line, cur)?;
             if vty.is_float() {
+                if !(env.finite_vars.contains(name) && is_vexpr_finite(env, value)) {
+                    env.finite_vars.remove(name);
+                }
                 let c = env.f64_signs.get(name).copied().unwrap_or(FSign::Any);
                 let next = match op.as_str() {
                     "+" => match (c, r_fs) {
@@ -1715,7 +1799,7 @@ fn audit_stmt(
                         env.dbm.forget_and_set(name, nlo, nhi);
                         env.dbm.close();
                     }
-                    "|" => {
+                    "|" | "^" => {
                         let nlo = if cur_lo >= 0 && r_lo >= 0 { 0 } else { i64::MIN as i128 };
                         env.dbm.forget_and_set(name, nlo, i64::MAX as i128);
                         env.dbm.close();
@@ -2158,6 +2242,10 @@ fn audit_stmt(
                 *env = else_env;
             } else if else_exits && !then_exits && then_ok {
                 *env = then_env;
+            } else if then_ok && !else_ok && !then_exits {
+                *env = then_env;
+            } else if else_ok && !then_ok && !else_exits {
+                *env = else_env;
             } else if then_ok && else_ok {
                 let mut mutated = Vec::new();
                 collect_assigned_vars(then_body, &mut mutated);
@@ -2169,7 +2257,8 @@ fn audit_stmt(
         VStmt::Return { value, line } => {
             if let Some(expr) = value {
                 let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
-                bind_ensures(ensures, rty, r_iv, r_fs, *line, cur)?;
+                let rfin = is_vexpr_finite(env, expr);
+                bind_ensures(ensures, rty, r_iv, r_fs, rfin, *line, cur)?;
             }
             Ok(())
         }
@@ -2513,10 +2602,17 @@ fn audit_expr(
                     };
                     Ok((VTy::I64, Some(iv), FSign::Any))
                 }
-                "|" => {
+                "|" | "^" => {
                     let lo = if alo >= 0 && blo >= 0 { 0 } else { i64::MIN as i128 };
                     let hi = if alo >= 0 && blo >= 0 {
-                        (ahi | bhi).min(i64::MAX as i128)
+                        let m = ahi.max(bhi);
+                        let pow2_mask = if m <= 0 {
+                            0
+                        } else {
+                            let bits = 128 - m.leading_zeros();
+                            if bits >= 63 { i64::MAX as i128 } else { (1i128 << bits) - 1 }
+                        };
+                        pow2_mask.min(i64::MAX as i128)
                     } else {
                         i64::MAX as i128
                     };
@@ -2643,6 +2739,41 @@ fn audit_expr(
                     _ => (i32::MIN as i128, i32::MAX as i128),
                 };
                 Ok((VTy::I32, Some(clamped), FSign::Any))
+            }
+            "u32" if args.len() == 1 => {
+                let _ = audit_expr(env, &args[0], line, cur)?;
+                Ok((VTy::I64, Some((0, 0xFFFF_FFFF)), FSign::Any))
+            }
+            "ushr" if args.len() == 2 => {
+                let _ = audit_expr(env, &args[0], line, cur)?;
+                let (_, siv, _) = audit_expr(env, &args[1], line, cur)?;
+                let (slo, shi) = siv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
+                if slo < 0 || shi > 63 {
+                    return Err(err(
+                        line,
+                        format!("WITNESS_FABRICATED: ushr shift [{slo}, {shi}] outside [0, 63] at PyVIR line {line}"),
+                    ));
+                }
+                let hi = if slo >= 1 {
+                    ((1u128 << (64 - slo.min(63) as u32)) - 1) as i128
+                } else {
+                    i64::MAX as i128
+                };
+                Ok((VTy::I64, Some((0, hi.min(i64::MAX as i128))), FSign::Any))
+            }
+            "popcount" | "ctz" if args.len() == 1 => {
+                let _ = audit_expr(env, &args[0], line, cur)?;
+                Ok((VTy::I64, Some((0, 64)), FSign::Any))
+            }
+            "bitrev" if args.len() == 2 => {
+                let _ = audit_expr(env, &args[0], line, cur)?;
+                let Some(nb) = const_int(&args[1]) else {
+                    return Err(err(line, "WITNESS_FABRICATED: bitrev nbits must be constant"));
+                };
+                if !(1..=16).contains(&nb) {
+                    return Err(err(line, format!("WITNESS_FABRICATED: bitrev nbits={nb} outside 1..=16")));
+                }
+                Ok((VTy::I64, Some((0, (1i128 << nb) - 1)), FSign::Any))
             }
             "i8" if args.len() == 1 => {
                 let (_, iv, _) = audit_expr(env, &args[0], line, cur)?;
@@ -3197,15 +3328,74 @@ fn bind_overflow_int(
     }
 }
 
+fn is_vexpr_finite(env: &AuditEnv, expr: &VExpr) -> bool {
+    match expr {
+        VExpr::Int(_) | VExpr::Bool(_) => true,
+        VExpr::Float(v) => v.is_finite(),
+        VExpr::Len(_)
+        | VExpr::Rows(_)
+        | VExpr::Cols(_)
+        | VExpr::Dim0(_)
+        | VExpr::Dim1(_)
+        | VExpr::Dim2(_) => true,
+        VExpr::Var(v) => {
+            env.types.get(v).map(|t| t.is_int()).unwrap_or(false) || env.finite_vars.contains(v)
+        }
+        VExpr::Index { buf, .. } | VExpr::Index2D { buf, .. } | VExpr::Index3D { buf, .. } => {
+            env.types
+                .get(buf)
+                .and_then(|t| t.elem())
+                .map(|e| matches!(e, VElem::I64 | VElem::I32 | VElem::I8 | VElem::U8))
+                .unwrap_or(false)
+                || env.finite_vars.contains(buf)
+        }
+        VExpr::UnaryNeg(inner) | VExpr::UnaryNot(inner) => is_vexpr_finite(env, inner),
+        VExpr::BinOp { lhs, rhs, .. } => is_vexpr_finite(env, lhs) && is_vexpr_finite(env, rhs),
+        VExpr::Call { name, args } => match name.as_str() {
+            "exp" => false,
+            _ => args.iter().all(|a| is_vexpr_finite(env, a)),
+        },
+    }
+}
+
 fn bind_ensures(
     ensures: &[(VExpr, usize)],
     rty: VTy,
     r_iv: Option<(i128, i128)>,
     r_fs: FSign,
+    rfin: bool,
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
     for (ens, _) in ensures {
+        if let VExpr::Call { name, args } = ens {
+            if name == "finite"
+                && args.len() == 1
+                && matches!(&args[0], VExpr::Var(v) if v == "result" || v == "ret")
+            {
+                let rule = cur.pop("FP_FINITE", line)?;
+                match rule {
+                    CertRule::FpFinite { line: rln, .. } => {
+                        if !rfin {
+                            return Err(err(
+                                *rln,
+                                format!("WITNESS_FABRICATED: FP_FINITE claimed at PyVIR line {line}, but return value is not proved finite"),
+                            ));
+                        }
+                    }
+                    other => {
+                        return Err(err(
+                            other.line(),
+                            format!(
+                                "OBLIGATION_OMITTED: expected FP_FINITE at PyVIR line {line}, found `{}`",
+                                other.kind_name()
+                            ),
+                        ));
+                    }
+                }
+                continue;
+            }
+        }
         if let VExpr::BinOp { op, lhs, rhs } = ens {
             if matches!(lhs.as_ref(), VExpr::Var(v) if v == "result" || v == "ret") {
                 if rty.is_int() {
@@ -3321,6 +3511,12 @@ fn assume_expr(
                     return Err(err(line, "WITNESS_FABRICATED: non-positive fp_reassoc_tol in PyVIR"));
                 }
                 env.fp_reassoc_tol = Some(tol);
+            }
+            Ok(())
+        }
+        VExpr::Call { name, args } if name == "finite" && args.len() == 1 => {
+            if let VExpr::Var(v) = &args[0] {
+                env.finite_vars.insert(v.clone());
             }
             Ok(())
         }
@@ -3994,7 +4190,7 @@ fn collect_assigned_vars(stmts: &[VStmt], out: &mut Vec<String>) {
 // ============================================================================
 
 fn split_aug_assign(line: &str) -> Option<(&str, &'static str, &str)> {
-    for (pat, op) in [(" += ", "+"), (" -= ", "-"), (" *= ", "*"), (" |= ", "|")] {
+    for (pat, op) in [(" += ", "+"), (" -= ", "-"), (" *= ", "*"), (" |= ", "|"), (" ^= ", "^")] {
         if let Some((l, r)) = line.split_once(pat) {
             return Some((l, op, r));
         }
@@ -4076,7 +4272,7 @@ fn split_top_binop(s: &str) -> Option<(&str, &str, &str)> {
                 let rest = &s[i + 1..];
                 for op in [
                     "// ", "<= ", ">= ", "== ", "!= ", "<< ", ">> ", "and ", "or ", "+ ", "- ",
-                    "* ", "/ ", "% ", "& ", "| ", "< ", "> ",
+                    "* ", "/ ", "% ", "& ", "| ", "^ ", "< ", "> ",
                 ] {
                     if rest.starts_with(op) {
                         let lhs = s[..i].trim();

@@ -49,6 +49,12 @@ pub fn emit_c_kernels_module_with_prefix(
          static inline float pyr_max_f32(float a, float b) {{ return fmaxf(a, b); }}\n\
          static inline int64_t pyr_abs_i64(int64_t a) {{ return a < 0 ? (int64_t)(0ULL - (uint64_t)a) : a; }}\n\
          static inline int32_t pyr_abs_i32(int32_t a) {{ return a < 0 ? (int32_t)(0U - (uint32_t)a) : a; }}\n\
+         static inline int64_t pyr_ctz_i64(int64_t a) {{ return a == 0 ? 64 : (int64_t)__builtin_ctzll((uint64_t)a); }}\n\
+         static inline int64_t pyr_bitrev(int64_t val, int64_t nbits) {{\n\
+             uint64_t x = (uint64_t)val, r = 0;\n\
+             for (int64_t i = 0; i < nbits; i++) {{ r = (r << 1) | (x & 1ULL); x >>= 1; }}\n\
+             return (int64_t)r;\n\
+         }}\n\
          static inline size_t pyr_min_sz(size_t a, size_t b) {{ return a < b ? a : b; }}\n\
          static inline float pyr_vec_expf(float x) {{\n\
              float xc = x < -87.33654475f ? -87.33654475f : (x > 88.37626266f ? 88.37626266f : x);\n\
@@ -202,16 +208,14 @@ fn emit_c_function(
         }
     }
 
-    // Pre-declare Python outer-scope local variables (excluding params, for-loop vars, and prange-private locals!)
+    // Pre-declare Python outer-scope local variables (excluding params and prange-private locals!)
     let param_names: HashSet<&str> = func.params.iter().map(|p| p.name.as_str()).collect();
-    let mut for_vars: HashSet<String> = HashSet::new();
-    collect_for_vars(&func.body, &mut for_vars);
 
     let mut outer_locals: Vec<String> = Vec::new();
     collect_outer_let_vars(&func.body, &mut outer_locals);
     let mut declared_outer: Vec<String> = Vec::new();
     for v in &outer_locals {
-        if param_names.contains(v.as_str()) || for_vars.contains(v) {
+        if param_names.contains(v.as_str()) {
             continue;
         }
         let ty = var_types.and_then(|m| m.get(v).copied()).unwrap_or(Ty::I64);
@@ -266,6 +270,22 @@ fn emit_c_stmts(
                 let coerced = coerce_c_expr(&rhs, infer_expr_ty(value, var_types), target_ty);
                 let _ = writeln!(out, "{pad}{} = {coerced};", c_ident(name));
             }
+            Stmt::LocalArray { name, elem, len, .. } => {
+                let cb = c_ident(name);
+                let ct = match elem {
+                    ElemTy::F64 => "double",
+                    ElemTy::F32 => "float",
+                    ElemTy::F16 => "uint16_t",
+                    ElemTy::I64 => "int64_t",
+                    ElemTy::I32 => "int32_t",
+                    ElemTy::I8 => "int8_t",
+                    ElemTy::U8 => "uint8_t",
+                };
+                let _ = writeln!(out, "{pad}{ct} _pyr_arr_{cb}[{len}] = {{0}};");
+                let _ = writeln!(out, "{pad}{ct} *_pyr_ptr_{cb} = _pyr_arr_{cb};");
+                let _ = writeln!(out, "{pad}size_t _pyr_len_{cb} = {len}u;");
+                let _ = writeln!(out, "{pad}(void)_pyr_len_{cb};");
+            }
             Stmt::AugAssign { name, op, value, .. } => {
                 let target_ty = var_types.get(name).copied().unwrap_or(Ty::I64);
                 let rhs = emit_c_expr(value, var_types);
@@ -275,6 +295,7 @@ fn emit_c_stmts(
                     BinOp::Sub => "-=",
                     BinOp::Mul => "*=",
                     BinOp::BitOr => "|=",
+                    BinOp::BitXor => "^=",
                     _ => "+=",
                 };
                 let _ = writeln!(out, "{pad}{} {sym} {coerced};", c_ident(name));
@@ -455,7 +476,7 @@ fn emit_c_stmts(
             }
             Stmt::While { cond, body, .. } => {
                 let c = emit_c_expr(cond, var_types);
-                let _ = writeln!(out, "{pad}while ({c}) {{");
+                let _ = writeln!(out, "{pad}while (({c}) != 0) {{");
                 emit_c_stmts(
                     out,
                     hoisted,
@@ -471,7 +492,7 @@ fn emit_c_stmts(
             }
             Stmt::If { cond, then_body, else_body, .. } => {
                 let c = emit_c_expr(cond, var_types);
-                let _ = writeln!(out, "{pad}if ({c}) {{");
+                let _ = writeln!(out, "{pad}if (({c}) != 0) {{");
                 emit_c_stmts(
                     out,
                     hoisted,
@@ -628,6 +649,7 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
                 BinOp::Mod => "%",
                 BinOp::BitAnd => "&",
                 BinOp::BitOr => "|",
+                BinOp::BitXor => "^",
                 BinOp::Shr => ">>",
                 BinOp::Lt => "<",
                 BinOp::Le => "<=",
@@ -721,6 +743,19 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
             "i32" => format!("((int32_t)({}))", emit_c_expr(&args[0], var_types)),
             "i8" => format!("((int8_t)({}))", emit_c_expr(&args[0], var_types)),
             "u8" => format!("((uint8_t)({}))", emit_c_expr(&args[0], var_types)),
+            "u32" => format!("((int64_t)((uint32_t)({})))", emit_c_expr(&args[0], var_types)),
+            "ushr" => format!(
+                "((int64_t)((uint64_t)({}) >> (uint64_t)({})))",
+                emit_c_expr(&args[0], var_types),
+                emit_c_expr(&args[1], var_types)
+            ),
+            "popcount" => format!("((int64_t)__builtin_popcountll((uint64_t)({})))", emit_c_expr(&args[0], var_types)),
+            "ctz" => format!("pyr_ctz_i64((int64_t)({}))", emit_c_expr(&args[0], var_types)),
+            "bitrev" => format!(
+                "pyr_bitrev((int64_t)({}), (int64_t)({}))",
+                emit_c_expr(&args[0], var_types),
+                emit_c_expr(&args[1], var_types)
+            ),
             "min" | "max" => {
                 let lt = infer_expr_ty(&args[0], var_types);
                 let rt = infer_expr_ty(&args[1], var_types);

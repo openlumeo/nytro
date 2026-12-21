@@ -32,6 +32,7 @@ enum TokKind {
     Percent,
     Amp,
     Pipe,
+    Caret,
     Shl,
     Shr,
     Eq,
@@ -45,6 +46,7 @@ enum TokKind {
     MinusEq,
     StarEq,
     PipeEq,
+    CaretEq,
     Eof,
 }
 
@@ -292,6 +294,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
                 (b'-', Some(b'=')) => Some(TokKind::MinusEq),
                 (b'*', Some(b'=')) => Some(TokKind::StarEq),
                 (b'|', Some(b'=')) => Some(TokKind::PipeEq),
+                (b'^', Some(b'=')) => Some(TokKind::CaretEq),
                 _ => None,
             };
             if let Some(kind) = two {
@@ -329,6 +332,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
                 b'%' => TokKind::Percent,
                 b'&' => TokKind::Amp,
                 b'|' => TokKind::Pipe,
+                b'^' => TokKind::Caret,
                 b'=' => TokKind::Eq,
                 b'<' => TokKind::Lt,
                 b'>' => TokKind::Gt,
@@ -628,6 +632,37 @@ impl Parser {
                     _ => unreachable!(),
                 }
             }
+            "LocalArray" => {
+                self.expect(TokKind::LBracket)?;
+                let (inner, ispan) = self.expect_ident()?;
+                let ety = match inner.as_str() {
+                    "f64" | "float" => ElemTy::F64,
+                    "f32" => ElemTy::F32,
+                    "f16" => ElemTy::F16,
+                    "i64" | "int" => ElemTy::I64,
+                    "i32" => ElemTy::I32,
+                    "i8" => ElemTy::I8,
+                    "u8" => ElemTy::U8,
+                    other => {
+                        return Err(ParseError {
+                            span: ispan,
+                            message: format!("unsupported LocalArray element type `{other}`"),
+                        });
+                    }
+                };
+                self.expect(TokKind::Comma)?;
+                let _n = match self.bump().kind {
+                    TokKind::Int(v) if (1..=65536).contains(&v) => v as usize,
+                    _ => {
+                        return Err(ParseError {
+                            span,
+                            message: "LocalArray length must be an integer constant in 1..=65536".into(),
+                        });
+                    }
+                };
+                self.expect(TokKind::RBracket)?;
+                Ok(Ty::MutSlice(ety))
+            }
             other => Err(ParseError {
                 span,
                 message: format!("unsupported PyRattle type `{other}`"),
@@ -746,6 +781,9 @@ impl Parser {
                 self.expect(TokKind::Eq)?;
                 let value = self.parse_expr()?;
                 self.eat_newlines();
+                if let Some(la) = try_as_local_array(&name, &value, span)? {
+                    return Ok(la);
+                }
                 Ok(Stmt::Let {
                     name,
                     ty: Some(ty),
@@ -757,6 +795,9 @@ impl Parser {
                 self.bump();
                 let value = self.parse_expr()?;
                 self.eat_newlines();
+                if let Some(la) = try_as_local_array(&name, &value, span)? {
+                    return Ok(la);
+                }
                 Ok(Stmt::Let {
                     name,
                     ty: None,
@@ -764,12 +805,13 @@ impl Parser {
                     span,
                 })
             }
-            TokKind::PlusEq | TokKind::MinusEq | TokKind::StarEq | TokKind::PipeEq => {
+            TokKind::PlusEq | TokKind::MinusEq | TokKind::StarEq | TokKind::PipeEq | TokKind::CaretEq => {
                 let op = match self.bump().kind {
                     TokKind::PlusEq => BinOp::Add,
                     TokKind::MinusEq => BinOp::Sub,
                     TokKind::StarEq => BinOp::Mul,
                     TokKind::PipeEq => BinOp::BitOr,
+                    TokKind::CaretEq => BinOp::BitXor,
                     _ => unreachable!(),
                 };
                 let value = self.parse_expr()?;
@@ -826,13 +868,14 @@ impl Parser {
                             }),
                         }
                     }
-                    TokKind::PlusEq | TokKind::MinusEq | TokKind::StarEq | TokKind::PipeEq => {
+                    TokKind::PlusEq | TokKind::MinusEq | TokKind::StarEq | TokKind::PipeEq | TokKind::CaretEq => {
                         // Desugar `buf[idx] op= val`, `buf[r, c] op= val`, and `buf[b, t, d] op= val` cleanly!
                         let op = match self.bump().kind {
                             TokKind::PlusEq => BinOp::Add,
                             TokKind::MinusEq => BinOp::Sub,
                             TokKind::StarEq => BinOp::Mul,
                             TokKind::PipeEq => BinOp::BitOr,
+                            TokKind::CaretEq => BinOp::BitXor,
                             _ => unreachable!(),
                         };
                         let rhs = self.parse_expr()?;
@@ -1141,12 +1184,27 @@ impl Parser {
     }
 
     fn parse_bitor(&mut self) -> Result<Expr, ParseError> {
-        let mut lhs = self.parse_bitand()?;
+        let mut lhs = self.parse_bitxor()?;
         while matches!(self.peek().kind, TokKind::Pipe) {
+            let sp = self.bump().span;
+            let rhs = self.parse_bitxor()?;
+            lhs = Expr::BinOp {
+                op: BinOp::BitOr,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+                span: sp,
+            };
+        }
+        Ok(lhs)
+    }
+
+    fn parse_bitxor(&mut self) -> Result<Expr, ParseError> {
+        let mut lhs = self.parse_bitand()?;
+        while matches!(self.peek().kind, TokKind::Caret) {
             let sp = self.bump().span;
             let rhs = self.parse_bitand()?;
             lhs = Expr::BinOp {
-                op: BinOp::BitOr,
+                op: BinOp::BitXor,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span: sp,
@@ -1363,4 +1421,56 @@ impl Parser {
             }),
         }
     }
+}
+
+fn try_as_local_array(var_name: &str, value: &Expr, span: Span) -> Result<Option<Stmt>, ParseError> {
+    if let Expr::Call { name, args, .. } = value {
+        if name == "local_array" {
+            if args.len() != 2 {
+                return Err(ParseError {
+                    span,
+                    message: "local_array(elem_ty, N) expects 2 arguments".into(),
+                });
+            }
+            let elem = match &args[0] {
+                Expr::Var(t, _) => match t.as_str() {
+                    "i64" => ElemTy::I64,
+                    "i32" => ElemTy::I32,
+                    "i8" => ElemTy::I8,
+                    "u8" => ElemTy::U8,
+                    "f64" => ElemTy::F64,
+                    "f32" => ElemTy::F32,
+                    "f16" => ElemTy::F16,
+                    other => {
+                        return Err(ParseError {
+                            span,
+                            message: format!("unsupported local_array element type `{other}`"),
+                        });
+                    }
+                },
+                _ => {
+                    return Err(ParseError {
+                        span,
+                        message: "first argument to local_array must be a type name (e.g. i64, i32, u8, f64)".into(),
+                    });
+                }
+            };
+            let len = match &args[1] {
+                Expr::Int(n, _) if (1..=65536).contains(n) => *n as usize,
+                _ => {
+                    return Err(ParseError {
+                        span,
+                        message: "local_array length N must be a compile-time integer constant in 1..=65536".into(),
+                    });
+                }
+            };
+            return Ok(Some(Stmt::LocalArray {
+                name: var_name.to_string(),
+                elem,
+                len,
+                span,
+            }));
+        }
+    }
+    Ok(None)
 }

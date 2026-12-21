@@ -286,6 +286,20 @@ fn emit_rust_stmts(
                 let coerced = coerce_expr(&rhs, infer_expr_ty(value, var_types), target_ty);
                 let _ = writeln!(out, "{pad}{name} = {coerced};");
             }
+            Stmt::LocalArray { name, elem, len, .. } => {
+                let (rt, zero) = match elem {
+                    ElemTy::F64 => ("f64", "0.0f64"),
+                    ElemTy::F32 => ("f32", "0.0f32"),
+                    ElemTy::F16 => ("u16", "0u16"),
+                    ElemTy::I64 => ("i64", "0i64"),
+                    ElemTy::I32 => ("i32", "0i32"),
+                    ElemTy::I8 => ("i8", "0i8"),
+                    ElemTy::U8 => ("u8", "0u8"),
+                };
+                let _ = writeln!(out, "{pad}let mut {name}_arr: [{rt}; {len}] = [{zero}; {len}];");
+                let _ = writeln!(out, "{pad}let {name}: &mut [{rt}] = &mut {name}_arr[..];");
+                let _ = writeln!(out, "{pad}let _ = {name}.len();");
+            }
             Stmt::AugAssign { name, op, value, .. } => {
                 let target_ty = var_types.get(name).copied().unwrap_or(Ty::I64);
                 let rhs = emit_rust_expr(value, var_types, in_par);
@@ -295,6 +309,7 @@ fn emit_rust_stmts(
                     BinOp::Sub => "-=",
                     BinOp::Mul => "*=",
                     BinOp::BitOr => "|=",
+                    BinOp::BitXor => "^=",
                     _ => "+=",
                 };
                 let _ = writeln!(out, "{pad}{name} {sym} {coerced};");
@@ -636,6 +651,7 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
                 BinOp::Mod => "%",
                 BinOp::BitAnd => "&",
                 BinOp::BitOr => "|",
+                BinOp::BitXor => "^",
                 BinOp::Shl => "<<",
                 BinOp::Shr => ">>",
                 BinOp::Lt => "<",
@@ -716,6 +732,19 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::U8)
             }
+            "u32" => format!("((({}) as u32) as i64)", emit_rust_expr(&args[0], var_types, in_par)),
+            "ushr" => format!(
+                "(((({}) as u64) >> (({}) as u32)) as i64)",
+                emit_rust_expr(&args[0], var_types, in_par),
+                emit_rust_expr(&args[1], var_types, in_par)
+            ),
+            "popcount" => format!("((({}) as u64).count_ones() as i64)", emit_rust_expr(&args[0], var_types, in_par)),
+            "ctz" => format!("((({}) as u64).trailing_zeros() as i64)", emit_rust_expr(&args[0], var_types, in_par)),
+            "bitrev" => format!(
+                "({{ let mut _x = ({}) as u64; let mut _r = 0u64; for _ in 0..(({}) as i64) {{ _r = (_r << 1) | (_x & 1); _x >>= 1; }} _r as i64 }})",
+                emit_rust_expr(&args[0], var_types, in_par),
+                emit_rust_expr(&args[1], var_types, in_par)
+            ),
             "min" | "max" => {
                 let lt = infer_expr_ty(&args[0], var_types);
                 let rt = infer_expr_ty(&args[1], var_types);

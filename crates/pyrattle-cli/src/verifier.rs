@@ -461,6 +461,8 @@ struct FluxEnv {
     gpu_grid_var: Option<String>,
     /// Active pure integer `let` expression bindings for Tier-1 SMT VC reconstruction.
     expr_defs: HashMap<String, Expr>,
+    /// Variables and float buffers proved finite (not NaN/Inf) via `requires(finite(...))` or derivation.
+    finite_vars: HashSet<String>,
 }
 
 impl FluxEnv {
@@ -474,6 +476,7 @@ impl FluxEnv {
             shapes_2d: HashMap::new(),
             gpu_grid_var: None,
             expr_defs: HashMap::new(),
+            finite_vars: HashSet::new(),
         }
     }
 
@@ -489,6 +492,9 @@ impl FluxEnv {
         let existing_nodes = self.graph.nodes.clone();
         for name in mutated {
             self.invalidate_expr_def(name);
+            if !(a.finite_vars.contains(name) && b.finite_vars.contains(name)) {
+                self.finite_vars.remove(name);
+            }
             let Some(ty) = self.types.get(name).copied() else {
                 continue;
             };
@@ -750,6 +756,35 @@ impl<'a> FnVerifier<'a> {
                 Ty::Bool | Ty::Void => {}
             }
         }
+        // Declare compile-time-bounded stack `LocalArray[T, N]` lengths in SMT2 preamble
+        {
+            fn collect_la(stmts: &[Stmt], out: &mut Vec<(String, usize)>) {
+                for s in stmts {
+                    match s {
+                        Stmt::LocalArray { name, len, .. } => {
+                            if !out.iter().any(|(n, _)| n == name) {
+                                out.push((name.clone(), *len));
+                            }
+                        }
+                        Stmt::ForRange { body, .. } | Stmt::While { body, .. } => {
+                            collect_la(body, out);
+                        }
+                        Stmt::If { then_body, else_body, .. } => {
+                            collect_la(then_body, out);
+                            collect_la(else_body, out);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut local_arrays = Vec::new();
+            collect_la(&self.func.body, &mut local_arrays);
+            for (la_name, la_len) in local_arrays {
+                let len_node = format!("len_{la_name}");
+                let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", len_node);
+                let _ = writeln!(&mut self.smt2_buf, "(assert (= {} {}))", len_node, la_len);
+            }
+        }
 
         // 2. Ingest `requires(...)` preconditions
         for (req, sp) in &self.func.requires {
@@ -974,6 +1009,14 @@ impl<'a> FnVerifier<'a> {
                     return Ok(());
                 }
                 Err(self.fail("BAD_SPEC", span, "invalid `fp_reassoc_tol(tol)` syntax", None))
+            }
+            // Floating-point finiteness contract: `requires(finite(x))` (scalar or float slice)
+            Expr::Call { name, args, .. } if name == "finite" && args.len() == 1 => {
+                if let Expr::Var(v, _) = &args[0] {
+                    env.finite_vars.insert(v.clone());
+                    return Ok(());
+                }
+                Err(self.fail("BAD_SPEC", span, "invalid `finite(var)` syntax", None))
             }
             // Liquid element-bound refinement: `all_in(buf, lo, hi)`
             Expr::Call { name, args, .. } if name == "all_in" && args.len() == 3 => {
@@ -1256,11 +1299,28 @@ impl<'a> FnVerifier<'a> {
             Stmt::Requires(_, _) | Stmt::Ensures(_, _) | Stmt::Break(_) | Stmt::Continue(_) => {
                 Ok(())
             }
+            Stmt::LocalArray { name, elem, len, .. } => {
+                let len_node = format!("len_{name}");
+                env.types.insert(name.clone(), Ty::MutSlice(*elem));
+                self.all_var_types.insert(name.clone(), Ty::MutSlice(*elem));
+                env.graph.forget_and_set_interval(&len_node, *len as i128, *len as i128);
+                env.graph.close();
+                if matches!(elem, ElemTy::F64 | ElemTy::F32 | ElemTy::F16) {
+                    env.finite_vars.insert(name.clone());
+                }
+                Ok(())
+            }
             Stmt::Let { name, ty, value, span } => {
                 let (val_ty, val_int, val_f64) = self.verify_expr(env, value, *span)?;
+                let rhs_finite = is_expr_finite(env, value);
                 let resolved_ty = ty.unwrap_or(val_ty);
                 env.types.insert(name.clone(), resolved_ty);
                 self.all_var_types.insert(name.clone(), resolved_ty);
+                if rhs_finite {
+                    env.finite_vars.insert(name.clone());
+                } else {
+                    env.finite_vars.remove(name);
+                }
                 if resolved_ty.is_int() {
                     let (lo, hi) = val_int.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                     let div_bound = if let Expr::BinOp { op: BinOp::FloorDiv, lhs, rhs, .. } = value {
@@ -1367,6 +1427,9 @@ impl<'a> FnVerifier<'a> {
                 })?;
                 let (_, rhs_int, rhs_f64) = self.verify_expr(env, value, *span)?;
                 if var_ty.is_float() {
+                    if !(env.finite_vars.contains(name) && is_expr_finite(env, value)) {
+                        env.finite_vars.remove(name);
+                    }
                     let cur = env.f64_signs.get(name).copied().unwrap_or(F64Sign::Any);
                     let next = match op {
                         BinOp::Add => match (cur, rhs_f64) {
@@ -1434,8 +1497,8 @@ impl<'a> FnVerifier<'a> {
                             env.graph.forget_and_set_interval(name, nlo, nhi);
                             env.graph.close();
                         }
-                        BinOp::BitOr => {
-                            // Bitwise OR on non-negative ints stays non-negative and within i64
+                        BinOp::BitOr | BinOp::BitXor => {
+                            // Bitwise OR/XOR on non-negative ints stays non-negative and within i64
                             let nlo = if cur_lo >= 0 && r_lo >= 0 { 0 } else { i64::MIN as i128 };
                             let nhi = i64::MAX as i128;
                             env.graph.forget_and_set_interval(name, nlo, nhi);
@@ -1909,6 +1972,10 @@ impl<'a> FnVerifier<'a> {
                     *env = else_env;
                 } else if else_exits && !then_exits && then_feasible {
                     *env = then_env;
+                } else if then_feasible && !else_feasible && !then_exits {
+                    *env = then_env;
+                } else if else_feasible && !then_feasible && !else_exits {
+                    *env = else_env;
                 } else if then_feasible && else_feasible {
                     let mut mutated = Vec::new();
                     collect_assigned_vars(then_body, &mut mutated);
@@ -1932,7 +1999,8 @@ impl<'a> FnVerifier<'a> {
                 }
                 if let Some(expr) = expr_opt {
                     let (rty, rint, rf64) = self.verify_expr(env, expr, *span)?;
-                    self.check_ensures(rty, rint, rf64, *span)?;
+                    let rfin = is_expr_finite(env, expr);
+                    self.check_ensures(rty, rint, rf64, rfin, env.finite_vars.len(), *span)?;
                 }
                 Ok(())
             }
@@ -2311,10 +2379,17 @@ impl<'a> FnVerifier<'a> {
                         };
                         Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
                     }
-                    BinOp::BitOr => {
+                    BinOp::BitOr | BinOp::BitXor => {
                         let lo = if alo >= 0 && blo >= 0 { 0 } else { i64::MIN as i128 };
                         let hi = if alo >= 0 && blo >= 0 {
-                            (ahi | bhi).min(i64::MAX as i128)
+                            let m = ahi.max(bhi);
+                            let pow2_mask = if m <= 0 {
+                                0
+                            } else {
+                                let bits = 128 - m.leading_zeros();
+                                if bits >= 63 { i64::MAX as i128 } else { (1i128 << bits) - 1 }
+                            };
+                            pow2_mask.min(i64::MAX as i128)
                         } else {
                             i64::MAX as i128
                         };
@@ -2452,6 +2527,43 @@ impl<'a> FnVerifier<'a> {
                         };
                         Ok((Ty::I32, Some(clamped), F64Sign::Any))
                     }
+                    "u32" if args.len() == 1 => {
+                        let _ = self.verify_expr(env, &args[0], *span)?;
+                        Ok((Ty::I64, Some((0, 0xFFFF_FFFF)), F64Sign::Any))
+                    }
+                    "ushr" if args.len() == 2 => {
+                        let (_, _, _) = self.verify_expr(env, &args[0], *span)?;
+                        let (_, siv, _) = self.verify_expr(env, &args[1], *span)?;
+                        let (slo, shi) = siv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
+                        if slo < 0 || shi > 63 {
+                            return Err(self.fail(
+                                "SHIFT_OVERFLOW",
+                                *span,
+                                format!("unsigned shift amount `{}` interval [{slo}, {shi}] outside [0, 63]", args[1].format_canonical()),
+                                Some(format!("shift = {shi}")),
+                            ));
+                        }
+                        let hi = if slo >= 1 {
+                            ((1u128 << (64 - slo.min(63) as u32)) - 1) as i128
+                        } else {
+                            i64::MAX as i128
+                        };
+                        Ok((Ty::I64, Some((0, hi.min(i64::MAX as i128))), F64Sign::Any))
+                    }
+                    "popcount" | "ctz" if args.len() == 1 => {
+                        let _ = self.verify_expr(env, &args[0], *span)?;
+                        Ok((Ty::I64, Some((0, 64)), F64Sign::Any))
+                    }
+                    "bitrev" if args.len() == 2 => {
+                        let _ = self.verify_expr(env, &args[0], *span)?;
+                        let Some(nb) = const_int_expr(&args[1]) else {
+                            return Err(self.fail("BAD_SPEC", *span, "bitrev(x, nbits) requires compile-time integer nbits in 1..=16", None));
+                        };
+                        if !(1..=16).contains(&nb) {
+                            return Err(self.fail("SHIFT_OVERFLOW", *span, format!("bitrev nbits={nb} outside 1..=16"), Some(format!("nbits = {nb}"))));
+                        }
+                        Ok((Ty::I64, Some((0, (1i128 << nb) - 1)), F64Sign::Any))
+                    }
                     "i8" if args.len() == 1 => {
                         let (_, iv, _) = self.verify_expr(env, &args[0], *span)?;
                         let clamped = match iv {
@@ -2526,10 +2638,11 @@ impl<'a> FnVerifier<'a> {
                 ));
                 let _ = writeln!(
                     &mut self.smt2_buf,
-                    "; VC BOUNDS_INT {buf} at line {}\n(push 1) (declare-const _idx Int) (assert (and (<= {} _idx) (<= _idx {}))) (assert (not (and (<= 0 _idx) (< _idx {len_node})))) (check-sat) (pop 1)",
+                    "; VC BOUNDS_INT {buf} at line {}\n(push 1) (declare-const _idx Int) (assert (and (<= {} _idx) (<= _idx {}))) (assert (<= {} {len_node})) (assert (not (and (<= 0 _idx) (< _idx {len_node})))) (check-sat) (pop 1)",
                     span.line,
                     smt_int(ilo),
                     smt_int(ihi),
+                    smt_int(len_lo),
                 );
                 return Ok(());
             }
@@ -2997,9 +3110,33 @@ impl<'a> FnVerifier<'a> {
         rty: Ty,
         rint: Option<(i128, i128)>,
         rf64: F64Sign,
+        rfin: bool,
+        n_finite_sources: usize,
         span: Span,
     ) -> Result<(), VerifyError> {
         for (ens, esp) in &self.func.ensures {
+            if let Expr::Call { name, args, .. } = ens {
+                if name == "finite"
+                    && args.len() == 1
+                    && matches!(&args[0], Expr::Var(v, _) if v == "result" || v == "ret")
+                {
+                    if !rfin {
+                        return Err(self
+                            .fail(
+                                "FP_NON_FINITE",
+                                *esp,
+                                format!("return expression not proved finite for `ensures({})`", ens.format_canonical()),
+                                Some("return = NaN or Inf (unconstrained float input or unbounded exp)".into()),
+                            )
+                            .with_details(
+                                Some(vec![("result".into(), "NaN/Inf".into())]),
+                                Some("add `requires(finite(...))` for float parameters/buffers used in the return value".into()),
+                            ));
+                    }
+                    self.rules.push(format!("RULE FP_FINITE SOURCES {n_finite_sources}"));
+                    continue;
+                }
+            }
             if let Expr::BinOp { op, lhs, rhs, .. } = ens {
                 if matches!(lhs.as_ref(), Expr::Var(v, _) if v == "result" || v == "ret") {
                     if rty.is_int() {
@@ -3062,6 +3199,36 @@ impl<'a> FnVerifier<'a> {
             }
         }
         Ok(())
+    }
+}
+
+fn is_expr_finite(env: &FluxEnv, expr: &Expr) -> bool {
+    match expr {
+        Expr::Int(_, _) | Expr::Bool(_, _) => true,
+        Expr::Float(v, _) => v.is_finite(),
+        Expr::Len(_, _)
+        | Expr::Rows(_, _)
+        | Expr::Cols(_, _)
+        | Expr::Dim0(_, _)
+        | Expr::Dim1(_, _)
+        | Expr::Dim2(_, _) => true,
+        Expr::Var(v, _) => {
+            env.types.get(v).map(|t| t.is_int()).unwrap_or(false) || env.finite_vars.contains(v)
+        }
+        Expr::Index { buf, .. } | Expr::Index2D { buf, .. } | Expr::Index3D { buf, .. } => {
+            env.types
+                .get(buf)
+                .and_then(|t| t.elem_ty())
+                .map(|e| matches!(e, ElemTy::I64 | ElemTy::I32 | ElemTy::I8 | ElemTy::U8))
+                .unwrap_or(false)
+                || env.finite_vars.contains(buf)
+        }
+        Expr::UnaryOp { expr: inner, .. } => is_expr_finite(env, inner),
+        Expr::BinOp { lhs, rhs, .. } => is_expr_finite(env, lhs) && is_expr_finite(env, rhs),
+        Expr::Call { name, args, .. } => match name.as_str() {
+            "exp" => false, // conservative: exp(x) can overflow to +Inf for large x
+            _ => args.iter().all(|a| is_expr_finite(env, a)),
+        },
     }
 }
 

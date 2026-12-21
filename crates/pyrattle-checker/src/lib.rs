@@ -139,6 +139,7 @@ pub fn verify_certificate(
                     "PAR_RACE_FREE" => check_par_race_free(&tokens[2..], line_no)?,
                     "WHILE_TERM" => check_while_term(&tokens[2..], line_no)?,
                     "BOUNDS_SMT" => check_bounds_smt(&tokens[2..], line_no)?,
+                    "FP_FINITE" => check_fp_finite(&tokens[2..], line_no)?,
                     other => {
                         return Err(err(line_no, format!("unknown proof rule `{other}`")));
                     }
@@ -540,6 +541,15 @@ fn check_post_f64(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     } else {
         Err(err(line, format!("POST_F64 failed: sign {sign} does not entail {prop}")))
     }
+}
+
+/// RULE FP_FINITE SOURCES <usize>
+fn check_fp_finite(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
+    if req_tok(args, 0, line)? != "SOURCES" {
+        return Err(err(line, "malformed FP_FINITE witness (expected SOURCES <n>)"));
+    }
+    let sources: usize = parse_u(req_tok(args, 1, line)?, line)?;
+    Ok(CertRule::FpFinite { sources, line })
 }
 
 /// RULE FLOAT_REASSOC_HIGHAM MAX_N <u64> LANES <u64> TOL <f64>

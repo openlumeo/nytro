@@ -536,6 +536,19 @@ fn exec_stmt(
             }
             Ok(Flow::Next)
         }
+        Stmt::LocalArray { name, elem, len, .. } => {
+            let val = match elem {
+                ElemTy::F64 => VmVal::SliceF64(vec![0.0; *len]),
+                ElemTy::F32 => VmVal::SliceF32(vec![0.0; *len]),
+                ElemTy::F16 => VmVal::SliceF16(vec![0; *len]),
+                ElemTy::I64 => VmVal::SliceI64(vec![0; *len]),
+                ElemTy::I32 => VmVal::SliceI32(vec![0; *len]),
+                ElemTy::I8 => VmVal::SliceI8(vec![0; *len]),
+                ElemTy::U8 => VmVal::SliceU8(vec![0; *len]),
+            };
+            env.insert(name.clone(), val);
+            Ok(Flow::Next)
+        }
         Stmt::Break(_) => Ok(Flow::Break),
         Stmt::Continue(_) => Ok(Flow::Continue),
         Stmt::Return(expr_opt, _) => {
@@ -873,6 +886,27 @@ fn eval_expr(expr: &Expr, env: &HashMap<String, VmVal>) -> Result<VmVal, String>
             "i32" => Ok(VmVal::I32(eval_expr(&args[0], env)?.as_i64()? as i32)),
             "i8" => Ok(VmVal::I8(eval_expr(&args[0], env)?.as_i64()? as i8)),
             "u8" => Ok(VmVal::U8(eval_expr(&args[0], env)?.as_i64()? as u8)),
+            "u32" => Ok(VmVal::I64((eval_expr(&args[0], env)?.as_i64()? as u32) as i64)),
+            "ushr" => {
+                let a = eval_expr(&args[0], env)?.as_i64()? as u64;
+                let s = eval_expr(&args[1], env)?.as_i64()?;
+                if !(0..=63).contains(&s) {
+                    return Err(format!("VM: ushr shift UB {s}"));
+                }
+                Ok(VmVal::I64((a >> (s as u32)) as i64))
+            }
+            "popcount" => Ok(VmVal::I64((eval_expr(&args[0], env)?.as_i64()? as u64).count_ones() as i64)),
+            "ctz" => Ok(VmVal::I64((eval_expr(&args[0], env)?.as_i64()? as u64).trailing_zeros() as i64)),
+            "bitrev" => {
+                let mut x = eval_expr(&args[0], env)?.as_i64()? as u64;
+                let nb = eval_expr(&args[1], env)?.as_i64()?;
+                let mut r = 0u64;
+                for _ in 0..nb {
+                    r = (r << 1) | (x & 1);
+                    x >>= 1;
+                }
+                Ok(VmVal::I64(r as i64))
+            }
             "min" => {
                 let a = eval_expr(&args[0], env)?;
                 let b = eval_expr(&args[1], env)?;
@@ -979,6 +1013,7 @@ fn eval_binop(op: BinOp, lv: VmVal, rv: VmVal) -> Result<VmVal, String> {
         }
         BinOp::BitAnd => Ok(VmVal::I64(a & b)),
         BinOp::BitOr => Ok(VmVal::I64(a | b)),
+        BinOp::BitXor => Ok(VmVal::I64(a ^ b)),
         BinOp::Shl => {
             if !(0..=63).contains(&b) {
                 return Err(format!("VM: shift UB {a} << {b}"));

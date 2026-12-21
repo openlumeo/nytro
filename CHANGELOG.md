@@ -1,5 +1,23 @@
 # Changelog
 
+## `v1.6.0` (2026-12-21)
+- **Floating-Point Integrity Contracts (`finite(x)` / `RULE FP_FINITE`) (`verifier.rs`, `pyrattle-checker`, `codegen_c_abi3.rs`, `test_v32_finite_and_stdlib.py`):**
+  - Added compile-time + lockstep TCB `finite(x)` contracts (`requires(finite(x))`, `ensures(finite(result))`) with sound IEEE-754 finiteness propagation (conservatively rejecting potentially overflowing `exp(x)` while proving bounded `+`, `-`, `*`, safe `/`, `sqrt` on non-negative finite inputs) and automatic `isfinite(...)` boundary guards emitted at the CPython `abi3` seam (trapping runtime `NaN`/`Inf` before execution!).
+  - Verified live on `examples/verified_finite_finance.py` (`sharpe_ratio_finite`, `weighted_mid_price_finite`, Z3 `unsat`, 3/3 red-team attacks blocked including omitted `RULE FP_FINITE` in TCB).
+- **Pre-Verified `pyrattle.stdlib` Across 4 Everyday Verticals (`python/pyrattle/stdlib/`):**
+  - Bundled ready-to-import, zero-proof-boilerplate kernels directly in the wheel across **`ml`** (`rmsnorm_1d`, `softmax_1d`, `relu_1d`), **`finance`** (`vwap`, `sharpe_ratio`), **`codecs`** (`crc32_ieee`, `utf8_validate`), and **`data`** (`nullable_sum`, `nullable_zscore`) — every call cryptographically verified by `pyrattle-check` and inspectable via `pyrattle.stdlib.catalog()`.
+
+## `v1.5.0` (2026-12-21)
+- **Systems Expressiveness: `LocalArray[T, N]` Stack Scratch Arrays & Unsigned Bit-Ops (`^`, `u32`, `ushr`, `popcount`, `ctz`, `bitrev`) (`test_v31_localarray_codecs.py`):**
+  - Added compile-time-bounded stack arrays (`LocalArray[T, N] = local_array(T, N)`, `1..=65536`, zero heap allocation, statically proved bounds in both `verifier.rs` and `pyrattle-checker` + SMT2 length declarations), `^`/`^=` BitXor, and unsigned bit-ops across parser, `PyVIR`, verifier, TCB, C11, Rust, Metal, and VM oracle.
+  - Shipped 5 flagship verified systems parsers & codecs in `examples/verified_systems_codecs.py` (**233 obligations proved `unsat` live in Z3**): bit-exact **IEEE 802.3 CRC-32** (`0.32 GB/s`), **RFC 8259 JSON Structural Tokenizer**, **RFC 1951 DEFLATE Stored + Fixed-Huffman Decompressor** (bit-exact vs `zlib`, corrupt/overflow safely returns `-1`), **Protobuf Wire-Format Scanner**, and **Hamming Distance (`popcount(a ^ b)`)**.
+  - Hardened `pyrattle-checker`'s `parse_block` against dangling-else nesting and tightened abstract-interpretation unreachable-branch `if` joins in lockstep across verifier and TCB.
+
+## `v1.4.0` (2026-12-21)
+- **Zero-Copy Arrow / Polars / DuckDB Verified UDF Seam (`python/pyrattle/arrow_udf.py`, `examples/verified_arrow_udfs.py`, `test_v30_arrow_udf.py`):**
+  - Added 1-line `@verified_udf(mode="aggregate"|"map"|"string")` over the Apache Arrow C Data Interface (`__arrow_c_array__` PyCapsules) with zero third-party deps and automatic Polars (`polars_map_batches`) / DuckDB (`register_duckdb_udf`) / PyArrow integration, enforcing **No-Proof-No-UDF** via `pyrattle-check`.
+  - Added full nullable Arrow column support (`null_count > 0`, non-zero `offset`, unpacked validity bitmaps) and Arrow UTF-8 string views (`format=b'u'`, `offsets: Slice[i32]`, `data: Slice[u8]`), achieving **57.5×** speedup over Python on 100K-row nullable z-score (`0.242 ms`, 49 obligations proved `unsat` live in Z3).
+
 ## `v1.3.0` (2026-12-21)
 - **Live Z3 `(get-model)` Concrete Counterexamples & Rust-Style Caret Diagnostics (`verifier.rs`, `VerificationError`):** When verification fails (1D/2D/3D `OUT_OF_BOUNDS`, nonlinear `QF_NIA` modulo bounds, `INT_OVERFLOW`, `DIV_BY_ZERO`, `SQRT_DOMAIN`, `LOG_DOMAIN`, `TERMINATION_FAIL`), PyRattle extracts exact concrete failing assignments directly from Z3 `(get-value ...)` (e.g., `i = 0, len(out) = 0, len(x) = 1`), renders source-span caret diagnostics (`--> file:line:col`, `^^^`), and suggests exact 1-line `requires(...)` / loop-bound fix-its.
 - **Multi-Step Self-Healing CEGIS Repair, `pyrattle fix` CLI & MCP v2 (`audit.rs`, `pyrattle_mcp.rs`, `python/pyrattle/fix.py`):**

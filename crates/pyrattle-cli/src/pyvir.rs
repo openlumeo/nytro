@@ -146,6 +146,7 @@ pub enum BinOp {
     Mod,
     BitAnd,
     BitOr,
+    BitXor,
     Shl,
     Shr,
     Lt,
@@ -169,6 +170,7 @@ impl BinOp {
             BinOp::Mod => "%",
             BinOp::BitAnd => "&",
             BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
             BinOp::Shl => "<<",
             BinOp::Shr => ">>",
             BinOp::Lt => "<",
@@ -309,6 +311,12 @@ pub enum Stmt {
         name: String,
         ty: Option<Ty>,
         value: Expr,
+        span: Span,
+    },
+    LocalArray {
+        name: String,
+        elem: ElemTy,
+        len: usize,
         span: Span,
     },
     AugAssign {
@@ -470,6 +478,9 @@ fn write_stmts(out: &mut String, stmts: &[Stmt], indent: usize) {
                 } else {
                     let _ = writeln!(out, "{pad}{name} = {};", value.format_canonical());
                 }
+            }
+            Stmt::LocalArray { name, elem, len, .. } => {
+                let _ = writeln!(out, "{pad}local_array {name}: {}[{len}];", elem.as_str());
             }
             Stmt::AugAssign { name, op, value, .. } => {
                 let _ = writeln!(out, "{pad}{name} {}= {};", op.as_str(), value.format_canonical());

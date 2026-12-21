@@ -25,7 +25,7 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar
 
-__version__ = "1.3.0"
+__version__ = "1.6.0"
 
 T = TypeVar("T")
 
@@ -52,6 +52,56 @@ class Slice3D(Generic[T]):
 
 class MutSlice3D(Generic[T]):
     """Exclusive mutable zero-copy C-contiguous 3D tensor protected by the Active Borrow Registry."""
+
+
+class LocalArray(Generic[T]):
+    """Compile-time-bounded stack scratch array (`local_array(T, N)`, `1 <= N <= 65536`)."""
+
+
+def local_array(elem_ty: Any, length: int) -> List[Any]:
+    """Runtime fallback for compile-time-bounded zero-initialized stack arrays."""
+    zero: Any = 0.0 if elem_ty in (float, f64, f32, f16) else 0
+    return [zero] * int(length)
+
+
+def u32(x: int) -> int:
+    """Unsigned 32-bit mask (`x & 0xFFFFFFFF`)."""
+    return int(x) & 0xFFFFFFFF
+
+
+def ushr(x: int, s: int) -> int:
+    """Unsigned 64-bit logical right shift (`(x & 0xFFFFFFFFFFFFFFFF) >> s`)."""
+    return (int(x) & 0xFFFFFFFFFFFFFFFF) >> int(s)
+
+
+def popcount(x: int) -> int:
+    """Population count of 64-bit integer (`0..=64`)."""
+    return bin(int(x) & 0xFFFFFFFFFFFFFFFF).count("1")
+
+
+def ctz(x: int) -> int:
+    """Count trailing zeros of 64-bit integer (`0..=64`)."""
+    v = int(x) & 0xFFFFFFFFFFFFFFFF
+    if v == 0:
+        return 64
+    return (v & -v).bit_length() - 1
+
+
+def bitrev(x: int, nbits: int) -> int:
+    """Reverse the lowest `nbits` (`1..=16`) bits of `x` (RFC 1951 Huffman decoding)."""
+    v = int(x)
+    r = 0
+    for _ in range(int(nbits)):
+        r = (r << 1) | (v & 1)
+        v >>= 1
+    return r
+
+
+def finite(x: Any) -> bool:
+    """Floating-point finiteness contract (`requires(finite(x))` / `ensures(finite(result))`)."""
+    if isinstance(x, (int, float)):
+        return math.isfinite(x)
+    return True
 
 
 # Scalar type & cast aliases compatible with both runtime Python and PyRattle static types
@@ -740,3 +790,20 @@ def fix_source(source: str, module_name: str = "kernel") -> Dict[str, Any]:
     from pyrattle.fix import fix_source as _fix_source
 
     return _fix_source(source, module_name=module_name)
+
+
+def verified_udf(
+    fn: Any = None,
+    *,
+    mode: str = "aggregate",
+    out_dtype: Any = None,
+    cache_dir: Optional[str] = None,
+    backend: Optional[str] = None,
+) -> Any:
+    """1-line zero-copy Arrow / Polars / DuckDB verified UDF decorator (No-Proof-No-UDF)."""
+    from pyrattle.arrow_udf import verified_udf as _verified_udf
+
+    kwargs: Dict[str, Any] = {"mode": mode, "cache_dir": cache_dir, "backend": backend}
+    if out_dtype is not None:
+        kwargs["out_dtype"] = out_dtype
+    return _verified_udf(fn, **kwargs)

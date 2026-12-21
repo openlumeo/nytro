@@ -52,6 +52,9 @@ ALL_14_EXAMPLES = [
     "ml_llama3_verified",
     "verified_while_demos",
     "verified_v11_expressiveness",
+    "verified_arrow_udfs",
+    "verified_systems_codecs",
+    "verified_finite_finance",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""
