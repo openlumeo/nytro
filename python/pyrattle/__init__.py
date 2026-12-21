@@ -25,7 +25,7 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 T = TypeVar("T")
 
@@ -284,6 +284,17 @@ def _collect_helper_sources(
     return ordered_srcs
 
 
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def _load_and_verify_so(
     mod_key: str,
     fn_name: str,
@@ -306,6 +317,27 @@ def _load_and_verify_so(
             f"Independent pyrattle-check rejected certificate for `{fn_name}`: {chk.stderr.strip()}",
             code="CERT_CHECK_FAILED",
         )
+
+    # Verify cached `.abi3.so` SHA-256 BEFORE dlopen to prevent local cache-binary tampering!
+    so_sha_path = f"{so_path}.sha256"
+    actual_so_sha = _sha256_file(so_path)
+    if cache_hit:
+        if not os.path.isfile(so_sha_path):
+            raise VerificationError(
+                f"Missing binary integrity sidecar `{so_sha_path}` for cached `{fn_name}`",
+                code="BINARY_TAMPERED",
+            )
+        expected_so_sha = open(so_sha_path, "r", encoding="utf-8").read().strip()
+        if expected_so_sha != actual_so_sha:
+            raise VerificationError(
+                f"Cached `.abi3.so` SHA-256 mismatch for `{fn_name}` (possible cache tampering!)",
+                code="BINARY_TAMPERED",
+            )
+    else:
+        tmp_sha = f"{so_sha_path}.tmp.{os.getpid()}"
+        with open(tmp_sha, "w", encoding="utf-8") as f:
+            f.write(actual_so_sha + "\n")
+        os.replace(tmp_sha, so_sha_path)
 
     spec = importlib.util.spec_from_file_location(mod_key, so_path)
     if spec is None or spec.loader is None:
@@ -369,7 +401,7 @@ def verified(
         mod_key = f"pyr_{fn_name}_{src_hash}"
 
         cdir = cache_dir or _default_cache_dir()
-        os.makedirs(cdir, exist_ok=True)
+        os.makedirs(cdir, mode=0o700, exist_ok=True)
         so_path = os.path.join(cdir, f"{mod_key}.abi3.so")
         cert_path = os.path.join(cdir, f"{mod_key}.pyrcert")
         pyvir_path = os.path.join(cdir, f"{mod_key}.pyvir")

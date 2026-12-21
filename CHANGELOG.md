@@ -1,5 +1,17 @@
 # Changelog
 
+## `v1.2.0` (2026-12-21)
+- **Security & Soundness Hardening (`test_v27_security_hardening.py`):**
+  - Validated `module_name` strictly (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`) in `pyrattle-mcp` to block path traversal (`../`) and C-symbol injection, and JSON-escaped all error paths.
+  - Hardened `pyrattle-serve` with `--max-body-bytes` (`413 Payload Too Large` OOM guard), `Content-Length` validation (`400`), constant-time Bearer `--api-key` auth (`401`), `--max-tokens-limit` clamping, URL query-string stripping, and non-blocking token-level SSE locking.
+  - Hardened CPython `abi3` DLPack & Arrow acquisition with NULL-pointer, negative-dimension, and `__builtin_mul_overflow` checks across 1D/2D/3D, strict single-char `pyrattle_match_fmt`, and UB-free unsigned negation in `pyr_abs_i64`/`pyr_abs_i32`.
+  - Added pre-`dlopen` `.abi3.so.sha256` sidecar verification + `0700` cache directory permissions in `pyrattle/__init__.py` (`BINARY_TAMPERED` detection & safe rebuild).
+- **GitHub + PyPI + Multi-OS CI Release Pipeline (`test_v28_github_pypi_ci.py`):**
+  - Upgraded `pyproject.toml` & `scripts/build_wheel.py` to full PyPI `METADATA 2.1` (classifiers, keywords, project URLs, optional extras, bundled `LICENSE`, `--portable`) and added deterministic PEP 625 `scripts/build_sdist.py`.
+  - Added `.github/workflows/release.yml` (tagged `macosx_11_0_arm64` + `manylinux_2_28_x86_64` + `manylinux_2_28_aarch64` + `sdist` + GitHub Release + PyPI OIDC Trusted Publishing with PEP 740 attestations).
+  - Upgraded `.github/workflows/ci.yml` with a **Python 3.9 / 3.11 / 3.13 `abi3` matrix** across `macos-14` + `ubuntu-latest`, live Z3 16/16 closure on both OSes, and `PYRATTLE_PORTABLE=1` checks.
+  - Added **`pyrattle diff-proofs`** (`python/pyrattle/ci_tools.py`) and reusable composite GitHub Action (`action.yml`), plus `.github/ISSUE_TEMPLATE/`, `PULL_REQUEST_TEMPLATE.md`, `CODE_OF_CONDUCT.md`, and transparent trust-boundary docs in `docs/verification_model.md`.
+
 ## `v1.1.0` (2026-12-21)
 - **Production Packaging & Diagnostics (`pyrattle doctor`, `PYRATTLE_PORTABLE=1`, `--manylinux`, `CONTRIBUTING.md`, Git repo):** Added zero-dependency `pyrattle doctor` CLI/API health probe (verifies compiler/TCB binaries, C11 toolchain, `Python.h`, Z3, Metal/CUDA, and runs an end-to-end live `@verified` + `pyrattle-check` self-test), portable cross-CPU `PYRATTLE_PORTABLE=1` flag, `--manylinux` wheel tagging, Linux Z3 CI enforcement, and clean Git history (`v1.0.0` -> `v1.1.0`).
 - **Multi-Value `Tuple[T0, T1, ...]` Returns + Tier-1 Z3 SMT Escalation (`RULE BOUNDS_SMT`):** Arbitrary-arity verified tuple returns across parser, `PyVIR`, C11/Rust/`abi3` out-pointer ABI, VM oracle, and `pyrattle-check` TCB; automatic Tier-1 Z3 `QF_NIA` escalation for nonlinear/modulo array indices (`RULE BOUNDS_SMT <buf> VC_SHA256 <hex>`) independently reconstructed & re-verified by `pyrattle-check` (forged hashes & OOB modulo red-teamed). Flagship demos (`examples/verified_v11_expressiveness.py`): **RFC 3629 UTF-8 Validator (`2.96 GB/s`)**, **Streaming LEB128 Varint Decoder**, **Modulo Ring Buffer**, and **Nonlinear Strided Tile Buffer** (`37/37` Z3 `unsat` in `8 ms`).

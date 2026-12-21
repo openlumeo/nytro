@@ -1,0 +1,67 @@
+name: "PyRattle Verify & Proof-Diff"
+description: "Verify @verified Python modules with PyRattle + independent pyrattle-check TCB and optional Z3 SMT closure."
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  paths:
+    description: "Space-separated files or directories containing @verified Python kernels (default: scan workspace)"
+    required: false
+    default: ""
+  git-base:
+    description: "Optional Git base ref to verify only changed @verified files (e.g. origin/main)"
+    required: false
+    default: ""
+  require-smt:
+    description: "Install Z3 and require live SMT-LIB 2.6 `unsat` closure on all verification conditions"
+    required: false
+    default: "true"
+  pyrattle-version:
+    description: "PyRattle version to install from PyPI (leave empty to use local checkout)"
+    required: false
+    default: ""
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install Z3 SMT solver
+      if: inputs.require-smt == 'true'
+      shell: bash
+      run: |
+        if ! command -v z3 >/dev/null 2>&1; then
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y z3
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew install z3
+          fi
+        fi
+
+    - name: Install PyRattle (when not already installed)
+      shell: bash
+      run: |
+        if ! command -v pyrattle >/dev/null 2>&1; then
+          if [ -n "${{ inputs.pyrattle-version }}" ]; then
+            python3 -m pip install "pyrattle==${{ inputs.pyrattle-version }}"
+          else
+            python3 -m pip install pyrattle
+          fi
+        fi
+
+    - name: Run `pyrattle diff-proofs` & write GitHub Step Summary
+      shell: bash
+      run: |
+        ARGS=()
+        if [ -n "${{ inputs.git-base }}" ]; then
+          ARGS+=(--git-base "${{ inputs.git-base }}")
+        fi
+        if [ "${{ inputs.require-smt }}" = "true" ]; then
+          ARGS+=(--require-smt)
+        else
+          ARGS+=(--smt)
+        fi
+        if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+          ARGS+=(--markdown "$GITHUB_STEP_SUMMARY")
+        fi
+        # shellcheck disable=SC2086
+        pyrattle diff-proofs "${ARGS[@]}" ${{ inputs.paths }}

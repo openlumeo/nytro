@@ -77,7 +77,7 @@ def add_bytes(
     records.append((arcname, record_hash(data), str(len(data))))
 
 
-def build_tiny_c11_runtime_archive(work_dir: Path) -> Path:
+def build_tiny_c11_runtime_archive(work_dir: Path, *, portable: bool = False) -> Path:
     """Compile pure-C11 Active Borrow Registry (~8 KB) instead of 18 MB Rust-libstd staticlib."""
     csrc = ROOT / "crates" / "pyrattle-runtime" / "csrc" / "pyrattle_runtime.c"
     if not csrc.is_file():
@@ -85,10 +85,11 @@ def build_tiny_c11_runtime_archive(work_dir: Path) -> Path:
     cc = os.environ.get("CC") or ("clang" if shutil.which("clang") else "cc")
     obj = work_dir / "pyrattle_runtime.o"
     arc = work_dir / "libpyrattle_runtime.a"
-    subprocess.run(
-        [cc, "-std=gnu11", "-O3", "-fPIC", "-c", str(csrc), "-o", str(obj)],
-        check=True,
-    )
+    cflags = [cc, "-std=gnu11", "-O3", "-fPIC"]
+    if not portable and os.environ.get("PYRATTLE_PORTABLE", "0") != "1":
+        pass  # Keep runtime archive maximally portable across CPUs by default
+    cflags.extend(["-c", str(csrc), "-o", str(obj)])
+    subprocess.run(cflags, check=True)
     subprocess.run(["ar", "rcs", str(arc), str(obj)], check=True)
     return arc
 
@@ -98,14 +99,19 @@ def build_wheel(
     skip_cargo: bool = False,
     plat_tag: str | None = None,
     manylinux: bool = False,
+    portable: bool = False,
 ) -> Path:
     version = read_version()
     tag = plat_tag or detect_platform_tag(manylinux=manylinux)
 
     if not skip_cargo:
         print("[build-wheel] Running `cargo build --release`...")
+        env = os.environ.copy()
+        if portable:
+            env["PYRATTLE_PORTABLE"] = "1"
         subprocess.run(
             ["cargo", "build", "--release", "--manifest-path", str(ROOT / "Cargo.toml")],
+            env=env,
             check=True,
         )
 
@@ -140,9 +146,43 @@ def build_wheel(
         f"Name: pyrattle\n"
         f"Version: {version}\n"
         f"Summary: Formally verified, proof-carrying, bounds-elided native Python kernels with "
-        f"zero-rustc C11/LLVM backend, CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry\n"
+        f"zero-rustc C11/LLVM & Apple Metal backends, CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry\n"
+        f"Home-page: https://github.com/pyrattle/pyrattle\n"
+        f"Author: PyRattle Contributors\n"
         f"License: Apache-2.0 OR MIT\n"
+        f"Project-URL: Homepage, https://github.com/pyrattle/pyrattle\n"
+        f"Project-URL: Repository, https://github.com/pyrattle/pyrattle\n"
+        f"Project-URL: Issues, https://github.com/pyrattle/pyrattle/issues\n"
+        f"Project-URL: Documentation, https://github.com/pyrattle/pyrattle/tree/main/docs\n"
+        f"Project-URL: Changelog, https://github.com/pyrattle/pyrattle/blob/main/CHANGELOG.md\n"
+        f"Keywords: formal-verification,compiler,python,smt,z3,abi3,metal,gpu,pytorch,llm,simd,memory-safety\n"
+        f"Classifier: Development Status :: 4 - Beta\n"
+        f"Classifier: Intended Audience :: Developers\n"
+        f"Classifier: Intended Audience :: Financial and Insurance Industry\n"
+        f"Classifier: Intended Audience :: Science/Research\n"
+        f"Classifier: License :: OSI Approved :: Apache Software License\n"
+        f"Classifier: License :: OSI Approved :: MIT License\n"
+        f"Classifier: Operating System :: MacOS :: MacOS X\n"
+        f"Classifier: Operating System :: POSIX :: Linux\n"
+        f"Classifier: Programming Language :: C\n"
+        f"Classifier: Programming Language :: Python :: 3\n"
+        f"Classifier: Programming Language :: Python :: 3.9\n"
+        f"Classifier: Programming Language :: Python :: 3.10\n"
+        f"Classifier: Programming Language :: Python :: 3.11\n"
+        f"Classifier: Programming Language :: Python :: 3.12\n"
+        f"Classifier: Programming Language :: Python :: 3.13\n"
+        f"Classifier: Programming Language :: Rust\n"
+        f"Classifier: Topic :: Scientific/Engineering :: Artificial Intelligence\n"
+        f"Classifier: Topic :: Security\n"
+        f"Classifier: Topic :: Software Development :: Compilers\n"
         f"Requires-Python: >=3.9\n"
+        f"Provides-Extra: numpy\n"
+        f"Requires-Dist: numpy>=1.24; extra == \"numpy\"\n"
+        f"Provides-Extra: torch\n"
+        f"Requires-Dist: numpy>=1.24; extra == \"torch\"\n"
+        f"Requires-Dist: torch>=2.2; extra == \"torch\"\n"
+        f"Provides-Extra: dev\n"
+        f"Requires-Dist: numpy>=1.24; extra == \"dev\"\n"
         f"Description-Content-Type: text/markdown\n\n"
         f"{readme_text}"
     ).encode("utf-8")
@@ -163,7 +203,7 @@ def build_wheel(
     ).encode("utf-8")
 
     with tempfile.TemporaryDirectory(prefix="pyrattle_rt_build_") as td:
-        rt_arc = build_tiny_c11_runtime_archive(Path(td))
+        rt_arc = build_tiny_c11_runtime_archive(Path(td), portable=portable)
         rt_bytes = rt_arc.read_bytes()
 
     records: List[Tuple[str, str, str]] = []
@@ -185,6 +225,11 @@ def build_wheel(
         add_bytes(zf, records, f"{dist_info}/METADATA", metadata, mode=0o100644)
         add_bytes(zf, records, f"{dist_info}/WHEEL", wheel_meta, mode=0o100644)
         add_bytes(zf, records, f"{dist_info}/entry_points.txt", entry_points, mode=0o100644)
+        license_path = ROOT / "LICENSE"
+        if license_path.is_file():
+            lic_bytes = license_path.read_bytes()
+            add_bytes(zf, records, f"{dist_info}/LICENSE", lic_bytes, mode=0o100644)
+            add_bytes(zf, records, f"{dist_info}/licenses/LICENSE", lic_bytes, mode=0o100644)
 
         record_arc = f"{dist_info}/RECORD"
         record_lines = [f"{arc},{h},{sz}" for arc, h, sz in records]
@@ -217,8 +262,15 @@ def main() -> None:
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist", help="Output directory (default: dist/)")
     parser.add_argument("--plat-tag", type=str, default=None, help="Override PEP 427 platform tag")
     parser.add_argument("--manylinux", action="store_true", help="Use manylinux_2_28_* tag on Linux hosts")
+    parser.add_argument("--portable", action="store_true", help="Enable PYRATTLE_PORTABLE=1 during Cargo/runtime build")
     args = parser.parse_args()
-    build_wheel(out_dir=args.out_dir, skip_cargo=args.skip_cargo, plat_tag=args.plat_tag, manylinux=args.manylinux)
+    build_wheel(
+        out_dir=args.out_dir,
+        skip_cargo=args.skip_cargo,
+        plat_tag=args.plat_tag,
+        manylinux=args.manylinux,
+        portable=args.portable,
+    )
 
 
 if __name__ == "__main__":

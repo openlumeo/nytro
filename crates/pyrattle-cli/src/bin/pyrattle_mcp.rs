@@ -43,7 +43,7 @@ fn handle_rpc(raw: &str) -> Option<String> {
 
     match method {
         "initialize" => Some(format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"pyrattle-mcp\",\"version\":\"1.1.0\"}}}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"pyrattle-mcp\",\"version\":\"1.2.0\"}}}}}}"
         )),
         "tools/list" => Some(format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[\
@@ -79,11 +79,34 @@ fn handle_rpc(raw: &str) -> Option<String> {
     }
 }
 
+fn is_valid_module_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) {
     let get_s = |k: &str| args.get(k).and_then(|v| v.as_str()).unwrap_or("");
     match name {
         "pyrattle_verify" => {
             let mod_name = get_s("module_name");
+            if !is_valid_module_name(mod_name) {
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"INVALID_MODULE_NAME\",\"message\":\"invalid module_name `{}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$\"}}",
+                        json_esc(mod_name)
+                    ),
+                );
+            }
             let src = get_s("source");
             match pyrattle_cli::frontend::parse_python_module(mod_name, src) {
                 Err(e) => (
@@ -106,21 +129,53 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
             }
         }
         "pyrattle_audit_spec" => {
-            let rep = audit_python_source(get_s("module_name"), get_s("source"));
+            let mod_name = get_s("module_name");
+            if !is_valid_module_name(mod_name) {
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"INVALID_MODULE_NAME\",\"message\":\"invalid module_name `{}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$\"}}",
+                        json_esc(mod_name)
+                    ),
+                );
+            }
+            let rep = audit_python_source(mod_name, get_s("source"));
             (rep.status != "PASS", rep.to_json())
         }
         "pyrattle_repair" => {
-            let rep = attempt_cegis_repair(get_s("module_name"), get_s("source"));
+            let mod_name = get_s("module_name");
+            if !is_valid_module_name(mod_name) {
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"INVALID_MODULE_NAME\",\"message\":\"invalid module_name `{}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$\"}}",
+                        json_esc(mod_name)
+                    ),
+                );
+            }
+            let rep = attempt_cegis_repair(mod_name, get_s("source"));
             (!rep.repaired, rep.to_json())
         }
         "pyrattle_check_cert" => {
             let cert_p = get_s("cert_path");
             let pyvir_p = get_s("pyvir_path");
             let Ok(cert_t) = fs::read_to_string(cert_p) else {
-                return (true, format!("{{\"status\":\"ERROR\",\"message\":\"cannot read {cert_p}\"}}"));
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"ERROR\",\"message\":\"cannot read {}\"}}",
+                        json_esc(cert_p)
+                    ),
+                );
             };
             let Ok(pyvir_t) = fs::read_to_string(pyvir_p) else {
-                return (true, format!("{{\"status\":\"ERROR\",\"message\":\"cannot read {pyvir_p}\"}}"));
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"ERROR\",\"message\":\"cannot read {}\"}}",
+                        json_esc(pyvir_p)
+                    ),
+                );
             };
             match verify_certificate(&cert_t, Some(&pyvir_t)) {
                 Ok(r) => (
@@ -144,6 +199,15 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
         }
         "pyrattle_build" => {
             let mod_name = get_s("module_name");
+            if !is_valid_module_name(mod_name) {
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"INVALID_MODULE_NAME\",\"message\":\"invalid module_name `{}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$\"}}",
+                        json_esc(mod_name)
+                    ),
+                );
+            }
             let src = get_s("source");
             let out_dir = PathBuf::from(get_s("out_dir"));
             let rt_str = get_s("runtime_lib");

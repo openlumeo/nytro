@@ -4,11 +4,61 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyrattle"
-version = "1.1.0"
-description = "Formally verified, proof-carrying, bounds-elided native Python kernels with CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry"
+version = "1.2.0"
+description = "Formally verified, proof-carrying, bounds-elided native Python kernels with zero-rustc C11/LLVM & Apple Metal backends, CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0 OR MIT" }
+authors = [
+  { name = "PyRattle Contributors" },
+]
+keywords = [
+  "formal-verification",
+  "compiler",
+  "python",
+  "smt",
+  "z3",
+  "abi3",
+  "metal",
+  "gpu",
+  "pytorch",
+  "llm",
+  "simd",
+  "memory-safety",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Financial and Insurance Industry",
+  "Intended Audience :: Science/Research",
+  "License :: OSI Approved :: Apache Software License",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS :: MacOS X",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: C",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Rust",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Security",
+  "Topic :: Software Development :: Compilers",
+]
+
+[project.optional-dependencies]
+numpy = ["numpy>=1.24"]
+torch = ["numpy>=1.24", "torch>=2.2"]
+dev = ["numpy>=1.24"]
+
+[project.urls]
+Homepage = "https://github.com/pyrattle/pyrattle"
+Repository = "https://github.com/pyrattle/pyrattle"
+Issues = "https://github.com/pyrattle/pyrattle/issues"
+Documentation = "https://github.com/pyrattle/pyrattle/tree/main/docs"
+Changelog = "https://github.com/pyrattle/pyrattle/blob/main/CHANGELOG.md"
 
 [project.scripts]
 pyrattle = "pyrattle._cli:main_cli"

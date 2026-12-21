@@ -1,4 +1,4 @@
-# `pyrattle` (v1.1.0 — Formally Verified Everyday Python: `pyrattle doctor` + Multi-Value `Tuple` & Tier-1 Z3 SMT Escalation + `patch_huggingface` + Multi-Slot `pyrattle-serve` + 2D/LLM CUDA PTX + Standalone `pyrattle.llm` + 16/16 Live Z3 Closure)
+# `pyrattle` (v1.2.0 — Formally Verified Everyday Python: Security-Hardened + Multi-OS GitHub/PyPI CI & `pyrattle diff-proofs` Action + `pyrattle doctor` + Tuples & Tier-1 Z3 SMT + `patch_huggingface` + Standalone `pyrattle.llm` + 16/16 Live Z3 Closure)
 
 **PyRattle hardens the everyday Python layer** (formally verified `f16` mixed-precision & `int8`/`q4_0` quantized LLM inference, `RoPE` / `SwiGLU`, Transformer forward + backward autograd kernels, zero-copy PyTorch `torch.library` / `torch.compile` integration, Apple Silicon Metal GPU GEMM & FlashAttention-2, LLaMA-3 / Qwen GQA & KV-cache prefill/decode, columnar data pipelines, fixed-point financial engines, zero-copy security parsers/codecs, multi-core CPU `prange`, and Hopper PTX) by compiling a `@verified` Python subset through a frozen `PyVIR` IR into:
 
@@ -29,30 +29,30 @@
 - `crates/pyrattle-checker` — Standalone independent Foundational Proof-Certificate Checker (`pyrattle-check`): FIPS 180-4 SHA-256 `PyVIR` binding, **lockstep foundational semantic witness binder (`pyvir_audit.rs`)** closing omitted-obligation (`OBLIGATION_OMITTED`) AND fabricated-witness / rule-swapping (`WITNESS_FABRICATED` / `WITNESS_MISMATCH` / `EXTRA_UNBOUND_RULE`) attacks across CPU 1D/2D/3D, `DIV_BOUND`, `LOG_DOMAIN_F64`, IEEE-754 NaN-safe float narrowing, `prange`, and GPU rules, plus optional external `--smt` (`cvc5`/`z3`) & `--lean` (`lean`) prover runners.
 - `crates/pyrattle-cli` — End-to-end `pyrattle` compiler (`frontend`, hygienic `inline`, frozen `pyvir`, certifying `aegraph`, Tier-0 Flux `verifier` with `DIV_BOUND` & 3-var additive bounds, safe `vm` oracle + 1D/2D/3D/GQA/KV-cache fuzzer, zero-TCB `cas`, anti-gaming `audit`, **zero-`rustc` multi-core C11/LLVM `codegen_c_kernels`**, **live Apple Silicon Metal GPU `codegen_metal` (`simdgroup_float8x8` GEMM + `float4` SRAM FlashAttention-2 + general 1D/2D/3D MSL + zero-copy Objective-C runtime)**, multi-core `codegen_rust`, unified 1D/2D/3D PEP-3118/DLPack/Arrow `codegen_c_abi3`, Track 3 Hopper PTX `codegen_gpu` & `codegen_lean4`) + `pyrattle-mcp` stdio JSON-RPC 2.0 server.
 - `python/pyrattle/` & `pyproject.toml` — Installable Python package (`import pyrattle`, `@verified(backend="c"|"rust"|"metal")` / `@verified(target="metal")`, `pyrattle.autograd` reverse-mode tape & `gradcheck`, `pyrattle.torch_bridge` zero-copy `torch.library` / `torch.compile` / `register_autograd` seam, `metal_info`, `prange`, `Slice`/`MutSlice`/`Slice2D`/`MutSlice2D`/`Slice3D`/`MutSlice3D`, `rows`/`cols`/`dim0`/`dim1`/`dim2`, `log`/`tanh`/`sin`/`cos`/`exp`/`sqrt`, `f16`/`f32`/`f64`/`i8`/`i32`/`i64`/`u8`, `VerificationError`, console entrypoints `pyrattle`, `pyrattle-check`, `pyrattle-mcp`).
-- `scripts/` & `.github/workflows/ci.yml` — Zero-dependency PEP 427 wheel builder (`scripts/build_wheel.py` -> `dist/pyrattle-1.1.0-py3-none-<plat>.whl` + `dist/SHA256SUMS.txt`, `--manylinux`), unified 31-suite (33-stage) CI runner (`scripts/run_ci.py`), and multi-platform GitHub Actions workflow (`macos-14` + `ubuntu-latest` with live Z3).
+- `scripts/` & `.github/workflows/` — Zero-dependency PEP 427 wheel & PEP 625 sdist builders (`scripts/build_wheel.py`, `scripts/build_sdist.py` -> `dist/pyrattle-1.2.0-py3-none-<plat>.whl`, `dist/pyrattle-1.2.0.tar.gz`, `dist/SHA256SUMS.txt`), unified 33-suite (35-stage) CI runner (`scripts/run_ci.py`), multi-OS / Python 3.9–3.13 `abi3` CI (`ci.yml`), tagged multi-platform GitHub Release + PyPI OIDC Trusted Publishing (`release.yml`), and reusable `action.yml` (`pyrattle diff-proofs`).
 - `examples/` — 4 everyday verticals (`ml_kernels.py`, `data_pipelines.py`, `finance_engine.py`, `parser_codecs.py`), `ml_f32_helpers.py`, `ml_tensor2d.py`, `ml_parallel.py`, `ml_flash_attention.py`, `ml_flash_attention_v2.py`, `ml_autograd.py`, `ml_llm_quant.py` (7 verified `f16` / `i8` / `q4_0` / RoPE / SwiGLU LLM kernels), `ml_matmul_exo.py`, `gpu_ml_kernels.py`, `live_user_demo.py`, and adversarial negative tests.
 - `benchmarks/` — `run_all.py`, `test_agent_loop.py`, `test_v1_frontier.py`, `test_v2_track3.py`, `test_tcb_completeness.py` (32-attack TCB red-team), `test_v3_expressiveness.py`, `test_v4_tensor2d.py`, `test_v5_release_wheel.py`, `test_v6_c11_backend.py`, `test_v7_parallel.py`, `test_v8_flash_attention.py`, `test_v9_flash_attention_v2.py`, `test_v10_metal_gpu.py`, `test_v11_autograd_torch.py`, `test_v17_pytorch_live.py` (live PyTorch 2.x `torch.library.opcheck`, `torch.autograd.gradcheck`, `torch.compile(fullgraph=True)` zero graph breaks, Metal GPU benchmarks), `test_v16_prefill_q8_qlora.py` (`1.33 TFLOP/s` fused `simdgroup_float8x8` `q4_0` prefill GEMM, `q8_0` LM-head `20.6×` accuracy & fuzzing, 16-kernel `pyrattle-check`), `test_v15_hardening_fuzz.py` (8-thread concurrent `metal_batch`, dynamic RAII `PyCapsule` `metal_pin`, 4-way VM/C11/Rust/Metal differential fuzzer, soft-`f16` Linux fallback & `SECURITY.md` hygiene), `test_v14_gguf_llama3.py`, `test_v13_llama_qlora.py`, and `test_v12_llm_f16_quant.py`.
 
 ## Quick Start
 
 ```bash
-# 1. Check your environment & run the full 31-suite (33-stage) local/CI verification gate
+# 1. Check your environment, run PR proof-diff, & run the full 33-suite (35-stage) CI gate
 pyrattle doctor
+pyrattle diff-proofs examples/ml_kernels.py examples/verified_v11_expressiveness.py --require-smt
 python3 scripts/run_ci.py
 
-# 2. Run live Apple Silicon Metal GPU, PyTorch `torch_nn` / `patch_huggingface`, Z3 SMT, & `pyrattle-serve` suites
+# 2. Run live Apple Silicon Metal GPU, PyTorch `torch_nn` / `patch_huggingface`, Z3 SMT, & security suites
 .venv_torch/bin/python benchmarks/test_v18_torch_nn.py --require-torch --require-gpu
 .venv_torch/bin/python benchmarks/test_v26_hf_serve_cuda2d.py --require-torch
 python3 benchmarks/test_v19_smt_cuda.py --require-smt
-python3 benchmarks/test_v20_q4k_qwen_serve.py --require-gpu --require-http
-python3 benchmarks/test_v21_standalone_qwen25.py --require-gpu --gguf ~/models/pyrattle_gguf/Qwen2.5-1.5B-Instruct-Q4_K_M.gguf
-python3 benchmarks/test_v23_while_termination.py
-python3 benchmarks/test_v25_tuples_smt_escalation.py
+python3 benchmarks/test_v27_security_hardening.py
+python3 benchmarks/test_v28_github_pypi_ci.py
 pyrattle-serve ~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf --port 8080 --slots 4
 
-# 3. Build a ~1.8 MiB self-contained PEP 427 platform wheel + SHA256SUMS.txt (zero external build deps)
-python3 scripts/build_wheel.py
-pip install --no-deps --force-reinstall dist/pyrattle-1.1.0-*.whl
+# 3. Build a ~1.9 MiB self-contained PEP 427 wheel + PEP 625 sdist + SHA256SUMS.txt (zero external build deps)
+python3 scripts/build_wheel.py --portable
+python3 scripts/build_sdist.py
+pip install --no-deps --force-reinstall dist/pyrattle-1.2.0-*.whl
 
 # 4. Build verified mixed-precision f16 & quantized q4_0 LLM kernels for CPU C11, Metal GPU, or Rust
 pyrattle build examples/ml_llm_quant.py --out-dir build --backend metal

@@ -18,6 +18,10 @@ def main_cli() -> None:
         from pyrattle.doctor import main as doctor_main
 
         raise SystemExit(doctor_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "diff-proofs":
+        from pyrattle.ci_tools import main as diff_main
+
+        raise SystemExit(diff_main(sys.argv[2:]))
     _exec_bin("pyrattle")
 
 

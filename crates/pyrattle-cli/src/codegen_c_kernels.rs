@@ -47,8 +47,8 @@ pub fn emit_c_kernels_module_with_prefix(
          static inline double pyr_max_f64(double a, double b) {{ return fmax(a, b); }}\n\
          static inline float pyr_min_f32(float a, float b) {{ return fminf(a, b); }}\n\
          static inline float pyr_max_f32(float a, float b) {{ return fmaxf(a, b); }}\n\
-         static inline int64_t pyr_abs_i64(int64_t a) {{ return a < 0 ? -a : a; }}\n\
-         static inline int32_t pyr_abs_i32(int32_t a) {{ return a < 0 ? -a : a; }}\n\
+         static inline int64_t pyr_abs_i64(int64_t a) {{ return a < 0 ? (int64_t)(0ULL - (uint64_t)a) : a; }}\n\
+         static inline int32_t pyr_abs_i32(int32_t a) {{ return a < 0 ? (int32_t)(0U - (uint32_t)a) : a; }}\n\
          static inline size_t pyr_min_sz(size_t a, size_t b) {{ return a < b ? a : b; }}\n\
          static inline float pyr_vec_expf(float x) {{\n\
              float xc = x < -87.33654475f ? -87.33654475f : (x > 88.37626266f ? 88.37626266f : x);\n\

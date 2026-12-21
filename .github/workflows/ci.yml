@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   verify-and-package:
-    name: Verify, Fuzz & Build Wheel (${{ matrix.os }})
+    name: Full CI, Z3 & Wheel (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -34,23 +34,65 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install test dependencies (NumPy + Z3 on Linux)
+      - name: Install test dependencies (NumPy + Z3 on Linux & macOS)
         run: |
           python -m pip install --upgrade pip numpy
-          if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get update && sudo apt-get install -y z3; fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update && sudo apt-get install -y z3
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew install z3
+          fi
 
       - name: Run full PyRattle CI + zero-rustc standalone wheel verification
         run: python scripts/run_ci.py
 
-      - name: Verify live Z3 SMT closure on Linux & macOS (when z3 installed)
-        run: |
-          if command -v z3 >/dev/null 2>&1; then python benchmarks/test_v19_smt_cuda.py --require-smt; fi
+      - name: Verify live 16/16 Z3 SMT closure on Linux & macOS
+        run: python benchmarks/test_v19_smt_cuda.py --require-smt
 
-      - name: Upload self-contained platform wheel & SHA256SUMS
+      - name: Run PR proof-diff audit & publish step summary
+        run: |
+          PYTHONPATH=python python -m pyrattle.ci_tools \
+            examples/ml_kernels.py examples/finance_engine.py examples/verified_while_demos.py examples/verified_v11_expressiveness.py \
+            --require-smt --markdown "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify portable build (`PYRATTLE_PORTABLE=1`) & sdist
+        run: |
+          PYRATTLE_PORTABLE=1 python benchmarks/test_v24_doctor_and_packaging.py
+          python scripts/build_sdist.py
+
+      - name: Upload self-contained platform wheel, sdist & SHA256SUMS
         uses: actions/upload-artifact@v4
         with:
-          name: pyrattle-wheel-${{ matrix.os }}
+          name: pyrattle-dist-${{ matrix.os }}
           path: |
             dist/pyrattle-*.whl
+            dist/pyrattle-*.tar.gz
             dist/SHA256SUMS.txt
           if-no-files-found: error
+
+  abi3-python-matrix:
+    name: abi3 Wheel Smoke Test (${{ matrix.os }} / Python ${{ matrix.python-version }})
+    needs: verify-and-package
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest]
+        python-version: ["3.9", "3.11", "3.13"]
+
+    steps:
+      - name: Download built platform wheel
+        uses: actions/download-artifact@v4
+        with:
+          name: pyrattle-dist-${{ matrix.os }}
+          path: dist
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install wheel offline & run `pyrattle doctor` (zero rustc)
+        run: |
+          python -m pip install --no-deps --no-index dist/pyrattle-*.whl
+          pyrattle doctor --json

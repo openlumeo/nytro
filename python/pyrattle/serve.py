@@ -14,6 +14,7 @@ on 100% formally verified PyRattle kernels with:
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
 import os
 import platform
@@ -21,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -89,6 +91,9 @@ class VerifiedLLMServer:
         num_slots: int = 1,
         draft_model: Optional[Any] = None,
         speculative_gamma: int = 3,
+        max_body_bytes: int = 4 * 1024 * 1024,
+        max_tokens_limit: int = 4096,
+        api_key: Optional[str] = None,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -100,7 +105,10 @@ class VerifiedLLMServer:
         self.num_slots = max(1, int(num_slots))
         self.draft_model = draft_model
         self.speculative_gamma = max(1, int(speculative_gamma))
-        self._lock = threading.Lock()
+        self.max_body_bytes = max(1024, int(max_body_bytes))
+        self.max_tokens_limit = max(1, int(max_tokens_limit))
+        self.api_key = api_key if (api_key and len(api_key) > 0) else None
+        self._lock = threading.RLock()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
 
@@ -296,9 +304,13 @@ class VerifiedLLMServer:
                     text = self.tokenizer.decode_token(tok)
                     yield tok, text
                     if step + 1 < limit:
-                        cur_logits = self.model.decode_step(tok, pos=pos, use_batch=self.use_batch)
-                        self.model._cached_tokens.append(int(tok))
-                        slot.cached_tokens = self.model._cached_tokens
+                        with self._lock:
+                            self.model.k_caches = slot.k_caches
+                            self.model.v_caches = slot.v_caches
+                            self.model._cached_tokens = slot.cached_tokens
+                            cur_logits = self.model.decode_step(tok, pos=pos, use_batch=self.use_batch)
+                            self.model._cached_tokens.append(int(tok))
+                            slot.cached_tokens = self.model._cached_tokens
                         pos += 1
             finally:
                 self.metrics["completion_tokens_total"] += emitted
@@ -331,8 +343,23 @@ class VerifiedLLMServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _check_auth(self) -> bool:
+                if srv.api_key is None:
+                    return True
+                auth = self.headers.get("Authorization", "")
+                prefix = "Bearer "
+                if not auth.startswith(prefix):
+                    self._send_json(401, {"error": "Unauthorized: missing Bearer token"})
+                    return False
+                token = auth[len(prefix) :]
+                if not hmac.compare_digest(token.encode("utf-8"), srv.api_key.encode("utf-8")):
+                    self._send_json(401, {"error": "Unauthorized: invalid API key"})
+                    return False
+                return True
+
             def do_GET(self) -> None:
-                if self.path == "/health":
+                route = urllib.parse.urlsplit(self.path).path
+                if route == "/health":
                     info: Dict[str, Any] = {
                         "status": "ok",
                         "model": srv.model_id,
@@ -343,7 +370,7 @@ class VerifiedLLMServer:
                     if hasattr(srv.model.mod, "__pyrattle_metal_info__"):
                         info["metal"] = srv.model.mod.__pyrattle_metal_info__()
                     self._send_json(200, info)
-                elif self.path == "/metrics":
+                elif route == "/metrics":
                     body = srv.format_prometheus_metrics().encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
@@ -351,7 +378,9 @@ class VerifiedLLMServer:
                     self._send_proof_headers()
                     self.end_headers()
                     self.wfile.write(body)
-                elif self.path == "/v1/models":
+                elif route == "/v1/models":
+                    if not self._check_auth():
+                        return
                     self._send_json(
                         200,
                         {
@@ -367,18 +396,38 @@ class VerifiedLLMServer:
                         },
                     )
                 else:
-                    self._send_json(404, {"error": f"Unknown endpoint `{self.path}`"})
+                    self._send_json(404, {"error": f"Unknown endpoint `{route}`"})
 
             def do_POST(self) -> None:
-                if self.path != "/v1/chat/completions":
-                    self._send_json(404, {"error": f"Unknown endpoint `{self.path}`"})
+                route = urllib.parse.urlsplit(self.path).path
+                if route != "/v1/chat/completions":
+                    self._send_json(404, {"error": f"Unknown endpoint `{route}`"})
                     return
-                clen = int(self.headers.get("Content-Length", "0"))
+                if not self._check_auth():
+                    return
+                raw_clen = self.headers.get("Content-Length", "0")
+                try:
+                    clen = int(raw_clen)
+                except ValueError:
+                    self._send_json(400, {"error": "Invalid Content-Length header"})
+                    return
+                if clen < 0:
+                    self._send_json(400, {"error": "Negative Content-Length header"})
+                    return
+                if clen > srv.max_body_bytes:
+                    self._send_json(
+                        413,
+                        {"error": f"Request body too large ({clen} > {srv.max_body_bytes} bytes)"},
+                    )
+                    return
                 raw = self.rfile.read(clen) if clen > 0 else b"{}"
                 try:
                     req = json.loads(raw.decode("utf-8"))
                 except Exception as exc:
                     self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                    return
+                if not isinstance(req, dict):
+                    self._send_json(400, {"error": "Request body must be a JSON object"})
                     return
 
                 messages = req.get("messages", [])
@@ -386,12 +435,17 @@ class VerifiedLLMServer:
                     self._send_json(400, {"error": "`messages` must be a non-empty list"})
                     return
 
-                max_tokens = int(req.get("max_tokens", 64))
-                temperature = float(req.get("temperature", 0.0))
-                top_k = int(req.get("top_k", 0))
-                top_p = float(req.get("top_p", 1.0))
-                rep_pen = float(req.get("repetition_penalty", 1.0))
-                seed = req.get("seed", None)
+                try:
+                    max_tokens = min(max(1, int(req.get("max_tokens", 64))), srv.max_tokens_limit)
+                    temperature = float(req.get("temperature", 0.0))
+                    top_k = max(0, int(req.get("top_k", 0)))
+                    top_p = float(req.get("top_p", 1.0))
+                    rep_pen = float(req.get("repetition_penalty", 1.0))
+                    seed = req.get("seed", None)
+                    seed_int = int(seed) if seed is not None else None
+                except (TypeError, ValueError) as exc:
+                    self._send_json(400, {"error": f"Invalid sampling parameter: {exc}"})
+                    return
                 stream = bool(req.get("stream", False))
                 req_id = f"chatcmpl-pyr-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
@@ -404,18 +458,19 @@ class VerifiedLLMServer:
                         top_k=top_k,
                         top_p=top_p,
                         repetition_penalty=rep_pen,
-                        seed=int(seed) if seed is not None else None,
+                        seed=seed_int,
                     )
 
-                    if stream:
-                        self.send_response(200)
-                        self.send_header("Content-Type", "text/event-stream")
-                        self.send_header("Cache-Control", "no-cache")
-                        self.send_header("Connection", "close")
-                        self._send_proof_headers()
-                        self.end_headers()
+                if stream:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("Connection", "close")
+                    self._send_proof_headers()
+                    self.end_headers()
 
-                        comp_tokens = 0
+                    comp_tokens = 0
+                    try:
                         for _tid, delta in token_iter:
                             comp_tokens += 1
                             chunk = {
@@ -454,15 +509,20 @@ class VerifiedLLMServer:
                         self.wfile.write(f"data: {json.dumps(final_chunk)}\n\n".encode("utf-8"))
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass
+                    finally:
+                        if hasattr(token_iter, "close"):
+                            token_iter.close()
                         self.close_connection = True
-                        return
+                    return
 
-                    out_chunks: List[str] = []
-                    comp_tokens = 0
-                    for _tid, delta in token_iter:
-                        comp_tokens += 1
-                        out_chunks.append(delta)
-                    full_text = "".join(out_chunks)
+                out_chunks: List[str] = []
+                comp_tokens = 0
+                for _tid, delta in token_iter:
+                    comp_tokens += 1
+                    out_chunks.append(delta)
+                full_text = "".join(out_chunks)
 
                 self._send_json(
                     200,
@@ -531,6 +591,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--slots", type=int, default=4, help="Number of isolated KV-cache slots (default: 4)")
     parser.add_argument("--speculative-draft", default=None, help="Optional draft GGUF for verified speculative decode")
     parser.add_argument("--gamma", type=int, default=3, help="Speculative draft lookahead gamma (default: 3)")
+    parser.add_argument("--max-body-bytes", type=int, default=4 * 1024 * 1024, help="Max HTTP POST body size in bytes (default: 4 MiB)")
+    parser.add_argument("--max-tokens-limit", type=int, default=4096, help="Hard ceiling on per-request max_tokens (default: 4096)")
+    parser.add_argument("--api-key", default=os.environ.get("PYRATTLE_API_KEY"), help="Optional Bearer API key (or PYRATTLE_API_KEY env)")
     args = parser.parse_args(argv)
 
     from pyrattle.llm import load_verified_gguf
@@ -563,6 +626,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             num_slots=args.slots,
             draft_model=draft_model,
             speculative_gamma=args.gamma,
+            max_body_bytes=args.max_body_bytes,
+            max_tokens_limit=args.max_tokens_limit,
+            api_key=args.api_key,
         )
         pin_bufs = list(model.gpu_pinnable_buffers()) + srv.pinnable_kv_buffers()
         if draft_model is not None:
