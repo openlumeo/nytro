@@ -1,4 +1,4 @@
-# `pyrattle` (v1.6.0 — Formally Verified Everyday Python: `pyrattle.arrow_udf` + `LocalArray[T, N]` JSON/DEFLATE/Protobuf + `finite(x)` `RULE FP_FINITE` + `pyrattle.stdlib` + Live Z3 Counterexamples & `pyrattle fix` + 19/19 Live Z3 Closure)
+# `pyrattle` (v1.8.0 — Formally Verified Everyday Python: Built-in `pyrattle lsp` IDE Server + `@verified_struct` + `pyrattle.arrow_udf` + `LocalArray[T, N]` JSON/DEFLATE/Protobuf + `finite(x)` + `pyrattle.stdlib` + 20/20 Live Z3 Closure)
 
 **PyRattle hardens the everyday Python layer** (formally verified `f16` mixed-precision & `int8`/`q4_0` quantized LLM inference, `RoPE` / `SwiGLU`, Transformer forward + backward autograd kernels, zero-copy PyTorch `torch.library` / `torch.compile` integration, Apple Silicon Metal GPU GEMM & FlashAttention-2, LLaMA-3 / Qwen GQA & KV-cache prefill/decode, columnar data pipelines, fixed-point financial engines, zero-copy security parsers/codecs, multi-core CPU `prange`, and Hopper PTX) by compiling a `@verified` Python subset through a frozen `PyVIR` IR into:
 
@@ -12,7 +12,10 @@
    - **Verified `while` Loops + `decreases(...)` Termination Proofs & Path-Sensitive `if/elif/else` (`examples/verified_while_demos.py`, `test_v23_while_termination.py`):** Full inductive `invariant(...)` + well-founded `decreases(...)` termination verification (`RULE WHILE_TERM` in `.pyrcert`, lockstep `pyrattle-check` TCB audit, `66/66` live Z3 `unsat`), powering a formally verified **LZ4 Block Decompressor** (**`18.16 GB/s`**, `1,305.5×` Python, 64/64 hostile zip-bombs safely returning `-1`), **Limit Order-Book Matching Engine** (**`182.4M fills/s`**, `73.3×` Python), and **Binary Search** (`0.35 µs/query`, `13.5×` Python).
    - **Multi-Value `Tuple[T0, T1, ...]` Returns + Tier-1 Z3 SMT Escalation (`examples/verified_v11_expressiveness.py`, `test_v25_tuples_smt_escalation.py`):** Arbitrary-arity verified tuple returns across C11/Rust/`abi3`/VM/TCB + automatic Tier-1 Z3 `QF_NIA` escalation (`RULE BOUNDS_SMT <buf> VC_SHA256 <hex>`) independently reconstructed & re-verified by `pyrattle-check`, powering a **2.96 GB/s RFC 3629 UTF-8 Validator**, **Streaming LEB128 Varint Decoder**, **Modulo Ring Buffer**, and **Nonlinear Strided Tile Buffer** (`37/37` Z3 `unsat` in `8 ms`).
    - **1-Line `pyrattle.patch_huggingface(model)` + Multi-Slot `pyrattle-serve` + 2D/LLM `--backend cuda` PTX (`test_v26_hf_serve_cuda2d.py`):** In-place No-Proof-No-Patch hardener for HuggingFace Llama/Qwen2/Mistral (`RMSNorm`, `SwiGLU MLP`, `GELU`, `LogSoftmax`; `eval_err=9.54e-7`, `grad_err=1.19e-6` on PyTorch 2.16), multi-slot KV-cache pool (`--slots N`) + `--speculative-draft` + Prometheus `/metrics` in `pyrattle-serve`, and warp-shuffle PTX 8.0 (`sm_80`) `rmsnorm_2d_f32` / `q4_0_gemv_f32` / `add_bias_2d_f32` / `swiglu_f32` kernels (`7,705` bytes PTX, `0` fallbacks).
-   - **Independent Z3 SMT-LIB 2.6 Closure + `pyrattle doctor` & Portable Packaging (`test_v19_smt_cuda.py`, `test_v24_doctor_and_packaging.py`):** **19/19 verified example modules (`1,024` obligations, `520/520` SMT-LIB2 VCs including nonlinear `QF_NIA` `BOUNDS_2D`, `BOUNDS_SMT`, `WHILE_TERM`, `LocalArray`, and `FP_FINITE`) proved `unsat` live via `z3 5.5.0`** (`pyrattle-check --smt ... --require-external`), `pyrattle doctor` live self-test diagnostics, `PYRATTLE_PORTABLE=1`, and `--manylinux` wheel support.
+   - **Independent Z3 SMT-LIB 2.6 Closure + `pyrattle doctor` & Portable Packaging (`test_v19_smt_cuda.py`, `test_v24_doctor_and_packaging.py`):** **20/20 verified example modules (`1,062` obligations, `542/542` SMT-LIB2 VCs including nonlinear `QF_NIA` `BOUNDS_2D`, `BOUNDS_SMT`, `WHILE_TERM`, `LocalArray`, `FP_FINITE`, and `@verified_struct`) proved `unsat` live via `z3 5.5.0`** (`pyrattle-check --smt ... --require-external`), `pyrattle doctor` live self-test diagnostics, `PYRATTLE_PORTABLE=1`, and `--manylinux` wheel support.
+   - **Built-In `pyrattle lsp` IDE Server & `@verified_struct` Value Records (`test_v33_lsp_server.py`, `test_v34_structs_and_live_data.py`):**
+     - **IDE DX (`pyrattle lsp` + `editors/vscode/`):** Zero-dependency LSP 3.17 stdio server with live Z3 concrete counterexample squiggles, TCB-certified Hover & CodeLens proof badges, and **1-click CEGIS Quick Fix (`WorkspaceEdit`)** gated by `pyrattle-check`.
+     - **Value Structs (`@verified_struct`) & Chunked Arrow:** Stack-allocated scalar structs (`Quote`, `BookState`, `Fill`, `ParseCursor`, `ScanSummary`, `AggStats`) with field-level Flux/Z3/`FP_FINITE` proofs, positional & keyword constructors, mutable fields, helper passing, and zero-copy `ArrowColumn.slice` / `ArrowChunkedColumn`.
    - **All-Persona v1.4–v1.6 Upgrades (`test_v30_arrow_udf.py`, `test_v31_localarray_codecs.py`, `test_v32_finite_and_stdlib.py`):**
      - **Data / Analytics (`pyrattle.arrow_udf`):** 1-line `@verified_udf` over zero-copy Apache Arrow C Data Interface (`__arrow_c_array__`) with nullable columns (`null_count > 0`, `offset > 0`), UTF-8 string views (`format=b'u'`), Polars/DuckDB adapters, and **57.5×** speedup on 100K-row nullable z-score.
      - **Backend / Security (`LocalArray[T, N]` + Bit-Ops):** Compile-time-bounded stack arrays (`1..=65536`) + `^`/`u32`/`ushr`/`popcount`/`ctz`/`bitrev` powering verified **IEEE CRC-32 (`0.32 GB/s`)**, **RFC 8259 JSON Tokenizer**, **RFC 1951 DEFLATE (Stored + Fixed-Huffman) Decompressor** bit-exact vs `zlib`, and **Protobuf Wire Scanner** (233 obligations Z3 `unsat`).
@@ -33,15 +36,16 @@
 - `crates/pyrattle-checker` — Standalone independent Foundational Proof-Certificate Checker (`pyrattle-check`): FIPS 180-4 SHA-256 `PyVIR` binding, **lockstep foundational semantic witness binder (`pyvir_audit.rs`)** closing omitted-obligation (`OBLIGATION_OMITTED`) AND fabricated-witness / rule-swapping (`WITNESS_FABRICATED` / `WITNESS_MISMATCH` / `EXTRA_UNBOUND_RULE`) attacks across CPU 1D/2D/3D, `DIV_BOUND`, `LOG_DOMAIN_F64`, IEEE-754 NaN-safe float narrowing, `prange`, and GPU rules, plus optional external `--smt` (`cvc5`/`z3`) & `--lean` (`lean`) prover runners.
 - `crates/pyrattle-cli` — End-to-end `pyrattle` compiler (`frontend`, hygienic `inline`, frozen `pyvir`, certifying `aegraph`, Tier-0 Flux `verifier` with `DIV_BOUND` & 3-var additive bounds, safe `vm` oracle + 1D/2D/3D/GQA/KV-cache fuzzer, zero-TCB `cas`, anti-gaming `audit`, **zero-`rustc` multi-core C11/LLVM `codegen_c_kernels`**, **live Apple Silicon Metal GPU `codegen_metal` (`simdgroup_float8x8` GEMM + `float4` SRAM FlashAttention-2 + general 1D/2D/3D MSL + zero-copy Objective-C runtime)**, multi-core `codegen_rust`, unified 1D/2D/3D PEP-3118/DLPack/Arrow `codegen_c_abi3`, Track 3 Hopper PTX `codegen_gpu` & `codegen_lean4`) + `pyrattle-mcp` stdio JSON-RPC 2.0 server.
 - `python/pyrattle/` & `pyproject.toml` — Installable Python package (`import pyrattle`, `@verified(backend="c"|"rust"|"metal")` / `@verified(target="metal")`, `pyrattle.autograd` reverse-mode tape & `gradcheck`, `pyrattle.torch_bridge` zero-copy `torch.library` / `torch.compile` / `register_autograd` seam, `metal_info`, `prange`, `Slice`/`MutSlice`/`Slice2D`/`MutSlice2D`/`Slice3D`/`MutSlice3D`, `rows`/`cols`/`dim0`/`dim1`/`dim2`, `log`/`tanh`/`sin`/`cos`/`exp`/`sqrt`, `f16`/`f32`/`f64`/`i8`/`i32`/`i64`/`u8`, `VerificationError`, console entrypoints `pyrattle`, `pyrattle-check`, `pyrattle-mcp`).
-- `scripts/` & `.github/workflows/` — Zero-dependency PEP 427 wheel & PEP 625 sdist builders (`scripts/build_wheel.py`, `scripts/build_sdist.py` -> `dist/pyrattle-1.6.0-py3-none-<plat>.whl`, `dist/pyrattle-1.6.0.tar.gz`, `dist/SHA256SUMS.txt`), unified 37-suite (39-stage) CI runner (`scripts/run_ci.py`), multi-OS / Python 3.9–3.13 `abi3` CI (`ci.yml`), tagged multi-platform GitHub Release + PyPI OIDC Trusted Publishing (`release.yml`), and reusable `action.yml` (`pyrattle diff-proofs`).
+- `scripts/` & `.github/workflows/` — Zero-dependency PEP 427 wheel & PEP 625 sdist builders (`scripts/build_wheel.py`, `scripts/build_sdist.py` -> `dist/pyrattle-1.8.0-py3-none-<plat>.whl`, `dist/pyrattle-1.8.0.tar.gz`, `dist/SHA256SUMS.txt`), unified 39-suite (41-stage) CI runner (`scripts/run_ci.py`), multi-OS / Python 3.9–3.13 `abi3` CI (`ci.yml`), tagged multi-platform GitHub Release + PyPI OIDC Trusted Publishing (`release.yml`), and reusable `action.yml` (`pyrattle diff-proofs`).
 - `examples/` — 4 everyday verticals (`ml_kernels.py`, `data_pipelines.py`, `finance_engine.py`, `parser_codecs.py`), `ml_f32_helpers.py`, `ml_tensor2d.py`, `ml_parallel.py`, `ml_flash_attention.py`, `ml_flash_attention_v2.py`, `ml_autograd.py`, `ml_llm_quant.py` (7 verified `f16` / `i8` / `q4_0` / RoPE / SwiGLU LLM kernels), `ml_matmul_exo.py`, `gpu_ml_kernels.py`, `live_user_demo.py`, and adversarial negative tests.
 - `benchmarks/` — `run_all.py`, `test_agent_loop.py`, `test_v1_frontier.py`, `test_v2_track3.py`, `test_tcb_completeness.py` (32-attack TCB red-team), `test_v3_expressiveness.py`, `test_v4_tensor2d.py`, `test_v5_release_wheel.py`, `test_v6_c11_backend.py`, `test_v7_parallel.py`, `test_v8_flash_attention.py`, `test_v9_flash_attention_v2.py`, `test_v10_metal_gpu.py`, `test_v11_autograd_torch.py`, `test_v17_pytorch_live.py` (live PyTorch 2.x `torch.library.opcheck`, `torch.autograd.gradcheck`, `torch.compile(fullgraph=True)` zero graph breaks, Metal GPU benchmarks), `test_v16_prefill_q8_qlora.py` (`1.33 TFLOP/s` fused `simdgroup_float8x8` `q4_0` prefill GEMM, `q8_0` LM-head `20.6×` accuracy & fuzzing, 16-kernel `pyrattle-check`), `test_v15_hardening_fuzz.py` (8-thread concurrent `metal_batch`, dynamic RAII `PyCapsule` `metal_pin`, 4-way VM/C11/Rust/Metal differential fuzzer, soft-`f16` Linux fallback & `SECURITY.md` hygiene), `test_v14_gguf_llama3.py`, `test_v13_llama_qlora.py`, and `test_v12_llm_f16_quant.py`.
 
 ## Quick Start
 
 ```bash
-# 1. Check your environment, auto-fix failing proofs, run PR proof-diff, & run the full 37-suite (39-stage) CI gate
+# 1. Check your environment, auto-fix failing proofs, start IDE LSP, run PR proof-diff, & run the full 39-suite (41-stage) CI gate
 pyrattle doctor
+pyrattle lsp
 pyrattle fix broken_kernel.py --apply
 pyrattle diff-proofs examples/ml_kernels.py examples/verified_v11_expressiveness.py --require-smt
 python3 scripts/run_ci.py
@@ -57,9 +61,47 @@ pyrattle-serve ~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf --port 808
 # 3. Build a ~1.9 MiB self-contained PEP 427 wheel + PEP 625 sdist + SHA256SUMS.txt (zero external build deps)
 python3 scripts/build_wheel.py --portable
 python3 scripts/build_sdist.py
-pip install --no-deps --force-reinstall dist/pyrattle-1.6.0-*.whl
+pip install --no-deps --force-reinstall dist/pyrattle-1.8.0-*.whl
 
 # 4. Build verified mixed-precision f16 & quantized q4_0 LLM kernels for CPU C11, Metal GPU, or Rust
 pyrattle build examples/ml_llm_quant.py --out-dir build --backend metal
 pyrattle-check build/ml_llm_quant.pyrcert --pyvir build/ml_llm_quant.pyvir
 ```
+
+## Supply Chain Security & Artifact Verification
+
+PyRattle prioritizes supply chain transparency and reproducibility via:
+
+### SBOM & Provenance
+
+Each release includes:
+- **SBOM (CycloneDX JSON)** — Software Bill of Materials with all runtime dependencies for vulnerability scanning
+- **PROVENANCE.txt** — Signed source commit, build timestamp, and verification instructions
+- **SHA256SUMS.txt** — Artifact checksums for integrity verification
+- **PEP 740 Attestations** — SLSA provenance via OIDC Trusted Publishing on PyPI
+
+### Verifying Downloaded Artifacts
+
+```bash
+# Verify wheel/sdist checksums
+sha256sum -c SHA256SUMS.txt
+
+# Inspect dependencies for CVE/GHSA
+jq '.components[] | {name, version, purl}' sbom.json
+
+# Verify build provenance (commit, timestamp)
+cat PROVENANCE.txt
+
+# Validate OIDC attestation on PyPI
+pip install --dry-run --verbose pyrattle
+# Look for X-PyRattle-Proof-SHA256 and attestation headers
+```
+
+### Supply Chain Defense Layers
+
+1. **Toolchain Pinning** — Rust stable via dtolnay action; prevents rustup bootstrap attack (HIGH-2)
+2. **Build Reproducibility** — PEP 427 deterministic wheels + manylinux_2_28 Linux portability
+3. **Zero External Deps** — Wheels ship self-contained; no runtime dependency fetches
+4. **OIDC Trusted Publishing** — Long-lived PyPI tokens eliminated; SLSA attestations replace them
+
+For security questions, see [`SECURITY.md`](SECURITY.md).

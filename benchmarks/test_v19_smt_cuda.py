@@ -55,6 +55,7 @@ ALL_14_EXAMPLES = [
     "verified_arrow_udfs",
     "verified_systems_codecs",
     "verified_finite_finance",
+    "verified_structs",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""

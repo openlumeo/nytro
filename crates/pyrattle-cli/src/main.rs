@@ -21,9 +21,12 @@ use pyrattle_cli::{
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
+    if !args.is_empty() && args[0] == "lsp" {
+        process::exit(pyrattle_cli::lsp::run_lsp_stdio());
+    }
     if args.len() < 2 || args[0] == "-h" || args[0] == "--help" {
         eprintln!(
-            "Usage:\n  pyrattle verify <file.py> [--out-dir <dir>]\n  pyrattle build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda] [--runtime-lib <path>] [--python-include <dir>]\n  pyrattle fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  pyrattle bundle <build_dir>/<module>"
+            "Usage:\n  pyrattle verify <file.py> [--out-dir <dir>]\n  pyrattle build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda] [--runtime-lib <path>] [--python-include <dir>]\n  pyrattle fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  pyrattle bundle <build_dir>/<module>\n  pyrattle lsp"
         );
         process::exit(1);
     }

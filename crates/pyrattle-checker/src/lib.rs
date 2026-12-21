@@ -23,6 +23,27 @@ use std::fmt;
 
 use pyvir_audit::{CertFnRecord, CertRule};
 
+/// Constant-time comparison for cryptographic material (SHA-256 hex digests, signatures, etc.)
+/// Prevents timing attacks by XORing all bytes without early exit, regardless of mismatch position.
+#[inline]
+fn constant_time_compare(expected: &str, actual: &str) -> bool {
+    let expected_bytes = expected.as_bytes();
+    let actual_bytes = actual.as_bytes();
+
+    // Length mismatch is revealed but constant-time within same-length comparisons
+    if expected_bytes.len() != actual_bytes.len() {
+        return false;
+    }
+
+    // XOR each byte and accumulate result without early exit
+    let mut result = 0u8;
+    for (e, a) in expected_bytes.iter().zip(actual_bytes.iter()) {
+        result |= e ^ a;
+    }
+
+    result == 0
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckReport {
     pub module_name: String,
@@ -186,7 +207,8 @@ pub fn verify_certificate(
     let mut semantic_witnesses_bound = false;
     if let Some(pyvir) = expected_pyvir_text {
         let actual = sha256::sha256_hex(pyvir.as_bytes());
-        if actual != pyvir_sha256 {
+        // Use constant-time comparison to prevent timing attacks on cryptographic digest
+        if !constant_time_compare(&pyvir_sha256, &actual) {
             return Err(err(
                 1,
                 format!("PyVIR SHA-256 mismatch! cert={pyvir_sha256}, actual={actual}"),

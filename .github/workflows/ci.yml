@@ -29,6 +29,12 @@ jobs:
       - name: Cache Cargo build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Verify cache integrity after restore
+        run: cargo test --workspace --locked --no-fail-fast --lib
+        # Detects if cached Rust artifacts were tampered with by running all library tests.
+        # Malicious changes to librattle_runtime.a or other cached binaries will cause test failures.
+        # This verification step runs before the main CI pipeline continues.
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:

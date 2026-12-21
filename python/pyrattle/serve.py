@@ -31,6 +31,25 @@ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 import pyrattle
 
 
+def escape_prometheus_label(value: str) -> str:
+    """Escape Prometheus label value to prevent injection attacks.
+
+    Prometheus label values must escape backslashes, double quotes, and newlines
+    to prevent malformed exposition format when untrusted data is embedded.
+
+    Args:
+        value: Raw label value
+
+    Returns:
+        Escaped label value safe for Prometheus output
+    """
+    # Order matters: escape backslashes first to avoid double-escaping
+    value = value.replace("\\", "\\\\")
+    value = value.replace('"', '\\"')
+    value = value.replace("\n", "\\n")
+    return value
+
+
 def audit_proof_certificate(cert_path: str, pyvir_path: str, mod: Any) -> Dict[str, Any]:
     """Enforce No-Proof-No-Serve: independently re-verify `.pyrcert` via `pyrattle-check`."""
     mf = mod.__pyrattle_manifest__()
@@ -187,9 +206,9 @@ class VerifiedLLMServer:
     def format_prometheus_metrics(self) -> str:
         """Render Prometheus text exposition format (`text/plain; version=0.0.4`)."""
         m = self.metrics
-        sha = self.proof_meta.get("pyvir_sha256", "")
-        bk = self.proof_meta.get("backend", "c11")
-        ob = self.proof_meta.get("obligations", 0)
+        sha = escape_prometheus_label(self.proof_meta.get("pyvir_sha256", ""))
+        bk = escape_prometheus_label(self.proof_meta.get("backend", "c11"))
+        ob = escape_prometheus_label(str(self.proof_meta.get("obligations", 0)))
         lines = [
             "# HELP pyrattle_proof_verified Formally verified certificate status (1=verified).",
             "# TYPE pyrattle_proof_verified gauge",

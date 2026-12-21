@@ -12,7 +12,10 @@ Provides the `@pyrattle.verified` JIT/AOT decorator that:
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import functools
 import hashlib
+import hmac
 import importlib.util
 import inspect
 import json
@@ -21,11 +24,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar
 
-__version__ = "1.6.0"
+__version__ = "1.8.0"
 
 T = TypeVar("T")
 
@@ -289,6 +293,144 @@ def _default_cache_dir() -> str:
     return os.path.join(os.path.expanduser("~"), ".cache", "pyrattle")
 
 
+def _normalize_struct_source(cls: type) -> str:
+    raw = textwrap.dedent(inspect.getsource(cls))
+    lines = raw.splitlines()
+    cls_idx = 0
+    for idx, ln in enumerate(lines):
+        if ln.lstrip().startswith("class "):
+            cls_idx = idx
+            break
+    body = "\n".join(lines[cls_idx:])
+    return "@verified_struct\n" + body + "\n"
+
+
+def verified_struct(cls: Any = None) -> Any:
+    """Declare a stack-allocated, formally verified value struct (`@verified_struct`).
+
+    Fields must be PyRattle scalar types (`i64`, `i32`, `i8`, `u8`, `f64`, `f32`, `f16`, `bool`).
+    Supports local mutation (`st.pos += 1`), field contracts (`requires(q.bid_sz > 0.0)`,
+    `requires(finite(q.bid))`), helper passing, and transparent Python object packing/unpacking.
+    """
+
+    def _decorate(target_cls: type) -> type:
+        src = _normalize_struct_source(target_cls)
+        dc_kwargs: Dict[str, Any] = {}
+        if sys.version_info >= (3, 10):
+            dc_kwargs["slots"] = True
+        wrapped = dataclass(**dc_kwargs)(target_cls)
+        ann = getattr(target_cls, "__annotations__", {}) or {}
+        wrapped.__pyrattle_struct__ = True  # type: ignore[attr-defined]
+        wrapped.__pyrattle_struct_name__ = target_cls.__name__  # type: ignore[attr-defined]
+        wrapped.__pyrattle_struct_fields__ = list(ann.keys())  # type: ignore[attr-defined]
+        wrapped.__pyrattle_struct_source__ = src  # type: ignore[attr-defined]
+        return wrapped
+
+    if cls is not None:
+        return _decorate(cls)
+    return _decorate
+
+
+def _is_verified_struct_cls(obj: Any) -> bool:
+    return isinstance(obj, type) and bool(getattr(obj, "__pyrattle_struct__", False))
+
+
+def _resolve_annotation_obj(ann: Any, scope: Dict[str, Any]) -> Any:
+    if isinstance(ann, str):
+        return scope.get(ann.strip())
+    return ann
+
+
+def _collect_struct_sources(
+    target_fn: Any,
+    all_srcs: Sequence[str],
+) -> List[str]:
+    """Discovers `@verified_struct` classes referenced by `target_fn` or its helpers."""
+    scope: Dict[str, Any] = {}
+    if hasattr(target_fn, "__globals__") and isinstance(target_fn.__globals__, dict):
+        scope.update(target_fn.__globals__)
+    if getattr(target_fn, "__closure__", None) and getattr(target_fn, "__code__", None):
+        for name, cell in zip(target_fn.__code__.co_freevars, target_fn.__closure__):
+            try:
+                scope[name] = cell.cell_contents
+            except ValueError:
+                pass
+    combined = "\n".join(all_srcs)
+    seen: Set[str] = set()
+    ordered: List[str] = []
+    for ident in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", combined):
+        if ident in seen:
+            continue
+        obj = scope.get(ident)
+        if _is_verified_struct_cls(obj):
+            seen.add(ident)
+            ordered.append(obj.__pyrattle_struct_source__)
+    return ordered
+
+
+def _wrap_struct_abi(target_fn: Any, native_fn: Any) -> Any:
+    """Transparently pack/unpack `@verified_struct` arguments & return values around `.abi3.so`."""
+    scope: Dict[str, Any] = {}
+    if hasattr(target_fn, "__globals__") and isinstance(target_fn.__globals__, dict):
+        scope.update(target_fn.__globals__)
+    if getattr(target_fn, "__closure__", None) and getattr(target_fn, "__code__", None):
+        for name, cell in zip(target_fn.__code__.co_freevars, target_fn.__closure__):
+            try:
+                scope[name] = cell.cell_contents
+            except ValueError:
+                pass
+
+    sig = inspect.signature(target_fn)
+    param_specs: List[Optional[Tuple[type, List[str]]]] = []
+    has_struct_param = False
+    for p in sig.parameters.values():
+        resolved = _resolve_annotation_obj(p.annotation, scope)
+        if _is_verified_struct_cls(resolved):
+            has_struct_param = True
+            param_specs.append((resolved, list(resolved.__pyrattle_struct_fields__)))
+        else:
+            param_specs.append(None)
+
+    ret_resolved = _resolve_annotation_obj(sig.return_annotation, scope)
+    ret_struct: Optional[Tuple[type, List[str]]] = (
+        (ret_resolved, list(ret_resolved.__pyrattle_struct_fields__))
+        if _is_verified_struct_cls(ret_resolved)
+        else None
+    )
+
+    if not has_struct_param and ret_struct is None:
+        return native_fn
+
+    @functools.wraps(target_fn)
+    def struct_wrapper(*args: Any) -> Any:
+        if len(args) != len(param_specs):
+            raise TypeError(
+                f"{target_fn.__name__}() takes {len(param_specs)} positional argument(s) but {len(args)} were given"
+            )
+        flat: List[Any] = []
+        for arg, spec in zip(args, param_specs):
+            if spec is None:
+                flat.append(arg)
+            else:
+                cls, fields = spec
+                if not isinstance(arg, cls):
+                    raise TypeError(
+                        f"{target_fn.__name__}() expected `{cls.__name__}` instance, got `{type(arg).__name__}`"
+                    )
+                for fnm in fields:
+                    flat.append(getattr(arg, fnm))
+        res = native_fn(*flat)
+        if ret_struct is None:
+            return res
+        ret_cls, ret_fields = ret_struct
+        if len(ret_fields) >= 2:
+            return ret_cls(*res)
+        return ret_cls(res)
+
+    _REGISTRY[struct_wrapper] = _REGISTRY[native_fn]
+    return struct_wrapper
+
+
 def _normalize_fn_source(fn: Any) -> str:
     raw = textwrap.dedent(inspect.getsource(fn))
     lines = raw.splitlines()
@@ -413,7 +555,14 @@ def _load_and_verify_so(
     mf = mod.__pyrattle_manifest__()
     cert_text = open(cert_path, "r", encoding="utf-8").read()
     expected_line = f"PYVIR_SHA256 {mf['pyvir_sha256']}"
-    if expected_line not in cert_text:
+    # Use constant-time substring search to prevent timing attacks on cryptographic digest.
+    # Compare every byte against all lines (not early-exit on first mismatch).
+    found = False
+    for line in cert_text.splitlines():
+        if hmac.compare_digest(line, expected_line):
+            found = True
+            break
+    if not found:
         raise VerificationError(
             f"Binary-to-certificate SHA-256 mismatch for `{fn_name}`!",
             code="BINARY_CERT_MISMATCH",
@@ -451,7 +600,8 @@ def verified(
     def decorator(target_fn: Any) -> Any:
         single_src = _normalize_fn_source(target_fn)
         helper_srcs = _collect_helper_sources(target_fn, single_src, helpers)
-        bundle_src = "\n".join(helper_srcs + [single_src])
+        struct_srcs = _collect_struct_sources(target_fn, helper_srcs + [single_src])
+        bundle_src = "\n".join(struct_srcs + helper_srcs + [single_src])
 
         be = (backend or target or os.environ.get("PYRATTLE_BACKEND") or "c").strip().lower()
         if be in ("rust", "rs"):
@@ -475,7 +625,7 @@ def verified(
         # Fast zero-TCB cache hit: replay cert via foundational `pyrattle-check` and load `.abi3.so`!
         if os.path.exists(so_path) and os.path.exists(cert_path) and os.path.exists(pyvir_path):
             try:
-                return _load_and_verify_so(
+                loaded = _load_and_verify_so(
                     mod_key,
                     fn_name,
                     single_src,
@@ -485,6 +635,7 @@ def verified(
                     smt2_path,
                     cache_hit=True,
                 )
+                return _wrap_struct_abi(target_fn, loaded)
             except VerificationError:
                 pass
 
@@ -578,7 +729,7 @@ def verified(
                     )
                 raise VerificationError(err_txt)
 
-        return _load_and_verify_so(
+        loaded = _load_and_verify_so(
             mod_key,
             fn_name,
             single_src,
@@ -588,6 +739,7 @@ def verified(
             smt2_path,
             cache_hit=False,
         )
+        return _wrap_struct_abi(target_fn, loaded)
 
     if fn is not None:
         return decorator(fn)

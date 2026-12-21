@@ -10,6 +10,7 @@ pub mod codegen_metal;
 pub mod codegen_rust;
 pub mod frontend;
 pub mod inline;
+pub mod lsp;
 pub mod pyvir;
 pub mod verifier;
 pub mod vm;

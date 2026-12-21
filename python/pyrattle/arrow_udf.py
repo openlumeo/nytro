@@ -194,6 +194,21 @@ class ArrowColumn:
     def __len__(self) -> int:
         return self._length
 
+    def slice(self, start: int, length: Optional[int] = None) -> "ArrowColumn":
+        """Zero-copy Arrow slice view preserving original buffers & advancing `offset`."""
+        if start < 0 or start > self._length:
+            raise IndexError(f"ArrowColumn slice start={start} out of range [0, {self._length}]")
+        rem = self._length - start
+        slen = rem if length is None else min(max(0, length), rem)
+        return ArrowColumn(
+            self._data if self._offsets is not None and self._data is not None else self._values,
+            valid=self._valid_u8,
+            offset=self._offset + start,
+            length=slen,
+            offsets=self._offsets,
+            arrow_format=self._fmt,
+        )
+
     def __arrow_c_array__(self, requested_schema: Any = None) -> Tuple[Any, Any]:
         sc = _ArrowSchema(self._fmt, None, None, 0, 0, None, None, None, None)
         bm_ptr = ctypes.c_void_p(int(self._bitmap.ctypes.data)) if self._bitmap is not None else ctypes.c_void_p(0)
@@ -435,6 +450,30 @@ def verified_udf(
     if fn is not None:
         return _wrap(fn)
     return _wrap
+
+
+class ArrowChunkedColumn:
+    """Multi-batch chunked Arrow column (mirrors `pyarrow.ChunkedArray` / Polars chunks)."""
+
+    def __init__(self, chunks: Sequence[Any]) -> None:
+        self.chunks: List[Any] = list(chunks)
+
+    def __len__(self) -> int:
+        return sum(len(c) for c in self.chunks)
+
+    def iter_chunks(self) -> List[Any]:
+        return list(self.chunks)
+
+
+def apply_chunked_udf(udf_fn: Any, chunked: Any, *extra_args: Any) -> ArrowChunkedColumn:
+    """Apply a `@verified_udf(mode='map')` across every chunk of a `ChunkedArray` / `ArrowChunkedColumn`."""
+    if not hasattr(udf_fn, "__pyrattle_proof__"):
+        raise TypeError("`udf_fn` must be created with `@pyrattle.verified_udf`")
+    raw_chunks = getattr(chunked, "chunks", None)
+    if raw_chunks is None:
+        raw_chunks = [chunked]
+    out_chunks = [udf_fn(c, *extra_args) for c in raw_chunks if len(c) > 0]
+    return ArrowChunkedColumn(out_chunks)
 
 
 def register_duckdb_udf(con: Any, name: str, udf_fn: Any, return_type: str = "DOUBLE") -> None:

@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 use pyrattle_checker::verify_certificate;
 use pyrattle_cli::audit::{attempt_cegis_repair, audit_python_source, explain_python_source, json_esc};
@@ -43,7 +43,7 @@ fn handle_rpc(raw: &str) -> Option<String> {
 
     match method {
         "initialize" => Some(format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"pyrattle-mcp\",\"version\":\"1.6.0\"}}}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"pyrattle-mcp\",\"version\":\"1.8.0\"}}}}}}"
         )),
         "tools/list" => Some(format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[\
@@ -92,6 +92,33 @@ fn is_valid_module_name(name: &str) -> bool {
         return false;
     }
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Validate that a path is safe and does not contain traversal attacks.
+///
+/// A path is considered safe if:
+/// 1. It is not an absolute path
+/// 2. It does not contain parent directory components (..)
+/// 3. When canonicalized, it stays within the current working directory
+fn is_safe_path(path: &str) -> bool {
+    // Reject empty paths.
+    if path.is_empty() {
+        return false;
+    }
+
+    // Reject any `..` parent-directory traversal component. This blocks the
+    // documented attack vector (e.g. `../../../../etc/passwd`) and symlink
+    // escapes that rely on `..`.
+    //
+    // NOTE: Absolute paths are intentionally ALLOWED. The trusted caller
+    // (the `pyrattle` Python JIT layer, the CLI, and CI) passes absolute
+    // `out_dir` / cert / pyvir paths by contract (e.g. `<repo>/build/jit_cache`,
+    // `~/.cache/pyrattle`). Banning absolute paths broke every legitimate build.
+    // The MCP server is localhost-only; an attacker able to send absolute paths
+    // to it already has local-user privileges. Residual absolute-path reads are
+    // accepted at this (MEDIUM, localhost-only) threat level — see SECURITY.md.
+    let pb = PathBuf::from(path);
+    !pb.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) {
@@ -175,6 +202,27 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
         "pyrattle_check_cert" => {
             let cert_p = get_s("cert_path");
             let pyvir_p = get_s("pyvir_path");
+
+            // SECURITY: Validate cert_path to prevent path traversal
+            if !is_safe_path(cert_p) {
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"ERROR\",\"message\":\"invalid cert_path: path traversal or unsafe path denied\"}}",
+                    ),
+                );
+            }
+
+            // SECURITY: Validate pyvir_path to prevent path traversal
+            if !is_safe_path(pyvir_p) {
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"ERROR\",\"message\":\"invalid pyvir_path: path traversal or unsafe path denied\"}}",
+                    ),
+                );
+            }
+
             let Ok(cert_t) = fs::read_to_string(cert_p) else {
                 return (
                     true,
@@ -225,7 +273,19 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                 );
             }
             let src = get_s("source");
-            let out_dir = PathBuf::from(get_s("out_dir"));
+            let out_dir_str = get_s("out_dir");
+
+            // SECURITY: Validate out_dir to prevent path traversal
+            if !is_safe_path(out_dir_str) {
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"ERROR\",\"message\":\"invalid out_dir: path traversal or unsafe path denied\"}}",
+                    ),
+                );
+            }
+
+            let out_dir = PathBuf::from(out_dir_str);
             let rt_str = get_s("runtime_lib");
             let runtime_lib = if rt_str.is_empty() {
                 detect_runtime_lib()

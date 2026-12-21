@@ -1,5 +1,17 @@
 # Changelog
 
+## `v1.8.0` (2026-12-22)
+- **Value Structs (`@verified_struct`) Across Compiler, `PyVIR` & Python (`frontend.rs`, `python/pyrattle/__init__.py`, `examples/verified_structs.py`, `test_v34_structs_and_live_data.py`):**
+  - Added `@verified_struct` stack-allocated value records with scalar typed fields (`i64`/`i32`/`i8`/`u8`/`f64`/`f32`/`f16`/`bool`), positional & keyword constructors (`BookState(pos=0, filled=0, notional=0)`), mutable fields (`st.pos += 1`), struct copies (`final_cur = cur`), struct parameters & return values (`Quote -> f64`, `-> Fill`, `-> ScanSummary`, `-> AggStats`), helper passing, field-level contracts (`requires(finite(q.bid))`, `invariant(st.pos <= n)`, `decreases(n - st.pos)`), and transparent Python dataclass marshalling.
+  - All 5 functions in `examples/verified_structs.py` proved **22/22 live Z3 `unsat`** in `7 ms` with 4/4 adversarial red-team rejections.
+- **Chunked & Zero-Copy Sliced Arrow / Polars / DuckDB Integration (`python/pyrattle/arrow_udf.py`):**
+  - Added zero-copy `ArrowColumn.slice(start, length)`, multi-batch `ArrowChunkedColumn`, and `apply_chunked_udf(...)` alongside `polars_map_batches`, `register_duckdb_udf`, and automatic live `pyarrow`/`polars` interop.
+
+## `v1.7.0` (2026-12-22)
+- **Built-In Zero-Dependency LSP 3.17 Language Server (`pyrattle lsp`, `crates/pyrattle-cli/src/lsp.rs`, `test_v33_lsp_server.py`) & VS Code / Cursor Extension (`editors/vscode/`):**
+  - Embedded a full stdio `Content-Length` JSON-RPC 2.0 Language Server directly inside the `pyrattle` binary (zero wheel bloat, zero external deps): live `publishDiagnostics` with Z3 `(get-model)` concrete counterexamples & fix-its, TCB-certified `textDocument/hover` proof cards (`witnesses_bound=true`, `PyVIR` SHA-256), inline `textDocument/codeLens` badges, and **1-click CEGIS Quick Fix (`textDocument/codeAction` `WorkspaceEdit`)** gated by independent `pyrattle-check`.
+  - Added lightweight VS Code / Cursor extension scaffold in `editors/vscode/` (`package.json`, `extension.js`, `README.md`) + Neovim config snippet.
+
 ## `v1.6.0` (2026-12-21)
 - **Floating-Point Integrity Contracts (`finite(x)` / `RULE FP_FINITE`) (`verifier.rs`, `pyrattle-checker`, `codegen_c_abi3.rs`, `test_v32_finite_and_stdlib.py`):**
   - Added compile-time + lockstep TCB `finite(x)` contracts (`requires(finite(x))`, `ensures(finite(result))`) with sound IEEE-754 finiteness propagation (conservatively rejecting potentially overflowing `exp(x)` while proving bounded `+`, `-`, `*`, safe `/`, `sqrt` on non-negative finite inputs) and automatic `isfinite(...)` boundary guards emitted at the CPython `abi3` seam (trapping runtime `NaN`/`Inf` before execution!).

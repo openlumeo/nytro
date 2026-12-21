@@ -4,6 +4,8 @@
 //! a standard `.py` file (ignoring surrounding Python imports, tests, or docstrings)
 //! and lowers them directly into frozen `PyVIR`.
 
+use std::collections::HashMap;
+
 use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Param, Span, Stmt, Ty, UnaryOp};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -70,7 +72,13 @@ impl std::fmt::Display for ParseError {
 
 pub fn parse_python_module(module_name: &str, src: &str) -> Result<Module, ParseError> {
     let tokens = tokenize(src)?;
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        struct_defs: HashMap::new(),
+        local_structs: HashMap::new(),
+        current_ret_struct: None,
+    };
     let mut module = parser.parse_module(module_name)?;
     crate::inline::inline_module_helpers(&mut module)?;
     Ok(module)
@@ -371,9 +379,19 @@ fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
     Ok(out)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecoratorKind {
+    Verified,
+    VerifiedStruct,
+    Other,
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    struct_defs: HashMap<String, Vec<(String, Ty)>>,
+    local_structs: HashMap<String, String>,
+    current_ret_struct: Option<String>,
 }
 
 impl Parser {
@@ -434,12 +452,18 @@ impl Parser {
                 break;
             }
             if matches!(self.peek().kind, TokKind::At) {
-                let is_verified = self.parse_decorator()?;
+                let dec = self.parse_decorator()?;
                 self.eat_newlines();
-                if is_verified && self.is_kw("def") {
-                    functions.push(self.parse_function()?);
-                } else {
-                    self.skip_top_level_item();
+                match dec {
+                    DecoratorKind::Verified if self.is_kw("def") => {
+                        functions.push(self.parse_function()?);
+                    }
+                    DecoratorKind::VerifiedStruct if self.is_kw("class") => {
+                        self.parse_verified_struct()?;
+                    }
+                    _ => {
+                        self.skip_top_level_item();
+                    }
                 }
             } else {
                 // Skip non-verified top-level Python code (imports, benchmarks, helper functions)
@@ -458,7 +482,7 @@ impl Parser {
         })
     }
 
-    fn parse_decorator(&mut self) -> Result<bool, ParseError> {
+    fn parse_decorator(&mut self) -> Result<DecoratorKind, ParseError> {
         self.expect(TokKind::At)?;
         let (mut name, _) = self.expect_ident()?;
         while matches!(self.peek().kind, TokKind::Dot) {
@@ -482,7 +506,80 @@ impl Parser {
                 }
             }
         }
-        Ok(name == "verified" || name == "pyrattle.verified")
+        match name.as_str() {
+            "verified" | "pyrattle.verified" => Ok(DecoratorKind::Verified),
+            "verified_struct" | "pyrattle.verified_struct" => Ok(DecoratorKind::VerifiedStruct),
+            _ => Ok(DecoratorKind::Other),
+        }
+    }
+
+    fn parse_verified_struct(&mut self) -> Result<(), ParseError> {
+        let cls_tok = self.bump(); // `class`
+        let (sname, sspan) = self.expect_ident()?;
+        // Optional empty base list `class Foo():`
+        if matches!(self.peek().kind, TokKind::LParen) {
+            self.bump();
+            while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+                self.bump();
+            }
+            self.expect(TokKind::RParen)?;
+        }
+        self.expect(TokKind::Colon)?;
+        self.eat_newlines();
+        self.expect(TokKind::Indent)?;
+        let mut fields: Vec<(String, Ty)> = Vec::new();
+        loop {
+            self.eat_newlines();
+            if matches!(self.peek().kind, TokKind::Dedent | TokKind::Eof) {
+                break;
+            }
+            if matches!(self.peek().kind, TokKind::Str(_)) || self.is_kw("pass") {
+                self.bump();
+                self.eat_newlines();
+                continue;
+            }
+            let (fname, fspan) = self.expect_ident()?;
+            self.expect(TokKind::Colon)?;
+            let fty = self.parse_type()?;
+            if fty.is_any_slice() || fty == Ty::Void {
+                return Err(ParseError {
+                    span: fspan,
+                    message: format!(
+                        "@verified_struct `{sname}` field `{fname}` must be a scalar type, got `{fty}`"
+                    ),
+                });
+            }
+            if fields.iter().any(|(n, _)| n == &fname) {
+                return Err(ParseError {
+                    span: fspan,
+                    message: format!("duplicate field `{fname}` in @verified_struct `{sname}`"),
+                });
+            }
+            // Allow optional default value ignored during schema parsing? No, require pure schema or skip `= expr` cleanly
+            if matches!(self.peek().kind, TokKind::Eq) {
+                self.bump();
+                let _ = self.parse_expr()?;
+            }
+            fields.push((fname, fty));
+            self.eat_newlines();
+        }
+        if matches!(self.peek().kind, TokKind::Dedent) {
+            self.bump();
+        }
+        if fields.is_empty() {
+            return Err(ParseError {
+                span: cls_tok.span,
+                message: format!("@verified_struct `{sname}` must declare at least 1 typed field"),
+            });
+        }
+        if self.struct_defs.contains_key(&sname) {
+            return Err(ParseError {
+                span: sspan,
+                message: format!("duplicate @verified_struct `{sname}`"),
+            });
+        }
+        self.struct_defs.insert(sname, fields);
+        Ok(())
     }
 
     fn skip_top_level_item(&mut self) {
@@ -509,6 +606,8 @@ impl Parser {
     }
 
     fn parse_function(&mut self) -> Result<Function, ParseError> {
+        self.local_structs.clear();
+        self.current_ret_struct = None;
         let def_tok = self.bump(); // `def`
         let (name, _) = self.expect_ident()?;
         self.expect(TokKind::LParen)?;
@@ -516,12 +615,30 @@ impl Parser {
         while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
             let (pname, pspan) = self.expect_ident()?;
             self.expect(TokKind::Colon)?;
-            let pty = self.parse_type()?;
-            params.push(Param {
-                name: pname,
-                ty: pty,
-                span: pspan,
-            });
+            // Check if parameter type is a `@verified_struct` name!
+            let struct_param = if let TokKind::Ident(tn) = &self.peek().kind {
+                self.struct_defs.get(tn).cloned().map(|flds| (tn.clone(), flds))
+            } else {
+                None
+            };
+            if let Some((sname, fields)) = struct_param {
+                self.bump();
+                self.local_structs.insert(pname.clone(), sname);
+                for (fname, fty) in fields {
+                    params.push(Param {
+                        name: format!("{pname}__{fname}"),
+                        ty: fty,
+                        span: pspan,
+                    });
+                }
+            } else {
+                let pty = self.parse_type()?;
+                params.push(Param {
+                    name: pname,
+                    ty: pty,
+                    span: pspan,
+                });
+            }
             if matches!(self.peek().kind, TokKind::Comma) {
                 self.bump();
             } else {
@@ -532,7 +649,23 @@ impl Parser {
         let mut ret_tuple = Vec::new();
         let ret_ty = if matches!(self.peek().kind, TokKind::Arrow) {
             self.bump();
-            if matches!(&self.peek().kind, TokKind::Ident(s) if s == "Tuple" || s == "tuple") {
+            let struct_ret = if let TokKind::Ident(tn) = &self.peek().kind {
+                self.struct_defs.get(tn).cloned().map(|flds| (tn.clone(), flds))
+            } else {
+                None
+            };
+            if let Some((sname, fields)) = struct_ret {
+                self.bump();
+                self.current_ret_struct = Some(sname);
+                if fields.len() >= 2 {
+                    for (_, fty) in fields {
+                        ret_tuple.push(fty);
+                    }
+                    Ty::Void
+                } else {
+                    fields[0].1
+                }
+            } else if matches!(&self.peek().kind, TokKind::Ident(s) if s == "Tuple" || s == "tuple") {
                 let tsp = self.bump().span;
                 self.expect(TokKind::LBracket)?;
                 while !matches!(self.peek().kind, TokKind::RBracket | TokKind::Eof) {
@@ -684,12 +817,341 @@ impl Parser {
                 self.eat_newlines();
                 continue;
             }
-            stmts.push(self.parse_stmt()?);
+            self.parse_stmt_into(&mut stmts)?;
         }
         if matches!(self.peek().kind, TokKind::Dedent) {
             self.bump();
         }
         Ok(stmts)
+    }
+
+    fn parse_struct_ctor_args(
+        &mut self,
+        sname: &str,
+        span: Span,
+    ) -> Result<Vec<(String, Ty, Expr)>, ParseError> {
+        let fields = self
+            .struct_defs
+            .get(sname)
+            .cloned()
+            .ok_or_else(|| ParseError {
+                span,
+                message: format!("unknown @verified_struct `{sname}`"),
+            })?;
+        self.expect(TokKind::LParen)?;
+        let mut positional: Vec<Expr> = Vec::new();
+        let mut named: HashMap<String, Expr> = HashMap::new();
+        while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
+            // Check for keyword arg `field=expr`
+            if let TokKind::Ident(k) = &self.peek().kind {
+                if matches!(self.peek_at(1).kind, TokKind::Eq) {
+                    let kname = k.clone();
+                    let ksp = self.bump().span;
+                    self.bump(); // `=`
+                    let val = self.parse_expr()?;
+                    if named.insert(kname.clone(), val).is_some() {
+                        return Err(ParseError {
+                            span: ksp,
+                            message: format!("duplicate keyword argument `{kname}` in `{sname}(...)`"),
+                        });
+                    }
+                    if matches!(self.peek().kind, TokKind::Comma) {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if !named.is_empty() {
+                return Err(ParseError {
+                    span: self.peek().span,
+                    message: format!("positional argument follows keyword argument in `{sname}(...)`"),
+                });
+            }
+            positional.push(self.parse_expr()?);
+            if matches!(self.peek().kind, TokKind::Comma) {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        self.expect(TokKind::RParen)?;
+
+        if positional.len() + named.len() != fields.len() {
+            return Err(ParseError {
+                span,
+                message: format!(
+                    "`{sname}(...)` expects {} field(s), got {}",
+                    fields.len(),
+                    positional.len() + named.len()
+                ),
+            });
+        }
+        let mut out = Vec::with_capacity(fields.len());
+        for (idx, (fname, fty)) in fields.into_iter().enumerate() {
+            let expr = if idx < positional.len() {
+                positional[idx].clone()
+            } else if let Some(v) = named.remove(&fname) {
+                v
+            } else {
+                return Err(ParseError {
+                    span,
+                    message: format!("missing field `{fname}` in `{sname}(...)`"),
+                });
+            };
+            out.push((fname, fty, expr));
+        }
+        if let Some((extra, _)) = named.into_iter().next() {
+            return Err(ParseError {
+                span,
+                message: format!("unknown field `{extra}` in `{sname}(...)`"),
+            });
+        }
+        Ok(out)
+    }
+
+    fn resolve_struct_field(
+        &self,
+        var: &str,
+        field: &str,
+        span: Span,
+    ) -> Result<String, ParseError> {
+        let Some(sname) = self.local_structs.get(var) else {
+            return Err(ParseError {
+                span,
+                message: format!("`{var}` is not a @verified_struct variable (cannot access `.{field}`)"),
+            });
+        };
+        let fields = self.struct_defs.get(sname).unwrap();
+        if !fields.iter().any(|(n, _)| n == field) {
+            return Err(ParseError {
+                span,
+                message: format!("unknown field `{field}` on @verified_struct `{sname}`"),
+            });
+        }
+        Ok(format!("{var}__{field}"))
+    }
+
+    fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
+        if self.is_kw("return") {
+            // Handle `return StructName(...)` and `return struct_var`!
+            if let Some(ret_sname) = self.current_ret_struct.clone() {
+                let saved = self.pos;
+                let sp = self.bump().span; // `return`
+                if let TokKind::Ident(id) = &self.peek().kind {
+                    if id == &ret_sname && matches!(self.peek_at(1).kind, TokKind::LParen) {
+                        self.bump();
+                        let fvals = self.parse_struct_ctor_args(&ret_sname, sp)?;
+                        self.eat_newlines();
+                        let exprs: Vec<Expr> = fvals.into_iter().map(|(_, _, e)| e).collect();
+                        if exprs.len() >= 2 {
+                            out.push(Stmt::ReturnTuple(exprs, sp));
+                        } else {
+                            out.push(Stmt::Return(Some(exprs.into_iter().next().unwrap()), sp));
+                        }
+                        return Ok(());
+                    }
+                    if let Some(var_sname) = self.local_structs.get(id).cloned() {
+                        if matches!(
+                            self.peek_at(1).kind,
+                            TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                        ) {
+                            let vname = id.clone();
+                            self.bump();
+                            if var_sname != ret_sname {
+                                return Err(ParseError {
+                                    span: sp,
+                                    message: format!(
+                                        "cannot return `{var_sname}` from function returning `{ret_sname}`"
+                                    ),
+                                });
+                            }
+                            self.eat_newlines();
+                            let fields = self.struct_defs.get(&ret_sname).unwrap().clone();
+                            let exprs: Vec<Expr> = fields
+                                .into_iter()
+                                .map(|(fnm, _)| Expr::Var(format!("{vname}__{fnm}"), sp))
+                                .collect();
+                            if exprs.len() >= 2 {
+                                out.push(Stmt::ReturnTuple(exprs, sp));
+                            } else {
+                                out.push(Stmt::Return(Some(exprs.into_iter().next().unwrap()), sp));
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                self.pos = saved;
+            }
+        }
+
+        // Check for struct declaration (`st: Struct = ...`), untyped struct init (`st = Struct(...)`),
+        // struct copy (`st2 = st`), or field assignment (`st.f = ...` / `st.f += ...`)!
+        if let TokKind::Ident(lhs_name) = &self.peek().kind {
+            let lhs_name = lhs_name.clone();
+            let span = self.peek().span;
+            // 1. `st.field = expr` or `st.field op= expr`
+            if matches!(self.peek_at(1).kind, TokKind::Dot) {
+                self.bump(); // `lhs_name`
+                self.bump(); // `.`
+                let (field, fspan) = self.expect_ident()?;
+                let flat = self.resolve_struct_field(&lhs_name, &field, fspan)?;
+                match self.peek().kind {
+                    TokKind::Eq => {
+                        self.bump();
+                        let value = self.parse_expr()?;
+                        self.eat_newlines();
+                        out.push(Stmt::Let {
+                            name: flat,
+                            ty: None,
+                            value,
+                            span,
+                        });
+                        return Ok(());
+                    }
+                    TokKind::PlusEq
+                    | TokKind::MinusEq
+                    | TokKind::StarEq
+                    | TokKind::PipeEq
+                    | TokKind::CaretEq => {
+                        let op = match self.bump().kind {
+                            TokKind::PlusEq => BinOp::Add,
+                            TokKind::MinusEq => BinOp::Sub,
+                            TokKind::StarEq => BinOp::Mul,
+                            TokKind::PipeEq => BinOp::BitOr,
+                            TokKind::CaretEq => BinOp::BitXor,
+                            _ => unreachable!(),
+                        };
+                        let value = self.parse_expr()?;
+                        self.eat_newlines();
+                        out.push(Stmt::AugAssign {
+                            name: flat,
+                            op,
+                            value,
+                            span,
+                        });
+                        return Ok(());
+                    }
+                    _ => {
+                        return Err(ParseError {
+                            span: self.peek().span,
+                            message: format!("expected `=` or augmented assignment after `{lhs_name}.{field}`"),
+                        });
+                    }
+                }
+            }
+
+            // 2. Typed struct declaration: `st: StructName = StructName(...)` or `st: StructName = other_st`
+            if matches!(self.peek_at(1).kind, TokKind::Colon) {
+                if let TokKind::Ident(tn) = &self.peek_at(2).kind {
+                    if self.struct_defs.contains_key(tn) {
+                        let sname = tn.clone();
+                        self.bump(); // lhs_name
+                        self.bump(); // :
+                        self.bump(); // sname
+                        self.expect(TokKind::Eq)?;
+                        let is_first = !self.local_structs.contains_key(&lhs_name);
+                        self.local_structs.insert(lhs_name.clone(), sname.clone());
+                        if let TokKind::Ident(rhs_id) = &self.peek().kind {
+                            if rhs_id == &sname && matches!(self.peek_at(1).kind, TokKind::LParen) {
+                                self.bump();
+                                let fvals = self.parse_struct_ctor_args(&sname, span)?;
+                                self.eat_newlines();
+                                for (fname, fty, expr) in fvals {
+                                    out.push(Stmt::Let {
+                                        name: format!("{lhs_name}__{fname}"),
+                                        ty: if is_first { Some(fty) } else { None },
+                                        value: expr,
+                                        span,
+                                    });
+                                }
+                                return Ok(());
+                            }
+                            if let Some(rhs_sname) = self.local_structs.get(rhs_id).cloned() {
+                                let rhs_var = rhs_id.clone();
+                                if rhs_sname != sname {
+                                    return Err(ParseError {
+                                        span,
+                                        message: format!("type mismatch: expected `{sname}`, got `{rhs_sname}`"),
+                                    });
+                                }
+                                self.bump();
+                                self.eat_newlines();
+                                let fields = self.struct_defs.get(&sname).unwrap().clone();
+                                for (fname, fty) in fields {
+                                    out.push(Stmt::Let {
+                                        name: format!("{lhs_name}__{fname}"),
+                                        ty: if is_first { Some(fty) } else { None },
+                                        value: Expr::Var(format!("{rhs_var}__{fname}"), span),
+                                        span,
+                                    });
+                                }
+                                return Ok(());
+                            }
+                        }
+                        return Err(ParseError {
+                            span: self.peek().span,
+                            message: format!("expected `{sname}(...)` constructor or `{sname}` variable"),
+                        });
+                    }
+                }
+            }
+
+            // 3. Untyped struct init or copy: `st = StructName(...)` or `st2 = st`
+            if matches!(self.peek_at(1).kind, TokKind::Eq) {
+                if let TokKind::Ident(rhs_id) = &self.peek_at(2).kind {
+                    if self.struct_defs.contains_key(rhs_id)
+                        && matches!(self.peek_at(3).kind, TokKind::LParen)
+                    {
+                        let sname = rhs_id.clone();
+                        self.bump(); // lhs_name
+                        self.bump(); // =
+                        self.bump(); // sname
+                        let fvals = self.parse_struct_ctor_args(&sname, span)?;
+                        self.eat_newlines();
+                        let is_first = !self.local_structs.contains_key(&lhs_name);
+                        self.local_structs.insert(lhs_name.clone(), sname);
+                        for (fname, fty, expr) in fvals {
+                            out.push(Stmt::Let {
+                                name: format!("{lhs_name}__{fname}"),
+                                ty: if is_first { Some(fty) } else { None },
+                                value: expr,
+                                span,
+                            });
+                        }
+                        return Ok(());
+                    }
+                    if let Some(rhs_sname) = self.local_structs.get(rhs_id).cloned() {
+                        if matches!(
+                            self.peek_at(3).kind,
+                            TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                        ) {
+                            let rhs_var = rhs_id.clone();
+                            self.bump(); // lhs_name
+                            self.bump(); // =
+                            self.bump(); // rhs_var
+                            self.eat_newlines();
+                            let is_first = !self.local_structs.contains_key(&lhs_name);
+                            self.local_structs.insert(lhs_name.clone(), rhs_sname.clone());
+                            let fields = self.struct_defs.get(&rhs_sname).unwrap().clone();
+                            for (fname, fty) in fields {
+                                out.push(Stmt::Let {
+                                    name: format!("{lhs_name}__{fname}"),
+                                    ty: if is_first { Some(fty) } else { None },
+                                    value: Expr::Var(format!("{rhs_var}__{fname}"), span),
+                                    span,
+                                });
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        out.push(self.parse_stmt()?);
+        Ok(())
     }
 
     fn parse_stmt(&mut self) -> Result<Stmt, ParseError> {
@@ -1061,7 +1523,7 @@ impl Parser {
                 decreases = Some(meas);
                 continue;
             }
-            body.push(self.parse_stmt()?);
+            self.parse_stmt_into(&mut body)?;
         }
         if matches!(self.peek().kind, TokKind::Dedent) {
             self.bump();
@@ -1372,11 +1834,32 @@ impl Parser {
                             return Ok(Expr::Dim2(buf.clone(), tok.span));
                         }
                     }
+                    // Expand any `@verified_struct` variable passed to a helper call into its scalar fields!
+                    let mut expanded_args = Vec::with_capacity(args.len());
+                    for a in args {
+                        if let Expr::Var(ref vname, sp) = a {
+                            if let Some(sname) = self.local_structs.get(vname) {
+                                if let Some(flds) = self.struct_defs.get(sname) {
+                                    for (fnm, _) in flds {
+                                        expanded_args.push(Expr::Var(format!("{vname}__{fnm}"), sp));
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                        expanded_args.push(a);
+                    }
                     return Ok(Expr::Call {
                         name,
-                        args,
+                        args: expanded_args,
                         span: tok.span,
                     });
+                }
+                if matches!(self.peek().kind, TokKind::Dot) {
+                    self.bump();
+                    let (field, fspan) = self.expect_ident()?;
+                    let flat = self.resolve_struct_field(&name, &field, fspan)?;
+                    return Ok(Expr::Var(flat, tok.span));
                 }
                 if matches!(self.peek().kind, TokKind::LBracket) {
                     self.bump();

@@ -1,0 +1,46 @@
+{
+  "name": "pyrattle-vscode",
+  "displayName": "PyRattle Formal Verification",
+  "description": "Real-time formal verification, Z3 concrete counterexamples, TCB proof badges, and 1-click Quick Fix for @verified Python kernels via `pyrattle lsp`.",
+  "version": "1.8.0",
+  "publisher": "pyrattle",
+  "license": "Apache-2.0 OR MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Other"
+  ],
+  "activationEvents": [
+    "onLanguage:python"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "PyRattle",
+      "properties": {
+        "pyrattle.executable": {
+          "type": "string",
+          "default": "pyrattle",
+          "description": "Path to the `pyrattle` CLI binary (launched with `lsp` subcommand)."
+        },
+        "pyrattle.enableCodeLens": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show inline verification badges above `@verified` Python functions."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "pyrattle.noop",
+        "title": "PyRattle Proof Status"
+      }
+    ]
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

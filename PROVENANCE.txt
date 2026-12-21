@@ -1,0 +1,71 @@
+PyRattle Release Provenance Template
+======================================
+
+Repository: https://github.com/pyrattle/pyrattle
+
+This file documents the provenance and supply chain transparency for PyRattle releases.
+Each release generates a timestamped PROVENANCE.txt with:
+
+  - Git commit SHA (source code reproducibility)
+  - Build timestamp and environment (glibc version, Python version, Rust version)
+  - Artifact manifest (wheel names, sdist name, SBOM reference)
+  - CycloneDX SBOM (software bill of materials in JSON format)
+  - Verification instructions (how to verify SHA256 checksums and signatures)
+
+Generated PROVENANCE.txt files are attached to each GitHub Release and versioned.
+
+Supply Chain Defense Layers
+============================
+
+1. Toolchain Pinning:
+   - Rust stable toolchain pinned via dtolnay/rust-toolchain action
+   - Python 3.11 build environment locked across macOS 14, Ubuntu manylinux_2_28
+   - Prevents unpinned rustup bootstrap attack (HIGH-2 defense)
+
+2. Build Reproducibility:
+   - PEP 427 wheel format with deterministic metadata
+   - PEP 625 sdist format with stable timestamps
+   - Zero external build dependencies (wheels ship self-contained)
+   - manylinux_2_28 compliance (glibc 2.28+) for Linux portability
+
+3. Artifact Signing & Attestation:
+   - SHA256SUMS.txt signed by GitHub (commit signature)
+   - PEP 740 SLSA provenance attestations via OIDC Trusted Publishing
+   - CycloneDX SBOM for dependency transparency
+
+4. Release Verification:
+   - Use SHA256SUMS.txt to verify wheel/sdist integrity
+   - Use sbom.json to audit all runtime dependencies
+   - Use PROVENANCE.txt commit info to trace source code
+
+Verification Instructions
+==========================
+
+1. Verify artifact checksums:
+
+   sha256sum -c SHA256SUMS.txt
+
+2. Inspect dependency manifest (CycloneDX):
+
+   cat sbom.json | jq '.components[] | {name, version, purl}'
+
+3. Verify provenance commit:
+
+   git log --oneline <COMMIT_SHA> -1
+
+4. Validate OIDC attestation (PyPI):
+
+   pip install pyrattle --dry-run --verbose
+   # Look for X-PyRattle-Proof-SHA256 and attestation headers
+
+Usage in Supply Chain Risk Management
+=====================================
+
+- Security teams can audit sbom.json against vulnerability databases (CVE, GHSA)
+- Build reproducibility ensures no tampering between commit and release
+- OIDC Trusted Publishing eliminates long-lived API tokens
+- Pinned toolchains prevent compiler-level injection attacks
+
+For questions or security concerns:
+  Open an issue: https://github.com/pyrattle/pyrattle/issues
+  Security contact: See SECURITY.md
