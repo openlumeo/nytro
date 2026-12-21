@@ -1,5 +1,18 @@
 # Changelog
 
+## `v2.4.0` (2026-12-22)
+- **Live Metal Continuous-Batching GGUF Serving (`examples/ml_llama3_verified.py`, `python/pyrattle/llm/verified_llama.py`, `python/pyrattle/llm/engine.py`, `python/pyrattle/serve.py`, `test_v40_live_batched_metal_serving.py`):**
+  - Added verified zero-copy GPU row-gather/scatter kernels (`extract_row_2d_f32`, `insert_row_2d_f32`; 22 kernels total in `ml_llama3_verified.py`, `43/43` Z3 `unsat`), `VerifiedLLaMA3Model.decode_batch_step(...)` executing `B` concurrent sequences in **1 single `MTLCommandBuffer` commit** (`max_logit_err=1.46e-06` vs sequential decode), and `VerifiedModelBatchAdapter` wired into `VerifiedLLMServer(..., continuous_batching=True)`.
+  - **Live Apple M3 Pro Measured Real-GGUF Concurrency (`cpu_fallbacks=0`):**
+    - Real Meta Llama-3.2 1B (`Q4_0` + `q6_k` LM-head, `0.78 GB`): **`100.94` (`B=1`) → `138.02` (`B=4`, `1.37×`) → `145.86 tok/s` (`B=8`, `1.45×`)**.
+    - Real Meta Llama-3.1 8B (`Q4_0` + `q6_k` LM-head, `4.39 GB`): **`20.69` (`B=1`) → `29.99` (`B=4`, `1.45×`) → `33.20 tok/s` (`B=8`, `1.60×`)**.
+- **Ecosystem Satellite Packages & Standalone Auditor TCB Artifact (`packages/pyrattle-vllm/`, `packages/langchain-pyrattle/`, `scripts/build_checker_dist.py`, `test_v41_satellite_packages.py`):**
+  - Added zero-core-bloat `pyrattle-vllm` (`vllm.general_plugins`, **No-Proof-No-Register** + CUDA-graph replay safety gate), `langchain-pyrattle` (**No-Proof-No-Tool** + contract-derived JSON `args_schema`), and reproducible standalone `pyrattle-check` auditor tarball (`368 KiB`, zero compiler/Python deps).
+- **Repair-Loop Governance Hooks, Versioned JSONL Proof Event Stream & Conformance Kit (`python/pyrattle/repair_hooks.py`, `python/pyrattle/proof_events.py`, `python/pyrattle/conformance.py`, `test_v42_hooks_events_conformance.py`):**
+  - Added composable `RepairBudget`, `SpecFreeze`, default-deny `ApprovalGate`, and `SolverCache` around an unwrappable TCB verification gate.
+  - Added `pyrattle.proof_event.v1` JSONL correlated span stream with strict observational sink fault isolation (`sink_errors` never alters verdicts).
+  - Added reusable `BackendConformance` & `ArrowUDFConformance` suites and staleness-proof `compute_jit_cache_key(version, backend, os, arch, flags, source)` — completing **17/17** items from the SGLang + vLLM + LangChain engineering roadmap.
+
 ## `v2.3.0` (2026-12-22)
 - **Phase 1 — Engineering Discipline, Lockstep Parity, Explicit Kernel Table & Accuracy Gate (`test_v37_phase1_discipline.py`):**
   - **Automated 6-Layer Lockstep Rule Parity & CI Test Registration:** CI fails automatically if any `RULE <NAME>` emitted by `verifier.rs` is missing from `pyrattle-checker/src/lib.rs`, `pyrattle-checker/src/pyvir_audit.rs`, or `docs/api_reference.md`, if `pyrattle-checker` imports `pyrattle-cli`, or if any `benchmarks/test_v*.py` file is unregistered in `scripts/run_ci.py` (**21/21 rules in lockstep**).

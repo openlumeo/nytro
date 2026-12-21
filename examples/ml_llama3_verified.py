@@ -673,3 +673,42 @@ def q4_k_gemm_f32(
                 acc = acc + (f32(qval) * f32(scales[r, blk_idx]) - f32(mins[r, blk_idx])) * x[t, k]
             out[t, r] = acc
     return m_dim
+
+
+@verified
+def extract_row_2d_f32(
+    src: Slice2D[f32],
+    out: MutSlice[f32],
+    row_idx: i64,
+) -> i64:
+    """Verified GPU/CPU zero-copy row gather (`out[c] = src[row_idx, c]`) for continuous-batching Metal pipelines."""
+    requires(rows(src) >= 1)
+    requires(cols(src) >= 1)
+    requires(len(out) == cols(src))
+    requires(row_idx >= 0)
+    requires(row_idx < rows(src))
+
+    d: i64 = cols(src)
+    for c in prange(0, d):
+        out[c] = src[row_idx, c]
+    return d
+
+
+@verified
+def insert_row_2d_f32(
+    src: Slice[f32],
+    dst: MutSlice2D[f32],
+    row_idx: i64,
+) -> i64:
+    """Verified GPU/CPU zero-copy row scatter (`dst[row_idx, c] = src[c]`) for continuous-batching Metal pipelines."""
+    requires(rows(dst) >= 1)
+    requires(cols(dst) >= 1)
+    requires(len(src) == cols(dst))
+    requires(row_idx >= 0)
+    requires(row_idx < rows(dst))
+
+    d: i64 = cols(dst)
+    for c in prange(0, d):
+        dst[row_idx, c] = src[c]
+    return d
+

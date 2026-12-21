@@ -29,7 +29,7 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 # Explicit API stability tiers (`stable` | `experimental` | `internal`)
 STABILITY_TIERS: Dict[str, str] = {
@@ -50,6 +50,9 @@ STABILITY_TIERS: Dict[str, str] = {
     "serve": "stable",
     "kernel_table": "stable",
     "batch_invariant": "stable",
+    "repair_hooks": "stable",
+    "proof_events": "stable",
+    "conformance": "stable",
     "backend:cuda": "experimental",
     "backend:lean4": "experimental",
     "llm.speculative": "experimental",
@@ -630,6 +633,24 @@ def _collect_helper_sources(
     return ordered_srcs
 
 
+def compute_jit_cache_key(
+    bundle_src: str,
+    backend: str,
+    *,
+    version: Optional[str] = None,
+    arch: Optional[str] = None,
+    portable: Optional[str] = None,
+) -> str:
+    """Compute a staleness-proof JIT cache key over `(version, backend, platform, arch, flags, source)`."""
+    import platform as _plat
+
+    ver = version if version is not None else __version__
+    mach = arch if arch is not None else _plat.machine()
+    port = portable if portable is not None else os.environ.get("PYRATTLE_PORTABLE", "0")
+    payload = f"v={ver}\nbe={backend}\nos={sys.platform}\narch={mach}\nportable={port}\n{bundle_src}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
 def _sha256_file(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -751,7 +772,7 @@ def verified(
             be_norm = "c"
 
         fn_name = target_fn.__name__
-        src_hash = hashlib.sha256(f"{be_norm}\n{bundle_src}".encode("utf-8")).hexdigest()[:12]
+        src_hash = compute_jit_cache_key(bundle_src, be_norm)
         mod_key = f"pyr_{fn_name}_{src_hash}"
 
         cdir = cache_dir or _default_cache_dir()

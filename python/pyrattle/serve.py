@@ -113,6 +113,7 @@ class VerifiedLLMServer:
         max_body_bytes: int = 4 * 1024 * 1024,
         max_tokens_limit: int = 4096,
         api_key: Optional[str] = None,
+        continuous_batching: bool = False,
     ) -> None:
         self.model = model
         self.tokenizer = tokenizer
@@ -127,6 +128,21 @@ class VerifiedLLMServer:
         self.max_body_bytes = max(1024, int(max_body_bytes))
         self.max_tokens_limit = max(1, int(max_tokens_limit))
         self.api_key = api_key if (api_key and len(api_key) > 0) else None
+        self.continuous_batching = bool(continuous_batching)
+        self._cb_adapter: Optional[Any] = None
+        self._cb_engine: Optional[Any] = None
+        if self.continuous_batching:
+            from pyrattle.llm.engine import ContinuousBatchEngine, SchedulerBudgets, VerifiedModelBatchAdapter
+
+            self._cb_adapter = VerifiedModelBatchAdapter(
+                model, max_batch_rows=self.num_slots, use_batch=self.use_batch
+            )
+            self._cb_engine = ContinuousBatchEngine(
+                self._cb_adapter,
+                pyvir_sha256=self.proof_meta.get("pyvir_sha256", "0" * 64),
+                backend_name=self.proof_meta.get("backend", "metal"),
+                budgets=SchedulerBudgets(max_batched_tokens=512, max_batch_rows=self.num_slots, block_size=16),
+            )
         self._lock = threading.RLock()
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -251,6 +267,43 @@ class VerifiedLLMServer:
             f"pyrattle_spec_accept_length {(m['speculative_accepted_total'] / max(1, m['speculative_proposed_total'])) if m['speculative_proposed_total'] > 0 else 0.0:.6f}",
         ]
         return "\n".join(lines) + "\n"
+
+    def _run_continuous_batch_completion(
+        self,
+        messages: Sequence[Dict[str, str]],
+        *,
+        max_tokens: int = 128,
+    ) -> Tuple[int, int, int, Iterator[Tuple[int, str]]]:
+        """Submit concurrently to the single-owner `ContinuousBatchEngine` (no global HTTP lock!)."""
+        assert self._cb_engine is not None
+        t_start = time.perf_counter()
+        prompt_ids = self.tokenizer.format_chat_messages(messages)
+        if not prompt_ids:
+            prompt_ids = [int(self.tokenizer.bos_id)]
+        max_ctx = self.model.cfg.max_seq_len
+        if len(prompt_ids) >= max_ctx:
+            prompt_ids = prompt_ids[-(max_ctx - 1) :]
+        limit = min(int(max_tokens), max(1, max_ctx - len(prompt_ids)))
+        req_state = self._cb_engine.submit(prompt_ids, max_new_tokens=limit)
+        dt = time.perf_counter() - t_start
+        stop_ids = set(getattr(self.tokenizer, "stop_ids", set()))
+        gen_ids: List[int] = []
+        for tok in req_state.generated_tokens:
+            if tok in stop_ids:
+                break
+            gen_ids.append(int(tok))
+        with self._lock:
+            self.metrics["requests_total"] += 1
+            self.metrics["prompt_tokens_total"] += len(prompt_ids)
+            self.metrics["prefix_cached_tokens_total"] += int(req_state.prefix_cached_tokens)
+            self.metrics["completion_tokens_total"] += len(gen_ids)
+            self.metrics["generation_seconds_total"] += dt
+
+        def _gen() -> Iterator[Tuple[int, str]]:
+            for tok in gen_ids:
+                yield tok, self.tokenizer.decode_token(tok)
+
+        return len(prompt_ids), int(req_state.prefix_cached_tokens), 0, _gen()
 
     def _stream_completion(
         self,
@@ -502,16 +555,21 @@ class VerifiedLLMServer:
                 req_id = f"chatcmpl-pyr-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
 
-                with srv._lock:
-                    prompt_tokens, reused_tokens, slot_id, token_iter = srv._stream_completion(
-                        messages,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        top_k=top_k,
-                        top_p=top_p,
-                        repetition_penalty=rep_pen,
-                        seed=seed_int,
+                if srv._cb_engine is not None and temperature == 0.0 and rep_pen == 1.0:
+                    prompt_tokens, reused_tokens, slot_id, token_iter = srv._run_continuous_batch_completion(
+                        messages, max_tokens=max_tokens
                     )
+                else:
+                    with srv._lock:
+                        prompt_tokens, reused_tokens, slot_id, token_iter = srv._stream_completion(
+                            messages,
+                            max_tokens=max_tokens,
+                            temperature=temperature,
+                            top_k=top_k,
+                            top_p=top_p,
+                            repetition_penalty=rep_pen,
+                            seed=seed_int,
+                        )
 
                 if stream:
                     self.send_response(200)
@@ -626,6 +684,9 @@ class VerifiedLLMServer:
             self.stop()
 
     def stop(self) -> None:
+        if self._cb_engine is not None:
+            self._cb_engine.stop()
+            self._cb_engine = None
         if self._httpd is not None:
             self._httpd.shutdown()
             self._httpd.server_close()

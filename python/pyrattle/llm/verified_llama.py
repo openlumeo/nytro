@@ -1007,6 +1007,175 @@ class VerifiedLLaMA3Model:
 
         return logits_2d.copy()
 
+    def _get_batch_decode_scratch(self, B: int) -> Tuple[np.ndarray, ...]:
+        """Return cached 16 KiB-aligned scratch buffers for `B`-way continuous-batching decode."""
+        c = self.cfg
+        cache = getattr(self, "_batch_decode_scratch", None)
+        if cache is None:
+            cache = {}
+            self._batch_decode_scratch = cache
+        if B not in cache:
+            cache[B] = (
+                pyrattle.aligned_empty((B, c.dim), np.float32),        # x_cur
+                pyrattle.aligned_empty((B, c.dim), np.float32),        # x_norm
+                pyrattle.aligned_empty((B, c.dim), np.float32),        # x_mid
+                pyrattle.aligned_empty((B, c.dim), np.float32),        # q_2d
+                pyrattle.aligned_empty((B, c.kv_dim), np.float32),     # k_2d
+                pyrattle.aligned_empty((B, c.kv_dim), np.float32),     # v_2d
+                pyrattle.aligned_empty((B, c.dim), np.float32),        # q_pre
+                pyrattle.aligned_empty((B, c.kv_dim), np.float32),     # k_pre
+                pyrattle.aligned_empty((B, c.kv_dim), np.float32),     # v_pre
+                pyrattle.aligned_empty((B, c.dim), np.float32),        # att_2d
+                pyrattle.aligned_empty((B, c.dim), np.float32),        # o_2d
+                pyrattle.aligned_empty((B, c.hidden_dim), np.float32), # gate_2d
+                pyrattle.aligned_empty((B, c.hidden_dim), np.float32), # up_2d
+                pyrattle.aligned_empty((B, c.hidden_dim), np.float32), # swiglu_2d
+                pyrattle.aligned_empty((B, c.dim), np.float32),        # ffn_2d
+                pyrattle.aligned_empty((B, c.vocab_size), np.float32), # logits_2d
+            )
+        return cache[B]
+
+    def pinnable_batch_buffers(self, batch_sizes: Sequence[int] = (2, 4, 8)) -> List[np.ndarray]:
+        """Return all aligned scratch buffers for continuous batching sizes so callers can `metal_pin` them."""
+        bufs: List[np.ndarray] = []
+        for b in batch_sizes:
+            if b >= 2:
+                bufs.extend(self._get_batch_decode_scratch(int(b)))
+        return bufs
+
+    def decode_batch_step(
+        self,
+        batch_items: Sequence[Tuple[int, int, int]],
+        slot_k_caches: Sequence[List[np.ndarray]],
+        slot_v_caches: Sequence[List[np.ndarray]],
+        use_batch: bool = True,
+    ) -> np.ndarray:
+        """Execute `B` concurrent autoregressive decode steps in ONE single batched Metal GPU commit!
+
+        `batch_items`: sequence of `(slot_idx, token_id, pos)`.
+        Every Transformer linear projection (`wq/wk/wv/wo/wgate/wup/wdown`) reads the 4-bit weights
+        ONCE across all `B` concurrent sequences via verified `q4_0_gemm_f32` / `q4_k_gemm_f32`!
+        Returns `[B, vocab_size]` float32 logits.
+        """
+        B = len(batch_items)
+        assert B >= 1
+        if B == 1:
+            slot_idx, tok, pos = batch_items[0]
+            old_k, old_v = self.k_caches, self.v_caches
+            self.k_caches = slot_k_caches[slot_idx]
+            self.v_caches = slot_v_caches[slot_idx]
+            try:
+                lg = self.decode_step(int(tok), int(pos), use_batch=use_batch, compute_logits=True)
+            finally:
+                self.k_caches, self.v_caches = old_k, old_v
+            return lg.reshape(1, -1)
+
+        c = self.cfg
+        m = self.mod
+        (
+            x_cur, x_norm, x_mid, q_2d, k_2d, v_2d, q_pre, k_pre, v_pre,
+            att_2d, o_2d, gate_2d, up_2d, swiglu_2d, ffn_2d, logits_2d,
+        ) = self._get_batch_decode_scratch(B)
+
+        for b_i, (_slot_idx, tok, pos) in enumerate(batch_items):
+            assert 0 <= pos < c.max_seq_len
+            x_cur[b_i, :] = self.tok_emb[int(tok)]
+
+        def _proj2d(inp: np.ndarray, layer: Dict[str, Any], name: str, out: np.ndarray) -> None:
+            if f"{name}_m" in layer:
+                m.q4_k_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], layer[f"{name}_m"], out)
+            elif f"{name}_ql" in layer:
+                for b_i in range(B):
+                    m.extract_row_2d_f32(inp, self._x_norm_1d if inp.shape[1] == c.dim else self._swiglu_1d, b_i)
+                    tmp_in = self._x_norm_1d if inp.shape[1] == c.dim else self._swiglu_1d
+                    tmp_out = self._o_1d if out.shape[1] == c.dim else (self._k_1d if out.shape[1] == c.kv_dim else self._gate_1d)
+                    m.q6_k_gemv_f32(layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"], tmp_in, tmp_out)
+                    m.insert_row_2d_f32(tmp_out, out, b_i)
+            elif self.mode == "q4_0":
+                m.q4_0_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], out)
+            else:
+                inp_f16 = pyrattle.aligned_empty(inp.shape, np.float16)
+                out_f16 = pyrattle.aligned_empty(out.shape, np.float16)
+                m.f32_to_f16_vec(inp.reshape(-1), inp_f16.reshape(-1))
+                m.matmul_f16_f32acc_f16(inp_f16, layer[f"{name}_f16"], out_f16)
+                m.f16_to_f32_vec(out_f16.reshape(-1), out.reshape(-1))
+
+        def _body() -> None:
+            for l_idx, layer in enumerate(self.layers):
+                # 1. Batched Attention RMSNorm + Shared Weight-Reusing Q/K/V GEMMs
+                m.rmsnorm_2d_f32(x_cur, layer["norm_att"], x_norm, self.eps)
+                _proj2d(x_norm, layer, "wq", q_pre if "bq" in layer else q_2d)
+                _proj2d(x_norm, layer, "wk", k_pre if "bk" in layer else k_2d)
+                _proj2d(x_norm, layer, "wv", v_pre if "bv" in layer else v_2d)
+                if "bq" in layer:
+                    m.add_bias_2d_f32(q_pre, layer["bq"], q_2d)
+                if "bk" in layer:
+                    m.add_bias_2d_f32(k_pre, layer["bk"], k_2d)
+                if "bv" in layer:
+                    m.add_bias_2d_f32(v_pre, layer["bv"], v_2d)
+
+                # 2. Per-Slot RoPE + KV Append + GQA FlashAttention-2 (all GPU-resident, 0 CPU syncs!)
+                for b_i, (slot_idx, _tok, pos) in enumerate(batch_items):
+                    m.extract_row_2d_f32(q_2d, self._q_1d, b_i)
+                    m.extract_row_2d_f32(k_2d, self._k_1d, b_i)
+                    m.extract_row_2d_f32(v_2d, self._v_1d, b_i)
+                    m.rope_3d_pos_f32(self._q_3d, self.cos_t, self.sin_t, self._q_rot, pos)
+                    m.rope_3d_pos_f32(self._k_3d, self.cos_t, self.sin_t, self._k_rot, pos)
+                    m.kv_cache_append_3d_f32(self._k_rot, slot_k_caches[slot_idx][l_idx], pos)
+                    m.kv_cache_append_3d_f32(self._v_3d, slot_v_caches[slot_idx][l_idx], pos)
+                    m.flash_attn_gqa_decode_f32(
+                        self._q_rot,
+                        slot_k_caches[slot_idx][l_idx],
+                        slot_v_caches[slot_idx][l_idx],
+                        self._att_3d,
+                        c.kv_groups,
+                        pos + 1,
+                        self.scale,
+                    )
+                    m.insert_row_2d_f32(self._att_1d, att_2d, b_i)
+
+                # 3. Shared Weight-Reusing O-Proj + Residual
+                _proj2d(att_2d, layer, "wo", o_2d)
+                m.vec_add_scaled_f32(x_cur.reshape(-1), o_2d.reshape(-1), x_mid.reshape(-1), np.float32(1.0))
+
+                # 4. Shared Weight-Reusing FFN RMSNorm + Gate/Up + SwiGLU + Down + Residual
+                m.rmsnorm_2d_f32(x_mid, layer["norm_ffn"], x_norm, self.eps)
+                _proj2d(x_norm, layer, "wgate", gate_2d)
+                _proj2d(x_norm, layer, "wup", up_2d)
+                m.swiglu_f32(gate_2d.reshape(-1), up_2d.reshape(-1), swiglu_2d.reshape(-1))
+                _proj2d(swiglu_2d, layer, "wdown", ffn_2d)
+                m.vec_add_scaled_f32(x_mid.reshape(-1), ffn_2d.reshape(-1), x_cur.reshape(-1), np.float32(1.0))
+
+            # 5. Final RMSNorm + Batched LM-Head (all inside the SAME single MTLCommandBuffer!)
+            m.rmsnorm_2d_f32(x_cur, self.norm_out, x_norm, self.eps)
+            lm_mode = getattr(self, "lm_head_mode", self.mode)
+            if lm_mode == "q4_0":
+                m.q4_0_gemm_f32(x_norm, self.lm_head_q4, self.lm_head_s, logits_2d)
+            elif lm_mode == "q8_0":
+                for b_i in range(B):
+                    m.extract_row_2d_f32(x_norm, self._x_norm_1d, b_i)
+                    m.q8_0_gemv_f32(self.lm_head_q8, self.lm_head_s, self._x_norm_1d, self._logits_1d)
+                    m.insert_row_2d_f32(self._logits_1d, logits_2d, b_i)
+            elif lm_mode == "q6_k":
+                for b_i in range(B):
+                    m.extract_row_2d_f32(x_norm, self._x_norm_1d, b_i)
+                    m.q6_k_gemv_f32(self.lm_head_ql, self.lm_head_qh, self.lm_head_s, self._x_norm_1d, self._logits_1d)
+                    m.insert_row_2d_f32(self._logits_1d, logits_2d, b_i)
+            else:
+                xf16 = pyrattle.aligned_empty((B, c.dim), np.float16)
+                lf16 = pyrattle.aligned_empty((B, c.vocab_size), np.float16)
+                m.f32_to_f16_vec(x_norm.reshape(-1), xf16.reshape(-1))
+                m.matmul_f16_f32acc_f16(xf16, self.lm_head_f16, lf16)
+                m.f16_to_f32_vec(lf16.reshape(-1), logits_2d.reshape(-1))
+
+        if use_batch:
+            with pyrattle.metal_batch(m):
+                _body()
+        else:
+            _body()
+
+        return logits_2d.copy()
+
     def prefill_streaming(
         self,
         prompt_tokens: Sequence[int],

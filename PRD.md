@@ -3,11 +3,11 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `pyrattle` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v2.3.0` (Phase 1–3: 6-Layer Lockstep, Attested `KernelTable`, Paged-KV/Continuous-Batching Serving Engine, Verified GGUF/BPE, NVFP4/MXFP8/MoE & `RULE BATCH_INVARIANT`) |
+| **Current Version** | `v2.4.0` (17/17 SGLang/vLLM/LangChain roadmap complete: Live Batched Metal GGUF Serving, `pyrattle-vllm`/`langchain-pyrattle` satellites, Standalone TCB Tarball, Repair Hooks, JSONL Proof Events & Conformance Kit) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` |
 | **Target Platforms** | macOS (`arm64` Apple Silicon + `x86_64`), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Python `3.9`–`3.13+` (CPython Stable ABI `abi3`, Free-Threaded / No-GIL ready) |
 | **Package Footprint** | `1.95 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `355.4 KiB` PEP 625 sdist |
-| **Verification Status** | **50/50 CI stages passing**, **26/26 modules / 1,709 obligations / 1,051/1,051 live Z3 `QF_NIA` VCs `unsat`**, **21/21 rules in 6-layer lockstep**, **32+ adversarial TCB attacks blocked** |
+| **Verification Status** | **53/53 CI stages passing**, **26/26 modules / 1,717 obligations / 1,053/1,053 live Z3 `QF_NIA` VCs `unsat`**, **21/21 rules in 6-layer lockstep**, **32+ adversarial TCB attacks blocked** |
 | **Audience** | Engineering, Compiler, ML Systems, Quant/FinTech, Security, Data Platform, & DevEx/CI Teams |
 
 ---
@@ -28,7 +28,7 @@ Python is the universal language of ML/AI, quantitative finance, data engineerin
 
 ### 1.3 Competitive Positioning
 
-| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v2.3.0`)** |
+| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v2.4.0`)** |
 |---|---|---|---|---|---|
 | **Authoring Language** | Python | Python / Cython | Python DSL / C++ | `.rt` + AnTT | **Everyday Python (`@verified`)** |
 | **Mathematical Safety Proof** | None | None | None | Full ELF binary proof | **Proved on frozen `PyVIR` + `pyrattle-check` TCB + Live Z3 `QF_NIA` (lowering 4-way fuzzed)** |

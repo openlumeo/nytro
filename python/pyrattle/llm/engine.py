@@ -483,3 +483,129 @@ class ContinuousBatchEngine:
                     ev = self._events.pop(req.req_id, None)
                     if ev is not None:
                         ev.set()
+
+
+# =============================================================================
+# 5. Live Metal GPU Continuous-Batching Adapter for `VerifiedLLaMA3Model`
+# =============================================================================
+
+class VerifiedModelBatchAdapter:
+    """Connects `ContinuousBatchEngine` directly to a live `VerifiedLLaMA3Model` on Metal/C11.
+
+    - Owns `max_batch_rows` isolated 16 KiB-aligned KV-cache slots (`metal_pin`-ready).
+    - Runs prefill requests through verified `prefill_with_prefix_cache(...)` on their assigned slot.
+    - Fuses ALL concurrent decoding requests in each step into ONE `model.decode_batch_step(...)`
+      (`1` single `MTLCommandBuffer` commit sharing 4-bit weight reads across all `B` clients!).
+    """
+
+    def __init__(
+        self,
+        model: Any,
+        *,
+        max_batch_rows: int = 8,
+        use_batch: bool = True,
+        temperature: float = 0.0,
+    ) -> None:
+        import pyrattle
+
+        self.model = model
+        self.max_batch_rows = max(1, int(max_batch_rows))
+        self.use_batch = use_batch
+        self.temperature = float(temperature)
+        cfg = model.cfg
+
+        # Slot 0 reuses model's primary KV caches; slots 1..max_batch_rows-1 get aligned caches
+        self.slot_k_caches: List[List[np.ndarray]] = [list(model.k_caches)]
+        self.slot_v_caches: List[List[np.ndarray]] = [list(model.v_caches)]
+        for _ in range(1, self.max_batch_rows):
+            kl = [pyrattle.aligned_empty((cfg.n_kv_heads, cfg.max_seq_len, cfg.head_dim), np.float32) for _ in range(cfg.n_layers)]
+            vl = [pyrattle.aligned_empty((cfg.n_kv_heads, cfg.max_seq_len, cfg.head_dim), np.float32) for _ in range(cfg.n_layers)]
+            for kc, vc in zip(kl, vl):
+                kc.fill(0.0)
+                vc.fill(0.0)
+            self.slot_k_caches.append(kl)
+            self.slot_v_caches.append(vl)
+
+        self._slot_cached_tokens: List[List[int]] = [[] for _ in range(self.max_batch_rows)]
+        self._free_slots: List[int] = list(range(self.max_batch_rows - 1, -1, -1))
+        self._req_to_slot: Dict[int, int] = {}
+        self.batched_decode_steps: int = 0
+        self.batched_decode_tokens: int = 0
+        self.prefix_reused_tokens: int = 0
+
+    def pinnable_buffers(self, batch_sizes: Sequence[int] = (2, 4, 8)) -> List[np.ndarray]:
+        """Collect all extra slot KV-caches + continuous-batching scratch buffers for `metal_pin`."""
+        bufs: List[np.ndarray] = []
+        for s in range(1, self.max_batch_rows):
+            bufs.extend(self.slot_k_caches[s])
+            bufs.extend(self.slot_v_caches[s])
+        bufs.extend(self.model.pinnable_batch_buffers(batch_sizes=batch_sizes))
+        return bufs
+
+    def _acquire_slot(self, req_id: int) -> int:
+        if req_id in self._req_to_slot:
+            return self._req_to_slot[req_id]
+        if not self._free_slots:
+            raise RuntimeError("No free KV-cache slots available in VerifiedModelBatchAdapter")
+        slot = self._free_slots.pop()
+        self._req_to_slot[req_id] = slot
+        return slot
+
+    def _release_slot(self, req_id: int) -> None:
+        slot = self._req_to_slot.pop(req_id, None)
+        if slot is not None:
+            self._free_slots.append(slot)
+
+    def __call__(self, batch: List[Tuple[RequestState, ScheduledItem]]) -> Dict[int, int]:
+        from pyrattle.llm.verified_llama import sample_next_token
+
+        out_tokens: Dict[int, int] = {}
+        decode_reqs: List[Tuple[RequestState, int, int, int]] = []
+
+        for req, item in batch:
+            slot = self._acquire_slot(req.req_id)
+            if item.is_prefill:
+                # Only emit first token once the full prompt has been prefilled
+                end_pos = req.computed_tokens + item.num_tokens
+                if end_pos >= len(req.prompt_tokens):
+                    old_k, old_v, old_ct = self.model.k_caches, self.model.v_caches, self.model._cached_tokens
+                    self.model.k_caches = self.slot_k_caches[slot]
+                    self.model.v_caches = self.slot_v_caches[slot]
+                    self.model._cached_tokens = self._slot_cached_tokens[slot]
+                    try:
+                        logits, reused, _ = self.model.prefill_with_prefix_cache(
+                            req.prompt_tokens, use_batch=self.use_batch
+                        )
+                        self._slot_cached_tokens[slot] = list(self.model._cached_tokens)
+                        self.prefix_reused_tokens += int(reused)
+                    finally:
+                        self.model.k_caches, self.model.v_caches, self.model._cached_tokens = old_k, old_v, old_ct
+                    tok = sample_next_token(logits, temperature=self.temperature)
+                    out_tokens[req.req_id] = tok
+                    self._slot_cached_tokens[slot].append(tok)
+                    if len(req.generated_tokens) + 1 >= req.max_new_tokens:
+                        self._release_slot(req.req_id)
+            else:
+                last_tok = int(req.generated_tokens[-1]) if req.generated_tokens else int(req.prompt_tokens[-1])
+                pos = len(req.prompt_tokens) + len(req.generated_tokens) - 1
+                decode_reqs.append((req, slot, last_tok, pos))
+
+        if decode_reqs:
+            batch_items = [(slot, tok, pos) for (_r, slot, tok, pos) in decode_reqs]
+            logits_2d = self.model.decode_batch_step(
+                batch_items,
+                self.slot_k_caches,
+                self.slot_v_caches,
+                use_batch=self.use_batch,
+            )
+            self.batched_decode_steps += 1
+            self.batched_decode_tokens += len(decode_reqs)
+            for b_i, (req, slot, _tok, _pos) in enumerate(decode_reqs):
+                next_tok = sample_next_token(logits_2d[b_i], temperature=self.temperature)
+                out_tokens[req.req_id] = next_tok
+                self._slot_cached_tokens[slot].append(next_tok)
+                if len(req.generated_tokens) + 1 >= req.max_new_tokens:
+                    self._release_slot(req.req_id)
+
+        return out_tokens
+

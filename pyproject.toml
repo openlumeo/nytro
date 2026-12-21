@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pyrattle"
-version = "2.3.0"
+version = "2.4.0"
 description = "Formally verified, proof-carrying, bounds-elided native Python kernels with zero-rustc C11/LLVM & Apple Metal backends, CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry"
 readme = "README.md"
 requires-python = ">=3.9"
