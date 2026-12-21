@@ -148,6 +148,10 @@ pub enum CertRule {
         sources: usize,
         line: usize,
     },
+    BatchInvariant {
+        out: String,
+        line: usize,
+    },
     AegraphRewrite {
         #[allow(dead_code)]
         kind: String,
@@ -180,6 +184,7 @@ impl CertRule {
             CertRule::WhileTerm { .. } => "WHILE_TERM",
             CertRule::BoundsSmt { .. } => "BOUNDS_SMT",
             CertRule::FpFinite { .. } => "FP_FINITE",
+            CertRule::BatchInvariant { .. } => "BATCH_INVARIANT",
             CertRule::AegraphRewrite { .. } => "AEGRAPH_REWRITE",
         }
     }
@@ -205,6 +210,7 @@ impl CertRule {
             | CertRule::WhileTerm { line, .. }
             | CertRule::BoundsSmt { line, .. }
             | CertRule::FpFinite { line, .. }
+            | CertRule::BatchInvariant { line, .. }
             | CertRule::AegraphRewrite { line, .. } => *line,
         }
     }
@@ -1355,6 +1361,49 @@ fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
                 vfn.name
             ),
         ));
+    }
+
+    // 2b. Independently audit every `ensures(batch_invariant(out))` against PyVIR AST!
+    for (ens, ln) in &vfn.ensures {
+        if let VExpr::Call { name, args } = ens {
+            if name == "batch_invariant" && args.len() == 1 {
+                if let VExpr::Var(out_name) = &args[0] {
+                    let rule = cur.pop("BATCH_INVARIANT", *ln)?;
+                    match rule {
+                        CertRule::BatchInvariant { out, line: rln } => {
+                            if out != out_name {
+                                return Err(err(
+                                    *rln,
+                                    format!(
+                                        "WITNESS_MISMATCH: BATCH_INVARIANT targets `{out}`, PyVIR requires `{out_name}`"
+                                    ),
+                                ));
+                            }
+                            let is_mut_2d = vfn.params.iter().any(|(pn, pt)| {
+                                pn == out_name && matches!(pt, VTy::MutSlice2D(_))
+                            });
+                            if !is_mut_2d || check_vfn_batch_invariant(&vfn.body, out_name).is_err() {
+                                return Err(err(
+                                    *rln,
+                                    format!(
+                                        "WITNESS_FABRICATED: BATCH_INVARIANT claimed for `{out_name}`, but PyVIR body violates per-row batch invariance"
+                                    ),
+                                ));
+                            }
+                        }
+                        other => {
+                            return Err(err(
+                                other.line(),
+                                format!(
+                                    "OBLIGATION_OMITTED: expected BATCH_INVARIANT for `{out_name}` at line {ln}, found `{}`",
+                                    other.kind_name()
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 3. Ensure no leftover unconsumed non-AEgraph rules remain!
@@ -4767,4 +4816,161 @@ fn run_z3_unsat_audit(smt2: &str) -> bool {
         return false;
     }
     String::from_utf8_lossy(&out.stdout).trim() == "unsat"
+}
+
+fn vexpr_depends_on_batch_rows(e: &VExpr, tainted: &HashSet<String>) -> bool {
+    match e {
+        VExpr::Rows(_) => true,
+        VExpr::Var(v) => tainted.contains(v),
+        VExpr::Index { index, .. } => vexpr_depends_on_batch_rows(index, tainted),
+        VExpr::Index2D { row, col, .. } => {
+            vexpr_depends_on_batch_rows(row, tainted) || vexpr_depends_on_batch_rows(col, tainted)
+        }
+        VExpr::Index3D { i0, i1, i2, .. } => {
+            vexpr_depends_on_batch_rows(i0, tainted)
+                || vexpr_depends_on_batch_rows(i1, tainted)
+                || vexpr_depends_on_batch_rows(i2, tainted)
+        }
+        VExpr::UnaryNeg(inner) | VExpr::UnaryNot(inner) => vexpr_depends_on_batch_rows(inner, tainted),
+        VExpr::BinOp { lhs, rhs, .. } => {
+            vexpr_depends_on_batch_rows(lhs, tainted) || vexpr_depends_on_batch_rows(rhs, tainted)
+        }
+        VExpr::Call { args, .. } => args.iter().any(|a| vexpr_depends_on_batch_rows(a, tainted)),
+        _ => false,
+    }
+}
+
+fn check_vrow_body_batch_invariant(
+    stmts: &[VStmt],
+    row_var: &str,
+    out_name: &str,
+    tainted: &HashSet<String>,
+    saw_out_write: &mut bool,
+) -> Result<(), ()> {
+    fn check_vexpr(e: &VExpr, row_var: &str, tainted: &HashSet<String>) -> Result<(), ()> {
+        if vexpr_depends_on_batch_rows(e, tainted) {
+            return Err(());
+        }
+        match e {
+            VExpr::Index { index, .. } => check_vexpr(index, row_var, tainted),
+            VExpr::Index2D { row, col, .. } => {
+                if !matches!(row.as_ref(), VExpr::Var(v) if v == row_var) {
+                    return Err(());
+                }
+                check_vexpr(col, row_var, tainted)
+            }
+            VExpr::Index3D { i0, i1, i2, .. } => {
+                check_vexpr(i0, row_var, tainted)?;
+                check_vexpr(i1, row_var, tainted)?;
+                check_vexpr(i2, row_var, tainted)
+            }
+            VExpr::UnaryNeg(inner) | VExpr::UnaryNot(inner) => check_vexpr(inner, row_var, tainted),
+            VExpr::BinOp { lhs, rhs, .. } => {
+                check_vexpr(lhs, row_var, tainted)?;
+                check_vexpr(rhs, row_var, tainted)
+            }
+            VExpr::Call { args, .. } => {
+                for a in args {
+                    check_vexpr(a, row_var, tainted)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    for s in stmts {
+        match s {
+            VStmt::LocalArray { .. } | VStmt::Break | VStmt::Continue => {}
+            VStmt::Let { value, .. } | VStmt::AugAssign { value, .. } => {
+                check_vexpr(value, row_var, tainted)?;
+            }
+            VStmt::IndexAssign { buf, index, value, .. } => {
+                if buf == out_name {
+                    return Err(());
+                }
+                check_vexpr(index, row_var, tainted)?;
+                check_vexpr(value, row_var, tainted)?;
+            }
+            VStmt::Index2DAssign { buf, row, col, value, .. } => {
+                if !matches!(row, VExpr::Var(v) if v == row_var) {
+                    return Err(());
+                }
+                if buf == out_name {
+                    *saw_out_write = true;
+                }
+                check_vexpr(col, row_var, tainted)?;
+                check_vexpr(value, row_var, tainted)?;
+            }
+            VStmt::Index3DAssign { buf, i0, i1, i2, value, .. } => {
+                if buf == out_name {
+                    return Err(());
+                }
+                check_vexpr(i0, row_var, tainted)?;
+                check_vexpr(i1, row_var, tainted)?;
+                check_vexpr(i2, row_var, tainted)?;
+                check_vexpr(value, row_var, tainted)?;
+            }
+            VStmt::ForRange { start, end, body, .. } => {
+                check_vexpr(start, row_var, tainted)?;
+                check_vexpr(end, row_var, tainted)?;
+                check_vrow_body_batch_invariant(body, row_var, out_name, tainted, saw_out_write)?;
+            }
+            VStmt::While { cond, body, .. } => {
+                check_vexpr(cond, row_var, tainted)?;
+                check_vrow_body_batch_invariant(body, row_var, out_name, tainted, saw_out_write)?;
+            }
+            VStmt::If { cond, then_body, else_body, .. } => {
+                check_vexpr(cond, row_var, tainted)?;
+                check_vrow_body_batch_invariant(then_body, row_var, out_name, tainted, saw_out_write)?;
+                check_vrow_body_batch_invariant(else_body, row_var, out_name, tainted, saw_out_write)?;
+            }
+            VStmt::Return { value: Some(v), .. } => check_vexpr(v, row_var, tainted)?,
+            VStmt::Return { value: None, .. } => {}
+            VStmt::ReturnTuple { values, .. } => {
+                for v in values {
+                    check_vexpr(v, row_var, tainted)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_vfn_batch_invariant(body: &[VStmt], out_name: &str) -> Result<(), ()> {
+    let mut tainted: HashSet<String> = HashSet::new();
+    let mut saw_row_loop_writing_out = false;
+    for s in body {
+        match s {
+            VStmt::LocalArray { .. }
+            | VStmt::Break
+            | VStmt::Continue
+            | VStmt::Return { .. }
+            | VStmt::ReturnTuple { .. } => {}
+            VStmt::Let { name, value, .. } | VStmt::AugAssign { name, value, .. } => {
+                if vexpr_depends_on_batch_rows(value, &tainted) {
+                    tainted.insert(name.clone());
+                }
+            }
+            VStmt::IndexAssign { buf, .. }
+            | VStmt::Index2DAssign { buf, .. }
+            | VStmt::Index3DAssign { buf, .. } => {
+                if buf == out_name {
+                    return Err(());
+                }
+            }
+            VStmt::ForRange { var, body: loop_body, .. } => {
+                let mut wrote_out = false;
+                check_vrow_body_batch_invariant(loop_body, var, out_name, &tainted, &mut wrote_out)?;
+                if wrote_out {
+                    saw_row_loop_writing_out = true;
+                }
+            }
+            VStmt::While { .. } | VStmt::If { .. } => return Err(()),
+        }
+    }
+    if !saw_row_loop_writing_out {
+        return Err(());
+    }
+    Ok(())
 }

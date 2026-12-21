@@ -951,8 +951,63 @@ impl<'a> FnVerifier<'a> {
         // 4. Verify function body statements
         self.verify_block(&mut env, &self.func.body, None)?;
 
+        // 5. Verify structural `ensures(batch_invariant(out))` postconditions (`RULE BATCH_INVARIANT`)
+        self.verify_batch_invariant_ensures()?;
+
         let _ = writeln!(&mut self.smt2_buf, "(pop 1)");
         Ok(self.rules.clone())
+    }
+
+    /// Structural batch-invariance proof (`RULE BATCH_INVARIANT`, SGLang lesson #16):
+    /// Proves that row `r` of `out` depends ONLY on row `r` and per-row extents (`cols(...)`),
+    /// never on batch size `rows(...)` or any cross-row element `buf[r', c]` with `r' != r`.
+    fn verify_batch_invariant_ensures(&mut self) -> Result<(), VerifyError> {
+        for (ens, esp) in &self.func.ensures {
+            let Expr::Call { name, args, .. } = ens else { continue };
+            if name != "batch_invariant" {
+                continue;
+            }
+            let Some(Expr::Var(out_name, _)) = args.first() else {
+                return Err(self.fail(
+                    "BAD_SPEC",
+                    *esp,
+                    "invalid `batch_invariant(out)` syntax (expected 1 MutSlice2D parameter name)",
+                    None,
+                ));
+            };
+            if args.len() != 1 {
+                return Err(self.fail(
+                    "BAD_SPEC",
+                    *esp,
+                    "invalid `batch_invariant(out)` syntax (expected 1 argument)",
+                    None,
+                ));
+            }
+            let is_mut_2d = self
+                .func
+                .params
+                .iter()
+                .any(|p| p.name == *out_name && matches!(p.ty, Ty::MutSlice2D(_)));
+            if !is_mut_2d {
+                return Err(self.fail(
+                    "BATCH_INVARIANCE_VIOLATION",
+                    *esp,
+                    format!("`batch_invariant({out_name})` requires `{out_name}` to be a `MutSlice2D` parameter"),
+                    None,
+                ));
+            }
+            if let Err(reason) = check_fn_batch_invariant(&self.func.body, out_name) {
+                return Err(self.fail(
+                    "BATCH_INVARIANCE_VIOLATION",
+                    *esp,
+                    format!("`ensures(batch_invariant({out_name}))` failed: {reason}"),
+                    Some("batch-size=1 vs batch-size=B may diverge (depends on `rows(...)` or cross-row index)".into()),
+                ));
+            }
+            self.rules
+                .push(format!("RULE BATCH_INVARIANT OUT {out_name} ROWS_INDEP 1"));
+        }
+        Ok(())
     }
 
     fn assume_expr(
@@ -4686,4 +4741,176 @@ fn suggest_dim_bounds_fix(env: &FluxEnv, dim_fn: &str, buf: &str, index: &Expr) 
         "add a precondition ensuring `0 <= {} < {dim_fn}({buf})`",
         index.format_canonical()
     ))
+}
+
+/// Checks if an expression references `rows(...)` or any batch-size-tainted variable.
+fn expr_depends_on_batch_rows(e: &Expr, tainted: &HashSet<String>) -> bool {
+    match e {
+        Expr::Rows(_, _) => true,
+        Expr::Var(v, _) => tainted.contains(v),
+        Expr::Index { index, .. } => expr_depends_on_batch_rows(index, tainted),
+        Expr::Index2D { row, col, .. } => {
+            expr_depends_on_batch_rows(row, tainted) || expr_depends_on_batch_rows(col, tainted)
+        }
+        Expr::Index3D { i0, i1, i2, .. } => {
+            expr_depends_on_batch_rows(i0, tainted)
+                || expr_depends_on_batch_rows(i1, tainted)
+                || expr_depends_on_batch_rows(i2, tainted)
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_depends_on_batch_rows(lhs, tainted) || expr_depends_on_batch_rows(rhs, tainted)
+        }
+        Expr::UnaryOp { expr, .. } => expr_depends_on_batch_rows(expr, tainted),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_depends_on_batch_rows(a, tainted)),
+        _ => false,
+    }
+}
+
+/// Checks inside a row-`r` loop body that no expression references `rows(...)`/tainted vars
+/// and every 2D read/write uses `r` as its row index (zero cross-row dependencies).
+fn check_row_body_batch_invariant(
+    stmts: &[Stmt],
+    row_var: &str,
+    out_name: &str,
+    tainted: &HashSet<String>,
+    saw_out_write: &mut bool,
+) -> Result<(), String> {
+    fn check_expr(e: &Expr, row_var: &str, tainted: &HashSet<String>) -> Result<(), String> {
+        if expr_depends_on_batch_rows(e, tainted) {
+            return Err(format!(
+                "expression `{}` inside row loop depends on batch size `rows(...)`",
+                e.format_canonical()
+            ));
+        }
+        match e {
+            Expr::Index { index, .. } => check_expr(index, row_var, tainted),
+            Expr::Index2D { buf, row, col, .. } => {
+                if !matches!(row.as_ref(), Expr::Var(v, _) if v == row_var) {
+                    return Err(format!(
+                        "2D read `{buf}[{}, ...]` uses non-row-local index (expected `{row_var}`)",
+                        row.format_canonical()
+                    ));
+                }
+                check_expr(col, row_var, tainted)
+            }
+            Expr::Index3D { i0, i1, i2, .. } => {
+                check_expr(i0, row_var, tainted)?;
+                check_expr(i1, row_var, tainted)?;
+                check_expr(i2, row_var, tainted)
+            }
+            Expr::BinOp { lhs, rhs, .. } => {
+                check_expr(lhs, row_var, tainted)?;
+                check_expr(rhs, row_var, tainted)
+            }
+            Expr::UnaryOp { expr, .. } => check_expr(expr, row_var, tainted),
+            Expr::Call { args, .. } => {
+                for a in args {
+                    check_expr(a, row_var, tainted)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    for s in stmts {
+        match s {
+            Stmt::Requires(_, _) | Stmt::Ensures(_, _) | Stmt::LocalArray { .. }
+            | Stmt::Break(_) | Stmt::Continue(_) => {}
+            Stmt::Let { value, .. } | Stmt::AugAssign { value, .. } => {
+                check_expr(value, row_var, tainted)?;
+            }
+            Stmt::IndexAssign { buf, index, value, .. } => {
+                if buf == out_name {
+                    return Err(format!("flat 1D write to `{out_name}` breaks 2D row invariance"));
+                }
+                check_expr(index, row_var, tainted)?;
+                check_expr(value, row_var, tainted)?;
+            }
+            Stmt::Index2DAssign { buf, row, col, value, .. } => {
+                if !matches!(row, Expr::Var(v, _) if v == row_var) {
+                    return Err(format!(
+                        "2D write `{buf}[{}, ...]` uses non-row-local index (expected `{row_var}`)",
+                        row.format_canonical()
+                    ));
+                }
+                if buf == out_name {
+                    *saw_out_write = true;
+                }
+                check_expr(col, row_var, tainted)?;
+                check_expr(value, row_var, tainted)?;
+            }
+            Stmt::Index3DAssign { buf, i0, i1, i2, value, .. } => {
+                if buf == out_name {
+                    return Err(format!("3D write to `{out_name}` breaks 2D row invariance"));
+                }
+                check_expr(i0, row_var, tainted)?;
+                check_expr(i1, row_var, tainted)?;
+                check_expr(i2, row_var, tainted)?;
+                check_expr(value, row_var, tainted)?;
+            }
+            Stmt::ForRange { start, end, body, .. } => {
+                check_expr(start, row_var, tainted)?;
+                check_expr(end, row_var, tainted)?;
+                check_row_body_batch_invariant(body, row_var, out_name, tainted, saw_out_write)?;
+            }
+            Stmt::While { cond, body, .. } => {
+                check_expr(cond, row_var, tainted)?;
+                check_row_body_batch_invariant(body, row_var, out_name, tainted, saw_out_write)?;
+            }
+            Stmt::If { cond, then_body, else_body, .. } => {
+                check_expr(cond, row_var, tainted)?;
+                check_row_body_batch_invariant(then_body, row_var, out_name, tainted, saw_out_write)?;
+                check_row_body_batch_invariant(else_body, row_var, out_name, tainted, saw_out_write)?;
+            }
+            Stmt::Return(Some(v), _) => check_expr(v, row_var, tainted)?,
+            Stmt::Return(None, _) => {}
+            Stmt::ReturnTuple(vs, _) => {
+                for v in vs {
+                    check_expr(v, row_var, tainted)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_fn_batch_invariant(body: &[Stmt], out_name: &str) -> Result<(), String> {
+    let mut tainted: HashSet<String> = HashSet::new();
+    let mut saw_row_loop_writing_out = false;
+    for s in body {
+        match s {
+            Stmt::Requires(_, _) | Stmt::Ensures(_, _) | Stmt::LocalArray { .. }
+            | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Return(_, _) | Stmt::ReturnTuple(_, _) => {}
+            Stmt::Let { name, value, .. } => {
+                if expr_depends_on_batch_rows(value, &tainted) {
+                    tainted.insert(name.clone());
+                }
+            }
+            Stmt::AugAssign { name, value, .. } => {
+                if expr_depends_on_batch_rows(value, &tainted) {
+                    tainted.insert(name.clone());
+                }
+            }
+            Stmt::IndexAssign { buf, .. } | Stmt::Index2DAssign { buf, .. } | Stmt::Index3DAssign { buf, .. } => {
+                if buf == out_name {
+                    return Err(format!("write to `{out_name}` outside top-level per-row loop"));
+                }
+            }
+            Stmt::ForRange { var, body: loop_body, .. } => {
+                let mut wrote_out = false;
+                check_row_body_batch_invariant(loop_body, var, out_name, &tainted, &mut wrote_out)?;
+                if wrote_out {
+                    saw_row_loop_writing_out = true;
+                }
+            }
+            Stmt::While { .. } | Stmt::If { .. } => {
+                return Err("top-level `while`/`if` outside per-row loop cannot prove `batch_invariant`".into());
+            }
+        }
+    }
+    if !saw_row_loop_writing_out {
+        return Err(format!("no per-row loop writing `{out_name}[r, ...]` found"));
+    }
+    Ok(())
 }

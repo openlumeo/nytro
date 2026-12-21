@@ -29,7 +29,32 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "2.0.0"
+__version__ = "2.3.0"
+
+# Explicit API stability tiers (`stable` | `experimental` | `internal`)
+STABILITY_TIERS: Dict[str, str] = {
+    "verified": "stable",
+    "verified_struct": "stable",
+    "verified_udf": "stable",
+    "pyrattle-check": "stable",
+    "backend:c": "stable",
+    "backend:rust": "stable",
+    "backend:metal": "stable",
+    "stdlib": "stable",
+    "doctor": "stable",
+    "diff-proofs": "stable",
+    "fix": "stable",
+    "lsp": "stable",
+    "torch_nn": "stable",
+    "patch_huggingface": "stable",
+    "serve": "stable",
+    "kernel_table": "stable",
+    "batch_invariant": "stable",
+    "backend:cuda": "experimental",
+    "backend:lean4": "experimental",
+    "llm.speculative": "experimental",
+    "metal_batch": "experimental",
+}
 
 T = TypeVar("T")
 
@@ -185,6 +210,11 @@ def gpu_grid(n: Any) -> bool:
 
 def fp_reassoc_tol(tol: float) -> bool:
     """Explicit Higham IEEE-754 relative error tolerance enabling verified 4-lane SIMD reduction."""
+    return True
+
+
+def batch_invariant(out: Any) -> bool:
+    """Structural postcondition (`RULE BATCH_INVARIANT`): row `r` of `out` is independent of batch size `rows(...)`."""
     return True
 
 

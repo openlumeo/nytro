@@ -984,6 +984,67 @@ fn body_has_inner_loop(stmts: &[Stmt]) -> bool {
     false
 }
 
+fn expr_uses_buf(e: &Expr, target: &str) -> bool {
+    match e {
+        Expr::Index { buf, index, .. } => buf == target || expr_uses_buf(index, target),
+        Expr::Index2D { buf, row, col, .. } => {
+            buf == target || expr_uses_buf(row, target) || expr_uses_buf(col, target)
+        }
+        Expr::Index3D { buf, i0, i1, i2, .. } => {
+            buf == target
+                || expr_uses_buf(i0, target)
+                || expr_uses_buf(i1, target)
+                || expr_uses_buf(i2, target)
+        }
+        Expr::Len(b, _) | Expr::Rows(b, _) | Expr::Cols(b, _)
+        | Expr::Dim0(b, _) | Expr::Dim1(b, _) | Expr::Dim2(b, _) => b == target,
+        Expr::BinOp { lhs, rhs, .. } => expr_uses_buf(lhs, target) || expr_uses_buf(rhs, target),
+        Expr::UnaryOp { expr, .. } => expr_uses_buf(expr, target),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_uses_buf(a, target)),
+        _ => false,
+    }
+}
+
+fn stmts_use_buf(stmts: &[Stmt], target: &str) -> bool {
+    for s in stmts {
+        let hit = match s {
+            Stmt::Let { value, .. } | Stmt::AugAssign { value, .. } => expr_uses_buf(value, target),
+            Stmt::IndexAssign { buf, index, value, .. } => {
+                buf == target || expr_uses_buf(index, target) || expr_uses_buf(value, target)
+            }
+            Stmt::Index2DAssign { buf, row, col, value, .. } => {
+                buf == target
+                    || expr_uses_buf(row, target)
+                    || expr_uses_buf(col, target)
+                    || expr_uses_buf(value, target)
+            }
+            Stmt::Index3DAssign { buf, i0, i1, i2, value, .. } => {
+                buf == target
+                    || expr_uses_buf(i0, target)
+                    || expr_uses_buf(i1, target)
+                    || expr_uses_buf(i2, target)
+                    || expr_uses_buf(value, target)
+            }
+            Stmt::ForRange { start, end, body, .. } => {
+                expr_uses_buf(start, target) || expr_uses_buf(end, target) || stmts_use_buf(body, target)
+            }
+            Stmt::While { cond, body, .. } => expr_uses_buf(cond, target) || stmts_use_buf(body, target),
+            Stmt::If { cond, then_body, else_body, .. } => {
+                expr_uses_buf(cond, target)
+                    || stmts_use_buf(then_body, target)
+                    || stmts_use_buf(else_body, target)
+            }
+            Stmt::Return(Some(v), _) => expr_uses_buf(v, target),
+            Stmt::ReturnTuple(vs, _) => vs.iter().any(|v| expr_uses_buf(v, target)),
+            _ => false,
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
+}
+
 /// Emits a hoisted zero-allocation worker + `pyrattle_parallel_for` dispatch for general `prange` loops.
 #[allow(clippy::too_many_arguments)]
 fn emit_par_for_c(
@@ -1004,6 +1065,16 @@ fn emit_par_for_c(
 ) {
     let pad = " ".repeat(indent);
     let cvar = c_ident(var);
+
+    // Collect outer stack LocalArrays referenced read-only inside this `prange` body (e.g. LUTs)
+    let mut captured_local_arrays: Vec<(String, ElemTy)> = Vec::new();
+    for s in &func.body {
+        if let Stmt::LocalArray { name, elem, .. } = s {
+            if stmts_use_buf(body, name) {
+                captured_local_arrays.push((name.clone(), *elem));
+            }
+        }
+    }
 
     // 1. Emit context struct holding read-only outer values & buffer pointers/dims
     let _ = writeln!(hoisted, "typedef struct {{");
@@ -1057,6 +1128,12 @@ fn emit_par_for_c(
     for v in outer_locals {
         let ty = var_types.get(v).copied().unwrap_or(Ty::I64);
         let _ = writeln!(hoisted, "    {} {};", c_scalar(ty), c_ident(v));
+        has_field = true;
+    }
+    for (la_name, la_elem) in &captured_local_arrays {
+        let ln = c_ident(la_name);
+        let _ = writeln!(hoisted, "    const {} *_pyr_ptr_{ln};", c_elem(*la_elem));
+        let _ = writeln!(hoisted, "    size_t _pyr_len_{ln};");
         has_field = true;
     }
     if !has_field {
@@ -1113,6 +1190,11 @@ fn emit_par_for_c(
         let ty = var_types.get(v).copied().unwrap_or(Ty::I64);
         let cv = c_ident(v);
         let _ = writeln!(hoisted, "    const {} {cv} = _ctx->{cv}; (void){cv};", c_scalar(ty));
+    }
+    for (la_name, la_elem) in &captured_local_arrays {
+        let ln = c_ident(la_name);
+        let _ = writeln!(hoisted, "    const {} * restrict _pyr_ptr_{ln} = _ctx->_pyr_ptr_{ln}; (void)_pyr_ptr_{ln};", c_elem(*la_elem));
+        let _ = writeln!(hoisted, "    const size_t _pyr_len_{ln} = _ctx->_pyr_len_{ln}; (void)_pyr_len_{ln};");
     }
 
     // Declare thread-private `let` locals strictly on this worker thread's stack
@@ -1189,6 +1271,11 @@ fn emit_par_for_c(
     for v in outer_locals {
         let cv = c_ident(v);
         let _ = writeln!(out, "{pad}    _ctx.{cv} = {cv};");
+    }
+    for (la_name, _) in &captured_local_arrays {
+        let ln = c_ident(la_name);
+        let _ = writeln!(out, "{pad}    _ctx._pyr_ptr_{ln} = _pyr_ptr_{ln};");
+        let _ = writeln!(out, "{pad}    _ctx._pyr_len_{ln} = _pyr_len_{ln};");
     }
     let _ = writeln!(
         out,

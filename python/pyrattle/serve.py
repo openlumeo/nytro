@@ -237,6 +237,18 @@ class VerifiedLLMServer:
             "# HELP pyrattle_speculative_proposed_tokens_total Draft tokens proposed by draft model.",
             "# TYPE pyrattle_speculative_proposed_tokens_total counter",
             f"pyrattle_speculative_proposed_tokens_total {m['speculative_proposed_total']}",
+            "# HELP pyrattle_backend_fallbacks_total Explicit backend fallbacks triggered.",
+            "# TYPE pyrattle_backend_fallbacks_total counter",
+            f"pyrattle_backend_fallbacks_total {m.get('backend_fallbacks_total', 0)}",
+            "# HELP pyrattle_kernel_attestation_failures_total Kernel certificate attestation rejections.",
+            "# TYPE pyrattle_kernel_attestation_failures_total counter",
+            f"pyrattle_kernel_attestation_failures_total {m.get('attestation_failures_total', 0)}",
+            "# HELP pyrattle_cache_hit_rate Prefix cache token reuse fraction.",
+            "# TYPE pyrattle_cache_hit_rate gauge",
+            f"pyrattle_cache_hit_rate {(m['prefix_cached_tokens_total'] / m['prompt_tokens_total']) if m['prompt_tokens_total'] > 0 else 0.0:.6f}",
+            "# HELP pyrattle_spec_accept_length Mean accepted draft tokens per speculative step.",
+            "# TYPE pyrattle_spec_accept_length gauge",
+            f"pyrattle_spec_accept_length {(m['speculative_accepted_total'] / max(1, m['speculative_proposed_total'])) if m['speculative_proposed_total'] > 0 else 0.0:.6f}",
         ]
         return "\n".join(lines) + "\n"
 
@@ -389,6 +401,27 @@ class VerifiedLLMServer:
                     if hasattr(srv.model.mod, "__pyrattle_metal_info__"):
                         info["metal"] = srv.model.mod.__pyrattle_metal_info__()
                     self._send_json(200, info)
+                elif route == "/ready":
+                    self._send_json(
+                        200 if srv.proof_meta.get("cert_verified") else 503,
+                        {
+                            "ready": bool(srv.proof_meta.get("cert_verified")),
+                            "backend": srv.proof_meta["backend"],
+                            "pyvir_sha256": srv.proof_meta["pyvir_sha256"],
+                        },
+                    )
+                elif route == "/load":
+                    m = srv.metrics
+                    hit_rate = (m["prefix_cached_tokens_total"] / m["prompt_tokens_total"]) if m["prompt_tokens_total"] > 0 else 0.0
+                    self._send_json(
+                        200,
+                        {
+                            "kv_slots": srv.num_slots,
+                            "requests_total": m["requests_total"],
+                            "cache_hit_rate": round(hit_rate, 6),
+                            "completion_tokens_total": m["completion_tokens_total"],
+                        },
+                    )
                 elif route == "/metrics":
                     body = srv.format_prometheus_metrics().encode("utf-8")
                     self.send_response(200)

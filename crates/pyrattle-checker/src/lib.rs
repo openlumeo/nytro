@@ -1,5 +1,13 @@
 //! `pyrattle-checker`: Independent Foundational Proof-Certificate Checker TCB.
 //!
+//! ## Threat Model & Security Bounds
+//! - **Untrusted inputs:** `.pyrcert` certificates, `.pyvir` IR text, and external `.smt2` files
+//!   are treated as adversarial untrusted input (never trusted from the compiler or cache).
+//! - **Fail-closed allowlist:** Any unknown directive, unknown `RULE` kind, unsupported certificate
+//!   format version, or size/obligation cap breach is immediately rejected — never skipped.
+//! - **Resource bounds:** `MAX_CERT_BYTES = 16 MiB`, `MAX_PYVIR_BYTES = 16 MiB`, `MAX_OBLIGATIONS = 200_000`.
+//! - **Format compatibility window:** Checker v2 accepts `PYRATTLE_CERT v1` and `PYRATTLE_CERT v2`.
+//!
 //! Zero dependencies on the PyRattle parser, compiler, or code generator.
 //! Independently verifies BOTH rule arithmetic AND semantic witness binding against canonical `.pyvir`:
 //! - Cryptographic FIPS 180-4 SHA-256 binding against canonical frozen `PyVIR` IR
@@ -44,8 +52,14 @@ fn constant_time_compare(expected: &str, actual: &str) -> bool {
     result == 0
 }
 
+pub const MAX_CERT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_PYVIR_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_OBLIGATIONS: usize = 200_000;
+pub const SUPPORTED_CERT_VERSIONS: &[&str] = &["v1", "v2"];
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckReport {
+    pub format_version: String,
     pub module_name: String,
     pub pyvir_sha256: String,
     pub functions_checked: usize,
@@ -76,7 +90,16 @@ pub fn verify_certificate(
     cert_text: &str,
     expected_pyvir_text: Option<&str>,
 ) -> Result<CheckReport, CheckError> {
+    if cert_text.len() > MAX_CERT_BYTES {
+        return Err(err(1, format!("certificate exceeds MAX_CERT_BYTES ({MAX_CERT_BYTES})")));
+    }
+    if let Some(pv) = expected_pyvir_text {
+        if pv.len() > MAX_PYVIR_BYTES {
+            return Err(err(1, format!("PyVIR exceeds MAX_PYVIR_BYTES ({MAX_PYVIR_BYTES})")));
+        }
+    }
     let mut saw_header = false;
+    let mut format_version = String::new();
     let mut module_name = String::new();
     let mut pyvir_sha256 = String::new();
     let mut functions_checked = 0usize;
@@ -97,9 +120,17 @@ pub fn verify_certificate(
         let tokens: Vec<&str> = line.split_whitespace().collect();
         match tokens[0] {
             "PYRATTLE_CERT" => {
-                if tokens.get(1) != Some(&"v1") {
-                    return Err(err(line_no, "unsupported certificate version"));
+                let ver = req_tok(&tokens, 1, line_no)?;
+                if !SUPPORTED_CERT_VERSIONS.contains(&ver) {
+                    return Err(err(
+                        line_no,
+                        format!(
+                            "unsupported certificate version `{ver}` (supported: {})",
+                            SUPPORTED_CERT_VERSIONS.join(", ")
+                        ),
+                    ));
                 }
+                format_version = ver.to_string();
                 saw_header = true;
             }
             "MODULE" => {
@@ -135,6 +166,12 @@ pub fn verify_certificate(
                 if expected_fn_obligations.is_none() {
                     return Err(err(line_no, "RULE appeared outside FUNC block"));
                 }
+                if obligations_checked >= MAX_OBLIGATIONS {
+                    return Err(err(
+                        line_no,
+                        format!("certificate exceeds MAX_OBLIGATIONS ({MAX_OBLIGATIONS})"),
+                    ));
+                }
                 let rule_kind = req_tok(&tokens, 1, line_no)?;
                 let parsed = match rule_kind {
                     "NON_VACUOUS" => {
@@ -161,6 +198,7 @@ pub fn verify_certificate(
                     "WHILE_TERM" => check_while_term(&tokens[2..], line_no)?,
                     "BOUNDS_SMT" => check_bounds_smt(&tokens[2..], line_no)?,
                     "FP_FINITE" => check_fp_finite(&tokens[2..], line_no)?,
+                    "BATCH_INVARIANT" => check_batch_invariant(&tokens[2..], line_no)?,
                     other => {
                         return Err(err(line_no, format!("unknown proof rule `{other}`")));
                     }
@@ -221,6 +259,7 @@ pub fn verify_certificate(
     }
 
     Ok(CheckReport {
+        format_version,
         module_name,
         pyvir_sha256,
         functions_checked,
@@ -572,6 +611,25 @@ fn check_fp_finite(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     }
     let sources: usize = parse_u(req_tok(args, 1, line)?, line)?;
     Ok(CertRule::FpFinite { sources, line })
+}
+
+/// RULE BATCH_INVARIANT OUT <buf> ROWS_INDEP <0|1>
+fn check_batch_invariant(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
+    if req_tok(args, 0, line)? != "OUT" || req_tok(args, 2, line)? != "ROWS_INDEP" {
+        return Err(err(
+            line,
+            "malformed BATCH_INVARIANT witness (expected OUT <buf> ROWS_INDEP <1>)",
+        ));
+    }
+    let out = req_tok(args, 1, line)?.to_string();
+    let indep: usize = parse_u(req_tok(args, 3, line)?, line)?;
+    if indep != 1 {
+        return Err(err(
+            line,
+            format!("BATCH_INVARIANT failed: ROWS_INDEP must be 1 for `{out}`"),
+        ));
+    }
+    Ok(CertRule::BatchInvariant { out, line })
 }
 
 /// RULE FLOAT_REASSOC_HIGHAM MAX_N <u64> LANES <u64> TOL <f64>

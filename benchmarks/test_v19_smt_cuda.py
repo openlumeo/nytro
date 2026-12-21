@@ -58,6 +58,10 @@ ALL_14_EXAMPLES = [
     "verified_structs",
     "verified_deflate_full",
     "verified_struct_slices",
+    "verified_serving_kernels",
+    "verified_gguf_bpe",
+    "verified_moe_nvfp4",
+    "verified_struct_mask_batch",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""

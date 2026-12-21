@@ -3,11 +3,11 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `pyrattle` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v2.0.0` (Full Dynamic-Huffman DEFLATE/`zlib`/`gzip` + zero-copy `Slice[Struct]` + `pyrattle lsp` + 5-persona docs site) |
+| **Current Version** | `v2.3.0` (Phase 1–3: 6-Layer Lockstep, Attested `KernelTable`, Paged-KV/Continuous-Batching Serving Engine, Verified GGUF/BPE, NVFP4/MXFP8/MoE & `RULE BATCH_INVARIANT`) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` |
 | **Target Platforms** | macOS (`arm64` Apple Silicon + `x86_64`), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Python `3.9`–`3.13+` (CPython Stable ABI `abi3`, Free-Threaded / No-GIL ready) |
 | **Package Footprint** | `1.95 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `355.4 KiB` PEP 625 sdist |
-| **Verification Status** | **43/43 CI stages passing**, **22/22 modules / 1,497 obligations / 938/938 live Z3 `QF_NIA` VCs `unsat`**, **32+ adversarial TCB attacks blocked** |
+| **Verification Status** | **50/50 CI stages passing**, **26/26 modules / 1,709 obligations / 1,051/1,051 live Z3 `QF_NIA` VCs `unsat`**, **21/21 rules in 6-layer lockstep**, **32+ adversarial TCB attacks blocked** |
 | **Audience** | Engineering, Compiler, ML Systems, Quant/FinTech, Security, Data Platform, & DevEx/CI Teams |
 
 ---
@@ -28,10 +28,10 @@ Python is the universal language of ML/AI, quantitative finance, data engineerin
 
 ### 1.3 Competitive Positioning
 
-| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v1.6.0`)** |
+| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v2.3.0`)** |
 |---|---|---|---|---|---|
 | **Authoring Language** | Python | Python / Cython | Python DSL / C++ | `.rt` + AnTT | **Everyday Python (`@verified`)** |
-| **Mathematical Safety Proof** | None | None | None | Full ELF binary proof | **Frozen `PyVIR` + `pyrattle-check` TCB + Live Z3 `QF_NIA`** |
+| **Mathematical Safety Proof** | None | None | None | Full ELF binary proof | **Proved on frozen `PyVIR` + `pyrattle-check` TCB + Live Z3 `QF_NIA` (lowering 4-way fuzzed)** |
 | **Zero-Copy Python Seam** | Native | Partial / GIL-bound | PyTorch-only | None (standalone ELF) | **CPython `abi3` (PEP 3118, DLPack, Arrow C Data Interface) + No-GIL Borrow Registry** |
 | **End-User Install** | `pip` | `pip` + LLVM / C++ | CUDA Toolkit | Rattle toolchain | **`1.95 MiB` wheel, zero `rustc`, zero external Rust/Py deps** |
 | **CPU Multi-Core + GPU** | NumPy BLAS only | CPU / partial CUDA | NVIDIA GPU only | x86-64 AVX2/512 | **C11 NEON/AVX2 `prange` + Rust + Apple Metal GPU + Dynamic `libcuda` PTX** |
@@ -71,7 +71,7 @@ PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` ma
 
 ### Persona 1: ML / AI Systems Engineer
 - **Who:** Engineers building, optimizing, fine-tuning, or serving Transformer / LLM workloads in PyTorch, HuggingFace, or standalone edge/Apple Silicon deployments.
-- **Core Pain Points:** Slow eager Python ops; `torch.compile` graph breaks; brittle custom C++/CUDA/Triton kernels with silent OOB writes, race conditions, or NaN explosions; giant opaque C++ inference runtimes (`llama.cpp`, `vLLM`) that are hard to audit or customize.
+- **Core Pain Points:** Slow eager Python ops; `torch.compile` graph breaks; brittle custom C++/CUDA/Triton kernels with silent OOB writes, race conditions, or NaN explosions; large serving stacks with unverified kernels and runtime glue (`vLLM`, `llama.cpp`) where kernel/memory bugs are hard to prove absent.
 - **How They Use PyRattle:**
   1. **1-Line Drop-In:** `pyrattle.patch_huggingface(model)` or `pyrattle.torch_nn` (`VerifiedRMSNorm`, `VerifiedGELU`, `VerifiedLogSoftmax`, `VerifiedFlashAttention`, `VerifiedTransformerBlock`).
   2. **Custom Verified Training & GPU Kernels:** `@verified(target="metal")` / `pyrattle.autograd` + `torch.library.custom_op` with verified forward + backward passes.
@@ -86,7 +86,7 @@ PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` ma
 | **FlashAttention-2 GQA (`32Q/8KV × 1024 × 64`)** | `145.23 ms` (`128 MiB` $O(T^2)$) | Hand-written GPU, race risk | **`23.92 ms` CPU (`179.8 GF/s`, `6.07×`, `0 MiB`)**; **`671.5 GF/s` Fwd / `710.3 GF/s` Bwd on Metal** |
 | **2048×2048 `f16` GEMM & 4M GELU** | `6.20–10.06 ms` (NumPy) | Unproved memory safety | **`4.37 TFLOP/s` Metal `f16` GEMM (`3.93 ms`)**; **`0.87 ms` GELU (`7.16×–11.6×`)**; GPU write races blocked pre-codegen |
 
-- **Current Satisfaction Score:** **9.2 / 10** (macOS/CPU/PyTorch); CUDA PTX live NVIDIA hardware validation pending cloud GPU access.
+- **Proof & Stability Scope:** Kernels are formally proved on frozen `PyVIR` (`X-PyRattle-Proof-SHA256` attests kernels); lowering is 4-way differentially fuzzed. `--backend cuda` and Lean 4 export are marked **Experimental** pending live NVIDIA hardware CI. Single-stream M3 Pro numbers are supplemented by a reproducible multi-client (`1/4/8`) concurrency harness and model-accuracy KL gates.
 
 ---
 
@@ -107,7 +107,7 @@ PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` ma
 | **1M-Tick Timestamp Binary Search** | `3.38 µs` | Fast, unproved | **`0.38 µs` (`9.0×`)** + termination proved |
 | **`NaN`/`Inf` & Binary Tamper Audit** | Runtime surprises | None | **`RULE FP_FINITE` + C11 `isfinite` traps + `83–443 µs` TCB check + 1-bit tamper detection** |
 
-- **Current Satisfaction Score:** **9.1 / 10**.
+- **Proof Scope:** Fixed-point overflow, termination, and `finite(x)` (`RULE FP_FINITE`) are proved on frozen `PyVIR` and independently re-audited by `pyrattle-check` (`witnesses_bound=true`).
 
 ---
 
@@ -128,7 +128,7 @@ PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` ma
 | **JSON, Protobuf, CRC-32, Varint, RLE** | `16.8 ms` (50K varints) | Manual bounds / C ext | **`92.2 µs` varints (`182×`)**, **`3.31 GB/s` RLE (`70×`)**, **`0.28–0.32 GB/s` CRC-32**, zero-OOB JSON & Protobuf |
 | **Supply-Chain & Runtime Safety** | Interpreter overhead | Silent UB / overrun | **Independent `pyrattle-check` TCB (`32+` attacks blocked)**, pre-`dlopen` SHA-256, **8.4 KiB Borrow Registry** |
 
-- **Current Satisfaction Score:** **9.0 / 10**.
+- **Proof Scope:** Array/stack bounds, `while` termination, and `i64` overflow are proved on frozen `PyVIR` + Z3 `unsat`; lowering is differentially fuzzed against the `PyVIR` VM oracle.
 
 ---
 
@@ -148,7 +148,7 @@ PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` ma
 | **Arrow UTF-8 String Views (`format=b'u'`)** | Python `str` loop | Copy to Python strings | **Zero-copy `(offsets: Slice[i32], data: Slice[u8], valid: Slice[u8])`**, nulls preserved |
 | **Polars / DuckDB / PyArrow Seam** | Row callbacks | Heavy `rustc`/CMake toolchain | **1 decorator (`@verified_udf`)**, `1.95 MiB` wheel, **zero `rustc`**, immutable writes trapped |
 
-- **Current Satisfaction Score:** **8.9 / 10**.
+- **Proof Scope:** Arrow UDF kernels enforce **No-Proof-No-UDF** via `pyrattle-check`; host validity-bitmap marshalling is unit/property tested.
 
 ---
 
@@ -169,7 +169,7 @@ PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` ma
 | **Proof Closure & CI Speed** | No formal proof | No solver backing | **19/19 modules, `1,024` obs, `520/520` Z3 `unsat`**; **39/39 CI stages in `94.3s`** |
 | **Environment Diagnostics & Hygiene** | Manual setup | Ad-hoc checks | **`pyrattle doctor --json`** live self-test, `pyrattle-mcp` injection hardening, PEP 740 attestations |
 
-- **Current Satisfaction Score:** **9.2 / 10**.
+- **Proof Scope:** Final `pyrattle-check` verification can never be bypassed by repair hooks; `pyrattle fix` defaults to dry-run preview (`--apply` requires explicit opt-in).
 
 ---
 

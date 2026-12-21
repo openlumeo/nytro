@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Local & CI Verification Gate for PyRattle (`v2.0.0`).
+"""Unified Local & CI Verification Gate for PyRattle (`v2.3.0`).
 
 Runs the complete end-to-end verification pipeline from a clean checkout:
   1. `cargo test --workspace` (Rust TCB, AEgraph, VM, Borrow Registry unit tests)
@@ -149,7 +149,10 @@ def main() -> None:
         ("37/41 v33 Built-in `pyrattle lsp` & VS Code Extension", "benchmarks/test_v33_lsp_server.py"),
         ("38/41 v34 `@verified_struct` & Chunked/Live Data Integration", "benchmarks/test_v34_structs_and_live_data.py"),
         ("39/41 v35 Full Dynamic-Huffman DEFLATE / zlib / gzip", "benchmarks/test_v35_deflate_zlib_full.py"),
-        ("40/41 v36 `Slice[Struct]`, Field Postconditions & 5-Persona Docs", "benchmarks/test_v36_struct_slices_docs.py"),
+        ("40/44 v36 `Slice[Struct]`, Field Postconditions & 5-Persona Docs", "benchmarks/test_v36_struct_slices_docs.py"),
+        ("41/44 v37 Phase 1: 6-Layer Lockstep, KernelTable & Accuracy Gate", "benchmarks/test_v37_phase1_discipline.py"),
+        ("42/44 v38 Phase 2: Paged-KV, Continuous Batching & Concurrency", "benchmarks/test_v38_phase2_serving_throughput.py"),
+        ("43/44 v39 Phase 3: GGUF/BPE, NVFP4/MXFP8/MoE & BATCH_INVARIANT", "benchmarks/test_v39_phase3_gguf_moe_mask.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
@@ -157,7 +160,7 @@ def main() -> None:
         ("sec4 MEDIUM-4 Prometheus Label-Injection Blocked", "python/tests/test_prometheus_label_injection_blocked.py"),
     ]
     if not args.skip_benchmarks:
-        suites.append(("41/41 Core 4 Verticals + Borrow Registry Benchmarks", "benchmarks/run_all.py"))
+        suites.append(("44/44 Core 4 Verticals + Borrow Registry Benchmarks", "benchmarks/run_all.py"))
 
     for label, script in suites:
         dt = run_step(label, [py, str(ROOT / script)], env=env)
