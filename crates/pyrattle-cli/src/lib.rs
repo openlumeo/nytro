@@ -196,7 +196,13 @@ pub fn compile_python_file_with_backend(
             )
         } else {
             let verified = verifier::verify_module_with_aegraph(&module, Some(&ae_stats))
-                .map_err(|e| format!("{e}\n{}", e.to_json()))?;
+                .map_err(|e| {
+                    format!(
+                        "{}\n{}",
+                        e.format_diagnostic(&input_py.display().to_string(), &src),
+                        e.to_json()
+                    )
+                })?;
             let _ = cas::store_artifacts(
                 &cas_dir,
                 &verified.pyvir_sha256,

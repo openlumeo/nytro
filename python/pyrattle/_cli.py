@@ -22,6 +22,10 @@ def main_cli() -> None:
         from pyrattle.ci_tools import main as diff_main
 
         raise SystemExit(diff_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "fix":
+        from pyrattle.fix import main as fix_main
+
+        raise SystemExit(fix_main(sys.argv[2:]))
     _exec_bin("pyrattle")
 
 

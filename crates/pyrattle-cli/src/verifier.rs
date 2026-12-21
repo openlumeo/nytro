@@ -53,22 +53,158 @@ pub struct VerifyError {
     pub span: Span,
     pub message: String,
     pub counterexample: Option<String>,
+    /// Concrete `(symbol, value)` assignments extracted from Z3 `(get-model)` or interval witnesses.
+    pub z3_model: Option<Vec<(String, String)>>,
+    /// Concrete 1-line fix-it suggestion for humans and AI coding agents.
+    pub suggestion: Option<String>,
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn humanize_smt_sym(sym: &str) -> String {
+    if let Some(rest) = sym.strip_prefix("len_") {
+        return format!("len({rest})");
+    }
+    if let Some(rest) = sym.strip_prefix("rows_") {
+        return format!("rows({rest})");
+    }
+    if let Some(rest) = sym.strip_prefix("cols_") {
+        return format!("cols({rest})");
+    }
+    if let Some(rest) = sym.strip_prefix("dim0_") {
+        return format!("dim0({rest})");
+    }
+    if let Some(rest) = sym.strip_prefix("dim1_") {
+        return format!("dim1({rest})");
+    }
+    if let Some(rest) = sym.strip_prefix("dim2_") {
+        return format!("dim2({rest})");
+    }
+    if sym == "_idx" {
+        return "index".into();
+    }
+    sym.to_string()
 }
 
 impl VerifyError {
+    pub fn with_details(
+        mut self,
+        z3_model: Option<Vec<(String, String)>>,
+        suggestion: Option<String>,
+    ) -> Self {
+        if z3_model.is_some() {
+            self.z3_model = z3_model;
+        }
+        if suggestion.is_some() {
+            self.suggestion = suggestion;
+        }
+        self
+    }
+
+    pub fn format_model_inline(&self) -> Option<String> {
+        let model = self.z3_model.as_ref()?;
+        if model.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = model
+            .iter()
+            .map(|(k, v)| format!("{} = {v}", humanize_smt_sym(k)))
+            .collect();
+        Some(parts.join(", "))
+    }
+
+    /// Render a Rust-compiler-style source-span caret diagnostic with Z3 counterexample & fix hint.
+    pub fn format_diagnostic(&self, filename: &str, src: &str) -> String {
+        let mut out = String::new();
+        let _ = writeln!(&mut out, "error[{}]: {}", self.code, self.message);
+        let _ = writeln!(
+            &mut out,
+            "  --> {}:{}:{} (in `{}`)",
+            filename, self.span.line, self.span.col, self.function
+        );
+        let lines: Vec<&str> = src.lines().collect();
+        if self.span.line >= 1 && self.span.line <= lines.len() {
+            let line_idx = self.span.line - 1;
+            let width = self.span.line.to_string().len().max(2);
+            let pad = " ".repeat(width);
+            let _ = writeln!(&mut out, "{pad} |");
+            if line_idx > 0 {
+                let _ = writeln!(&mut out, "{:>width$} | {}", line_idx, lines[line_idx - 1]);
+            }
+            let cur_line = lines[line_idx];
+            let _ = writeln!(&mut out, "{:>width$} | {}", self.span.line, cur_line);
+            let col0 = self.span.col.saturating_sub(1).min(cur_line.len());
+            let trimmed_start = cur_line.len() - cur_line.trim_start().len();
+            let caret_start = if col0 > trimmed_start { col0 } else { trimmed_start };
+            let remaining = cur_line.len().saturating_sub(caret_start).max(1);
+            let caret_len = remaining.min(24).max(1);
+            let _ = writeln!(
+                &mut out,
+                "{pad} | {}{}",
+                " ".repeat(caret_start),
+                "^".repeat(caret_len)
+            );
+            let _ = writeln!(&mut out, "{pad} |");
+        }
+        if let Some(m) = self.format_model_inline() {
+            let _ = writeln!(&mut out, "  = counterexample (z3): {m}");
+        } else if let Some(ce) = &self.counterexample {
+            let _ = writeln!(&mut out, "  = counterexample: {ce}");
+        }
+        if let Some(help) = &self.suggestion {
+            let _ = writeln!(&mut out, "  = help: {help}");
+        }
+        out.trim_end().to_string()
+    }
+
     pub fn to_json(&self) -> String {
         let ce = match &self.counterexample {
-            Some(s) => format!("\"{}\"", s.replace('"', "\\\"")),
+            Some(s) => format!("\"{}\"", json_escape_str(s)),
+            None => "null".into(),
+        };
+        let z3_j = match &self.z3_model {
+            Some(pairs) if !pairs.is_empty() => {
+                let kvs: Vec<String> = pairs
+                    .iter()
+                    .map(|(k, v)| {
+                        format!(
+                            "\"{}\":\"{}\"",
+                            json_escape_str(&humanize_smt_sym(k)),
+                            json_escape_str(v)
+                        )
+                    })
+                    .collect();
+                format!("{{{}}}", kvs.join(","))
+            }
+            _ => "null".into(),
+        };
+        let sug_j = match &self.suggestion {
+            Some(s) => format!("\"{}\"", json_escape_str(s)),
             None => "null".into(),
         };
         format!(
-            "{{\"status\":\"FAIL\",\"code\":\"{}\",\"function\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\",\"counterexample\":{}}}",
+            "{{\"status\":\"FAIL\",\"code\":\"{}\",\"function\":\"{}\",\"line\":{},\"col\":{},\"message\":\"{}\",\"counterexample\":{},\"z3_model\":{},\"suggestion\":{}}}",
             self.code,
-            self.function,
+            json_escape_str(&self.function),
             self.span.line,
             self.span.col,
-            self.message.replace('"', "\\\""),
-            ce
+            json_escape_str(&self.message),
+            ce,
+            z3_j,
+            sug_j
         )
     }
 }
@@ -80,8 +216,13 @@ impl std::fmt::Display for VerifyError {
             "[{}] {} ({}:{}): {}",
             self.code, self.function, self.span.line, self.span.col, self.message
         )?;
-        if let Some(ce) = &self.counterexample {
+        if let Some(m) = self.format_model_inline() {
+            write!(f, " | counterexample (z3): {m}")?;
+        } else if let Some(ce) = &self.counterexample {
             write!(f, " | counterexample: {ce}")?;
+        }
+        if let Some(help) = &self.suggestion {
+            write!(f, " | help: {help}")?;
         }
         Ok(())
     }
@@ -457,6 +598,8 @@ pub fn verify_module_with_aegraph(
         span: Span::new(1, 1),
         message: format!("independent pyrattle-checker rejected generated cert: {e}"),
         counterexample: None,
+        z3_model: None,
+        suggestion: None,
     })?;
 
     Ok(VerifiedArtifacts {
@@ -504,6 +647,8 @@ impl<'a> FnVerifier<'a> {
             span,
             message: msg.into(),
             counterexample: ce,
+            z3_model: None,
+            suggestion: None,
         }
     }
 
@@ -1306,12 +1451,17 @@ impl<'a> FnVerifier<'a> {
                     self.fail("UNBOUND_BUF", *span, format!("unknown buffer `{buf}`"), None)
                 })?;
                 if !buf_ty.is_mut_slice() {
-                    return Err(self.fail(
-                        "IMMUTABLE_WRITE",
-                        *span,
-                        format!("cannot mutate read-only `Slice` `{buf}` (declare as `MutSlice[...]`)"),
-                        None,
-                    ));
+                    return Err(self
+                        .fail(
+                            "IMMUTABLE_WRITE",
+                            *span,
+                            format!("cannot mutate read-only `Slice` `{buf}` (declare as `MutSlice[...]`)"),
+                            None,
+                        )
+                        .with_details(
+                            None,
+                            Some(format!("change parameter `{buf}: Slice[...]` to `{buf}: MutSlice[...]`")),
+                        ));
                 }
                 self.verify_bounds(env, buf, index, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
@@ -1330,12 +1480,17 @@ impl<'a> FnVerifier<'a> {
                     ));
                 }
                 if !buf_ty.is_mut_slice() {
-                    return Err(self.fail(
-                        "IMMUTABLE_WRITE",
-                        *span,
-                        format!("cannot mutate read-only `Slice2D` `{buf}` (declare as `MutSlice2D[...]`)"),
-                        None,
-                    ));
+                    return Err(self
+                        .fail(
+                            "IMMUTABLE_WRITE",
+                            *span,
+                            format!("cannot mutate read-only `Slice2D` `{buf}` (declare as `MutSlice2D[...]`)"),
+                            None,
+                        )
+                        .with_details(
+                            None,
+                            Some(format!("change parameter `{buf}: Slice2D[...]` to `{buf}: MutSlice2D[...]`")),
+                        ));
                 }
                 self.verify_bounds_2d_native(env, buf, row, col, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
@@ -1354,12 +1509,17 @@ impl<'a> FnVerifier<'a> {
                     ));
                 }
                 if !buf_ty.is_mut_slice() {
-                    return Err(self.fail(
-                        "IMMUTABLE_WRITE",
-                        *span,
-                        format!("cannot mutate read-only `Slice3D` `{buf}` (declare as `MutSlice3D[...]`)"),
-                        None,
-                    ));
+                    return Err(self
+                        .fail(
+                            "IMMUTABLE_WRITE",
+                            *span,
+                            format!("cannot mutate read-only `Slice3D` `{buf}` (declare as `MutSlice3D[...]`)"),
+                            None,
+                        )
+                        .with_details(
+                            None,
+                            Some(format!("change parameter `{buf}: Slice3D[...]` to `{buf}: MutSlice3D[...]`")),
+                        ));
                 }
                 self.verify_bounds_3d_native(env, buf, i0, i1, i2, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
@@ -1660,15 +1820,23 @@ impl<'a> FnVerifier<'a> {
                                     ));
                                 };
                                 if dmax >= 0 {
-                                    return Err(self.fail(
-                                        "TERMINATION_FAIL",
-                                        *span,
-                                        format!(
-                                            "termination measure `{}` may not decrease (max delta={dmax} >= 0)",
-                                            meas.format_canonical()
-                                        ),
-                                        Some(format!("delta_max={dmax} >= 0 (possible infinite loop)")),
-                                    ));
+                                    return Err(self
+                                        .fail(
+                                            "TERMINATION_FAIL",
+                                            *span,
+                                            format!(
+                                                "termination measure `{}` may not decrease (max delta={dmax} >= 0)",
+                                                meas.format_canonical()
+                                            ),
+                                            Some(format!("delta_max={dmax} >= 0 (possible infinite loop)")),
+                                        )
+                                        .with_details(
+                                            Some(vec![("delta_max".into(), dmax.to_string())]),
+                                            Some(format!(
+                                                "ensure `{}` strictly decreases on every branch of the `while` loop",
+                                                meas.format_canonical()
+                                            )),
+                                        ));
                                 }
                                 if dmax > worst_delta {
                                     worst_delta = dmax;
@@ -2055,15 +2223,20 @@ impl<'a> FnVerifier<'a> {
                                     F64Sign::Any
                                 }
                                 _ => {
-                                    return Err(self.fail(
-                                        "DIV_BY_ZERO",
-                                        *span,
-                                        format!(
-                                            "floating-point divisor `{}` not proved strictly non-zero",
-                                            rhs.format_canonical()
-                                        ),
-                                        Some(format!("{} = 0.0", rhs.format_canonical())),
-                                    ));
+                                    let rhs_s = rhs.format_canonical();
+                                    return Err(self
+                                        .fail(
+                                            "DIV_BY_ZERO",
+                                            *span,
+                                            format!(
+                                                "floating-point divisor `{rhs_s}` not proved strictly non-zero"
+                                            ),
+                                            Some(format!("{rhs_s} = 0.0")),
+                                        )
+                                        .with_details(
+                                            Some(vec![(rhs_s.clone(), "0.0".into())]),
+                                            Some(format!("add `requires({rhs_s} > 0.0)`")),
+                                        ));
                                 }
                             }
                         }
@@ -2103,15 +2276,20 @@ impl<'a> FnVerifier<'a> {
                     }
                     BinOp::FloorDiv | BinOp::Div | BinOp::Mod => {
                         if blo <= 0 && bhi >= 0 {
-                            return Err(self.fail(
-                                "DIV_BY_ZERO",
-                                *span,
-                                format!(
-                                    "integer divisor `{}` interval [{blo}, {bhi}] may be zero",
-                                    rhs.format_canonical()
-                                ),
-                                Some(format!("{} = 0", rhs.format_canonical())),
-                            ));
+                            let rhs_s = rhs.format_canonical();
+                            return Err(self
+                                .fail(
+                                    "DIV_BY_ZERO",
+                                    *span,
+                                    format!(
+                                        "integer divisor `{rhs_s}` interval [{blo}, {bhi}] may be zero"
+                                    ),
+                                    Some(format!("{rhs_s} = 0")),
+                                )
+                                .with_details(
+                                    Some(vec![(rhs_s.clone(), "0".into())]),
+                                    Some(format!("add `requires({rhs_s} >= 1)`")),
+                                ));
                         }
                         self.rules.push(format!("RULE DIV_NONZERO_INT LO {blo} HI {bhi}"));
                         let (lo, hi) = if *op == BinOp::Mod && blo > 0 {
@@ -2178,12 +2356,18 @@ impl<'a> FnVerifier<'a> {
                             F64Sign::StrictPos => F64Sign::StrictPos,
                             F64Sign::NonNeg => F64Sign::NonNeg,
                             _ => {
-                                return Err(self.fail(
-                                    "SQRT_DOMAIN",
-                                    *span,
-                                    "argument to `sqrt(...)` not proved non-negative",
-                                    Some("arg = -1.0".into()),
-                                ));
+                                let arg_s = args[0].format_canonical();
+                                return Err(self
+                                    .fail(
+                                        "SQRT_DOMAIN",
+                                        *span,
+                                        format!("argument `{arg_s}` to `sqrt(...)` not proved non-negative"),
+                                        Some(format!("{arg_s} = -1.0")),
+                                    )
+                                    .with_details(
+                                        Some(vec![(arg_s.clone(), "-1.0".into())]),
+                                        Some(format!("add `requires({arg_s} > 0.0)` or `requires({arg_s} >= 0.0)`")),
+                                    ));
                             }
                         };
                         Ok((if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 }, None, out))
@@ -2191,12 +2375,18 @@ impl<'a> FnVerifier<'a> {
                     "log" if args.len() == 1 => {
                         let (at, _, s) = self.verify_expr(env, &args[0], *span)?;
                         if s != F64Sign::StrictPos {
-                            return Err(self.fail(
-                                "LOG_DOMAIN",
-                                *span,
-                                "argument to `log(...)` not proved strictly positive (> 0.0)",
-                                Some("arg = 0.0 or negative -> -inf / NaN".into()),
-                            ));
+                            let arg_s = args[0].format_canonical();
+                            return Err(self
+                                .fail(
+                                    "LOG_DOMAIN",
+                                    *span,
+                                    format!("argument `{arg_s}` to `log(...)` not proved strictly positive (> 0.0)"),
+                                    Some(format!("{arg_s} = 0.0 (log(0) -> -inf)")),
+                                )
+                                .with_details(
+                                    Some(vec![(arg_s.clone(), "0.0".into())]),
+                                    Some(format!("add `requires({arg_s} > 0.0)`")),
+                                ));
                         }
                         self.rules.push("RULE LOG_DOMAIN_F64 SIGN STRICT_POS".to_string());
                         Ok((if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 }, None, F64Sign::Any))
@@ -2445,30 +2635,49 @@ impl<'a> FnVerifier<'a> {
 
         // 5. Tier-1 Z3 SMT Escalation: discharge nonlinear / modulo / strided bounds via QF_NIA
         //    and bind the exact VC SHA-256 into `.pyrcert` for independent `pyrattle-check` replay!
-        if let Some((vc_full, vc_push_body)) = build_bounds_smt_vc(env, buf, index) {
-            if run_z3_unsat(&vc_full) {
-                let vc_sha = sha256_hex(vc_full.as_bytes());
-                self.rules.push(format!("RULE BOUNDS_SMT {buf} VC_SHA256 {vc_sha}"));
-                let _ = writeln!(
-                    &mut self.smt2_buf,
-                    "; VC BOUNDS_SMT {buf} at line {} sha256={vc_sha}\n(push 1)\n{vc_push_body}(check-sat)\n(pop 1)",
-                    span.line
-                );
-                return Ok(());
+        //    If Z3 returns `sat`, extract concrete `(var, val)` counterexample model immediately!
+        let mut z3_model: Option<Vec<(String, String)>> = None;
+        if let Some((vc_full, vc_push_body, syms, idx_smt)) = build_bounds_smt_vc(env, buf, index) {
+            match run_z3_check_and_model(&vc_full, &syms, Some(&idx_smt)) {
+                Z3Outcome::Unsat => {
+                    let vc_sha = sha256_hex(vc_full.as_bytes());
+                    self.rules.push(format!("RULE BOUNDS_SMT {buf} VC_SHA256 {vc_sha}"));
+                    let _ = writeln!(
+                        &mut self.smt2_buf,
+                        "; VC BOUNDS_SMT {buf} at line {} sha256={vc_sha}\n(push 1)\n{vc_push_body}(check-sat)\n(pop 1)",
+                        span.line
+                    );
+                    return Ok(());
+                }
+                Z3Outcome::Sat(model) if !model.is_empty() => {
+                    z3_model = Some(model);
+                }
+                _ => {}
             }
         }
 
-        let ce = format!(
-            "cannot prove 0 <= {} < len({buf}) (derived index interval={:?}, min len({buf})={len_lo})",
-            index.format_canonical(),
-            idx_iv
-        );
-        Err(self.fail(
-            "OUT_OF_BOUNDS",
-            span,
-            format!("potential out-of-bounds access `{buf}[{}]`", index.format_canonical()),
-            Some(ce),
-        ))
+        let idx_canon = index.format_canonical();
+        let sug = suggest_1d_bounds_fix(env, buf, index, &idx_canon);
+        let ce = if let Some(ref m) = z3_model {
+            let parts: Vec<String> = m
+                .iter()
+                .map(|(k, v)| format!("{}={v}", humanize_smt_sym(k)))
+                .collect();
+            format!("Z3 model: {} (violates 0 <= {idx_canon} < len({buf}))", parts.join(", "))
+        } else {
+            format!(
+                "cannot prove 0 <= {idx_canon} < len({buf}) (derived index interval={:?}, min len({buf})={len_lo})",
+                idx_iv
+            )
+        };
+        Err(self
+            .fail(
+                "OUT_OF_BOUNDS",
+                span,
+                format!("potential out-of-bounds access `{buf}[{idx_canon}]`"),
+                Some(ce),
+            )
+            .with_details(z3_model, sug))
     }
 
     /// Formally proves native 2D bounds `0 <= row < rows(buf)` AND `0 <= col < cols(buf)`
@@ -2547,36 +2756,44 @@ impl<'a> FnVerifier<'a> {
         };
 
         let Some((r_lo, r_slack)) = prove_dim(row, row_iv, &rows_node) else {
-            return Err(self.fail(
-                "OUT_OF_BOUNDS",
-                span,
-                format!(
-                    "potential 2D row out-of-bounds `{buf}[{}, {}]`",
-                    row.format_canonical(),
-                    col.format_canonical()
-                ),
-                Some(format!(
-                    "cannot prove 0 <= {} < rows({buf}) (row interval={:?})",
-                    row.format_canonical(),
-                    row_iv
-                )),
-            ));
+            let z3_m = query_dim_bounds_model(env, &rows_node, row);
+            let sug = suggest_dim_bounds_fix(env, "rows", buf, row);
+            return Err(self
+                .fail(
+                    "OUT_OF_BOUNDS",
+                    span,
+                    format!(
+                        "potential 2D row out-of-bounds `{buf}[{}, {}]`",
+                        row.format_canonical(),
+                        col.format_canonical()
+                    ),
+                    Some(format!(
+                        "cannot prove 0 <= {} < rows({buf}) (row interval={:?})",
+                        row.format_canonical(),
+                        row_iv
+                    )),
+                )
+                .with_details(z3_m, sug));
         };
         let Some((c_lo, c_slack)) = prove_dim(col, col_iv, &cols_node) else {
-            return Err(self.fail(
-                "OUT_OF_BOUNDS",
-                span,
-                format!(
-                    "potential 2D col out-of-bounds `{buf}[{}, {}]`",
-                    row.format_canonical(),
-                    col.format_canonical()
-                ),
-                Some(format!(
-                    "cannot prove 0 <= {} < cols({buf}) (col interval={:?})",
-                    col.format_canonical(),
-                    col_iv
-                )),
-            ));
+            let z3_m = query_dim_bounds_model(env, &cols_node, col);
+            let sug = suggest_dim_bounds_fix(env, "cols", buf, col);
+            return Err(self
+                .fail(
+                    "OUT_OF_BOUNDS",
+                    span,
+                    format!(
+                        "potential 2D col out-of-bounds `{buf}[{}, {}]`",
+                        row.format_canonical(),
+                        col.format_canonical()
+                    ),
+                    Some(format!(
+                        "cannot prove 0 <= {} < cols({buf}) (col interval={:?})",
+                        col.format_canonical(),
+                        col_iv
+                    )),
+                )
+                .with_details(z3_m, sug));
         };
         let (cols_lo, _) = env.graph.interval(&cols_node);
         // Since `0 <= col <= cols(buf) - c_slack` with `c_slack >= 1`, `cols(buf) >= 1` holds!
@@ -2662,28 +2879,43 @@ impl<'a> FnVerifier<'a> {
         };
 
         let Some((d0_lo, d0_slack)) = prove_dim(i0, iv0, &format!("dim0_{buf}")) else {
-            return Err(self.fail(
-                "OUT_OF_BOUNDS",
-                span,
-                format!("potential 3D dim0 out-of-bounds `{buf}[{}, {}, {}]`", i0.format_canonical(), i1.format_canonical(), i2.format_canonical()),
-                Some(format!("cannot prove 0 <= {} < dim0({buf}) (interval={:?})", i0.format_canonical(), iv0)),
-            ));
+            let dnode = format!("dim0_{buf}");
+            let z3_m = query_dim_bounds_model(env, &dnode, i0);
+            let sug = suggest_dim_bounds_fix(env, "dim0", buf, i0);
+            return Err(self
+                .fail(
+                    "OUT_OF_BOUNDS",
+                    span,
+                    format!("potential 3D dim0 out-of-bounds `{buf}[{}, {}, {}]`", i0.format_canonical(), i1.format_canonical(), i2.format_canonical()),
+                    Some(format!("cannot prove 0 <= {} < dim0({buf}) (interval={:?})", i0.format_canonical(), iv0)),
+                )
+                .with_details(z3_m, sug));
         };
         let Some((d1_lo, d1_slack)) = prove_dim(i1, iv1, &format!("dim1_{buf}")) else {
-            return Err(self.fail(
-                "OUT_OF_BOUNDS",
-                span,
-                format!("potential 3D dim1 out-of-bounds `{buf}[{}, {}, {}]`", i0.format_canonical(), i1.format_canonical(), i2.format_canonical()),
-                Some(format!("cannot prove 0 <= {} < dim1({buf}) (interval={:?})", i1.format_canonical(), iv1)),
-            ));
+            let dnode = format!("dim1_{buf}");
+            let z3_m = query_dim_bounds_model(env, &dnode, i1);
+            let sug = suggest_dim_bounds_fix(env, "dim1", buf, i1);
+            return Err(self
+                .fail(
+                    "OUT_OF_BOUNDS",
+                    span,
+                    format!("potential 3D dim1 out-of-bounds `{buf}[{}, {}, {}]`", i0.format_canonical(), i1.format_canonical(), i2.format_canonical()),
+                    Some(format!("cannot prove 0 <= {} < dim1({buf}) (interval={:?})", i1.format_canonical(), iv1)),
+                )
+                .with_details(z3_m, sug));
         };
         let Some((d2_lo, d2_slack)) = prove_dim(i2, iv2, &format!("dim2_{buf}")) else {
-            return Err(self.fail(
-                "OUT_OF_BOUNDS",
-                span,
-                format!("potential 3D dim2 out-of-bounds `{buf}[{}, {}, {}]`", i0.format_canonical(), i1.format_canonical(), i2.format_canonical()),
-                Some(format!("cannot prove 0 <= {} < dim2({buf}) (interval={:?})", i2.format_canonical(), iv2)),
-            ));
+            let dnode = format!("dim2_{buf}");
+            let z3_m = query_dim_bounds_model(env, &dnode, i2);
+            let sug = suggest_dim_bounds_fix(env, "dim2", buf, i2);
+            return Err(self
+                .fail(
+                    "OUT_OF_BOUNDS",
+                    span,
+                    format!("potential 3D dim2 out-of-bounds `{buf}[{}, {}, {}]`", i0.format_canonical(), i1.format_canonical(), i2.format_canonical()),
+                    Some(format!("cannot prove 0 <= {} < dim2({buf}) (interval={:?})", i2.format_canonical(), iv2)),
+                )
+                .with_details(z3_m, sug));
         };
         self.rules.push(format!(
             "RULE BOUNDS_3D {buf} D0_LO {d0_lo} D0_SLACK {d0_slack} D1_LO {d1_lo} D1_SLACK {d1_slack} D2_LO {d2_lo} D2_SLACK {d2_slack}"
@@ -2713,14 +2945,28 @@ impl<'a> FnVerifier<'a> {
             _ => (i64::MIN as i128, i64::MAX as i128),
         };
         if r_lo < i64::MIN as i128 || r_hi > i64::MAX as i128 {
-            return Err(self.fail(
-                "INT_OVERFLOW",
-                span,
-                format!(
-                    "i64 `{op}` may overflow: [{a_lo}, {a_hi}] {op} [{b_lo}, {b_hi}] = [{r_lo}, {r_hi}]"
-                ),
-                Some(format!("a={a_hi}, b={b_hi}, result={r_hi} > i64::MAX")),
-            ));
+            let (wa, wb, wr) = if r_hi > i64::MAX as i128 {
+                (a_hi, b_hi, r_hi)
+            } else {
+                (a_lo, b_lo, r_lo)
+            };
+            return Err(self
+                .fail(
+                    "INT_OVERFLOW",
+                    span,
+                    format!(
+                        "i64 `{op}` may overflow: [{a_lo}, {a_hi}] {op} [{b_lo}, {b_hi}] = [{r_lo}, {r_hi}]"
+                    ),
+                    Some(format!("a={wa}, b={wb}, result={wr} outside i64")),
+                )
+                .with_details(
+                    Some(vec![
+                        ("lhs".into(), wa.to_string()),
+                        ("rhs".into(), wb.to_string()),
+                        ("result".into(), wr.to_string()),
+                    ]),
+                    Some("add `requires(all_in(buf, lo, hi))` or integer parameter bounds (e.g. `requires(x >= -1000000)` and `requires(x <= 1000000)`)".into()),
+                ));
         }
         self.rules.push(format!(
             "RULE OVERFLOW_INT {op} A {a_lo} {a_hi} B {b_lo} {b_hi} TARGET {} {}",
@@ -3062,6 +3308,8 @@ fn check_gpu_loop_race_free(
                             "threads t1=0, t2=1 collide writing `{buf}` at non-injective index `{}`",
                             index.format_canonical()
                         )),
+                        z3_model: None,
+                        suggestion: Some(format!("index `{buf}` by `{tid_var}` directly so every GPU thread writes a disjoint element")),
                     });
                 }
                 check_gpu_expr_no_mut_cross_read(fn_name, tid_var, value, outer_env)?;
@@ -3078,6 +3326,8 @@ fn check_gpu_loop_race_free(
                         "GPU data race: concurrent threads mutate shared scalar `{name}` without atomic/reduction"
                     ),
                     counterexample: Some(format!("threads t1=0, t2=1 race on `{name}`")),
+                    z3_model: None,
+                    suggestion: Some(format!("compute `{name}` in a sequential loop or write per-thread outputs to a MutSlice")),
                 });
             }
             Stmt::Let { value, .. } | Stmt::AugAssign { value, .. } => {
@@ -3114,6 +3364,8 @@ fn check_gpu_expr_no_mut_cross_read(
                         index.format_canonical()
                     ),
                     counterexample: Some(format!("thread t1 reads `{buf}` modified concurrently by t2")),
+                    z3_model: None,
+                    suggestion: Some(format!("read `{buf}` only at thread index `{tid_var}` or pass a separate read-only `Slice`")),
                 });
             }
             check_gpu_expr_no_mut_cross_read(fn_name, tid_var, index, outer_env)
@@ -3175,6 +3427,8 @@ fn record_par_axis(
                 counterexample: Some(format!(
                     "thread t1=0 writing along `{prev}` collides with thread t2=1 writing along `{axis}` on `{buf}`"
                 )),
+                z3_model: None,
+                suggestion: Some(format!("write `{buf}` consistently along `{prev}` inside `prange`")),
             });
         }
         return Ok(());
@@ -3205,6 +3459,8 @@ fn check_par_pass1_writes(
                         counterexample: Some(format!(
                             "threads t1=0 and t2=1 race updating shared scalar `{name}`"
                         )),
+                        z3_model: None,
+                        suggestion: Some(format!("move `{name}` inside the `prange` body or use a sequential `range(...)` loop")),
                     });
                 }
             }
@@ -3222,6 +3478,8 @@ fn check_par_pass1_writes(
                             "threads t1=0, t2=1 can collide writing `{buf}[{}]`",
                             index.format_canonical()
                         )),
+                        z3_model: None,
+                        suggestion: Some(format!("partition writes to `{buf}` directly by `{par_var}` (`{buf}[{par_var}] = ...`)")),
                     });
                 }
                 record_par_axis(fn_name, buf, "1d", *span, buf_axes)?;
@@ -3248,6 +3506,8 @@ fn check_par_pass1_writes(
                             row.format_canonical(),
                             col.format_canonical()
                         )),
+                        z3_model: None,
+                        suggestion: Some(format!("partition 2D writes to `{buf}` by `{par_var}` on either row or col")),
                     });
                 };
                 record_par_axis(fn_name, buf, axis, *span, buf_axes)?;
@@ -3273,6 +3533,8 @@ fn check_par_pass1_writes(
                         counterexample: Some(format!(
                             "threads t1=0, t2=1 can collide writing 3D tensor `{buf}`"
                         )),
+                        z3_model: None,
+                        suggestion: Some(format!("partition 3D writes to `{buf}` by `{par_var}` on one axis")),
                     });
                 };
                 record_par_axis(fn_name, buf, axis, *span, buf_axes)?;
@@ -3284,6 +3546,8 @@ fn check_par_pass1_writes(
                     span: *span,
                     message: "nested `prange(...)` inside `prange(...)` is not supported; parallelize the outer loop only".into(),
                     counterexample: None,
+                    z3_model: None,
+                    suggestion: Some("change the inner `prange(...)` to `range(...)`".into()),
                 });
             }
             Stmt::ForRange { parallel: false, body, .. } | Stmt::While { body, .. } => {
@@ -3300,6 +3564,8 @@ fn check_par_pass1_writes(
                     span: *span,
                     message: "`break` directly inside `prange(...)` is forbidden (parallel iterations have no sequential abort order)".into(),
                     counterexample: None,
+                    z3_model: None,
+                    suggestion: Some("use a sequential `range(...)` loop when `break` is required".into()),
                 });
             }
             Stmt::Return(_, span) => {
@@ -3309,6 +3575,8 @@ fn check_par_pass1_writes(
                     span: *span,
                     message: "`return` inside `prange(...)` is forbidden (parallel iterations cannot early-return)".into(),
                     counterexample: None,
+                    z3_model: None,
+                    suggestion: Some("write outputs inside `prange(...)` and `return` after the loop".into()),
                 });
             }
             _ => {}
@@ -3385,6 +3653,8 @@ fn check_par_expr_reads(
                             "thread t1 reads `{buf}[{}]` concurrently modified by another thread",
                             index.format_canonical()
                         )),
+                        z3_model: None,
+                        suggestion: Some(format!("read from a separate input `Slice` or index `{buf}` by `{par_var}`")),
                     });
                 }
             }
@@ -3412,6 +3682,8 @@ fn check_par_expr_reads(
                             row.format_canonical(),
                             col.format_canonical()
                         )),
+                        z3_model: None,
+                        suggestion: Some(format!("read `{buf}` only inside thread `{par_var}`'s owned `{axis}` partition")),
                     });
                 }
             }
@@ -3438,6 +3710,8 @@ fn check_par_expr_reads(
                             i2.format_canonical()
                         ),
                         counterexample: Some(format!("thread t1 reads 3D `{buf}` modified concurrently by another thread")),
+                        z3_model: None,
+                        suggestion: Some(format!("read 3D `{buf}` only inside thread `{par_var}`'s owned `{axis}` partition")),
                     });
                 }
             }
@@ -3854,7 +4128,7 @@ fn expr_to_smt_int(
     }
 }
 
-fn build_bounds_smt_vc(env: &FluxEnv, buf: &str, index: &Expr) -> Option<(String, String)> {
+fn build_bounds_smt_vc(env: &FluxEnv, buf: &str, index: &Expr) -> Option<(String, String, Vec<String>, String)> {
     let mut syms: BTreeSet<String> = BTreeSet::new();
     let len_node = format!("len_{buf}");
     syms.insert(len_node.clone());
@@ -3969,7 +4243,15 @@ fn build_bounds_smt_vc(env: &FluxEnv, buf: &str, index: &Expr) -> Option<(String
     }
     let _ = writeln!(&mut push_body, "{}", rename(&goal));
 
-    Some((full, push_body))
+    let syms_vec: Vec<String> = syms.into_iter().collect();
+    Some((full, push_body, syms_vec, idx_smt))
+}
+
+#[derive(Clone, Debug)]
+enum Z3Outcome {
+    Unsat,
+    Sat(Vec<(String, String)>),
+    Unknown,
 }
 
 fn find_z3_bin() -> Option<String> {
@@ -3989,10 +4271,36 @@ fn find_z3_bin() -> Option<String> {
     None
 }
 
-fn run_z3_unsat(smt2: &str) -> bool {
+/// Runs Z3 on `smt2` (which ends with `(check-sat)`).
+/// - If `unsat`, returns `Z3Outcome::Unsat` immediately.
+/// - If `sat`, queries `(get-value (...))` in the SAME Z3 session (when `vars` is non-empty)
+///   and extracts exact concrete `(symbol, integer_value)` counterexample assignments!
+fn run_z3_check_and_model(
+    smt2: &str,
+    vars: &[String],
+    idx_smt: Option<&str>,
+) -> Z3Outcome {
     let Some(z3) = find_z3_bin() else {
-        return false;
+        return Z3Outcome::Unknown;
     };
+    let mut query = smt2.to_string();
+    let mut eval_labels: Vec<String> = Vec::new();
+    if !vars.is_empty() || idx_smt.is_some() {
+        let mut terms: Vec<String> = Vec::new();
+        for v in vars {
+            terms.push(v.clone());
+            eval_labels.push(v.clone());
+        }
+        if let Some(ix) = idx_smt {
+            if !vars.iter().any(|v| v == ix) {
+                terms.push(ix.to_string());
+                eval_labels.push("_idx".to_string());
+            }
+        }
+        if !terms.is_empty() {
+            let _ = writeln!(&mut query, "(get-value ({}))", terms.join(" "));
+        }
+    }
     let Ok(mut child) = Command::new(z3)
         .args(["-in", "-T:2"])
         .stdin(Stdio::piped())
@@ -4000,16 +4308,199 @@ fn run_z3_unsat(smt2: &str) -> bool {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return Z3Outcome::Unknown;
     };
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(smt2.as_bytes());
+        let _ = stdin.write_all(query.as_bytes());
     }
     let Ok(out) = child.wait_with_output() else {
-        return false;
+        return Z3Outcome::Unknown;
     };
-    if !out.status.success() {
-        return false;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut lines = stdout.lines();
+    let first = lines.next().unwrap_or("").trim();
+    if first == "unsat" {
+        return Z3Outcome::Unsat;
     }
-    String::from_utf8_lossy(&out.stdout).trim() == "unsat"
+    if first == "sat" {
+        let rest: String = lines.collect::<Vec<_>>().join(" ");
+        let vals = parse_z3_get_value(&rest, &eval_labels);
+        return Z3Outcome::Sat(vals);
+    }
+    Z3Outcome::Unknown
+}
+
+/// Parses Z3 `(get-value (...))` output `((x 0) (len_a 1) ((+ x 1) (- 2)))` into `(label, value)` pairs.
+fn parse_z3_get_value(raw: &str, labels: &[String]) -> Vec<(String, String)> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('(') || !trimmed.ends_with(')') {
+        return Vec::new();
+    }
+    let inner = &trimmed[1..trimmed.len() - 1];
+    let bytes = inner.as_bytes();
+    let mut pairs: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'(' {
+            let start = i;
+            let mut depth = 0i32;
+            while i < bytes.len() {
+                if bytes[i] == b'(' {
+                    depth += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+            pairs.push(inner[start..i].to_string());
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut out = Vec::new();
+    for (idx, p) in pairs.iter().enumerate() {
+        let p_in = p.trim();
+        if !(p_in.starts_with('(') && p_in.ends_with(')')) {
+            continue;
+        }
+        let body = p_in[1..p_in.len() - 1].trim();
+        // Skip first S-expr (the term), read the second S-expr (the value)
+        let b = body.as_bytes();
+        let mut pos = 0;
+        if b.first() == Some(&b'(') {
+            let mut depth = 0i32;
+            while pos < b.len() {
+                if b[pos] == b'(' {
+                    depth += 1;
+                } else if b[pos] == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        pos += 1;
+                        break;
+                    }
+                }
+                pos += 1;
+            }
+        } else {
+            while pos < b.len() && !b[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+        }
+        let val_raw = body[pos..].trim();
+        let val_clean = if val_raw.starts_with("(- ") && val_raw.ends_with(')') {
+            format!("-{}", val_raw[3..val_raw.len() - 1].trim())
+        } else {
+            val_raw.to_string()
+        };
+        if let Some(lbl) = labels.get(idx) {
+            if !val_clean.is_empty() {
+                out.push((lbl.clone(), val_clean));
+            }
+        }
+    }
+    out
+}
+
+/// Queries Z3 for a concrete counterexample violating `0 <= expr < dim_node` (for 2D/3D bounds).
+fn query_dim_bounds_model(env: &FluxEnv, dim_node: &str, expr: &Expr) -> Option<Vec<(String, String)>> {
+    let mut syms: BTreeSet<String> = BTreeSet::new();
+    syms.insert(dim_node.to_string());
+    let idx_smt = expr_to_smt_int(env, expr, &mut syms, 0)?;
+
+    let mut smt = String::new();
+    let _ = writeln!(&mut smt, "(set-logic QF_NIA)");
+    for s in &syms {
+        let _ = writeln!(&mut smt, "(declare-const {s} Int)");
+    }
+    for s in &syms {
+        let (lo, hi) = env.graph.interval(s);
+        if lo > i64::MIN as i128 / 2 {
+            let _ = writeln!(&mut smt, "(assert (>= {s} {}))", smt_int(lo));
+        }
+        if hi < i64::MAX as i128 / 2 {
+            let _ = writeln!(&mut smt, "(assert (<= {s} {}))", smt_int(hi));
+        }
+    }
+    for u in &syms {
+        for v in &syms {
+            if u != v {
+                if let Some(d) = env.graph.max_diff(u, v) {
+                    if d > i64::MIN as i128 / 2 && d < i64::MAX as i128 / 2 {
+                        let _ = writeln!(&mut smt, "(assert (<= (- {u} {v}) {}))", smt_int(d));
+                    }
+                }
+            }
+        }
+    }
+    let _ = writeln!(&mut smt, "(assert (not (and (>= {idx_smt} 0) (< {idx_smt} {dim_node}))))");
+    let _ = writeln!(&mut smt, "(check-sat)");
+
+    let syms_vec: Vec<String> = syms.into_iter().collect();
+    match run_z3_check_and_model(&smt, &syms_vec, Some(&idx_smt)) {
+        Z3Outcome::Sat(m) if !m.is_empty() => Some(m),
+        _ => None,
+    }
+}
+
+fn suggest_1d_bounds_fix(env: &FluxEnv, buf: &str, index: &Expr, idx_canon: &str) -> Option<String> {
+    if let Some(LinAtom::VarPlus(v, off)) = extract_lin_atom(index) {
+        if off > 0 {
+            return Some(format!(
+                "tighten loop upper bound by `{off}` (e.g. `range(0, len({buf}) - {off})`) or guard `{idx_canon} < len({buf})`"
+            ));
+        }
+        if off == 0 {
+            // Check if `v` is bounded by another slice's length `len_<other>`!
+            for node in &env.graph.nodes {
+                if let Some(other) = node.strip_prefix("len_") {
+                    if other != buf {
+                        if let Some(d) = env.graph.max_diff(&v, node) {
+                            if d <= -1 {
+                                return Some(format!(
+                                    "add `requires(len({buf}) == len({other}))` (or `requires(len({buf}) >= len({other}))`)"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(format!("add a precondition ensuring `0 <= {idx_canon} < len({buf})`"))
+}
+
+fn suggest_dim_bounds_fix(env: &FluxEnv, dim_fn: &str, buf: &str, index: &Expr) -> Option<String> {
+    let prefix = format!("{dim_fn}_");
+    if let Some(LinAtom::VarPlus(v, off)) = extract_lin_atom(index) {
+        if off == 0 {
+            for node in &env.graph.nodes {
+                if let Some(other) = node.strip_prefix(&prefix) {
+                    if other != buf {
+                        if let Some(d) = env.graph.max_diff(&v, node) {
+                            if d <= -1 {
+                                return Some(format!(
+                                    "add `requires({dim_fn}({buf}) == {dim_fn}({other}))`"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(format!(
+        "add a precondition ensuring `0 <= {} < {dim_fn}({buf})`",
+        index.format_canonical()
+    ))
 }

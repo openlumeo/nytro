@@ -1,4 +1,4 @@
-# `pyrattle` (v1.2.0 — Formally Verified Everyday Python: Security-Hardened + Multi-OS GitHub/PyPI CI & `pyrattle diff-proofs` Action + `pyrattle doctor` + Tuples & Tier-1 Z3 SMT + `patch_huggingface` + Standalone `pyrattle.llm` + 16/16 Live Z3 Closure)
+# `pyrattle` (v1.3.0 — Formally Verified Everyday Python: Live Z3 Counterexamples & Self-Healing `pyrattle fix` + MCP v2 + Security-Hardened + Multi-OS GitHub/PyPI CI & `pyrattle diff-proofs` Action + Standalone `pyrattle.llm` + 16/16 Live Z3 Closure)
 
 **PyRattle hardens the everyday Python layer** (formally verified `f16` mixed-precision & `int8`/`q4_0` quantized LLM inference, `RoPE` / `SwiGLU`, Transformer forward + backward autograd kernels, zero-copy PyTorch `torch.library` / `torch.compile` integration, Apple Silicon Metal GPU GEMM & FlashAttention-2, LLaMA-3 / Qwen GQA & KV-cache prefill/decode, columnar data pipelines, fixed-point financial engines, zero-copy security parsers/codecs, multi-core CPU `prange`, and Hopper PTX) by compiling a `@verified` Python subset through a frozen `PyVIR` IR into:
 
@@ -36,8 +36,9 @@
 ## Quick Start
 
 ```bash
-# 1. Check your environment, run PR proof-diff, & run the full 33-suite (35-stage) CI gate
+# 1. Check your environment, auto-fix failing proofs, run PR proof-diff, & run the full 34-suite (36-stage) CI gate
 pyrattle doctor
+pyrattle fix broken_kernel.py --apply
 pyrattle diff-proofs examples/ml_kernels.py examples/verified_v11_expressiveness.py --require-smt
 python3 scripts/run_ci.py
 
@@ -52,7 +53,7 @@ pyrattle-serve ~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf --port 808
 # 3. Build a ~1.9 MiB self-contained PEP 427 wheel + PEP 625 sdist + SHA256SUMS.txt (zero external build deps)
 python3 scripts/build_wheel.py --portable
 python3 scripts/build_sdist.py
-pip install --no-deps --force-reinstall dist/pyrattle-1.2.0-*.whl
+pip install --no-deps --force-reinstall dist/pyrattle-1.3.0-*.whl
 
 # 4. Build verified mixed-precision f16 & quantized q4_0 LLM kernels for CPU C11, Metal GPU, or Rust
 pyrattle build examples/ml_llm_quant.py --out-dir build --backend metal

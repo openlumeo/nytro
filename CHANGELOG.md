@@ -1,5 +1,12 @@
 # Changelog
 
+## `v1.3.0` (2026-12-21)
+- **Live Z3 `(get-model)` Concrete Counterexamples & Rust-Style Caret Diagnostics (`verifier.rs`, `VerificationError`):** When verification fails (1D/2D/3D `OUT_OF_BOUNDS`, nonlinear `QF_NIA` modulo bounds, `INT_OVERFLOW`, `DIV_BY_ZERO`, `SQRT_DOMAIN`, `LOG_DOMAIN`, `TERMINATION_FAIL`), PyRattle extracts exact concrete failing assignments directly from Z3 `(get-value ...)` (e.g., `i = 0, len(out) = 0, len(x) = 1`), renders source-span caret diagnostics (`--> file:line:col`, `^^^`), and suggests exact 1-line `requires(...)` / loop-bound fix-its.
+- **Multi-Step Self-Healing CEGIS Repair, `pyrattle fix` CLI & MCP v2 (`audit.rs`, `pyrattle_mcp.rs`, `python/pyrattle/fix.py`):**
+  - Added iterative multi-round CEGIS repair fixing up to 4 simultaneous bugs in one shot (e.g., `Slice` → `MutSlice` + `len(out) == len(x)` + `eps > 0.0`, 2D `rows`/`cols`, unbounded `i64` bounds) while refusing to weaken vacuous specs (`ESCALATE_VACUOUS_SPEC`).
+  - Added MCP v2 `pyrattle_explain` tool + enriched `pyrattle_repair` JSON with `z3_model`, `caret_diagnostic`, `strategies_applied`, and `candidate_patch`.
+  - Added `pyrattle fix <file.py> [--apply] [--json]` CLI (plus `pyrattle.explain_source` / `pyrattle.fix_source`) with unified diffs and mandatory independent `pyrattle-check` gating before atomic file write (`test_v29_z3_counterexamples_fix.py`).
+
 ## `v1.2.0` (2026-12-21)
 - **Security & Soundness Hardening (`test_v27_security_hardening.py`):**
   - Validated `module_name` strictly (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`) in `pyrattle-mcp` to block path traversal (`../`) and C-symbol injection, and JSON-escaped all error paths.

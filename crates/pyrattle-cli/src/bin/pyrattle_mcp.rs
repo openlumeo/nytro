@@ -8,7 +8,7 @@ use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 
 use pyrattle_checker::verify_certificate;
-use pyrattle_cli::audit::{attempt_cegis_repair, audit_python_source, json_esc};
+use pyrattle_cli::audit::{attempt_cegis_repair, audit_python_source, explain_python_source, json_esc};
 use pyrattle_cli::{
     CodegenBackend, compile_python_file_with_backend, detect_python_include, detect_runtime_lib,
 };
@@ -43,13 +43,14 @@ fn handle_rpc(raw: &str) -> Option<String> {
 
     match method {
         "initialize" => Some(format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"pyrattle-mcp\",\"version\":\"1.2.0\"}}}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"pyrattle-mcp\",\"version\":\"1.3.0\"}}}}}}"
         )),
         "tools/list" => Some(format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[\
              {{\"name\":\"pyrattle_verify\",\"description\":\"Verify a @verified Python module via Tier-0 Flux + independent pyrattle-checker, returning structured JSON counterexamples on failure.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"module_name\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}},\"required\":[\"module_name\",\"source\"]}}}},\
              {{\"name\":\"pyrattle_audit_spec\",\"description\":\"Run anti-gaming spec audit (non-vacuity, constant-stub rejection, unwritten MutSlice detection, bounds/SIMD coverage).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"module_name\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}},\"required\":[\"module_name\",\"source\"]}}}},\
-             {{\"name\":\"pyrattle_repair\",\"description\":\"Counterexample-Guided (CEGIS) repair: diagnose failing @verified Python code, synthesize a sound patch, and re-verify + audit.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"module_name\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}},\"required\":[\"module_name\",\"source\"]}}}},\
+             {{\"name\":\"pyrattle_repair\",\"description\":\"Multi-step Counterexample-Guided (CEGIS) repair: diagnose failing @verified Python code with Z3 concrete models, synthesize a sound patch, and re-verify + audit.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"module_name\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}},\"required\":[\"module_name\",\"source\"]}}}},\
+             {{\"name\":\"pyrattle_explain\",\"description\":\"Explain a @verified Python failure with Rust-style caret diagnostics, Z3 concrete counterexample models, 1-line fix-it suggestions, and an optional verified candidate patch.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"module_name\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}}}},\"required\":[\"module_name\",\"source\"]}}}},\
              {{\"name\":\"pyrattle_check_cert\",\"description\":\"Run the standalone zero-compiler-trust pyrattle-checker TCB on a .pyrcert + .pyvir pair.\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"cert_path\":{{\"type\":\"string\"}},\"pyvir_path\":{{\"type\":\"string\"}}}},\"required\":[\"cert_path\",\"pyvir_path\"]}}}},\
              {{\"name\":\"pyrattle_build\",\"description\":\"No-Proof-No-Binary builder: verify, anti-gaming audit, check cert, and compile a CPython abi3 .abi3.so native extension (default zero-rustc C11 backend, Apple Silicon Metal GPU backend, or optional rust backend).\",\"inputSchema\":{{\"type\":\"object\",\"properties\":{{\"module_name\":{{\"type\":\"string\"}},\"source\":{{\"type\":\"string\"}},\"out_dir\":{{\"type\":\"string\"}},\"backend\":{{\"type\":\"string\"}},\"runtime_lib\":{{\"type\":\"string\"}},\"python_include\":{{\"type\":\"string\"}}}},\"required\":[\"module_name\",\"source\",\"out_dir\"]}}}}\
              ]}}}}"
@@ -155,6 +156,21 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
             }
             let rep = attempt_cegis_repair(mod_name, get_s("source"));
             (!rep.repaired, rep.to_json())
+        }
+        "pyrattle_explain" => {
+            let mod_name = get_s("module_name");
+            if !is_valid_module_name(mod_name) {
+                return (
+                    true,
+                    format!(
+                        "{{\"status\":\"INVALID_MODULE_NAME\",\"message\":\"invalid module_name `{}`: must match ^[A-Za-z_][A-Za-z0-9_]{{0,63}}$\"}}",
+                        json_esc(mod_name)
+                    ),
+                );
+            }
+            let payload = explain_python_source(mod_name, get_s("source"));
+            let is_err = !payload.starts_with("{\"status\":\"PASS\"");
+            (is_err, payload)
         }
         "pyrattle_check_cert" => {
             let cert_p = get_s("cert_path");

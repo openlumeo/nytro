@@ -25,7 +25,7 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 T = TypeVar("T")
 
@@ -144,14 +144,29 @@ class VerificationError(Exception):
         line: Optional[int] = None,
         col: Optional[int] = None,
         counterexample: Optional[str] = None,
+        z3_model: Optional[Dict[str, str]] = None,
+        suggestion: Optional[str] = None,
+        caret_diagnostic: Optional[str] = None,
         raw_json: Optional[Dict[str, Any]] = None,
     ):
-        super().__init__(message)
+        self.base_message = message
         self.code = code
         self.line = line
         self.col = col
         self.counterexample = counterexample
+        self.z3_model = z3_model
+        self.suggestion = suggestion
+        self.caret_diagnostic = caret_diagnostic
         self.raw_json = raw_json
+        parts = [message]
+        if z3_model:
+            ce_str = ", ".join(f"{k}={v}" for k, v in z3_model.items())
+            parts.append(f"counterexample (z3): {ce_str}")
+        elif counterexample:
+            parts.append(f"counterexample: {counterexample}")
+        if suggestion:
+            parts.append(f"help: {suggestion}")
+        super().__init__(" | ".join(parts))
 
 
 # Metadata registry keyed by the returned native C function object (avoids Python wrapper overhead!)
@@ -465,12 +480,16 @@ def verified(
             if resp["isError"]:
                 findings = payload.get("findings") or []
                 first = findings[0] if findings else {}
+                ve = payload.get("verify_error") or {}
                 raise VerificationError(
-                    first.get("message") or payload.get("message") or str(payload),
-                    code=first.get("code") or payload.get("status", "VERIFY_FAIL"),
-                    line=payload.get("line"),
-                    col=payload.get("col"),
-                    counterexample=payload.get("counterexample"),
+                    first.get("message") or ve.get("message") or payload.get("message") or str(payload),
+                    code=first.get("code") or ve.get("code") or payload.get("status", "VERIFY_FAIL"),
+                    line=ve.get("line") or payload.get("line"),
+                    col=ve.get("col") or payload.get("col"),
+                    counterexample=ve.get("counterexample") or payload.get("counterexample"),
+                    z3_model=ve.get("z3_model") or payload.get("z3_model"),
+                    suggestion=ve.get("suggestion") or payload.get("suggestion"),
+                    caret_diagnostic=payload.get("caret_diagnostic"),
                     raw_json=payload,
                 )
         else:
@@ -502,6 +521,9 @@ def verified(
                         line=parsed.get("line"),
                         col=parsed.get("col"),
                         counterexample=parsed.get("counterexample"),
+                        z3_model=parsed.get("z3_model"),
+                        suggestion=parsed.get("suggestion"),
+                        caret_diagnostic=err_txt,
                         raw_json=parsed,
                     )
                 raise VerificationError(err_txt)
@@ -704,3 +726,17 @@ def patch_huggingface(
         patch_mlp=patch_mlp,
         patch_gelu=patch_gelu,
     )
+
+
+def explain_source(source: str, module_name: str = "kernel") -> Dict[str, Any]:
+    """Explain a `@verified` failure with Z3 concrete counterexample, caret diagnostic, and optional fix."""
+    from pyrattle.fix import explain_source as _explain_source
+
+    return _explain_source(source, module_name=module_name)
+
+
+def fix_source(source: str, module_name: str = "kernel") -> Dict[str, Any]:
+    """Run multi-step CEGIS proof repair on `@verified` Python source (never weakens specs into vacuity)."""
+    from pyrattle.fix import fix_source as _fix_source
+
+    return _fix_source(source, module_name=module_name)

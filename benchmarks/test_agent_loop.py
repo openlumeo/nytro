@@ -71,7 +71,7 @@ def main():
     tools = mcp.request("tools/list")["result"]["tools"]
     tool_names = [t["name"] for t in tools]
     print(f"  [PASS] Connected to pyrattle-mcp v{init['result']['serverInfo']['version']} | tools={tool_names}")
-    assert len(tool_names) == 5
+    assert len(tool_names) >= 6 and "pyrattle_explain" in tool_names
 
     print("\n=== 2. Autonomous CEGIS Repair -> Build -> Independent Cert Check -> Live NumPy Execution ===")
     repair_cases = [

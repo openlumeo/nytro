@@ -30,6 +30,8 @@ pub struct AuditReport {
     pub bounds_elided_accesses: usize,
     pub simd_loops_certified: usize,
     pub findings: Vec<AuditFinding>,
+    pub verify_error: Option<VerifyError>,
+    pub caret_diagnostic: Option<String>,
 }
 
 impl AuditReport {
@@ -51,15 +53,25 @@ impl AuditReport {
                 )
             })
             .collect();
+        let err_j = match &self.verify_error {
+            Some(e) => e.to_json(),
+            None => "null".into(),
+        };
+        let diag_j = match &self.caret_diagnostic {
+            Some(d) => format!("\"{}\"", json_esc(d)),
+            None => "null".into(),
+        };
         format!(
-            "{{\"status\":\"{}\",\"module\":\"{}\",\"pyvir_sha256\":{},\"obligations_verified\":{},\"bounds_elided_accesses\":{},\"simd_loops_certified\":{},\"findings\":[{}]}}",
+            "{{\"status\":\"{}\",\"module\":\"{}\",\"pyvir_sha256\":{},\"obligations_verified\":{},\"bounds_elided_accesses\":{},\"simd_loops_certified\":{},\"findings\":[{}],\"verify_error\":{},\"caret_diagnostic\":{}}}",
             self.status,
             json_esc(&self.module_name),
             sha,
             self.obligations_verified,
             self.bounds_elided_accesses,
             self.simd_loops_certified,
-            findings_json.join(",")
+            findings_json.join(","),
+            err_j,
+            diag_j
         )
     }
 }
@@ -82,6 +94,8 @@ pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
                     function: module_name.to_string(),
                     message: e.to_string(),
                 }],
+                verify_error: None,
+                caret_diagnostic: None,
             };
         }
     };
@@ -94,6 +108,13 @@ pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
             } else {
                 "VERIFY_FAIL"
             };
+            let diag = e.format_diagnostic(&format!("{module_name}.py"), src);
+            let finding = AuditFinding {
+                severity: "REJECT",
+                code: e.code,
+                function: e.function.clone(),
+                message: e.message.clone(),
+            };
             return AuditReport {
                 status,
                 module_name: module_name.to_string(),
@@ -101,12 +122,9 @@ pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
                 obligations_verified: 0,
                 bounds_elided_accesses: 0,
                 simd_loops_certified: 0,
-                findings: vec![AuditFinding {
-                    severity: "REJECT",
-                    code: e.code,
-                    function: e.function,
-                    message: e.message,
-                }],
+                findings: vec![finding],
+                verify_error: Some(e),
+                caret_diagnostic: Some(diag),
             };
         }
     };
@@ -182,6 +200,8 @@ pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
         bounds_elided_accesses: total_accesses,
         simd_loops_certified: verified.simd_reducible_loops.len(),
         findings,
+        verify_error: None,
+        caret_diagnostic: None,
     }
 }
 
@@ -189,7 +209,9 @@ pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
 pub struct RepairResult {
     pub repaired: bool,
     pub strategy: String,
+    pub strategies_applied: Vec<String>,
     pub initial_error: Option<VerifyError>,
+    pub caret_diagnostic: Option<String>,
     pub explanation: String,
     pub patched_source: Option<String>,
     pub post_repair_audit: Option<AuditReport>,
@@ -201,6 +223,10 @@ impl RepairResult {
             Some(e) => e.to_json(),
             None => "null".into(),
         };
+        let diag_j = match &self.caret_diagnostic {
+            Some(d) => format!("\"{}\"", json_esc(d)),
+            None => "null".into(),
+        };
         let patched_j = match &self.patched_source {
             Some(s) => format!("\"{}\"", json_esc(s)),
             None => "null".into(),
@@ -209,29 +235,82 @@ impl RepairResult {
             Some(a) => a.to_json(),
             None => "null".into(),
         };
+        let strats_j: Vec<String> = self
+            .strategies_applied
+            .iter()
+            .map(|s| format!("\"{}\"", json_esc(s)))
+            .collect();
         format!(
-            "{{\"repaired\":{},\"strategy\":\"{}\",\"explanation\":\"{}\",\"initial_error\":{},\"patched_source\":{},\"post_repair_audit\":{}}}",
+            "{{\"repaired\":{},\"strategy\":\"{}\",\"strategies_applied\":[{}],\"explanation\":\"{}\",\"initial_error\":{},\"caret_diagnostic\":{},\"patched_source\":{},\"post_repair_audit\":{}}}",
             self.repaired,
             json_esc(&self.strategy),
+            strats_j.join(","),
             json_esc(&self.explanation),
             err_j,
+            diag_j,
             patched_j,
             audit_j
         )
     }
 }
 
-/// Deterministic Counterexample-Guided Repair Engine (`T2.4` Stage-1 CEGIS).
-/// Analyzes a verification failure, synthesizes a minimal sound patch (NEVER weakening
-/// specs into vacuity), and re-verifies + anti-gaming-audits the candidate.
+/// Rich diagnostic + Z3 counterexample + optional candidate CEGIS fix JSON (MCP v2 `pyrattle_explain`).
+pub fn explain_python_source(module_name: &str, src: &str) -> String {
+    let filename = format!("{module_name}.py");
+    let module = match parse_python_module(module_name, src) {
+        Ok(m) => m,
+        Err(e) => {
+            return format!(
+                "{{\"status\":\"PARSE_FAIL\",\"module\":\"{}\",\"message\":\"{}\",\"caret_diagnostic\":null,\"can_auto_fix\":false}}",
+                json_esc(module_name),
+                json_esc(&e.to_string())
+            );
+        }
+    };
+
+    match verify_module(&module) {
+        Ok(v) => format!(
+            "{{\"status\":\"PASS\",\"module\":\"{}\",\"pyvir_sha256\":\"{}\",\"obligations\":{},\"simd_loops\":{},\"caret_diagnostic\":null,\"can_auto_fix\":false}}",
+            json_esc(module_name),
+            v.pyvir_sha256,
+            v.total_obligations,
+            v.simd_reducible_loops.len()
+        ),
+        Err(err) => {
+            let diag = err.format_diagnostic(&filename, src);
+            let repair = attempt_cegis_repair(module_name, src);
+            let patch_j = match &repair.patched_source {
+                Some(p) if repair.repaired => format!("\"{}\"", json_esc(p)),
+                _ => "null".into(),
+            };
+            format!(
+                "{{\"status\":\"FAIL\",\"module\":\"{}\",\"error\":{},\"caret_diagnostic\":\"{}\",\"can_auto_fix\":{},\"repair_strategy\":\"{}\",\"repair_explanation\":\"{}\",\"candidate_patch\":{}}}",
+                json_esc(module_name),
+                err.to_json(),
+                json_esc(&diag),
+                repair.repaired,
+                json_esc(&repair.strategy),
+                json_esc(&repair.explanation),
+                patch_j
+            )
+        }
+    }
+}
+
+/// Deterministic Multi-Step Counterexample-Guided Repair Engine (`T2.4` + MCP v2 CEGIS).
+/// Iterates up to 4 sound repair rounds (NEVER weakening specs into vacuity), re-verifying
+/// and anti-gaming-auditing the final candidate through `pyrattle-checker`.
 pub fn attempt_cegis_repair(module_name: &str, src: &str) -> RepairResult {
+    let filename = format!("{module_name}.py");
     let module = match parse_python_module(module_name, src) {
         Ok(m) => m,
         Err(e) => {
             return RepairResult {
                 repaired: false,
                 strategy: "NONE".into(),
+                strategies_applied: Vec::new(),
                 initial_error: None,
+                caret_diagnostic: None,
                 explanation: format!("Parse error before verification: {e}"),
                 patched_source: None,
                 post_repair_audit: None,
@@ -239,13 +318,15 @@ pub fn attempt_cegis_repair(module_name: &str, src: &str) -> RepairResult {
         }
     };
 
-    let err = match verify_module(&module) {
+    let initial_err = match verify_module(&module) {
         Ok(_) => {
             let audit = audit_python_source(module_name, src);
             return RepairResult {
                 repaired: audit.status == "PASS",
                 strategy: "ALREADY_VERIFIED".into(),
+                strategies_applied: Vec::new(),
                 initial_error: None,
+                caret_diagnostic: None,
                 explanation: "Source already verifies cleanly with zero errors".into(),
                 patched_source: Some(src.to_string()),
                 post_repair_audit: Some(audit),
@@ -253,62 +334,158 @@ pub fn attempt_cegis_repair(module_name: &str, src: &str) -> RepairResult {
         }
         Err(e) => e,
     };
+    let initial_diag = initial_err.format_diagnostic(&filename, src);
 
     // Refuse to "repair" a vacuous/cheating spec silently — escalate to human!
-    if err.code == "SPEC_VACUOUS" {
+    if initial_err.code == "SPEC_VACUOUS" {
         return RepairResult {
             repaired: false,
             strategy: "ESCALATE_VACUOUS_SPEC".into(),
-            initial_error: Some(err),
+            strategies_applied: Vec::new(),
+            initial_error: Some(initial_err),
+            caret_diagnostic: Some(initial_diag),
             explanation: "Contradictory preconditions (`SPEC_VACUOUS`) cannot be auto-patched safely; requires human spec fix".into(),
             patched_source: None,
             post_repair_audit: None,
         };
     }
 
-    let lines: Vec<&str> = src.lines().collect();
-    let (strategy, explanation, patched_opt) = match err.code {
-        "OUT_OF_BOUNDS" => repair_oob(&lines, &err),
-        "SQRT_DOMAIN" | "DIV_BY_ZERO" => repair_missing_pos_precond(&lines, &err, &module.functions),
-        "IMMUTABLE_WRITE" => repair_immutable_slice(&lines, &err),
-        "INT_OVERFLOW" => repair_int_overflow(&lines, &err),
-        "FLOAT_REASSOC_TOL" => repair_fp_tol(&lines, &err),
-        _ => (
-            "ESCALATE_TO_LLM".to_string(),
-            format!("No deterministic CEGIS rule for `{}`; escalate counterexample to LLM/Goedel-V2", err.code),
-            None,
-        ),
-    };
+    let mut cur_src = src.to_string();
+    let mut applied: Vec<String> = Vec::new();
+    let mut explanations: Vec<String> = Vec::new();
+    let mut last_strategy = "ESCALATE_TO_LLM".to_string();
+    let mut last_explanation = String::new();
 
-    if let Some(patched) = patched_opt {
-        let audit = audit_python_source(module_name, &patched);
+    for _round in 0..4 {
+        let Ok(cur_mod) = parse_python_module(module_name, &cur_src) else {
+            break;
+        };
+        let err = match verify_module(&cur_mod) {
+            Ok(_) => break,
+            Err(e) => e,
+        };
+        if err.code == "SPEC_VACUOUS" {
+            last_strategy = "ESCALATE_VACUOUS_SPEC".into();
+            last_explanation = "Repair candidate became vacuous; aborted".into();
+            return RepairResult {
+                repaired: false,
+                strategy: last_strategy,
+                strategies_applied: applied,
+                initial_error: Some(initial_err),
+                caret_diagnostic: Some(initial_diag),
+                explanation: last_explanation,
+                patched_source: None,
+                post_repair_audit: None,
+            };
+        }
+        let lines: Vec<&str> = cur_src.lines().collect();
+        let (strat, expl, patched_opt) = match err.code {
+            "OUT_OF_BOUNDS" => repair_oob(&lines, &err, &cur_mod.functions),
+            "SQRT_DOMAIN" | "DIV_BY_ZERO" | "LOG_DOMAIN" => {
+                repair_missing_pos_precond(&lines, &err, &cur_mod.functions)
+            }
+            "IMMUTABLE_WRITE" => repair_immutable_slice(&lines, &err),
+            "INT_OVERFLOW" => repair_int_overflow(&lines, &err, &cur_mod.functions),
+            "FLOAT_REASSOC_TOL" => repair_fp_tol(&lines, &err),
+            _ => (
+                "ESCALATE_TO_LLM".to_string(),
+                format!("No deterministic CEGIS rule for `{}`; escalate counterexample", err.code),
+                None,
+            ),
+        };
+        last_strategy = strat.clone();
+        last_explanation = expl.clone();
+        match patched_opt {
+            Some(next_src) if next_src != cur_src => {
+                applied.push(strat);
+                explanations.push(expl);
+                cur_src = next_src;
+            }
+            _ => break,
+        }
+    }
+
+    if !applied.is_empty() {
+        let audit = audit_python_source(module_name, &cur_src);
         let ok = audit.status == "PASS";
+        let strategy = if applied.len() == 1 {
+            applied[0].clone()
+        } else {
+            applied.join("+")
+        };
         RepairResult {
             repaired: ok,
             strategy,
-            initial_error: Some(err),
-            explanation,
-            patched_source: Some(patched),
+            strategies_applied: applied,
+            initial_error: Some(initial_err),
+            caret_diagnostic: Some(initial_diag),
+            explanation: explanations.join("; "),
+            patched_source: Some(cur_src),
             post_repair_audit: Some(audit),
         }
     } else {
         RepairResult {
             repaired: false,
-            strategy,
-            initial_error: Some(err),
-            explanation,
+            strategy: last_strategy,
+            strategies_applied: applied,
+            initial_error: Some(initial_err),
+            caret_diagnostic: Some(initial_diag),
+            explanation: last_explanation,
             patched_source: None,
             post_repair_audit: None,
         }
     }
 }
 
-fn repair_oob(lines: &[&str], err: &VerifyError) -> (String, String, Option<String>) {
-    // Pattern: `a[i + 1]` inside `for i in range(0, n):` -> tighten loop bound to `range(0, n - 1)`
+fn extract_suggested_requires(err: &VerifyError) -> Option<String> {
+    let sug = err.suggestion.as_ref()?;
+    let start = sug.find("`requires(")?;
+    let rest = &sug[start + 1..];
+    let end = rest.find('`')?;
+    Some(rest[..end].to_string())
+}
+
+fn insert_precond_in_fn(lines: &[&str], func: &Function, precond: &str) -> Option<String> {
+    let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+    let def_idx = func.span.line.saturating_sub(1);
+    if def_idx >= out.len() {
+        return None;
+    }
+    let trimmed_pre = precond.trim();
+    if out.iter().any(|l| l.trim() == trimmed_pre) {
+        return None;
+    }
+    // Match indentation of first body line (default 4 spaces)
+    let indent = if def_idx + 1 < out.len() {
+        let n = out[def_idx + 1].len() - out[def_idx + 1].trim_start().len();
+        if n > 0 { " ".repeat(n) } else { "    ".to_string() }
+    } else {
+        "    ".to_string()
+    };
+    out.insert(def_idx + 1, format!("{indent}{trimmed_pre}"));
+    Some(out.join("\n") + "\n")
+}
+
+fn repair_oob(lines: &[&str], err: &VerifyError, funcs: &[Function]) -> (String, String, Option<String>) {
+    // 1. Missing 1D/2D/3D shape equality precondition (e.g. `requires(len(out) == len(x))`, `requires(rows(out) == rows(a))`)
+    if let Some(req_line) = extract_suggested_requires(err) {
+        if req_line.contains("==") {
+            if let Some(func) = funcs.iter().find(|f| f.name == err.function) {
+                if let Some(patched) = insert_precond_in_fn(lines, func, &req_line) {
+                    return (
+                        "CEGIS_SYNTHESIZE_SHAPE_PRECOND".into(),
+                        format!("Synthesized missing shape precondition `{req_line}` from Z3 counterexample"),
+                        Some(patched),
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Off-by-one `a[i + 1]` inside `for i in range(0, n):` or `range(0, len(a)):`
     let err_idx = err.span.line.saturating_sub(1);
     if err_idx < lines.len() && lines[err_idx].contains("+ 1]") {
         let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        // Look upwards for enclosing `for ... in range(0, n):`
         for k in (0..err_idx).rev() {
             if let Some(pos) = out[k].find("range(0, n):") {
                 out[k].replace_range(pos..pos + "range(0, n):".len(), "range(0, n - 1):");
@@ -317,6 +494,19 @@ fn repair_oob(lines: &[&str], err: &VerifyError) -> (String, String, Option<Stri
                     "Detected off-by-one `+ 1` index inside `range(0, n)`; tightened loop bound to `range(0, n - 1)`".into(),
                     Some(out.join("\n") + "\n"),
                 );
+            }
+            if let Some(rpos) = out[k].find("range(0, len(") {
+                if let Some(end_rel) = out[k][rpos..].find(")):") {
+                    let full_end = rpos + end_rel + 3;
+                    let inner = &out[k][rpos + "range(0, ".len()..rpos + end_rel + 1];
+                    let repl = format!("range(0, {inner} - 1):");
+                    out[k].replace_range(rpos..full_end, &repl);
+                    return (
+                        "CEGIS_TIGHTEN_LOOP_UPPER_BOUND".into(),
+                        format!("Detected off-by-one `+ 1` index; tightened loop bound to `{repl}`"),
+                        Some(out.join("\n") + "\n"),
+                    );
+                }
             }
         }
         // Fallback: replace `+ 1]` with `]`
@@ -335,53 +525,68 @@ fn repair_missing_pos_precond(
     err: &VerifyError,
     funcs: &[Function],
 ) -> (String, String, Option<String>) {
-    // Find an f64 scalar parameter (e.g. `eps`) and insert `requires(eps > 0.0)`
-    if let Some(func) = funcs.iter().find(|f| f.name == err.function) {
-        if let Some(fparam) = func.params.iter().find(|p| p.ty.is_float()) {
-            let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-            let def_idx = func.span.line.saturating_sub(1);
-            if def_idx < out.len() {
-                out.insert(def_idx + 1, format!("    requires({} > 0.0)", fparam.name));
+    let Some(func) = funcs.iter().find(|f| f.name == err.function) else {
+        return ("ESCALATE_DIV_ZERO".into(), "Function not found".into(), None);
+    };
+    // 1. Prefer exact `requires(...)` suggested by verifier if it references a function parameter
+    if let Some(req_line) = extract_suggested_requires(err) {
+        let param_referenced = func.params.iter().any(|p| req_line.contains(&p.name));
+        if param_referenced {
+            if let Some(patched) = insert_precond_in_fn(lines, func, &req_line) {
                 return (
                     "CEGIS_SYNTHESIZE_POS_PRECOND".into(),
-                    format!("Synthesized missing strict-positivity precondition `requires({} > 0.0)` to prove sqrt/div safety", fparam.name),
-                    Some(out.join("\n") + "\n"),
+                    format!("Synthesized missing domain precondition `{req_line}` to prove div/sqrt/log safety"),
+                    Some(patched),
                 );
             }
         }
     }
-    ("ESCALATE_DIV_ZERO".into(), "No scalar f64 denominator candidate found".into(), None)
+    // 2. Fallback: find an f64/f32 scalar parameter (e.g. `eps`) and insert `requires(eps > 0.0)`
+    if let Some(fparam) = func.params.iter().find(|p| p.ty.is_float()) {
+        let req_line = format!("requires({} > 0.0)", fparam.name);
+        if let Some(patched) = insert_precond_in_fn(lines, func, &req_line) {
+            return (
+                "CEGIS_SYNTHESIZE_POS_PRECOND".into(),
+                format!("Synthesized missing strict-positivity precondition `{req_line}` to prove sqrt/div/log safety"),
+                Some(patched),
+            );
+        }
+    }
+    ("ESCALATE_DIV_ZERO".into(), "No scalar float/int denominator candidate found".into(), None)
 }
 
 fn repair_immutable_slice(lines: &[&str], err: &VerifyError) -> (String, String, Option<String>) {
-    // Extract buffer name from message: "cannot mutate read-only `Slice` `<buf>`"
-    let mut buf_name = None;
-    if let Some(pos) = err.message.find("`Slice` `") {
-        let rest = &err.message[pos + "`Slice` `".len()..];
-        if let Some(end) = rest.find('`') {
-            buf_name = Some(rest[..end].to_string());
-        }
-    }
-    if let Some(buf) = buf_name {
-        let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        let needle = format!("{buf}: Slice[");
-        let repl = format!("{buf}: MutSlice[");
-        for line in &mut out {
-            if line.contains(&needle) {
-                *line = line.replace(&needle, &repl);
-                return (
-                    "CEGIS_PROMOTE_MUT_SLICE".into(),
-                    format!("Promoted `{buf}` signature from read-only `Slice[...]` to `MutSlice[...]` so Active Borrow Registry enforces exclusive write access"),
-                    Some(out.join("\n") + "\n"),
-                );
+    for (kind_tag, mut_tag) in [
+        ("Slice3D", "MutSlice3D"),
+        ("Slice2D", "MutSlice2D"),
+        ("Slice", "MutSlice"),
+    ] {
+        let marker = format!("`{kind_tag}` `");
+        if let Some(pos) = err.message.find(&marker) {
+            let rest = &err.message[pos + marker.len()..];
+            if let Some(end) = rest.find('`') {
+                let buf = &rest[..end];
+                let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+                let needle = format!("{buf}: {kind_tag}[");
+                let repl = format!("{buf}: {mut_tag}[");
+                for line in &mut out {
+                    if line.contains(&needle) {
+                        *line = line.replace(&needle, &repl);
+                        return (
+                            "CEGIS_PROMOTE_MUT_SLICE".into(),
+                            format!("Promoted `{buf}` signature from read-only `{kind_tag}[...]` to `{mut_tag}[...]` so Active Borrow Registry enforces exclusive write access"),
+                            Some(out.join("\n") + "\n"),
+                        );
+                    }
+                }
             }
         }
     }
     ("ESCALATE_IMMUTABLE".into(), "Could not locate Slice signature to promote".into(), None)
 }
 
-fn repair_int_overflow(lines: &[&str], _err: &VerifyError) -> (String, String, Option<String>) {
-    // Tighten overly-wide `all_in(buf, 0, <huge>)` bounds so `a * b * max_n <= i64::MAX`
+fn repair_int_overflow(lines: &[&str], err: &VerifyError, funcs: &[Function]) -> (String, String, Option<String>) {
+    // 1. Tighten overly-wide `all_in(buf, 0, <huge>)` bounds so `a * b * max_n <= i64::MAX`
     let mut out: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
     let mut changed = false;
     for line in &mut out {
@@ -396,6 +601,32 @@ fn repair_int_overflow(lines: &[&str], _err: &VerifyError) -> (String, String, O
             "Tightened `all_in` liquid refinement upper bound from 10^11 to 10^5 so product & 10^6-element loop accumulator fit strictly inside i64".into(),
             Some(out.join("\n") + "\n"),
         );
+    }
+    // 2. Synthesize safe bounded range for unbounded `i64` scalar parameters
+    if let Some(func) = funcs.iter().find(|f| f.name == err.function) {
+        let mut cur_lines: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let def_idx = func.span.line.saturating_sub(1);
+        let mut added_any = false;
+        if def_idx < cur_lines.len() {
+            for p in &func.params {
+                if p.ty.is_int() {
+                    let lo_req = format!("requires({} >= -1000000)", p.name);
+                    let hi_req = format!("requires({} <= 1000000)", p.name);
+                    if !cur_lines.iter().any(|l| l.contains(&p.name) && l.contains("requires(")) {
+                        cur_lines.insert(def_idx + 1, format!("    {hi_req}"));
+                        cur_lines.insert(def_idx + 1, format!("    {lo_req}"));
+                        added_any = true;
+                    }
+                }
+            }
+        }
+        if added_any {
+            return (
+                "CEGIS_SYNTHESIZE_INT_BOUNDS".into(),
+                "Synthesized safe `i64` scalar parameter bounds `[-1000000, 1000000]` to prove overflow-free arithmetic".into(),
+                Some(cur_lines.join("\n") + "\n"),
+            );
+        }
     }
     ("ESCALATE_OVERFLOW".into(), "Cannot auto-tighten overflow bounds without domain knowledge".into(), None)
 }
