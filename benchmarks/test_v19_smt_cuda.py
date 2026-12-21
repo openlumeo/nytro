@@ -62,6 +62,7 @@ ALL_14_EXAMPLES = [
     "verified_gguf_bpe",
     "verified_moe_nvfp4",
     "verified_struct_mask_batch",
+    "verified_bounded_exp_finance",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""

@@ -1032,6 +1032,13 @@ class VerifiedLLaMA3Model:
                 pyrattle.aligned_empty((B, c.hidden_dim), np.float32), # swiglu_2d
                 pyrattle.aligned_empty((B, c.dim), np.float32),        # ffn_2d
                 pyrattle.aligned_empty((B, c.vocab_size), np.float32), # logits_2d
+                # Per-slot isolated aligned scratch (eliminates RAW/WAW hazard chain across B slots!)
+                [pyrattle.aligned_empty((c.dim,), np.float32) for _ in range(B)],
+                [pyrattle.aligned_empty((c.kv_dim,), np.float32) for _ in range(B)],
+                [pyrattle.aligned_empty((c.kv_dim,), np.float32) for _ in range(B)],
+                [pyrattle.aligned_empty((c.n_heads, 1, c.head_dim), np.float32) for _ in range(B)],
+                [pyrattle.aligned_empty((c.n_kv_heads, 1, c.head_dim), np.float32) for _ in range(B)],
+                [pyrattle.aligned_empty((c.n_heads, 1, c.head_dim), np.float32) for _ in range(B)],
             )
         return cache[B]
 
@@ -1040,7 +1047,11 @@ class VerifiedLLaMA3Model:
         bufs: List[np.ndarray] = []
         for b in batch_sizes:
             if b >= 2:
-                bufs.extend(self._get_batch_decode_scratch(int(b)))
+                for item in self._get_batch_decode_scratch(int(b)):
+                    if isinstance(item, list):
+                        bufs.extend(item)
+                    else:
+                        bufs.append(item)
         return bufs
 
     def decode_batch_step(
@@ -1075,6 +1086,7 @@ class VerifiedLLaMA3Model:
         (
             x_cur, x_norm, x_mid, q_2d, k_2d, v_2d, q_pre, k_pre, v_pre,
             att_2d, o_2d, gate_2d, up_2d, swiglu_2d, ffn_2d, logits_2d,
+            q_slots, k_slots, v_slots, q_rot_slots, k_rot_slots, att_slots,
         ) = self._get_batch_decode_scratch(B)
 
         for b_i, (_slot_idx, tok, pos) in enumerate(batch_items):
@@ -1114,25 +1126,27 @@ class VerifiedLLaMA3Model:
                 if "bv" in layer:
                     m.add_bias_2d_f32(v_pre, layer["bv"], v_2d)
 
-                # 2. Per-Slot RoPE + KV Append + GQA FlashAttention-2 (all GPU-resident, 0 CPU syncs!)
+                # 2. Per-Slot RoPE + KV Append + GQA FlashAttention-2 (isolated slot scratch -> 0 WAW hazards!)
                 for b_i, (slot_idx, _tok, pos) in enumerate(batch_items):
-                    m.extract_row_2d_f32(q_2d, self._q_1d, b_i)
-                    m.extract_row_2d_f32(k_2d, self._k_1d, b_i)
-                    m.extract_row_2d_f32(v_2d, self._v_1d, b_i)
-                    m.rope_3d_pos_f32(self._q_3d, self.cos_t, self.sin_t, self._q_rot, pos)
-                    m.rope_3d_pos_f32(self._k_3d, self.cos_t, self.sin_t, self._k_rot, pos)
-                    m.kv_cache_append_3d_f32(self._k_rot, slot_k_caches[slot_idx][l_idx], pos)
-                    m.kv_cache_append_3d_f32(self._v_3d, slot_v_caches[slot_idx][l_idx], pos)
+                    qs, ks, vs = q_slots[b_i], k_slots[b_i], v_slots[b_i]
+                    qr, kr, atts = q_rot_slots[b_i], k_rot_slots[b_i], att_slots[b_i]
+                    m.extract_row_2d_f32(q_2d, qs, b_i)
+                    m.extract_row_2d_f32(k_2d, ks, b_i)
+                    m.extract_row_2d_f32(v_2d, vs, b_i)
+                    m.rope_3d_pos_f32(qs.reshape(c.n_heads, 1, c.head_dim), self.cos_t, self.sin_t, qr, pos)
+                    m.rope_3d_pos_f32(ks.reshape(c.n_kv_heads, 1, c.head_dim), self.cos_t, self.sin_t, kr, pos)
+                    m.kv_cache_append_3d_f32(kr, slot_k_caches[slot_idx][l_idx], pos)
+                    m.kv_cache_append_3d_f32(vs.reshape(c.n_kv_heads, 1, c.head_dim), slot_v_caches[slot_idx][l_idx], pos)
                     m.flash_attn_gqa_decode_f32(
-                        self._q_rot,
+                        qr,
                         slot_k_caches[slot_idx][l_idx],
                         slot_v_caches[slot_idx][l_idx],
-                        self._att_3d,
+                        atts,
                         c.kv_groups,
                         pos + 1,
                         self.scale,
                     )
-                    m.insert_row_2d_f32(self._att_1d, att_2d, b_i)
+                    m.insert_row_2d_f32(atts.reshape(-1), att_2d, b_i)
 
                 # 3. Shared Weight-Reusing O-Proj + Residual
                 _proj2d(att_2d, layer, "wo", o_2d)
@@ -1146,21 +1160,27 @@ class VerifiedLLaMA3Model:
                 _proj2d(swiglu_2d, layer, "wdown", ffn_2d)
                 m.vec_add_scaled_f32(x_mid.reshape(-1), ffn_2d.reshape(-1), x_cur.reshape(-1), np.float32(1.0))
 
-            # 5. Final RMSNorm + Batched LM-Head (all inside the SAME single MTLCommandBuffer!)
+            # 5. Final RMSNorm + Batched Weight-Reusing LM-Head (1 single launch for ALL B users!)
             m.rmsnorm_2d_f32(x_cur, self.norm_out, x_norm, self.eps)
             lm_mode = getattr(self, "lm_head_mode", self.mode)
             if lm_mode == "q4_0":
                 m.q4_0_gemm_f32(x_norm, self.lm_head_q4, self.lm_head_s, logits_2d)
             elif lm_mode == "q8_0":
-                for b_i in range(B):
-                    m.extract_row_2d_f32(x_norm, self._x_norm_1d, b_i)
-                    m.q8_0_gemv_f32(self.lm_head_q8, self.lm_head_s, self._x_norm_1d, self._logits_1d)
-                    m.insert_row_2d_f32(self._logits_1d, logits_2d, b_i)
+                if hasattr(m, "q8_0_gemm_f32"):
+                    m.q8_0_gemm_f32(x_norm, self.lm_head_q8, self.lm_head_s, logits_2d)
+                else:
+                    for b_i in range(B):
+                        m.extract_row_2d_f32(x_norm, self._x_norm_1d, b_i)
+                        m.q8_0_gemv_f32(self.lm_head_q8, self.lm_head_s, self._x_norm_1d, self._logits_1d)
+                        m.insert_row_2d_f32(self._logits_1d, logits_2d, b_i)
             elif lm_mode == "q6_k":
-                for b_i in range(B):
-                    m.extract_row_2d_f32(x_norm, self._x_norm_1d, b_i)
-                    m.q6_k_gemv_f32(self.lm_head_ql, self.lm_head_qh, self.lm_head_s, self._x_norm_1d, self._logits_1d)
-                    m.insert_row_2d_f32(self._logits_1d, logits_2d, b_i)
+                if hasattr(m, "q6_k_gemm_f32"):
+                    m.q6_k_gemm_f32(x_norm, self.lm_head_ql, self.lm_head_qh, self.lm_head_s, logits_2d)
+                else:
+                    for b_i in range(B):
+                        m.extract_row_2d_f32(x_norm, self._x_norm_1d, b_i)
+                        m.q6_k_gemv_f32(self.lm_head_ql, self.lm_head_qh, self.lm_head_s, self._x_norm_1d, self._logits_1d)
+                        m.insert_row_2d_f32(self._logits_1d, logits_2d, b_i)
             else:
                 xf16 = pyrattle.aligned_empty((B, c.dim), np.float16)
                 lf16 = pyrattle.aligned_empty((B, c.vocab_size), np.float16)

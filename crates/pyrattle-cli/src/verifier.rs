@@ -463,6 +463,8 @@ struct FluxEnv {
     expr_defs: HashMap<String, Expr>,
     /// Variables and float buffers proved finite (not NaN/Inf) via `requires(finite(...))` or derivation.
     finite_vars: HashSet<String>,
+    /// Sound upper bounds `v <= u` for float variables (used by bounded `exp(x)` `FP_FINITE` lemma).
+    float_upper: HashMap<String, f64>,
 }
 
 impl FluxEnv {
@@ -477,6 +479,7 @@ impl FluxEnv {
             gpu_grid_var: None,
             expr_defs: HashMap::new(),
             finite_vars: HashSet::new(),
+            float_upper: HashMap::new(),
         }
     }
 
@@ -530,6 +533,14 @@ impl FluxEnv {
                 let sa = a.f64_signs.get(name).copied().unwrap_or(F64Sign::Any);
                 let sb = b.f64_signs.get(name).copied().unwrap_or(F64Sign::Any);
                 self.f64_signs.insert(name.clone(), sa.join(sb));
+                match (a.float_upper.get(name).copied(), b.float_upper.get(name).copied()) {
+                    (Some(ua), Some(ub)) => {
+                        self.float_upper.insert(name.clone(), ua.max(ub));
+                    }
+                    _ => {
+                        self.float_upper.remove(name);
+                    }
+                }
             }
         }
         self.graph.close();
@@ -1107,6 +1118,15 @@ impl<'a> FnVerifier<'a> {
                     _ => None,
                 };
                 if let Some((v, fop, fval)) = float_cmp {
+                    if fval.is_finite() && matches!(fop, BinOp::Le | BinOp::Lt | BinOp::Eq) {
+                        let next_u = env
+                            .float_upper
+                            .get(&v)
+                            .copied()
+                            .map(|prev| prev.min(fval))
+                            .unwrap_or(fval);
+                        env.float_upper.insert(v.clone(), next_u);
+                    }
                     if fop == BinOp::Gt && fval >= 0.0 {
                         env.f64_signs.insert(v, F64Sign::StrictPos);
                     } else if fop == BinOp::Ge && fval > 0.0 {
@@ -1473,6 +1493,11 @@ impl<'a> FnVerifier<'a> {
                     }
                 } else if resolved_ty.is_float() {
                     env.f64_signs.insert(name.clone(), val_f64);
+                    if let Some(u) = expr_float_upper(env, value) {
+                        env.float_upper.insert(name.clone(), u);
+                    } else {
+                        env.float_upper.remove(name);
+                    }
                 }
                 Ok(())
             }
@@ -1482,6 +1507,7 @@ impl<'a> FnVerifier<'a> {
                 })?;
                 let (_, rhs_int, rhs_f64) = self.verify_expr(env, value, *span)?;
                 if var_ty.is_float() {
+                    env.float_upper.remove(name);
                     if !(env.finite_vars.contains(name) && is_expr_finite(env, value)) {
                         env.finite_vars.remove(name);
                     }
@@ -3297,9 +3323,81 @@ fn is_expr_finite(env: &FluxEnv, expr: &Expr) -> bool {
         Expr::UnaryOp { expr: inner, .. } => is_expr_finite(env, inner),
         Expr::BinOp { lhs, rhs, .. } => is_expr_finite(env, lhs) && is_expr_finite(env, rhs),
         Expr::Call { name, args, .. } => match name.as_str() {
-            "exp" => false, // conservative: exp(x) can overflow to +Inf for large x
+            "exp" => {
+                // Bounded exp(x) FP_FINITE lemma: finite(x) AND x <= 80.0 => exp(x) finite in both f32 and f64!
+                args.len() == 1
+                    && is_expr_finite(env, &args[0])
+                    && expr_float_upper(env, &args[0]).map(|u| u <= 80.0).unwrap_or(false)
+            }
             _ => args.iter().all(|a| is_expr_finite(env, a)),
         },
+    }
+}
+
+fn expr_float_sign_quick(env: &FluxEnv, expr: &Expr) -> F64Sign {
+    match expr {
+        Expr::Float(v, _) => {
+            if *v > 0.0 { F64Sign::StrictPos } else if *v == 0.0 { F64Sign::NonNeg } else if *v < 0.0 { F64Sign::StrictNeg } else { F64Sign::Any }
+        }
+        Expr::Var(v, _) => env.f64_signs.get(v).copied().unwrap_or(F64Sign::Any),
+        Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. } => {
+            match (expr_float_sign_quick(env, lhs), expr_float_sign_quick(env, rhs)) {
+                (F64Sign::StrictPos, F64Sign::StrictPos) => F64Sign::StrictPos,
+                (F64Sign::NonNeg | F64Sign::StrictPos, F64Sign::NonNeg | F64Sign::StrictPos) => F64Sign::NonNeg,
+                _ => F64Sign::Any,
+            }
+        }
+        Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } => {
+            match (expr_float_sign_quick(env, lhs), expr_float_sign_quick(env, rhs)) {
+                (F64Sign::StrictPos, F64Sign::NonNeg | F64Sign::StrictPos)
+                | (F64Sign::NonNeg, F64Sign::StrictPos) => F64Sign::StrictPos,
+                (F64Sign::NonNeg, F64Sign::NonNeg) => F64Sign::NonNeg,
+                _ => F64Sign::Any,
+            }
+        }
+        Expr::Call { name, args, .. } if matches!(name.as_str(), "abs" | "sqrt") && args.len() == 1 => F64Sign::NonNeg,
+        Expr::Call { name, args, .. } if matches!(name.as_str(), "f32" | "f64") && args.len() == 1 => {
+            expr_float_sign_quick(env, &args[0])
+        }
+        _ => F64Sign::Any,
+    }
+}
+
+fn expr_float_upper(env: &FluxEnv, expr: &Expr) -> Option<f64> {
+    match expr {
+        Expr::Float(v, _) if v.is_finite() => Some(*v),
+        Expr::Int(v, _) => Some(*v as f64),
+        Expr::Var(v, _) => {
+            if let Some(&u) = env.float_upper.get(v) {
+                Some(u)
+            } else if matches!(env.f64_signs.get(v), Some(F64Sign::StrictNeg)) {
+                Some(0.0)
+            } else {
+                None
+            }
+        }
+        Expr::UnaryOp { op: UnaryOp::Neg, expr: inner, .. } => {
+            if let Some(c) = const_float_expr(inner) {
+                if c.is_finite() { return Some(-c); }
+            }
+            if matches!(expr_float_sign_quick(env, inner), F64Sign::NonNeg | F64Sign::StrictPos) {
+                Some(0.0)
+            } else {
+                None
+            }
+        }
+        Expr::Call { name, args, .. } if name == "min" && args.len() == 2 => {
+            match (expr_float_upper(env, &args[0]), expr_float_upper(env, &args[1])) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
+        Expr::Call { name, args, .. } if matches!(name.as_str(), "f32" | "f64") && args.len() == 1 => {
+            expr_float_upper(env, &args[0])
+        }
+        _ => None,
     }
 }
 

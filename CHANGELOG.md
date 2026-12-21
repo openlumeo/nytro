@@ -1,5 +1,16 @@
 # Changelog
 
+## `v2.5.0` (2026-12-22)
+- **Priority 2 — Zero-SRAM Small-T Metal `q4_0`/`q4_k` GEMM + Verified Batched `q6_k_gemm_f32`/`q8_0_gemm_f32` LM-Head (`codegen_metal.rs`, `examples/ml_llama3_verified.py`, `python/pyrattle/llm/verified_llama.py`, `test_v43_batched_lmhead_metal.py`):**
+  - Split `Q4_0Gemm` into a dedicated zero-SRAM, zero-spill `pyr_mtl_{fname}_smallt` PSO for `T <= 8` (`4×` higher occupancy, explicit unrolled scalar register accumulators `a0..a7`) alongside the `32×32` `simdgroup_float8x8` prefill PSO.
+  - Added formally verified **`q6_k_gemm_f32`** & **`q8_0_gemm_f32`** (24 verified kernels in `ml_llama3_verified.py`, `217` obligations, `46/46` Z3 `unsat`) with weight-reusing Metal shaders reading the 128K-vocab LM-head ONCE per 4-row tile, plus isolated per-slot scratch eliminating GPU WAW hazards across concurrent decode slots (`max_err=1.84e-06` / `1.78e-06`, `0.00e+00` batched decode parity).
+  - **Live Apple M3 Pro Measured Real-GGUF Speedups (`v2.4.0 → v2.5.0`, `cpu_fallbacks=0`):**
+    - Real Meta Llama-3.2 1B (`0.78 GB`): `B=4` **`138.0 → 225.2 tok/s (+63%)`**, `B=8` **`145.9 → 226.4 tok/s (+55%, 2.09× vs B=1)`**.
+    - Real Meta Llama-3.1 8B (`4.39 GB`): `B=4` **`30.0 → 45.0 tok/s (+50%, 2.13× vs B=1)`**, `B=8` **`33.2 → 41.2 tok/s (+24%)`**.
+- **Priority 3 — Bounded `exp(x)` `FP_FINITE` Lemma & Certified `PyVIR → C11` Translation Validation (`verifier.rs`, `pyvir_audit.rs`, `examples/verified_bounded_exp_finance.py`, `python/pyrattle/translation_validation.py`, `test_v44_exp_finite_and_tv.py`):**
+  - Added sound `float_upper` tracking in lockstep across `verifier.rs` and `pyrattle-checker` TCB proving `exp(x)` finite whenever `finite(x)` AND `x <= 80.0` (including `exp(-nonneg)` for Black-Scholes discount factors and `exp(min(x - m, 0.0))` for numerically-stable Softmax, while still rejecting unbounded `exp(x)` and `x <= 100.0` with `FP_NON_FINITE`).
+  - Added **`pyrattle.translation_validation`** independently parsing frozen `.pyvir` and lowered C11 (`*_abi3.c`) into SMT-LIB 2.6 (`QF_UFNRA`) and discharging lowering equivalence live via Z3 (`24` VCs proved `unsat` across `verified_bounded_exp_finance` & `finance_engine`, catching a 1-op `* → +` C11 tamper with `TRANSLATION_MISMATCH`).
+
 ## `v2.4.0` (2026-12-22)
 - **Live Metal Continuous-Batching GGUF Serving (`examples/ml_llama3_verified.py`, `python/pyrattle/llm/verified_llama.py`, `python/pyrattle/llm/engine.py`, `python/pyrattle/serve.py`, `test_v40_live_batched_metal_serving.py`):**
   - Added verified zero-copy GPU row-gather/scatter kernels (`extract_row_2d_f32`, `insert_row_2d_f32`; 22 kernels total in `ml_llama3_verified.py`, `43/43` Z3 `unsat`), `VerifiedLLaMA3Model.decode_batch_step(...)` executing `B` concurrent sequences in **1 single `MTLCommandBuffer` commit** (`max_logit_err=1.46e-06` vs sequential decode), and `VerifiedModelBatchAdapter` wired into `VerifiedLLMServer(..., continuous_batching=True)`.

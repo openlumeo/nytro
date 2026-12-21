@@ -44,6 +44,7 @@ enum MetalKernelKind {
     FlashAttnBwd3D(FlashAttnBwd3DPattern),
     QuantGemv(QuantGemvPattern),
     Q4_0Gemm(Q4_0GemmPattern),
+    QuantGemm(QuantGemmPattern),
     RmsNorm2D(RmsNorm2DPattern),
     General1D {
         loop_idx: usize,
@@ -59,6 +60,23 @@ struct Q4_0GemmPattern {
     w_buf: String,
     scales_buf: String,
     mins_buf: Option<String>,
+    out_buf: String,
+    t_expr: String,
+    m_expr: String,
+    k_expr: String,
+}
+
+enum QuantGemmKind {
+    Q6K,
+    Q8_0,
+}
+
+struct QuantGemmPattern {
+    kind: QuantGemmKind,
+    x_buf: String,
+    w_buf: String,
+    aux_buf: Option<String>, // w_qh for Q6K
+    scales_buf: String,
     out_buf: String,
     t_expr: String,
     m_expr: String,
@@ -767,6 +785,161 @@ fn detect_verified_q4_0_gemm(
     })
 }
 
+/// Detects formally verified multi-token `Q6_K` and `Q8_0` batched GEMMs (`q6_k_gemm_f32` / `q8_0_gemm_f32`)
+/// for zero-SRAM weight-reusing Metal execution (reads 128K LM-head weights ONCE for all `B` sequences!).
+fn detect_verified_quant_gemm(
+    r_var: &str,
+    r_start: &Expr,
+    r_end: &Expr,
+    body: &[Stmt],
+    vt: &HashMap<String, Ty>,
+) -> Option<QuantGemmPattern> {
+    if !matches!(r_start, Expr::Int(0, _)) || body.len() != 1 {
+        return None;
+    }
+    let Stmt::ForRange { var: t_var, start: t_s, end: t_e, step: None, body: t_body, .. } = &body[0] else {
+        return None;
+    };
+    if !matches!(t_s, Expr::Int(0, _)) || t_body.len() != 3 {
+        return None;
+    }
+    let Stmt::Let { name: acc_var, .. } = &t_body[0] else { return None };
+    if vt.get(acc_var).copied() != Some(Ty::F32) {
+        return None;
+    }
+    let Stmt::ForRange { var: k_var, start: k_s, end: k_e, step: None, body: k_body, .. } = &t_body[1] else {
+        return None;
+    };
+    if !matches!(k_s, Expr::Int(0, _)) {
+        return None;
+    }
+    let Stmt::Index2DAssign { buf: out_buf, row: or, col: oc, value: ov, .. } = &t_body[2] else {
+        return None;
+    };
+    if !matches!(or, Expr::Var(v, _) if v == t_var)
+        || !matches!(oc, Expr::Var(v, _) if v == r_var)
+        || !matches!(ov, Expr::Var(v, _) if v == acc_var)
+        || vt.get(out_buf).and_then(|t| t.elem_ty()) != Some(ElemTy::F32)
+    {
+        return None;
+    }
+
+    // Pattern 1: `q6_k_gemm_f32` (7 stmts: ql_idx=k//2, qh_idx=k//4, blk_idx=k//16, lo, hi, qval, acc=...)
+    if k_body.len() == 7 {
+        let Stmt::Let { name: ql_v, value: Expr::BinOp { op: BinOp::FloorDiv, lhs: l1, rhs: r1, .. }, .. } = &k_body[0] else { return None };
+        let Stmt::Let { name: qh_v, value: Expr::BinOp { op: BinOp::FloorDiv, lhs: l2, rhs: r2, .. }, .. } = &k_body[1] else { return None };
+        let Stmt::Let { name: blk_v, value: Expr::BinOp { op: BinOp::FloorDiv, lhs: l3, rhs: r3, .. }, .. } = &k_body[2] else { return None };
+        if !matches!(l1.as_ref(), Expr::Var(v, _) if v == k_var) || !matches!(r1.as_ref(), Expr::Int(2, _))
+            || !matches!(l2.as_ref(), Expr::Var(v, _) if v == k_var) || !matches!(r2.as_ref(), Expr::Int(4, _))
+            || !matches!(l3.as_ref(), Expr::Var(v, _) if v == k_var) || !matches!(r3.as_ref(), Expr::Int(16, _))
+        {
+            return None;
+        }
+        let Stmt::Let { value: Expr::BinOp { op: BinOp::BitAnd, lhs: lo_shr, rhs: lo_m, .. }, .. } = &k_body[3] else { return None };
+        if !matches!(lo_m.as_ref(), Expr::Int(15, _)) { return None; }
+        let Expr::BinOp { op: BinOp::Shr, lhs: lo_cast, .. } = lo_shr.as_ref() else { return None };
+        let Expr::Call { name: lo_cn, args: lo_ca, .. } = lo_cast.as_ref() else { return None };
+        if lo_cn != "i64" || lo_ca.len() != 1 { return None; }
+        let Expr::Index2D { buf: ql_buf, row: qlr, col: qlc, .. } = &lo_ca[0] else { return None };
+        if !matches!(qlr.as_ref(), Expr::Var(v, _) if v == r_var)
+            || !matches!(qlc.as_ref(), Expr::Var(v, _) if v == ql_v)
+            || vt.get(ql_buf).and_then(|t| t.elem_ty()) != Some(ElemTy::U8)
+        {
+            return None;
+        }
+        let Stmt::Let { value: Expr::BinOp { op: BinOp::BitAnd, lhs: hi_shr, rhs: hi_m, .. }, .. } = &k_body[4] else { return None };
+        if !matches!(hi_m.as_ref(), Expr::Int(3, _)) { return None; }
+        let Expr::BinOp { op: BinOp::Shr, lhs: hi_cast, .. } = hi_shr.as_ref() else { return None };
+        let Expr::Call { name: hi_cn, args: hi_ca, .. } = hi_cast.as_ref() else { return None };
+        if hi_cn != "i64" || hi_ca.len() != 1 { return None; }
+        let Expr::Index2D { buf: qh_buf, row: qhr, col: qhc, .. } = &hi_ca[0] else { return None };
+        if !matches!(qhr.as_ref(), Expr::Var(v, _) if v == r_var)
+            || !matches!(qhc.as_ref(), Expr::Var(v, _) if v == qh_v)
+            || vt.get(qh_buf).and_then(|t| t.elem_ty()) != Some(ElemTy::U8)
+        {
+            return None;
+        }
+        let add_rhs = match &k_body[6] {
+            Stmt::Let { name, value: Expr::BinOp { op: BinOp::Add, rhs, .. }, .. } if name == acc_var => rhs.as_ref(),
+            Stmt::AugAssign { name, op: BinOp::Add, value, .. } if name == acc_var => value,
+            _ => return None,
+        };
+        let Expr::BinOp { op: BinOp::Mul, lhs: m1, rhs: x_e, .. } = add_rhs else { return None };
+        let Expr::Index2D { buf: x_buf, row: xr, col: xc, .. } = x_e.as_ref() else { return None };
+        let Expr::BinOp { op: BinOp::Mul, rhs: sc_e, .. } = m1.as_ref() else { return None };
+        let Expr::Call { name: sc_fn, args: sc_a, .. } = sc_e.as_ref() else { return None };
+        if sc_fn != "f32" || sc_a.len() != 1 { return None; }
+        let Expr::Index2D { buf: scales_buf, row: sr, col: sc_c, .. } = &sc_a[0] else { return None };
+        if !matches!(xr.as_ref(), Expr::Var(v, _) if v == t_var)
+            || !matches!(xc.as_ref(), Expr::Var(v, _) if v == k_var)
+            || !matches!(sr.as_ref(), Expr::Var(v, _) if v == r_var)
+            || !matches!(sc_c.as_ref(), Expr::Var(v, _) if v == blk_v)
+            || vt.get(scales_buf).and_then(|t| t.elem_ty()) != Some(ElemTy::F16)
+            || vt.get(x_buf).and_then(|t| t.elem_ty()) != Some(ElemTy::F32)
+        {
+            return None;
+        }
+        return Some(QuantGemmPattern {
+            kind: QuantGemmKind::Q6K,
+            x_buf: x_buf.clone(),
+            w_buf: ql_buf.clone(),
+            aux_buf: Some(qh_buf.clone()),
+            scales_buf: scales_buf.clone(),
+            out_buf: out_buf.clone(),
+            t_expr: emit_c_expr(t_e, vt),
+            m_expr: emit_c_expr(r_end, vt),
+            k_expr: emit_c_expr(k_e, vt),
+        });
+    }
+
+    // Pattern 2: `q8_0_gemm_f32` (2 stmts: blk_idx=k//32, acc = acc + f32(w_q8[r,k]) * f32(scales[r,blk_idx]) * x[t,k])
+    if k_body.len() == 2 {
+        let Stmt::Let { name: blk_v, value: Expr::BinOp { op: BinOp::FloorDiv, lhs: bl, rhs: br, .. }, .. } = &k_body[0] else { return None };
+        if !matches!(bl.as_ref(), Expr::Var(v, _) if v == k_var) || !matches!(br.as_ref(), Expr::Int(32, _)) {
+            return None;
+        }
+        let add_rhs = match &k_body[1] {
+            Stmt::Let { name, value: Expr::BinOp { op: BinOp::Add, rhs, .. }, .. } if name == acc_var => rhs.as_ref(),
+            Stmt::AugAssign { name, op: BinOp::Add, value, .. } if name == acc_var => value,
+            _ => return None,
+        };
+        let Expr::BinOp { op: BinOp::Mul, lhs: m1, rhs: x_e, .. } = add_rhs else { return None };
+        let Expr::Index2D { buf: x_buf, row: xr, col: xc, .. } = x_e.as_ref() else { return None };
+        let Expr::BinOp { op: BinOp::Mul, lhs: w_e, rhs: sc_e, .. } = m1.as_ref() else { return None };
+        let Expr::Call { name: w_fn, args: w_a, .. } = w_e.as_ref() else { return None };
+        let Expr::Call { name: sc_fn, args: sc_a, .. } = sc_e.as_ref() else { return None };
+        if w_fn != "f32" || w_a.len() != 1 || sc_fn != "f32" || sc_a.len() != 1 {
+            return None;
+        }
+        let Expr::Index2D { buf: w_buf, row: wr, col: wc, .. } = &w_a[0] else { return None };
+        let Expr::Index2D { buf: scales_buf, row: sr, col: sc_c, .. } = &sc_a[0] else { return None };
+        if !matches!(xr.as_ref(), Expr::Var(v, _) if v == t_var)
+            || !matches!(xc.as_ref(), Expr::Var(v, _) if v == k_var)
+            || !matches!(wr.as_ref(), Expr::Var(v, _) if v == r_var)
+            || !matches!(wc.as_ref(), Expr::Var(v, _) if v == k_var)
+            || !matches!(sr.as_ref(), Expr::Var(v, _) if v == r_var)
+            || !matches!(sc_c.as_ref(), Expr::Var(v, _) if v == blk_v)
+            || vt.get(w_buf).and_then(|t| t.elem_ty()) != Some(ElemTy::I8)
+            || vt.get(scales_buf).and_then(|t| t.elem_ty()) != Some(ElemTy::F16)
+            || vt.get(x_buf).and_then(|t| t.elem_ty()) != Some(ElemTy::F32)
+        {
+            return None;
+        }
+        return Some(QuantGemmPattern {
+            kind: QuantGemmKind::Q8_0,
+            x_buf: x_buf.clone(),
+            w_buf: w_buf.clone(),
+            aux_buf: None,
+            scales_buf: scales_buf.clone(),
+            out_buf: out_buf.clone(),
+            t_expr: emit_c_expr(t_e, vt),
+            m_expr: emit_c_expr(r_end, vt),
+            k_expr: emit_c_expr(k_e, vt),
+        });
+    }
+    None
+}
+
 struct FlashAttnBwd3DPattern {
     q_buf: String,
     k_buf: String,
@@ -1018,6 +1191,9 @@ fn classify_metal_kernel(
         if let Some(qgm) = detect_verified_q4_0_gemm(var, start, end, body, vt) {
             return Some((loop_idx, MetalKernelKind::Q4_0Gemm(qgm)));
         }
+        if let Some(qg2) = detect_verified_quant_gemm(var, start, end, body, vt) {
+            return Some((loop_idx, MetalKernelKind::QuantGemm(qg2)));
+        }
         if let Some(rn) = detect_verified_rmsnorm_2d(var, start, end, body, vt) {
             return Some((loop_idx, MetalKernelKind::RmsNorm2D(rn)));
         }
@@ -1044,7 +1220,7 @@ pub fn emit_metal_bundle(
     let mut msl = String::new();
     let _ = writeln!(
         &mut msl,
-        "// Auto-generated by PyRattle v2.4.0 — Formally Verified Apple Silicon Metal Shaders"
+        "// Auto-generated by PyRattle v2.5.0 — Formally Verified Apple Silicon Metal Shaders"
     );
     let _ = writeln!(&mut msl, "// Module: {} | PyVIR SHA-256: {}", module.name, pyvir_sha256);
     let _ = writeln!(&mut msl, "#include <metal_stdlib>");
@@ -1092,7 +1268,12 @@ pub fn emit_metal_bundle(
                 }
                 MetalKernelKind::Q4_0Gemm(qgm) => {
                     pso_names.push(format!("pyr_mtl_{}", func.name));
+                    pso_names.push(format!("pyr_mtl_{}_smallt", func.name));
                     emit_msl_q4_0_gemm(&mut msl, func, qgm);
+                }
+                MetalKernelKind::QuantGemm(qg2) => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    emit_msl_quant_gemm(&mut msl, func, qg2);
                 }
                 MetalKernelKind::RmsNorm2D(rn) => {
                     pso_names.push(format!("pyr_mtl_{}", func.name));
@@ -1789,35 +1970,6 @@ fn emit_msl_q4_0_gemm(out: &mut String, func: &Function, qgm: &Q4_0GemmPattern) 
          \x20   threadgroup float Ws[32 * 32];\n\
          \x20   const ulong bt = (ulong)_tg.y * 32;\n\
          \x20   const ulong bm = (ulong)_tg.x * 32;\n\
-         \x20   if (_p.T <= 8) {{\n\
-         \x20       /* Small-T speculative-verification fast path: 4 rows/TG, 1 SIMD-group/row, reads W ONCE! */\n\
-         \x20       const uint lane = _lid & 31;\n\
-         \x20       const ulong r = (ulong)_tg.x * 4 + (ulong)_sg;\n\
-         \x20       if (r >= _p.M) return;\n\
-         \x20       const ulong T = _p.T;\n\
-         \x20       const ulong n_bytes = _p.K >> 1;\n\
-         \x20       const ulong n4 = n_bytes >> 2;\n\
-         \x20       device const uchar4 *W4 = (device const uchar4 *)(W + r * _p.w_cols);\n\
-         \x20       device const half *Sr = S + r * _p.s_cols;\n\
-         {mn_row_ptr}\
-         \x20       float acc[8] = {{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}};\n\
-         \x20       for (ulong j4 = (ulong)lane; j4 < n4; j4 += 32) {{\n\
-         \x20           uchar4 b4 = W4[j4];\n\
-         \x20           float sc = float(Sr[j4 >> 2]);\n\
-         {mn_small_t}\
-         \x20           float4 wa = {wa_small_t};\n\
-         \x20           float4 wb = {wb_small_t};\n\
-         \x20           for (ulong t = 0; t < T; t++) {{\n\
-         \x20               device const float4 *X4 = (device const float4 *)(X + t * _p.x_cols);\n\
-         \x20               acc[t] += dot(wa, X4[j4 * 2]) + dot(wb, X4[j4 * 2 + 1]);\n\
-         \x20           }}\n\
-         \x20       }}\n\
-         \x20       for (ulong t = 0; t < T; t++) {{\n\
-         \x20           float s_t = simd_sum(acc[t]);\n\
-         \x20           if (lane == 0) O[t * _p.o_cols + r] = s_t;\n\
-         \x20       }}\n\
-         \x20       return;\n\
-         \x20   }}\n\
          \x20   const uint sg_r = (_sg >> 1) * 16;\n\
          \x20   const uint sg_c = (_sg & 1)  * 16;\n\
          \x20   simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);\n\
@@ -1902,6 +2054,226 @@ fn emit_msl_q4_0_gemm(out: &mut String, func: &Function, qgm: &Q4_0GemmPattern) 
         dq("b3 & 15u"),
         dq("b3 >> 4"),
     );
+    // Dedicated ZERO-SRAM, ZERO-SPILL small-T (T <= 8) continuous-batching PSO (4x higher occupancy!)
+    let _ = writeln!(
+        out,
+        "kernel void pyr_mtl_{fname}_smallt(\n\
+         \x20   device const float *X [[buffer(0)]],\n\
+         \x20   device const uchar *W [[buffer(1)]],\n\
+         \x20   device const half *S [[buffer(2)]],\n\
+         {mn_param}{fname} &_p [[buffer({p_buf_idx})]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong r = (ulong)_tg * 4 + (ulong)_sg;\n\
+         \x20   if (r >= _p.M) return;\n\
+         \x20   const ulong T = _p.T;\n\
+         \x20   const ulong n4 = (_p.K >> 1) >> 2;\n\
+         \x20   device const uchar4 *W4 = (device const uchar4 *)(W + r * _p.w_cols);\n\
+         \x20   device const half *Sr = S + r * _p.s_cols;\n\
+         {mn_row_ptr}\
+         \x20   const ulong xc4 = _p.x_cols >> 2;\n\
+         \x20   device const float4 *X0 = (device const float4 *)X;\n\
+         \x20   if (T == 4) {{\n\
+         \x20       float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n\
+         \x20       for (ulong j4 = (ulong)_lane; j4 < n4; j4 += 32) {{\n\
+         \x20           uchar4 b4 = W4[j4];\n\
+         \x20           float sc = float(Sr[j4 >> 2]);\n\
+         {mn_small_t}\
+         \x20           float4 wa = {wa_small_t};\n\
+         \x20           float4 wb = {wb_small_t};\n\
+         \x20           ulong k2 = j4 * 2;\n\
+         \x20           a0 += dot(wa, X0[k2]) + dot(wb, X0[k2 + 1]);\n\
+         \x20           a1 += dot(wa, X0[xc4 + k2]) + dot(wb, X0[xc4 + k2 + 1]);\n\
+         \x20           a2 += dot(wa, X0[2 * xc4 + k2]) + dot(wb, X0[2 * xc4 + k2 + 1]);\n\
+         \x20           a3 += dot(wa, X0[3 * xc4 + k2]) + dot(wb, X0[3 * xc4 + k2 + 1]);\n\
+         \x20       }}\n\
+         \x20       a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);\n\
+         \x20       if (_lane == 0) {{ O[r] = a0; O[_p.o_cols + r] = a1; O[2 * _p.o_cols + r] = a2; O[3 * _p.o_cols + r] = a3; }}\n\
+         \x20       return;\n\
+         \x20   }}\n\
+         \x20   if (T == 8) {{\n\
+         \x20       float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n\
+         \x20       float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;\n\
+         \x20       for (ulong j4 = (ulong)_lane; j4 < n4; j4 += 32) {{\n\
+         \x20           uchar4 b4 = W4[j4];\n\
+         \x20           float sc = float(Sr[j4 >> 2]);\n\
+         {mn_small_t}\
+         \x20           float4 wa = {wa_small_t};\n\
+         \x20           float4 wb = {wb_small_t};\n\
+         \x20           ulong k2 = j4 * 2;\n\
+         \x20           a0 += dot(wa, X0[k2]) + dot(wb, X0[k2 + 1]);\n\
+         \x20           a1 += dot(wa, X0[xc4 + k2]) + dot(wb, X0[xc4 + k2 + 1]);\n\
+         \x20           a2 += dot(wa, X0[2 * xc4 + k2]) + dot(wb, X0[2 * xc4 + k2 + 1]);\n\
+         \x20           a3 += dot(wa, X0[3 * xc4 + k2]) + dot(wb, X0[3 * xc4 + k2 + 1]);\n\
+         \x20           a4 += dot(wa, X0[4 * xc4 + k2]) + dot(wb, X0[4 * xc4 + k2 + 1]);\n\
+         \x20           a5 += dot(wa, X0[5 * xc4 + k2]) + dot(wb, X0[5 * xc4 + k2 + 1]);\n\
+         \x20           a6 += dot(wa, X0[6 * xc4 + k2]) + dot(wb, X0[6 * xc4 + k2 + 1]);\n\
+         \x20           a7 += dot(wa, X0[7 * xc4 + k2]) + dot(wb, X0[7 * xc4 + k2 + 1]);\n\
+         \x20       }}\n\
+         \x20       a0 = simd_sum(a0); a1 = simd_sum(a1); a2 = simd_sum(a2); a3 = simd_sum(a3);\n\
+         \x20       a4 = simd_sum(a4); a5 = simd_sum(a5); a6 = simd_sum(a6); a7 = simd_sum(a7);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           O[r] = a0; O[_p.o_cols + r] = a1; O[2 * _p.o_cols + r] = a2; O[3 * _p.o_cols + r] = a3;\n\
+         \x20           O[4 * _p.o_cols + r] = a4; O[5 * _p.o_cols + r] = a5; O[6 * _p.o_cols + r] = a6; O[7 * _p.o_cols + r] = a7;\n\
+         \x20       }}\n\
+         \x20       return;\n\
+         \x20   }}\n\
+         \x20   float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n\
+         \x20   float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;\n\
+         \x20   for (ulong j4 = (ulong)_lane; j4 < n4; j4 += 32) {{\n\
+         \x20       uchar4 b4 = W4[j4];\n\
+         \x20       float sc = float(Sr[j4 >> 2]);\n\
+         {mn_small_t}\
+         \x20       float4 wa = {wa_small_t};\n\
+         \x20       float4 wb = {wb_small_t};\n\
+         \x20       ulong k2 = j4 * 2;\n\
+         \x20       a0 += dot(wa, X0[k2]) + dot(wb, X0[k2 + 1]);\n\
+         \x20       if (T > 1) a1 += dot(wa, X0[xc4 + k2]) + dot(wb, X0[xc4 + k2 + 1]);\n\
+         \x20       if (T > 2) a2 += dot(wa, X0[2 * xc4 + k2]) + dot(wb, X0[2 * xc4 + k2 + 1]);\n\
+         \x20       if (T > 3) a3 += dot(wa, X0[3 * xc4 + k2]) + dot(wb, X0[3 * xc4 + k2 + 1]);\n\
+         \x20       if (T > 4) a4 += dot(wa, X0[4 * xc4 + k2]) + dot(wb, X0[4 * xc4 + k2 + 1]);\n\
+         \x20       if (T > 5) a5 += dot(wa, X0[5 * xc4 + k2]) + dot(wb, X0[5 * xc4 + k2 + 1]);\n\
+         \x20       if (T > 6) a6 += dot(wa, X0[6 * xc4 + k2]) + dot(wb, X0[6 * xc4 + k2 + 1]);\n\
+         \x20       if (T > 7) a7 += dot(wa, X0[7 * xc4 + k2]) + dot(wb, X0[7 * xc4 + k2 + 1]);\n\
+         \x20   }}\n\
+         \x20   a0 = simd_sum(a0); if (_lane == 0) O[r] = a0;\n\
+         \x20   if (T > 1) {{ a1 = simd_sum(a1); if (_lane == 0) O[_p.o_cols + r] = a1; }}\n\
+         \x20   if (T > 2) {{ a2 = simd_sum(a2); if (_lane == 0) O[2 * _p.o_cols + r] = a2; }}\n\
+         \x20   if (T > 3) {{ a3 = simd_sum(a3); if (_lane == 0) O[3 * _p.o_cols + r] = a3; }}\n\
+         \x20   if (T > 4) {{ a4 = simd_sum(a4); if (_lane == 0) O[4 * _p.o_cols + r] = a4; }}\n\
+         \x20   if (T > 5) {{ a5 = simd_sum(a5); if (_lane == 0) O[5 * _p.o_cols + r] = a5; }}\n\
+         \x20   if (T > 6) {{ a6 = simd_sum(a6); if (_lane == 0) O[6 * _p.o_cols + r] = a6; }}\n\
+         \x20   if (T > 7) {{ a7 = simd_sum(a7); if (_lane == 0) O[7 * _p.o_cols + r] = a7; }}\n\
+         }}\n"
+    );
+}
+
+/// Emits zero-SRAM, zero-spill weight-reusing Metal GEMM shaders for `Q6_K` and `Q8_0`
+/// (reads 128K-vocab LM-head weights ONCE per 8-row tile -> up to 8x less LM-head memory traffic!).
+fn emit_msl_quant_gemm(out: &mut String, func: &Function, qg: &QuantGemmPattern) {
+    let fname = &func.name;
+    match qg.kind {
+        QuantGemmKind::Q6K => {
+            let _ = writeln!(
+                out,
+                "struct PyrQ6KGemmParams_{fname} {{\n\
+                 \x20   ulong T, M, K, x_cols, ql_cols, qh_cols, s_cols, o_cols;\n\
+                 }};\n\
+                 kernel void pyr_mtl_{fname}(\n\
+                 \x20   device const float *X [[buffer(0)]],\n\
+                 \x20   device const uchar *QL [[buffer(1)]],\n\
+                 \x20   device const uchar *QH [[buffer(2)]],\n\
+                 \x20   device const half *S [[buffer(3)]],\n\
+                 \x20   device float *O [[buffer(4)]],\n\
+                 \x20   constant PyrQ6KGemmParams_{fname} &_p [[buffer(5)]],\n\
+                 \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+                 \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+                 \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+                 ) {{\n\
+                 \x20   const ulong r = (ulong)_tg * 4 + (ulong)_sg;\n\
+                 \x20   if (r >= _p.M) return;\n\
+                 \x20   device const uchar2 *QL2 = (device const uchar2 *)(QL + r * _p.ql_cols);\n\
+                 \x20   device const uchar *QHr = QH + r * _p.qh_cols;\n\
+                 \x20   device const half *Sr = S + r * _p.s_cols;\n\
+                 \x20   const ulong K4 = _p.K >> 2;\n\
+                 \x20   const ulong xc4 = _p.x_cols >> 2;\n\
+                 \x20   for (ulong t0 = 0; t0 < _p.T; t0 += 4) {{\n\
+                 \x20       const ulong nt = min((ulong)4, _p.T - t0);\n\
+                 \x20       device const float4 *X0 = (device const float4 *)(X + t0 * _p.x_cols);\n\
+                 \x20       float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n\
+                 \x20       if (nt == 4) {{\n\
+                 \x20           for (ulong j4 = (ulong)_lane; j4 < K4; j4 += 32) {{\n\
+                 \x20               uchar2 ql2 = QL2[j4];\n\
+                 \x20               uchar qhb = QHr[j4];\n\
+                 \x20               float sc = float(Sr[j4 >> 2]);\n\
+                 \x20               float4 wv = float4(\n\
+                 \x20                   float((ql2.x & 15u) | ((qhb & 3u) << 4)) - 32.0f,\n\
+                 \x20                   float((ql2.x >> 4) | (((qhb >> 2) & 3u) << 4)) - 32.0f,\n\
+                 \x20                   float((ql2.y & 15u) | (((qhb >> 4) & 3u) << 4)) - 32.0f,\n\
+                 \x20                   float((ql2.y >> 4) | (((qhb >> 6) & 3u) << 4)) - 32.0f\n\
+                 \x20               ) * sc;\n\
+                 \x20               a0 += dot(wv, X0[j4]);\n\
+                 \x20               a1 += dot(wv, X0[xc4 + j4]);\n\
+                 \x20               a2 += dot(wv, X0[2 * xc4 + j4]);\n\
+                 \x20               a3 += dot(wv, X0[3 * xc4 + j4]);\n\
+                 \x20           }}\n\
+                 \x20       }} else {{\n\
+                 \x20           for (ulong j4 = (ulong)_lane; j4 < K4; j4 += 32) {{\n\
+                 \x20               uchar2 ql2 = QL2[j4];\n\
+                 \x20               uchar qhb = QHr[j4];\n\
+                 \x20               float sc = float(Sr[j4 >> 2]);\n\
+                 \x20               float4 wv = float4(\n\
+                 \x20                   float((ql2.x & 15u) | ((qhb & 3u) << 4)) - 32.0f,\n\
+                 \x20                   float((ql2.x >> 4) | (((qhb >> 2) & 3u) << 4)) - 32.0f,\n\
+                 \x20                   float((ql2.y & 15u) | (((qhb >> 4) & 3u) << 4)) - 32.0f,\n\
+                 \x20                   float((ql2.y >> 4) | (((qhb >> 6) & 3u) << 4)) - 32.0f\n\
+                 \x20               ) * sc;\n\
+                 \x20               a0 += dot(wv, X0[j4]);\n\
+                 \x20               if (nt > 1) a1 += dot(wv, X0[xc4 + j4]);\n\
+                 \x20               if (nt > 2) a2 += dot(wv, X0[2 * xc4 + j4]);\n\
+                 \x20           }}\n\
+                 \x20       }}\n\
+                 \x20       a0 = simd_sum(a0); if (_lane == 0) O[(t0 + 0) * _p.o_cols + r] = a0;\n\
+                 \x20       if (nt > 1) {{ a1 = simd_sum(a1); if (_lane == 0) O[(t0 + 1) * _p.o_cols + r] = a1; }}\n\
+                 \x20       if (nt > 2) {{ a2 = simd_sum(a2); if (_lane == 0) O[(t0 + 2) * _p.o_cols + r] = a2; }}\n\
+                 \x20       if (nt > 3) {{ a3 = simd_sum(a3); if (_lane == 0) O[(t0 + 3) * _p.o_cols + r] = a3; }}\n\
+                 \x20   }}\n\\
+                 }}\n"
+            );
+        }
+        QuantGemmKind::Q8_0 => {
+            let _ = writeln!(
+                out,
+                "struct PyrQ8GemmParams_{fname} {{\n\
+                 \x20   ulong T, M, K, x_cols, w_cols, s_cols, o_cols;\n\
+                 }};\n\
+                 kernel void pyr_mtl_{fname}(\n\
+                 \x20   device const float *X [[buffer(0)]],\n\
+                 \x20   device const char *W [[buffer(1)]],\n\
+                 \x20   device const half *S [[buffer(2)]],\n\
+                 \x20   device float *O [[buffer(3)]],\n\
+                 \x20   constant PyrQ8GemmParams_{fname} &_p [[buffer(4)]],\n\
+                 \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+                 \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+                 \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+                 ) {{\n\
+                 \x20   const ulong r = (ulong)_tg * 4 + (ulong)_sg;\n\
+                 \x20   if (r >= _p.M) return;\n\
+                 \x20   device const char4 *W4 = (device const char4 *)(W + r * _p.w_cols);\n\
+                 \x20   device const half *Sr = S + r * _p.s_cols;\n\
+                 \x20   const ulong K4 = _p.K >> 2;\n\
+                 \x20   const ulong xc4 = _p.x_cols >> 2;\n\
+                 \x20   for (ulong t0 = 0; t0 < _p.T; t0 += 8) {{\n\
+                 \x20       const ulong nt = min((ulong)8, _p.T - t0);\n\
+                 \x20       device const float4 *X0 = (device const float4 *)(X + t0 * _p.x_cols);\n\
+                 \x20       float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;\n\
+                 \x20       float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;\n\
+                 \x20       for (ulong j4 = (ulong)_lane; j4 < K4; j4 += 32) {{\n\
+                 \x20           float4 wv = float4(W4[j4]) * float(Sr[j4 >> 3]);\n\
+                 \x20           a0 += dot(wv, X0[j4]);\n\
+                 \x20           if (nt > 1) a1 += dot(wv, X0[xc4 + j4]);\n\
+                 \x20           if (nt > 2) a2 += dot(wv, X0[2 * xc4 + j4]);\n\
+                 \x20           if (nt > 3) a3 += dot(wv, X0[3 * xc4 + j4]);\n\
+                 \x20           if (nt > 4) a4 += dot(wv, X0[4 * xc4 + j4]);\n\
+                 \x20           if (nt > 5) a5 += dot(wv, X0[5 * xc4 + j4]);\n\
+                 \x20           if (nt > 6) a6 += dot(wv, X0[6 * xc4 + j4]);\n\
+                 \x20           if (nt > 7) a7 += dot(wv, X0[7 * xc4 + j4]);\n\
+                 \x20       }}\n\
+                 \x20       a0 = simd_sum(a0); if (_lane == 0) O[(t0 + 0) * _p.o_cols + r] = a0;\n\
+                 \x20       if (nt > 1) {{ a1 = simd_sum(a1); if (_lane == 0) O[(t0 + 1) * _p.o_cols + r] = a1; }}\n\
+                 \x20       if (nt > 2) {{ a2 = simd_sum(a2); if (_lane == 0) O[(t0 + 2) * _p.o_cols + r] = a2; }}\n\
+                 \x20       if (nt > 3) {{ a3 = simd_sum(a3); if (_lane == 0) O[(t0 + 3) * _p.o_cols + r] = a3; }}\n\
+                 \x20       if (nt > 4) {{ a4 = simd_sum(a4); if (_lane == 0) O[(t0 + 4) * _p.o_cols + r] = a4; }}\n\
+                 \x20       if (nt > 5) {{ a5 = simd_sum(a5); if (_lane == 0) O[(t0 + 5) * _p.o_cols + r] = a5; }}\n\
+                 \x20       if (nt > 6) {{ a6 = simd_sum(a6); if (_lane == 0) O[(t0 + 6) * _p.o_cols + r] = a6; }}\n\
+                 \x20       if (nt > 7) {{ a7 = simd_sum(a7); if (_lane == 0) O[(t0 + 7) * _p.o_cols + r] = a7; }}\n\
+                 \x20   }}\n\
+                 }}\n"
+            );
+        }
+    }
 }
 
 /// Emits a 128-thread (4 SIMD-group) coalesced `float4` Metal RMSNorm shader (1 TG per row).
@@ -2759,7 +3131,7 @@ fn emit_objc_metal_runtime_and_dispatch(
     let _ = writeln!(
         &mut out,
         "/* ==========================================================================\n\
-         \x20* PyRattle v2.4.0 — Live Apple Silicon Metal.framework Zero-Copy + Batched Runtime\n\
+         \x20* PyRattle v2.5.0 — Live Apple Silicon Metal.framework Zero-Copy + Batched Runtime\n\
          \x20* ========================================================================== */\n\
          static _Atomic uint64_t pyr_mtl_dispatches = 0;\n\
          static _Atomic uint64_t pyr_mtl_batch_commits = 0;\n\
@@ -3163,7 +3535,12 @@ fn emit_objc_metal_runtime_and_dispatch(
             }
             MetalKernelKind::Q4_0Gemm(qgm) => {
                 let k1 = format!("pyr_mtl_{}", func.name);
-                emit_objc_dispatch_q4_0_gemm(&mut out, func, qgm, pso_idx_map[k1.as_str()]);
+                let k2 = format!("pyr_mtl_{}_smallt", func.name);
+                emit_objc_dispatch_q4_0_gemm(&mut out, func, qgm, pso_idx_map[k1.as_str()], pso_idx_map[k2.as_str()]);
+            }
+            MetalKernelKind::QuantGemm(qg2) => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                emit_objc_dispatch_quant_gemm(&mut out, func, qg2, pso_idx_map[k1.as_str()]);
             }
             MetalKernelKind::RmsNorm2D(rn) => {
                 let k1 = format!("pyr_mtl_{}", func.name);
@@ -3629,6 +4006,7 @@ fn emit_objc_dispatch_q4_0_gemm(
     func: &Function,
     qgm: &Q4_0GemmPattern,
     pso_idx: usize,
+    pso_smallt_idx: usize,
 ) {
     let x = c_ident(&qgm.x_buf);
     let w = c_ident(&qgm.w_buf);
@@ -3654,7 +4032,7 @@ fn emit_objc_dispatch_q4_0_gemm(
              \x20           id<MTLBuffer> _mb[5];\n\
              \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 5, &_need_mu, &_batched);\n\
              \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
-             \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+             \x20           [_enc setComputePipelineState:pyr_mtl_pso[(_qp.T <= 8) ? {pso_smallt_idx} : {pso_idx}]];\n\
              \x20           for (int _k = 0; _k < 5; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
              \x20           [_enc setBytes:&_qp length:sizeof(_qp) atIndex:5];\n\
              \x20           MTLSize _tgs = (_qp.T <= 8) ? MTLSizeMake((NSUInteger)((_qp.M + 3) / 4), 1, 1) : MTLSizeMake((NSUInteger)((_qp.M + 31) / 32), (NSUInteger)((_qp.T + 31) / 32), 1);\n\
@@ -3685,7 +4063,7 @@ fn emit_objc_dispatch_q4_0_gemm(
          \x20           id<MTLBuffer> _mb[4];\n\
          \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 4, &_need_mu, &_batched);\n\
          \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
-         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[(_qp.T <= 8) ? {pso_smallt_idx} : {pso_idx}]];\n\
          \x20           for (int _k = 0; _k < 4; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
          \x20           [_enc setBytes:&_qp length:sizeof(_qp) atIndex:4];\n\
          \x20           MTLSize _tgs = (_qp.T <= 8) ? MTLSizeMake((NSUInteger)((_qp.M + 3) / 4), 1, 1) : MTLSizeMake((NSUInteger)((_qp.M + 31) / 32), (NSUInteger)((_qp.T + 31) / 32), 1);\n\
@@ -3696,6 +4074,83 @@ fn emit_objc_dispatch_q4_0_gemm(
          \x20       }}",
         qgm.t_expr, qgm.m_expr, qgm.k_expr
     );
+    let _ = func;
+}
+
+fn emit_objc_dispatch_quant_gemm(
+    out: &mut String,
+    func: &Function,
+    qg: &QuantGemmPattern,
+    pso_idx: usize,
+) {
+    let x = c_ident(&qg.x_buf);
+    let w = c_ident(&qg.w_buf);
+    let s = c_ident(&qg.scales_buf);
+    let o = c_ident(&qg.out_buf);
+    match qg.kind {
+        QuantGemmKind::Q6K => {
+            let qh = c_ident(qg.aux_buf.as_deref().unwrap());
+            let _ = writeln!(
+                out,
+                "        struct {{ uint64_t T, M, K, x_cols, ql_cols, qh_cols, s_cols, o_cols; }} _qp = {{\n\
+                 \x20           (uint64_t)({}), (uint64_t)({}), (uint64_t)({}),\n\
+                 \x20           (uint64_t)_pyr_cols_{x}, (uint64_t)_pyr_cols_{w}, (uint64_t)_pyr_cols_{qh}, (uint64_t)_pyr_cols_{s}, (uint64_t)_pyr_cols_{o}\n\
+                 \x20       }};\n\
+                 \x20       PyrMtlBufSpec _bs[5] = {{\n\
+                 \x20           {{ (void *)_pyr_ptr_{x}, _pyr_rows_{x} * _pyr_cols_{x} * sizeof(float), 0, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{w}, _pyr_rows_{w} * _pyr_cols_{w}, 1, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{qh}, _pyr_rows_{qh} * _pyr_cols_{qh}, 2, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{s}, _pyr_rows_{s} * _pyr_cols_{s} * sizeof(pyr_f16_t), 3, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{o}, _pyr_rows_{o} * _pyr_cols_{o} * sizeof(float), 4, 1, 0 }}\n\
+                 \x20       }};\n\
+                 \x20       @autoreleasepool {{\n\
+                 \x20           int _need_mu = 0, _batched = 0;\n\
+                 \x20           id<MTLBuffer> _mb[5];\n\
+                 \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 5, &_need_mu, &_batched);\n\
+                 \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+                 \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+                 \x20           for (int _k = 0; _k < 5; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+                 \x20           [_enc setBytes:&_qp length:sizeof(_qp) atIndex:5];\n\
+                 \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)((_qp.M + 3) / 4), 1, 1);\n\
+                 \x20           MTLSize _tp = MTLSizeMake(128, 1, 1);\n\
+                 \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+                 \x20           [_enc endEncoding];\n\
+                 \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 5, _need_mu, _batched);\n\
+                 \x20       }}",
+                qg.t_expr, qg.m_expr, qg.k_expr
+            );
+        }
+        QuantGemmKind::Q8_0 => {
+            let _ = writeln!(
+                out,
+                "        struct {{ uint64_t T, M, K, x_cols, w_cols, s_cols, o_cols; }} _qp = {{\n\
+                 \x20           (uint64_t)({}), (uint64_t)({}), (uint64_t)({}),\n\
+                 \x20           (uint64_t)_pyr_cols_{x}, (uint64_t)_pyr_cols_{w}, (uint64_t)_pyr_cols_{s}, (uint64_t)_pyr_cols_{o}\n\
+                 \x20       }};\n\
+                 \x20       PyrMtlBufSpec _bs[4] = {{\n\
+                 \x20           {{ (void *)_pyr_ptr_{x}, _pyr_rows_{x} * _pyr_cols_{x} * sizeof(float), 0, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{w}, _pyr_rows_{w} * _pyr_cols_{w}, 1, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{s}, _pyr_rows_{s} * _pyr_cols_{s} * sizeof(pyr_f16_t), 2, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{o}, _pyr_rows_{o} * _pyr_cols_{o} * sizeof(float), 3, 1, 0 }}\n\
+                 \x20       }};\n\
+                 \x20       @autoreleasepool {{\n\
+                 \x20           int _need_mu = 0, _batched = 0;\n\
+                 \x20           id<MTLBuffer> _mb[4];\n\
+                 \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 4, &_need_mu, &_batched);\n\
+                 \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+                 \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+                 \x20           for (int _k = 0; _k < 4; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+                 \x20           [_enc setBytes:&_qp length:sizeof(_qp) atIndex:4];\n\
+                 \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)((_qp.M + 3) / 4), 1, 1);\n\
+                 \x20           MTLSize _tp = MTLSizeMake(128, 1, 1);\n\
+                 \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+                 \x20           [_enc endEncoding];\n\
+                 \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 4, _need_mu, _batched);\n\
+                 \x20       }}",
+                qg.t_expr, qg.m_expr, qg.k_expr
+            );
+        }
+    }
     let _ = func;
 }
 

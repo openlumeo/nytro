@@ -1067,6 +1067,7 @@ struct AuditEnv {
     gpu_grid_var: Option<String>,
     expr_defs: HashMap<String, VExpr>,
     finite_vars: HashSet<String>,
+    float_upper: HashMap<String, f64>,
 }
 
 impl AuditEnv {
@@ -1081,6 +1082,7 @@ impl AuditEnv {
             gpu_grid_var: None,
             expr_defs: HashMap::new(),
             finite_vars: HashSet::new(),
+            float_upper: HashMap::new(),
         }
     }
 
@@ -1128,6 +1130,14 @@ impl AuditEnv {
                 let sa = a.f64_signs.get(name).copied().unwrap_or(FSign::Any);
                 let sb = b.f64_signs.get(name).copied().unwrap_or(FSign::Any);
                 self.f64_signs.insert(name.clone(), sa.join(sb));
+                match (a.float_upper.get(name).copied(), b.float_upper.get(name).copied()) {
+                    (Some(ua), Some(ub)) => {
+                        self.float_upper.insert(name.clone(), ua.max(ub));
+                    }
+                    _ => {
+                        self.float_upper.remove(name);
+                    }
+                }
             }
         }
         self.dbm.close();
@@ -1744,6 +1754,11 @@ fn audit_stmt(
                 }
             } else if rty.is_float() {
                 env.f64_signs.insert(name.clone(), vfs);
+                if let Some(u) = vexpr_float_upper(env, value) {
+                    env.float_upper.insert(name.clone(), u);
+                } else {
+                    env.float_upper.remove(name);
+                }
             }
             Ok(())
         }
@@ -1769,6 +1784,7 @@ fn audit_stmt(
                     _ => FSign::Any,
                 };
                 env.f64_signs.insert(name.clone(), next);
+                env.float_upper.remove(name);
                 return Ok(());
             }
             if vty.is_int() {
@@ -3404,9 +3420,80 @@ fn is_vexpr_finite(env: &AuditEnv, expr: &VExpr) -> bool {
         VExpr::UnaryNeg(inner) | VExpr::UnaryNot(inner) => is_vexpr_finite(env, inner),
         VExpr::BinOp { lhs, rhs, .. } => is_vexpr_finite(env, lhs) && is_vexpr_finite(env, rhs),
         VExpr::Call { name, args } => match name.as_str() {
-            "exp" => false,
+            "exp" => {
+                args.len() == 1
+                    && is_vexpr_finite(env, &args[0])
+                    && vexpr_float_upper(env, &args[0]).map(|u| u <= 80.0).unwrap_or(false)
+            }
             _ => args.iter().all(|a| is_vexpr_finite(env, a)),
         },
+    }
+}
+
+fn vexpr_float_sign_quick(env: &AuditEnv, expr: &VExpr) -> FSign {
+    match expr {
+        VExpr::Float(v) => {
+            if *v > 0.0 { FSign::StrictPos } else if *v == 0.0 { FSign::NonNeg } else if *v < 0.0 { FSign::StrictNeg } else { FSign::Any }
+        }
+        VExpr::Var(v) => env.f64_signs.get(v).copied().unwrap_or(FSign::Any),
+        VExpr::BinOp { op, lhs, rhs } if op == "*" => {
+            match (vexpr_float_sign_quick(env, lhs), vexpr_float_sign_quick(env, rhs)) {
+                (FSign::StrictPos, FSign::StrictPos) => FSign::StrictPos,
+                (FSign::NonNeg | FSign::StrictPos, FSign::NonNeg | FSign::StrictPos) => FSign::NonNeg,
+                _ => FSign::Any,
+            }
+        }
+        VExpr::BinOp { op, lhs, rhs } if op == "+" => {
+            match (vexpr_float_sign_quick(env, lhs), vexpr_float_sign_quick(env, rhs)) {
+                (FSign::StrictPos, FSign::NonNeg | FSign::StrictPos)
+                | (FSign::NonNeg, FSign::StrictPos) => FSign::StrictPos,
+                (FSign::NonNeg, FSign::NonNeg) => FSign::NonNeg,
+                _ => FSign::Any,
+            }
+        }
+        VExpr::Call { name, args } if matches!(name.as_str(), "abs" | "sqrt") && args.len() == 1 => FSign::NonNeg,
+        VExpr::Call { name, args } if matches!(name.as_str(), "f32" | "f64") && args.len() == 1 => {
+            vexpr_float_sign_quick(env, &args[0])
+        }
+        _ => FSign::Any,
+    }
+}
+
+fn vexpr_float_upper(env: &AuditEnv, expr: &VExpr) -> Option<f64> {
+    match expr {
+        VExpr::Float(v) if v.is_finite() => Some(*v),
+        VExpr::Int(v) => Some(*v as f64),
+        VExpr::Var(v) => {
+            if let Some(&u) = env.float_upper.get(v) {
+                Some(u)
+            } else if matches!(env.f64_signs.get(v), Some(FSign::StrictNeg)) {
+                Some(0.0)
+            } else {
+                None
+            }
+        }
+        VExpr::UnaryNeg(inner) => {
+            if let Some(c) = const_float(inner) {
+                if c.is_finite() { return Some(-c); }
+            }
+            if matches!(vexpr_float_sign_quick(env, inner), FSign::NonNeg | FSign::StrictPos) {
+                Some(0.0)
+            } else {
+                None
+            }
+        }
+        VExpr::Call { name, args } if name == "min" && args.len() == 2 => {
+            match (vexpr_float_upper(env, &args[0]), vexpr_float_upper(env, &args[1])) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            }
+        }
+        VExpr::Call { name, args } if matches!(name.as_str(), "f32" | "f64") && args.len() == 1 => {
+            vexpr_float_upper(env, &args[0])
+        }
+        _ => None,
     }
 }
 
@@ -3611,6 +3698,15 @@ fn assume_expr(
                 _ => None,
             };
             if let Some((v, fop, fv)) = float_cmp {
+                if fv.is_finite() && matches!(fop, "<=" | "<" | "==") {
+                    let next_u = env
+                        .float_upper
+                        .get(&v)
+                        .copied()
+                        .map(|prev| prev.min(fv))
+                        .unwrap_or(fv);
+                    env.float_upper.insert(v.clone(), next_u);
+                }
                 if fop == ">" && fv >= 0.0 {
                     env.f64_signs.insert(v, FSign::StrictPos);
                 } else if fop == ">=" && fv > 0.0 {

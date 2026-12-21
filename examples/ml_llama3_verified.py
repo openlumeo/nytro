@@ -712,3 +712,80 @@ def insert_row_2d_f32(
         dst[row_idx, c] = src[c]
     return d
 
+
+@verified
+def q6_k_gemm_f32(
+    x: Slice2D[f32],
+    w_ql: Slice2D[u8],
+    w_qh: Slice2D[u8],
+    scales: Slice2D[f16],
+    out: MutSlice2D[f32],
+) -> i64:
+    """Verified multi-token 6-bit `Q6_K` batched GEMM (`out[t, r] = sum_k x[t,k] * dequant_q6k(r,k)`).
+
+    Reads 128K-vocab LM-head weights ONCE across all `B` concurrent sequences (`8x` less bandwidth!).
+    """
+    requires(rows(x) >= 1)
+    requires(cols(x) >= 16)
+    requires(rows(w_ql) >= 1)
+    requires(cols(w_ql) >= 8)
+    requires(rows(w_qh) == rows(w_ql))
+    requires(cols(w_qh) >= 4)
+    requires(rows(scales) == rows(w_ql))
+    requires(cols(scales) >= 1)
+    requires(cols(x) == cols(w_ql) * 2)
+    requires(cols(x) == cols(w_qh) * 4)
+    requires(cols(x) == cols(scales) * 16)
+    requires(rows(out) == rows(x))
+    requires(cols(out) == rows(w_ql))
+
+    t_len: i64 = rows(x)
+    m_dim: i64 = rows(w_ql)
+    k_dim: i64 = cols(x)
+    for r in prange(0, m_dim):
+        for t in range(0, t_len):
+            acc: f32 = f32(0.0)
+            for k in range(0, k_dim):
+                ql_idx: i64 = k // 2
+                qh_idx: i64 = k // 4
+                blk_idx: i64 = k // 16
+                lo: i64 = (i64(w_ql[r, ql_idx]) >> ((k & 1) * 4)) & 15
+                hi: i64 = (i64(w_qh[r, qh_idx]) >> ((k & 3) * 2)) & 3
+                qval: i64 = (lo | (hi << 4)) - 32
+                acc = acc + f32(qval) * f32(scales[r, blk_idx]) * x[t, k]
+            out[t, r] = acc
+    return m_dim
+
+
+@verified
+def q8_0_gemm_f32(
+    x: Slice2D[f32],
+    w_q8: Slice2D[i8],
+    scales: Slice2D[f16],
+    out: MutSlice2D[f32],
+) -> i64:
+    """Verified multi-token 8-bit `Q8_0` batched GEMM (`out[t, r] = sum_k x[t,k] * dequant_q8(r,k)`)."""
+    requires(rows(x) >= 1)
+    requires(cols(x) >= 32)
+    requires(rows(w_q8) >= 1)
+    requires(cols(w_q8) >= 32)
+    requires(rows(scales) == rows(w_q8))
+    requires(cols(scales) >= 1)
+    requires(cols(x) == cols(w_q8))
+    requires(cols(x) == cols(scales) * 32)
+    requires(rows(out) == rows(x))
+    requires(cols(out) == rows(w_q8))
+
+    t_len: i64 = rows(x)
+    m_dim: i64 = rows(w_q8)
+    k_dim: i64 = cols(x)
+    for r in prange(0, m_dim):
+        for t in range(0, t_len):
+            acc: f32 = f32(0.0)
+            for k in range(0, k_dim):
+                blk_idx: i64 = k // 32
+                acc = acc + f32(w_q8[r, k]) * f32(scales[r, blk_idx]) * x[t, k]
+            out[t, r] = acc
+    return m_dim
+
+

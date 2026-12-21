@@ -214,7 +214,7 @@ def test_gate4_checker_16_kernels(d_mtl: str) -> None:
         text=True,
         check=True,
     )
-    assert "VERIFIED OK" in chk.stdout and any(f"funcs={n}" in chk.stdout for n in (16, 19, 20, 22)) and "witnesses_bound=true" in chk.stdout
+    assert "VERIFIED OK" in chk.stdout and any(f"funcs={n}" in chk.stdout for n in (16, 19, 20, 22, 24)) and "witnesses_bound=true" in chk.stdout
     print(f"  PASS: {chk.stdout.strip()}")
 
 

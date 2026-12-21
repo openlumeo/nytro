@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Local & CI Verification Gate for PyRattle (`v2.4.0`).
+"""Unified Local & CI Verification Gate for PyRattle (`v2.5.0`).
 
 Runs the complete end-to-end verification pipeline from a clean checkout:
   1. `cargo test --workspace` (Rust TCB, AEgraph, VM, Borrow Registry unit tests)
@@ -155,7 +155,9 @@ def main() -> None:
         ("43/47 v39 Phase 3: GGUF/BPE, NVFP4/MXFP8/MoE & BATCH_INVARIANT", "benchmarks/test_v39_phase3_gguf_moe_mask.py"),
         ("44/47 v40 Live Metal Batched GGUF Continuous-Batching Serving", "benchmarks/test_v40_live_batched_metal_serving.py"),
         ("45/47 v41 Satellite Packages (`pyrattle-vllm`, `langchain-pyrattle`, TCB)", "benchmarks/test_v41_satellite_packages.py"),
-        ("46/47 v42 Repair Hooks, JSONL Proof Events & Conformance Kit", "benchmarks/test_v42_hooks_events_conformance.py"),
+        ("46/49 v42 Repair Hooks, JSONL Proof Events & Conformance Kit", "benchmarks/test_v42_hooks_events_conformance.py"),
+        ("47/49 v43 Zero-SRAM Small-T & Batched Q6_K/Q8_0 LM-Head Metal GEMM", "benchmarks/test_v43_batched_lmhead_metal.py"),
+        ("48/49 v44 Bounded `exp(x)` `FP_FINITE` & Certified `PyVIR->C11` TV", "benchmarks/test_v44_exp_finite_and_tv.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
@@ -163,7 +165,7 @@ def main() -> None:
         ("sec4 MEDIUM-4 Prometheus Label-Injection Blocked", "python/tests/test_prometheus_label_injection_blocked.py"),
     ]
     if not args.skip_benchmarks:
-        suites.append(("47/47 Core 4 Verticals + Borrow Registry Benchmarks", "benchmarks/run_all.py"))
+        suites.append(("49/49 Core 4 Verticals + Borrow Registry Benchmarks", "benchmarks/run_all.py"))
 
     for label, script in suites:
         dt = run_step(label, [py, str(ROOT / script)], env=env)

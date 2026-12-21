@@ -29,7 +29,7 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "2.4.0"
+__version__ = "2.5.0"
 
 # Explicit API stability tiers (`stable` | `experimental` | `internal`)
 STABILITY_TIERS: Dict[str, str] = {
@@ -53,6 +53,7 @@ STABILITY_TIERS: Dict[str, str] = {
     "repair_hooks": "stable",
     "proof_events": "stable",
     "conformance": "stable",
+    "translation_validation": "experimental",
     "backend:cuda": "experimental",
     "backend:lean4": "experimental",
     "llm.speculative": "experimental",
