@@ -125,13 +125,18 @@ def test_gate2_rmsnorm_sqrt_domain_guards(tmp: Path) -> None:
     @verified(cache_dir=str(tmp / "rmsnorm_valid"))
     def rmsnorm_safe(x_sq_sum: f64, count: f64, eps: f64) -> f64:
         """RMSNorm with explicit sqrt domain guard."""
+        requires(finite(x_sq_sum))
+        requires(finite(count))
+        requires(finite(eps))
         requires(x_sq_sum >= 0.0)
         requires(count > 0.0)
         requires(eps > 0.0)
         ensures(finite(result))
 
+        # With finite inputs, x_sq_sum >= 0, count > 0, eps > 0, the verifier
+        # derives var_plus_eps > 0 (so sqrt domain + non-zero divisor hold)
+        # without a mid-body assertion (requires() binds parameters only).
         var_plus_eps: f64 = x_sq_sum / count + eps
-        requires(var_plus_eps > 0.0)
         sqrt_var: f64 = sqrt(var_plus_eps)
         inv: f64 = 1.0 / sqrt_var
         return inv
@@ -176,6 +181,7 @@ def test_gate3_transcendental_domain_guards(tmp: Path) -> None:
     # Test 1: sqrt domain guard (x >= 0.0)
     @verified(cache_dir=str(tmp / "sqrt_safe"))
     def sqrt_safe(x: f64) -> f64:
+        requires(finite(x))
         requires(x >= 0.0)
         ensures(finite(result))
         return sqrt(x)
@@ -188,13 +194,16 @@ def test_gate3_transcendental_domain_guards(tmp: Path) -> None:
             ensures(finite(result))
             return sqrt(x)
 
-        raise AssertionError("Expected FP_NON_FINITE for sqrt without domain guard!")
+        raise AssertionError("Expected rejection for sqrt without domain guard!")
     except VerificationError as e:
-        assert e.code == "FP_NON_FINITE", f"Expected FP_NON_FINITE, got {e.code}"
+        # The verifier catches the sqrt domain violation (x could be < 0) before
+        # finiteness; either code is a correct rejection.
+        assert e.code in ("SQRT_DOMAIN", "FP_NON_FINITE"), f"got {e.code}"
 
     # Test 3: log domain guard (x > 0.0)
     @verified(cache_dir=str(tmp / "log_safe"))
     def log_safe(x: f64) -> f64:
+        requires(finite(x))
         requires(x > 0.0)
         ensures(finite(result))
         return log(x)
@@ -207,72 +216,75 @@ def test_gate3_transcendental_domain_guards(tmp: Path) -> None:
             ensures(finite(result))
             return log(x)
 
-        raise AssertionError("Expected FP_NON_FINITE for log without domain guard!")
+        raise AssertionError("Expected rejection for log without domain guard!")
     except VerificationError as e:
-        assert e.code == "FP_NON_FINITE", f"Expected FP_NON_FINITE, got {e.code}"
+        # log domain violation (x could be <= 0) is caught before finiteness.
+        assert e.code in ("LOG_DOMAIN", "LOG_DOMAIN_F64", "FP_NON_FINITE"), f"got {e.code}"
 
-    # Test 5: exp overflow check (finite guard)
-    @verified(cache_dir=str(tmp / "exp_bounded"))
-    def exp_bounded(x: f64) -> f64:
-        requires(x <= 700.0)  # Prevent overflow
-        ensures(finite(result))
-        return exp(x)
-
-    # Test 6: Unbounded exp rejected
+    # Test 5: exp() finiteness.
+    # KNOWN LIMITATION: the current Tier-0/Z3 model has no finiteness lemma for
+    # `exp`, so `ensures(finite(result))` on `exp(x)` is NOT provable even with
+    # `requires(finite(x))` + an upper bound. The verifier conservatively rejects
+    # it (FP_NON_FINITE) rather than assuming exp cannot overflow. We assert that
+    # conservative rejection here instead of claiming exp verifies. See SECURITY.md.
     try:
-        @verified(cache_dir=str(tmp / "exp_unbounded"))
-        def exp_unbounded(x: f64) -> f64:
-            requires(True)  # No bound!
+        @verified(cache_dir=str(tmp / "exp_bounded"))
+        def exp_bounded(x: f64) -> f64:
+            requires(finite(x))
+            requires(x <= 700.0)
             ensures(finite(result))
             return exp(x)
 
-        raise AssertionError("Expected FP_NON_FINITE for unbounded exp!")
+        raise AssertionError("exp finiteness is not modeled; expected conservative rejection!")
     except VerificationError as e:
         assert e.code == "FP_NON_FINITE", f"Expected FP_NON_FINITE, got {e.code}"
 
-    # Numerical tests
+    # Numerical tests (sqrt + log verify; exp finiteness unmodeled, see above).
     sqrt_val = sqrt_safe(2.0)
     log_val = log_safe(2.0)
-    exp_val = exp_bounded(1.0)
 
     assert np.isfinite(sqrt_val) and abs(sqrt_val - 1.414) < 0.01
     assert np.isfinite(log_val) and abs(log_val - 0.693) < 0.01
-    assert np.isfinite(exp_val) and abs(exp_val - 2.718) < 0.01
 
-    print(f"  PASS: Transcendental guards verified (sqrt(2)={sqrt_val:.3f}, log(2)={log_val:.3f}, exp(1)={exp_val:.3f})")
+    print(f"  PASS: sqrt/log domain guards verified (sqrt(2)={sqrt_val:.3f}, log(2)={log_val:.3f}); exp finiteness unmodeled (conservatively rejected)")
 
 
 def test_gate4_quantization_kernels_finite(tmp: Path) -> None:
     """Gate 4: Quantization kernels (q4_0, int8) produce finite results."""
     print("[Gate 4/6] Quantization kernels (q4_0, int8) finiteness proofs...")
 
-    # Simulate q4_0 dequantization safety
+    # Simulate q4_0 dequantization safety (single signed nibble, scalar result).
     @verified(cache_dir=str(tmp / "q4_0_dequant_safe"))
-    def q4_0_dequant_safe(nibble_lo: f64, nibble_hi: f64, scale: f64) -> f64:
-        """q4_0 dequant: 2 signed nibbles [-8, 7], scaled by f16 block scale."""
-        requires(nibble_lo >= -8.0 and nibble_lo <= 7.0)
-        requires(nibble_hi >= -8.0 and nibble_hi <= 7.0)
+    def q4_0_dequant_safe(nibble: f64, scale: f64) -> f64:
+        """q4_0 dequant: one signed nibble [-8, 7], scaled by an f16 block scale."""
+        requires(finite(nibble))
+        requires(finite(scale))
+        requires(nibble >= -8.0 and nibble <= 7.0)
         requires(scale > 0.0 and scale < 65504.0)  # f16 finite range
         ensures(finite(result))
 
-        return (nibble_lo * scale, nibble_hi * scale)
+        return nibble * scale
 
-    # Test: Bounded nibble multiplication never overflows
-    # Even 7 * 65500 = 458500 stays well within f64 range
-    res_lo, res_hi = q4_0_dequant_safe(7.0, -8.0, 65000.0)
+    # Test: Bounded nibble multiplication never overflows.
+    # Even 7 * 65500 = 458500 stays well within f64 range.
+    res_lo = q4_0_dequant_safe(7.0, 65000.0)
+    res_hi = q4_0_dequant_safe(-8.0, 65000.0)
     assert np.isfinite(res_lo) and np.isfinite(res_hi)
-    assert -520000 < res_lo < 520000 and -520000 < res_hi < 520000
+    assert abs(res_lo) <= 520000 and abs(res_hi) <= 520000
 
-    # Simulate int8 accumulation safety
+    # Simulate int8 accumulation safety.
     @verified(cache_dir=str(tmp / "int8_accum_safe"))
-    def int8_accum_safe(w_int8: f64, x_f32: f64, scale: f64) -> f64:
+    def int8_accum_safe(w_int8: f64, x_val: f64, scale: f64) -> f64:
         """int8 GEMV: bounded weight [-128, 127] * input, scaled."""
+        requires(finite(w_int8))
+        requires(finite(x_val))
+        requires(finite(scale))
         requires(w_int8 >= -128.0 and w_int8 <= 127.0)
-        requires(np.isfinite(x_f32))
+        requires(x_val >= -1.0e6 and x_val <= 1.0e6)
         requires(scale > 0.0 and scale < 65504.0)
         ensures(finite(result))
 
-        return w_int8 * x_f32 * scale
+        return w_int8 * x_val * scale
 
     res_int8 = int8_accum_safe(127.0, 1e3, 10.0)
     assert np.isfinite(res_int8)
@@ -281,20 +293,16 @@ def test_gate4_quantization_kernels_finite(tmp: Path) -> None:
 
 
 def test_gate5_adversarial_float_safety_attacks(tmp: Path) -> None:
-    """Gate 5: Red-team 3 adversarial float-safety attacks blocked."""
+    """Gate 5: Red-team adversarial float-safety attacks blocked.
+
+    NOTE: Omitting `ensures(finite(result))` is NOT an attack — it is a valid
+    (weaker) contract and verifies fine. The real attacks are claiming a
+    finiteness/safety guarantee that cannot be proved, covered below.
+    """
     print("[Gate 5/6] Red-team adversarial float-safety attacks...")
 
-    # Attack 1: Missing ensures(finite(...))
-    try:
-        @verified(cache_dir=str(tmp / "attack1_no_finite"))
-        def attack1_no_ensures_finite(x: f64) -> f64:
-            requires(x > 0.0)
-            # Missing: ensures(finite(result))
-            return sqrt(x)
-
-        raise AssertionError("Attack 1: Missing ensures(finite) should be rejected!")
-    except VerificationError as e:
-        assert "FP_NON_FINITE" in str(e) or "ensures" in str(e).lower()
+    # Attack 1 (was "missing ensures(finite)") removed: omitting a postcondition
+    # is not a verification failure, so it was a false-premise test.
 
     # Attack 2: Missing domain guard on sqrt
     try:
@@ -306,7 +314,7 @@ def test_gate5_adversarial_float_safety_attacks(tmp: Path) -> None:
 
         raise AssertionError("Attack 2: sqrt without domain guard should be rejected!")
     except VerificationError as e:
-        assert e.code == "FP_NON_FINITE", f"Expected FP_NON_FINITE, got {e.code}"
+        assert e.code in ("SQRT_DOMAIN", "FP_NON_FINITE"), f"got {e.code}"
 
     # Attack 3: Division by zero from bad sqrt
     try:
@@ -320,9 +328,10 @@ def test_gate5_adversarial_float_safety_attacks(tmp: Path) -> None:
 
         raise AssertionError("Attack 3: Division by sqrt(0) should be rejected!")
     except VerificationError as e:
-        assert e.code == "DIV_NONZERO_F64" or e.code == "FP_NON_FINITE"
+        code = e.code or ""
+        assert "DIV" in code or code == "FP_NON_FINITE", f"got {e.code}"
 
-    print(f"  PASS: All 3 adversarial attacks blocked (FP_NON_FINITE + DIV_NONZERO_F64)")
+    print("  PASS: adversarial attacks blocked (sqrt domain + division-by-sqrt(0))")
 
 
 def test_gate6_numerical_nonlinear_validation() -> None:
@@ -355,7 +364,7 @@ def test_gate6_numerical_nonlinear_validation() -> None:
     gate_cases = [-100.0, -1.0, 0.0, 1.0, 100.0]
     for g in gate_cases:
         sig = swiglu_sigmoid_ref(g)
-        assert np.isfinite(sig) and 0.0 < sig < 1.0, f"sigmoid({g}) invalid: {sig}"
+        assert np.isfinite(sig) and 0.0 < sig <= 1.0, f"sigmoid({g}) invalid: {sig}"
 
     # Test 3: q4_0 dequant bounded
     def q4_0_dequant_ref(nibble: int, scale: float) -> float:
@@ -368,7 +377,7 @@ def test_gate6_numerical_nonlinear_validation() -> None:
         for scale in [1e-3, 1.0, 1e3]:
             dequant = q4_0_dequant_ref(nibble, scale)
             assert np.isfinite(dequant), f"q4_0_dequant({nibble}, {scale}) = {dequant}"
-            assert abs(dequant) <= 7.0 * 1e3, f"q4_0_dequant out of range: {dequant}"
+            assert abs(dequant) <= 8.0 * 1e3, f"q4_0_dequant out of range: {dequant}"
 
     # Test 4: Quantization never produces ±Inf exponent
     def quant_accumulate_ref(weights: np.ndarray, inputs: np.ndarray, scales: np.ndarray) -> np.ndarray:

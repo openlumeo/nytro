@@ -1,0 +1,28 @@
+site_name: PyRattle — Formally Verified Everyday Python
+site_description: Proof-carrying, bounds-elided native Python kernels with zero-rustc C11/LLVM & Apple Metal backends, independent pyrattle-check TCB, live Z3 SMT closure, and No-GIL Active Borrow Registry.
+site_url: https://pyrattle.github.io/pyrattle/
+repo_url: https://github.com/pyrattle/pyrattle
+repo_name: pyrattle/pyrattle
+
+theme:
+  name: material
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - content.code.copy
+    - search.suggest
+    - search.highlight
+
+nav:
+  - Overview: index.md
+  - Quickstart: quickstart.md
+  - 5-Persona Cookbooks:
+      - Quant & FinTech: cookbook_quant.md
+      - ML, PyTorch & LLMs: cookbook_ml.md
+      - Backend & Security Codecs: cookbook_security.md
+      - Data, Arrow, Polars & DuckDB: cookbook_data.md
+      - IDE (LSP), AI Agents & CI: ide_and_ci.md
+  - Reference & Architecture:
+      - Verification & TCB Model: verification_model.md
+      - PyTorch & LLM Guide: pytorch_and_llm.md
+      - Python, CLI & Rule Reference: api_reference.md

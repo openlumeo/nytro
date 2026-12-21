@@ -27,9 +27,9 @@ import subprocess
 import sys
 import sysconfig
 import textwrap
-from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar
+from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "1.8.0"
+__version__ = "2.0.0"
 
 T = TypeVar("T")
 
@@ -305,12 +305,44 @@ def _normalize_struct_source(cls: type) -> str:
     return "@verified_struct\n" + body + "\n"
 
 
+_PYR_FIELD_TO_NP_FMT: Dict[str, str] = {
+    "i64": "<i8",
+    "int": "<i8",
+    "i32": "<i4",
+    "i8": "<i1",
+    "u8": "<u1",
+    "f64": "<f8",
+    "float": "<f8",
+    "f32": "<f4",
+    "f16": "<f2",
+}
+
+
+def _parse_struct_field_types(src: str) -> List[Tuple[str, str]]:
+    fields: List[Tuple[str, str]] = []
+    in_body = False
+    for line in src.splitlines():
+        s = line.strip()
+        if not in_body:
+            if s.startswith("class "):
+                in_body = True
+            continue
+        if not s or s.startswith("#") or s.startswith('"""') or s.startswith("'''") or s == "pass":
+            continue
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)", s)
+        if m:
+            fields.append((m.group(1), m.group(2)))
+    return fields
+
+
 def verified_struct(cls: Any = None) -> Any:
     """Declare a stack-allocated, formally verified value struct (`@verified_struct`).
 
     Fields must be PyRattle scalar types (`i64`, `i32`, `i8`, `u8`, `f64`, `f32`, `f16`, `bool`).
     Supports local mutation (`st.pos += 1`), field contracts (`requires(q.bid_sz > 0.0)`,
-    `requires(finite(q.bid))`), helper passing, and transparent Python object packing/unpacking.
+    `requires(finite(q.bid))`, `ensures(result.filled >= 0)`), helper passing, zero-copy
+    `Slice[Struct]` / `MutSlice[Struct]` over NumPy structured arrays (`cls.numpy_dtype()`),
+    and transparent Python object packing/unpacking.
     """
 
     def _decorate(target_cls: type) -> type:
@@ -319,11 +351,24 @@ def verified_struct(cls: Any = None) -> Any:
         if sys.version_info >= (3, 10):
             dc_kwargs["slots"] = True
         wrapped = dataclass(**dc_kwargs)(target_cls)
+        field_types = _parse_struct_field_types(src)
         ann = getattr(target_cls, "__annotations__", {}) or {}
+        if not field_types:
+            field_types = [(k, "i64") for k in ann.keys()]
         wrapped.__pyrattle_struct__ = True  # type: ignore[attr-defined]
         wrapped.__pyrattle_struct_name__ = target_cls.__name__  # type: ignore[attr-defined]
-        wrapped.__pyrattle_struct_fields__ = list(ann.keys())  # type: ignore[attr-defined]
+        wrapped.__pyrattle_struct_fields__ = [k for k, _ in field_types]  # type: ignore[attr-defined]
+        wrapped.__pyrattle_struct_field_types__ = field_types  # type: ignore[attr-defined]
         wrapped.__pyrattle_struct_source__ = src  # type: ignore[attr-defined]
+
+        @classmethod
+        def _numpy_dtype(c: type) -> Any:
+            import numpy as np
+
+            ft = getattr(c, "__pyrattle_struct_field_types__", [])
+            return np.dtype([(fnm, _PYR_FIELD_TO_NP_FMT.get(fty, "<i8")) for fnm, fty in ft])
+
+        wrapped.numpy_dtype = _numpy_dtype  # type: ignore[attr-defined]
         return wrapped
 
     if cls is not None:
@@ -337,8 +382,28 @@ def _is_verified_struct_cls(obj: Any) -> bool:
 
 def _resolve_annotation_obj(ann: Any, scope: Dict[str, Any]) -> Any:
     if isinstance(ann, str):
-        return scope.get(ann.strip())
+        s = ann.strip()
+        m = re.match(r"^(Slice|MutSlice)\s*\[\s*([A-Za-z_][A-Za-z0-9_]*)\s*\]$", s)
+        if m:
+            inner = scope.get(m.group(2))
+            if _is_verified_struct_cls(inner):
+                return (Slice if m.group(1) == "Slice" else MutSlice)[inner]
+        return scope.get(s)
     return ann
+
+
+def _struct_slice_spec(ann: Any, scope: Dict[str, Any]) -> Optional[Tuple[type, List[Tuple[str, str]], Optional[str]]]:
+    resolved = _resolve_annotation_obj(ann, scope)
+    orig = get_origin(resolved)
+    if orig in (Slice, MutSlice):
+        args = get_args(resolved)
+        if args and _is_verified_struct_cls(args[0]):
+            cls = args[0]
+            ft: List[Tuple[str, str]] = list(getattr(cls, "__pyrattle_struct_field_types__", []))
+            fmts = [_PYR_FIELD_TO_NP_FMT.get(t, "") for _, t in ft]
+            uniform_fmt = fmts[0] if fmts and all(f == fmts[0] and f != "" for f in fmts) else None
+            return (cls, ft, uniform_fmt)
+    return None
 
 
 def _collect_struct_sources(
@@ -381,13 +446,23 @@ def _wrap_struct_abi(target_fn: Any, native_fn: Any) -> Any:
                 pass
 
     sig = inspect.signature(target_fn)
-    param_specs: List[Optional[Tuple[type, List[str]]]] = []
+    # Kind per param: None (passthrough), ("struct", cls, fields), ("slice_aos", cls, fields, fmt), ("slice_soa", cls, fields)
+    param_specs: List[Optional[Tuple[Any, ...]]] = []
     has_struct_param = False
     for p in sig.parameters.values():
+        sl_spec = _struct_slice_spec(p.annotation, scope)
+        if sl_spec is not None:
+            has_struct_param = True
+            scls, ft, ufmt = sl_spec
+            if ufmt is not None:
+                param_specs.append(("slice_aos", scls, ft, ufmt))
+            else:
+                param_specs.append(("slice_soa", scls, ft))
+            continue
         resolved = _resolve_annotation_obj(p.annotation, scope)
         if _is_verified_struct_cls(resolved):
             has_struct_param = True
-            param_specs.append((resolved, list(resolved.__pyrattle_struct_fields__)))
+            param_specs.append(("struct", resolved, list(resolved.__pyrattle_struct_fields__)))
         else:
             param_specs.append(None)
 
@@ -411,14 +486,48 @@ def _wrap_struct_abi(target_fn: Any, native_fn: Any) -> Any:
         for arg, spec in zip(args, param_specs):
             if spec is None:
                 flat.append(arg)
-            else:
-                cls, fields = spec
+            elif spec[0] == "struct":
+                _, cls, fields = spec
                 if not isinstance(arg, cls):
                     raise TypeError(
                         f"{target_fn.__name__}() expected `{cls.__name__}` instance, got `{type(arg).__name__}`"
                     )
                 for fnm in fields:
                     flat.append(getattr(arg, fnm))
+            elif spec[0] == "slice_aos":
+                import numpy as np
+
+                _, cls, ft, ufmt = spec
+                ncols = len(ft)
+                if isinstance(arg, np.ndarray) and arg.dtype.names is not None:
+                    # 100% ZERO-COPY reinterpretation of contiguous NumPy structured array as (N, K)!
+                    if not arg.flags["C_CONTIGUOUS"]:
+                        raise ValueError(f"`Slice[{cls.__name__}]` requires C-contiguous structured array")
+                    expected_dt = cls.numpy_dtype()
+                    if arg.dtype != expected_dt:
+                        raise TypeError(
+                            f"`Slice[{cls.__name__}]` dtype mismatch: expected {expected_dt}, got {arg.dtype}"
+                        )
+                    view2d = arg.view(np.dtype(ufmt)).reshape(arg.shape[0], ncols)
+                    flat.append(view2d)
+                else:
+                    flat.append(arg)
+            elif spec[0] == "slice_soa":
+                import numpy as np
+
+                _, cls, ft = spec
+                if isinstance(arg, dict):
+                    for fnm, _ in ft:
+                        flat.append(arg[fnm])
+                elif isinstance(arg, np.ndarray) and arg.dtype.names is not None:
+                    for fnm, _ in ft:
+                        flat.append(np.ascontiguousarray(arg[fnm]))
+                elif isinstance(arg, (tuple, list)) and len(arg) == len(ft):
+                    flat.extend(arg)
+                else:
+                    raise TypeError(
+                        f"`Slice[{cls.__name__}]` (mixed fields) expects a dict/tuple of field arrays or structured ndarray"
+                    )
         res = native_fn(*flat)
         if ret_struct is None:
             return res

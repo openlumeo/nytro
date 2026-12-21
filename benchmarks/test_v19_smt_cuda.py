@@ -56,6 +56,8 @@ ALL_14_EXAMPLES = [
     "verified_systems_codecs",
     "verified_finite_finance",
     "verified_structs",
+    "verified_deflate_full",
+    "verified_struct_slices",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""

@@ -43,7 +43,7 @@ fn handle_rpc(raw: &str) -> Option<String> {
 
     match method {
         "initialize" => Some(format!(
-            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"pyrattle-mcp\",\"version\":\"1.8.0\"}}}}}}"
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{{\"name\":\"pyrattle-mcp\",\"version\":\"2.0.0\"}}}}}}"
         )),
         "tools/list" => Some(format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"tools\":[\
@@ -97,9 +97,12 @@ fn is_valid_module_name(name: &str) -> bool {
 /// Validate that a path is safe and does not contain traversal attacks.
 ///
 /// A path is considered safe if:
-/// 1. It is not an absolute path
-/// 2. It does not contain parent directory components (..)
-/// 3. When canonicalized, it stays within the current working directory
+/// 1. It is non-empty
+/// 2. It does not contain parent directory components (`..`)
+///
+/// Absolute paths are intentionally permitted — the trusted caller (the
+/// `pyrattle` Python JIT layer, the CLI, and CI) passes absolute `out_dir` /
+/// cert / pyvir paths by contract. See the inline note and SECURITY.md.
 fn is_safe_path(path: &str) -> bool {
     // Reject empty paths.
     if path.is_empty() {

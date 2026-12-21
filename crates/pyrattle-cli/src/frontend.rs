@@ -77,6 +77,7 @@ pub fn parse_python_module(module_name: &str, src: &str) -> Result<Module, Parse
         pos: 0,
         struct_defs: HashMap::new(),
         local_structs: HashMap::new(),
+        struct_slices: HashMap::new(),
         current_ret_struct: None,
     };
     let mut module = parser.parse_module(module_name)?;
@@ -386,11 +387,32 @@ enum DecoratorKind {
     Other,
 }
 
+#[derive(Clone, Debug)]
+struct StructSliceMeta {
+    struct_name: String,
+    uniform_elem: Option<ElemTy>,
+    is_mut: bool,
+}
+
+fn scalar_ty_to_elem(ty: Ty) -> Option<ElemTy> {
+    match ty {
+        Ty::F64 => Some(ElemTy::F64),
+        Ty::F32 => Some(ElemTy::F32),
+        Ty::F16 => Some(ElemTy::F16),
+        Ty::I64 => Some(ElemTy::I64),
+        Ty::I32 => Some(ElemTy::I32),
+        Ty::I8 => Some(ElemTy::I8),
+        Ty::U8 => Some(ElemTy::U8),
+        _ => None,
+    }
+}
+
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     struct_defs: HashMap<String, Vec<(String, Ty)>>,
     local_structs: HashMap<String, String>,
+    struct_slices: HashMap<String, StructSliceMeta>,
     current_ret_struct: Option<String>,
 }
 
@@ -607,37 +629,133 @@ impl Parser {
 
     fn parse_function(&mut self) -> Result<Function, ParseError> {
         self.local_structs.clear();
+        self.struct_slices.clear();
         self.current_ret_struct = None;
         let def_tok = self.bump(); // `def`
         let (name, _) = self.expect_ident()?;
         self.expect(TokKind::LParen)?;
         let mut params = Vec::new();
+        let mut auto_requires: Vec<(Expr, Span)> = Vec::new();
         while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
             let (pname, pspan) = self.expect_ident()?;
             self.expect(TokKind::Colon)?;
-            // Check if parameter type is a `@verified_struct` name!
-            let struct_param = if let TokKind::Ident(tn) = &self.peek().kind {
-                self.struct_defs.get(tn).cloned().map(|flds| (tn.clone(), flds))
+            // 1. Check `Slice[Struct]` / `MutSlice[Struct]`!
+            let slice_struct_param = if let TokKind::Ident(wrapper) = &self.peek().kind {
+                if (wrapper == "Slice" || wrapper == "MutSlice")
+                    && matches!(self.peek_at(1).kind, TokKind::LBracket)
+                {
+                    if let TokKind::Ident(inner) = &self.peek_at(2).kind {
+                        self.struct_defs
+                            .get(inner)
+                            .cloned()
+                            .map(|flds| (wrapper == "MutSlice", inner.clone(), flds))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             };
-            if let Some((sname, fields)) = struct_param {
-                self.bump();
-                self.local_structs.insert(pname.clone(), sname);
-                for (fname, fty) in fields {
+            if let Some((is_mut, sname, fields)) = slice_struct_param {
+                self.bump(); // Slice / MutSlice
+                self.bump(); // [
+                self.bump(); // sname
+                self.expect(TokKind::RBracket)?;
+                let mut elems: Vec<ElemTy> = Vec::with_capacity(fields.len());
+                for (fname, fty) in &fields {
+                    let Some(e) = scalar_ty_to_elem(*fty) else {
+                        return Err(ParseError {
+                            span: pspan,
+                            message: format!(
+                                "Slice[{sname}] field `{fname}` type `{fty}` is not supported in structured buffers"
+                            ),
+                        });
+                    };
+                    elems.push(e);
+                }
+                let all_same = elems.iter().all(|&e| e == elems[0]);
+                if all_same {
+                    let e0 = elems[0];
                     params.push(Param {
-                        name: format!("{pname}__{fname}"),
-                        ty: fty,
+                        name: pname.clone(),
+                        ty: if is_mut { Ty::MutSlice2D(e0) } else { Ty::Slice2D(e0) },
+                        span: pspan,
+                    });
+                    auto_requires.push((
+                        Expr::BinOp {
+                            op: BinOp::Eq,
+                            lhs: Box::new(Expr::Cols(pname.clone(), pspan)),
+                            rhs: Box::new(Expr::Int(fields.len() as i64, pspan)),
+                            span: pspan,
+                        },
+                        pspan,
+                    ));
+                    self.struct_slices.insert(
+                        pname,
+                        StructSliceMeta {
+                            struct_name: sname,
+                            uniform_elem: Some(e0),
+                            is_mut,
+                        },
+                    );
+                } else {
+                    // Mixed-field struct slice -> SoA column slices `pname__field`
+                    let first_col = format!("{pname}__{}", fields[0].0);
+                    for ((fname, _), e) in fields.iter().zip(elems.into_iter()) {
+                        let col_name = format!("{pname}__{fname}");
+                        params.push(Param {
+                            name: col_name.clone(),
+                            ty: if is_mut { Ty::MutSlice(e) } else { Ty::Slice(e) },
+                            span: pspan,
+                        });
+                        if col_name != first_col {
+                            auto_requires.push((
+                                Expr::BinOp {
+                                    op: BinOp::Eq,
+                                    lhs: Box::new(Expr::Len(col_name, pspan)),
+                                    rhs: Box::new(Expr::Len(first_col.clone(), pspan)),
+                                    span: pspan,
+                                },
+                                pspan,
+                            ));
+                        }
+                    }
+                    self.struct_slices.insert(
+                        pname,
+                        StructSliceMeta {
+                            struct_name: sname,
+                            uniform_elem: None,
+                            is_mut,
+                        },
+                    );
+                }
+            } else {
+                // 2. Check scalar `@verified_struct` parameter!
+                let struct_param = if let TokKind::Ident(tn) = &self.peek().kind {
+                    self.struct_defs.get(tn).cloned().map(|flds| (tn.clone(), flds))
+                } else {
+                    None
+                };
+                if let Some((sname, fields)) = struct_param {
+                    self.bump();
+                    self.local_structs.insert(pname.clone(), sname);
+                    for (fname, fty) in fields {
+                        params.push(Param {
+                            name: format!("{pname}__{fname}"),
+                            ty: fty,
+                            span: pspan,
+                        });
+                    }
+                } else {
+                    let pty = self.parse_type()?;
+                    params.push(Param {
+                        name: pname,
+                        ty: pty,
                         span: pspan,
                     });
                 }
-            } else {
-                let pty = self.parse_type()?;
-                params.push(Param {
-                    name: pname,
-                    ty: pty,
-                    span: pspan,
-                });
             }
             if matches!(self.peek().kind, TokKind::Comma) {
                 self.bump();
@@ -701,7 +819,7 @@ impl Parser {
         self.eat_newlines();
         let raw_body = self.parse_block()?;
 
-        let mut requires = Vec::new();
+        let mut requires = auto_requires;
         let mut ensures = Vec::new();
         let mut body = Vec::new();
         for stmt in raw_body {
@@ -917,6 +1035,21 @@ impl Parser {
         field: &str,
         span: Span,
     ) -> Result<String, ParseError> {
+        if var == "result" || var == "ret" {
+            if let Some(ret_sname) = &self.current_ret_struct {
+                let fields = self.struct_defs.get(ret_sname).unwrap();
+                let Some(idx) = fields.iter().position(|(n, _)| n == field) else {
+                    return Err(ParseError {
+                        span,
+                        message: format!("unknown field `{field}` on return @verified_struct `{ret_sname}`"),
+                    });
+                };
+                if fields.len() == 1 {
+                    return Ok("result".to_string());
+                }
+                return Ok(format!("__pyr_ret_{idx}"));
+            }
+        }
         let Some(sname) = self.local_structs.get(var) else {
             return Err(ParseError {
                 span,
@@ -931,6 +1064,22 @@ impl Parser {
             });
         }
         Ok(format!("{var}__{field}"))
+    }
+
+    fn resolve_struct_slice_field_idx(
+        &self,
+        meta: &StructSliceMeta,
+        field: &str,
+        span: Span,
+    ) -> Result<usize, ParseError> {
+        let fields = self.struct_defs.get(&meta.struct_name).unwrap();
+        fields.iter().position(|(n, _)| n == field).ok_or_else(|| ParseError {
+            span,
+            message: format!(
+                "unknown field `{field}` on @verified_struct `{}`",
+                meta.struct_name
+            ),
+        })
     }
 
     fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) -> Result<(), ParseError> {
@@ -1042,7 +1191,161 @@ impl Parser {
                 }
             }
 
-            // 2. Typed struct declaration: `st: StructName = StructName(...)` or `st: StructName = other_st`
+            // 1b. Struct slice element write: `out[idx].field = expr` / `out[idx].field op= expr`
+            //     OR whole struct write: `out[idx] = Order(...)` / `out[idx] = order_var`!
+            if matches!(self.peek_at(1).kind, TokKind::LBracket)
+                && self.struct_slices.contains_key(&lhs_name)
+            {
+                let meta = self.struct_slices.get(&lhs_name).unwrap().clone();
+                let _ = meta.is_mut; // mutability enforced by verifier (`IMMUTABLE_WRITE`)
+                self.bump(); // lhs_name
+                self.bump(); // [
+                let idx_expr = self.parse_expr()?;
+                self.expect(TokKind::RBracket)?;
+                if matches!(self.peek().kind, TokKind::Dot) {
+                    self.bump(); // .
+                    let (field, fspan) = self.expect_ident()?;
+                    let fidx = self.resolve_struct_slice_field_idx(&meta, &field, fspan)?;
+                    match self.peek().kind {
+                        TokKind::Eq => {
+                            self.bump();
+                            let value = self.parse_expr()?;
+                            self.eat_newlines();
+                            if meta.uniform_elem.is_some() {
+                                out.push(Stmt::Index2DAssign {
+                                    buf: lhs_name,
+                                    row: idx_expr,
+                                    col: Expr::Int(fidx as i64, fspan),
+                                    value,
+                                    span,
+                                });
+                            } else {
+                                out.push(Stmt::IndexAssign {
+                                    buf: format!("{lhs_name}__{field}"),
+                                    index: idx_expr,
+                                    value,
+                                    span,
+                                });
+                            }
+                            return Ok(());
+                        }
+                        TokKind::PlusEq
+                        | TokKind::MinusEq
+                        | TokKind::StarEq
+                        | TokKind::PipeEq
+                        | TokKind::CaretEq => {
+                            let op = match self.bump().kind {
+                                TokKind::PlusEq => BinOp::Add,
+                                TokKind::MinusEq => BinOp::Sub,
+                                TokKind::StarEq => BinOp::Mul,
+                                TokKind::PipeEq => BinOp::BitOr,
+                                TokKind::CaretEq => BinOp::BitXor,
+                                _ => unreachable!(),
+                            };
+                            let rhs = self.parse_expr()?;
+                            self.eat_newlines();
+                            if meta.uniform_elem.is_some() {
+                                let read_e = Expr::Index2D {
+                                    buf: lhs_name.clone(),
+                                    row: Box::new(idx_expr.clone()),
+                                    col: Box::new(Expr::Int(fidx as i64, fspan)),
+                                    span,
+                                };
+                                out.push(Stmt::Index2DAssign {
+                                    buf: lhs_name,
+                                    row: idx_expr,
+                                    col: Expr::Int(fidx as i64, fspan),
+                                    value: Expr::BinOp {
+                                        op,
+                                        lhs: Box::new(read_e),
+                                        rhs: Box::new(rhs),
+                                        span,
+                                    },
+                                    span,
+                                });
+                            } else {
+                                let col_buf = format!("{lhs_name}__{field}");
+                                let read_e = Expr::Index {
+                                    buf: col_buf.clone(),
+                                    index: Box::new(idx_expr.clone()),
+                                    span,
+                                };
+                                out.push(Stmt::IndexAssign {
+                                    buf: col_buf,
+                                    index: idx_expr,
+                                    value: Expr::BinOp {
+                                        op,
+                                        lhs: Box::new(read_e),
+                                        rhs: Box::new(rhs),
+                                        span,
+                                    },
+                                    span,
+                                });
+                            }
+                            return Ok(());
+                        }
+                        _ => {
+                            return Err(ParseError {
+                                span: self.peek().span,
+                                message: format!("expected `=` or augmented assignment after `{lhs_name}[...].{field}`"),
+                            });
+                        }
+                    }
+                }
+                // Whole-struct assignment `out[idx] = Struct(...)` or `out[idx] = struct_var`
+                self.expect(TokKind::Eq)?;
+                let fields = self.struct_defs.get(&meta.struct_name).unwrap().clone();
+                let mut field_vals: Vec<(String, Expr)> = Vec::new();
+                if let TokKind::Ident(rhs_id) = &self.peek().kind {
+                    if rhs_id == &meta.struct_name && matches!(self.peek_at(1).kind, TokKind::LParen) {
+                        self.bump();
+                        let parsed = self.parse_struct_ctor_args(&meta.struct_name, span)?;
+                        self.eat_newlines();
+                        for (fnm, _, e) in parsed {
+                            field_vals.push((fnm, e));
+                        }
+                    } else if let Some(rhs_sname) = self.local_structs.get(rhs_id).cloned() {
+                        let rhs_var = rhs_id.clone();
+                        if rhs_sname != meta.struct_name {
+                            return Err(ParseError {
+                                span,
+                                message: format!("type mismatch: expected `{}`, got `{rhs_sname}`", meta.struct_name),
+                            });
+                        }
+                        self.bump();
+                        self.eat_newlines();
+                        for (fnm, _) in &fields {
+                            field_vals.push((fnm.clone(), Expr::Var(format!("{rhs_var}__{fnm}"), span)));
+                        }
+                    } else {
+                        return Err(ParseError {
+                            span: self.peek().span,
+                            message: format!("expected `{}(...)` or `{}` value for `{lhs_name}[...] = ...`", meta.struct_name, meta.struct_name),
+                        });
+                    }
+                }
+                for (fidx, (fnm, val_e)) in field_vals.into_iter().enumerate() {
+                    if meta.uniform_elem.is_some() {
+                        out.push(Stmt::Index2DAssign {
+                            buf: lhs_name.clone(),
+                            row: idx_expr.clone(),
+                            col: Expr::Int(fidx as i64, span),
+                            value: val_e,
+                            span,
+                        });
+                    } else {
+                        out.push(Stmt::IndexAssign {
+                            buf: format!("{lhs_name}__{fnm}"),
+                            index: idx_expr.clone(),
+                            value: val_e,
+                            span,
+                        });
+                    }
+                }
+                return Ok(());
+            }
+
+            // 2. Typed struct declaration: `st: StructName = StructName(...)`, `other_st`, or `slice[i]`
             if matches!(self.peek_at(1).kind, TokKind::Colon) {
                 if let TokKind::Ident(tn) = &self.peek_at(2).kind {
                     if self.struct_defs.contains_key(tn) {
@@ -1068,6 +1371,46 @@ impl Parser {
                                 }
                                 return Ok(());
                             }
+                            if let Some(smeta) = self.struct_slices.get(rhs_id).cloned() {
+                                if matches!(self.peek_at(1).kind, TokKind::LBracket) {
+                                    let sbuf = rhs_id.clone();
+                                    if smeta.struct_name != sname {
+                                        return Err(ParseError {
+                                            span,
+                                            message: format!("type mismatch: expected `{sname}`, got `{}`", smeta.struct_name),
+                                        });
+                                    }
+                                    self.bump(); // sbuf
+                                    self.bump(); // [
+                                    let idx_e = self.parse_expr()?;
+                                    self.expect(TokKind::RBracket)?;
+                                    self.eat_newlines();
+                                    let fields = self.struct_defs.get(&sname).unwrap().clone();
+                                    for (fidx, (fname, fty)) in fields.into_iter().enumerate() {
+                                        let read_e = if smeta.uniform_elem.is_some() {
+                                            Expr::Index2D {
+                                                buf: sbuf.clone(),
+                                                row: Box::new(idx_e.clone()),
+                                                col: Box::new(Expr::Int(fidx as i64, span)),
+                                                span,
+                                            }
+                                        } else {
+                                            Expr::Index {
+                                                buf: format!("{sbuf}__{fname}"),
+                                                index: Box::new(idx_e.clone()),
+                                                span,
+                                            }
+                                        };
+                                        out.push(Stmt::Let {
+                                            name: format!("{lhs_name}__{fname}"),
+                                            ty: if is_first { Some(fty) } else { None },
+                                            value: read_e,
+                                            span,
+                                        });
+                                    }
+                                    return Ok(());
+                                }
+                            }
                             if let Some(rhs_sname) = self.local_structs.get(rhs_id).cloned() {
                                 let rhs_var = rhs_id.clone();
                                 if rhs_sname != sname {
@@ -1092,7 +1435,7 @@ impl Parser {
                         }
                         return Err(ParseError {
                             span: self.peek().span,
-                            message: format!("expected `{sname}(...)` constructor or `{sname}` variable"),
+                            message: format!("expected `{sname}(...)`, `{sname}` variable, or `Slice[{sname}]` element"),
                         });
                     }
                 }
@@ -1806,6 +2149,13 @@ impl Parser {
                     self.expect(TokKind::RParen)?;
                     if name == "len" && args.len() == 1 {
                         if let Expr::Var(buf, _) = &args[0] {
+                            if let Some(smeta) = self.struct_slices.get(buf) {
+                                if smeta.uniform_elem.is_some() {
+                                    return Ok(Expr::Rows(buf.clone(), tok.span));
+                                }
+                                let f0 = &self.struct_defs.get(&smeta.struct_name).unwrap()[0].0;
+                                return Ok(Expr::Len(format!("{buf}__{f0}"), tok.span));
+                            }
                             return Ok(Expr::Len(buf.clone(), tok.span));
                         }
                     }
@@ -1888,6 +2238,26 @@ impl Parser {
                         });
                     }
                     self.expect(TokKind::RBracket)?;
+                    if matches!(self.peek().kind, TokKind::Dot) {
+                        if let Some(smeta) = self.struct_slices.get(&name).cloned() {
+                            self.bump(); // .
+                            let (field, fspan) = self.expect_ident()?;
+                            let fidx = self.resolve_struct_slice_field_idx(&smeta, &field, fspan)?;
+                            if smeta.uniform_elem.is_some() {
+                                return Ok(Expr::Index2D {
+                                    buf: name,
+                                    row: Box::new(first),
+                                    col: Box::new(Expr::Int(fidx as i64, fspan)),
+                                    span: tok.span,
+                                });
+                            }
+                            return Ok(Expr::Index {
+                                buf: format!("{name}__{field}"),
+                                index: Box::new(first),
+                                span: tok.span,
+                            });
+                        }
+                    }
                     return Ok(Expr::Index {
                         buf: name,
                         index: Box::new(first),

@@ -3,11 +3,11 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `pyrattle` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v1.8.0` (built-in `pyrattle lsp` + VS Code extension + `@verified_struct` + chunked Arrow) |
+| **Current Version** | `v2.0.0` (Full Dynamic-Huffman DEFLATE/`zlib`/`gzip` + zero-copy `Slice[Struct]` + `pyrattle lsp` + 5-persona docs site) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` |
 | **Target Platforms** | macOS (`arm64` Apple Silicon + `x86_64`), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Python `3.9`–`3.13+` (CPython Stable ABI `abi3`, Free-Threaded / No-GIL ready) |
 | **Package Footprint** | `1.95 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `355.4 KiB` PEP 625 sdist |
-| **Verification Status** | **41/41 CI stages passing**, **20/20 modules / 1,062 obligations / 542/542 live Z3 `QF_NIA` VCs `unsat`**, **32+ adversarial TCB attacks blocked** |
+| **Verification Status** | **43/43 CI stages passing**, **22/22 modules / 1,497 obligations / 938/938 live Z3 `QF_NIA` VCs `unsat`**, **32+ adversarial TCB attacks blocked** |
 | **Audience** | Engineering, Compiler, ML Systems, Quant/FinTech, Security, Data Platform, & DevEx/CI Teams |
 
 ---
@@ -221,7 +221,7 @@ flowchart TD
 | **1D Views** | `Slice[T]`, `MutSlice[T]` | Zero-copy PEP 3118, DLPack, & Apache Arrow C Data Interface |
 | **2D / 3D Tensors** | `Slice2D[T]`, `MutSlice2D[T]`, `Slice3D[T]`, `MutSlice3D[T]` | Contiguous views with `rows(x)`, `cols(x)`, `dim0(x)`, `dim1(x)`, `dim2(x)` |
 | **Stack Arrays** | `LocalArray[T, N] = local_array(T, N)` | Compile-time-bounded (`1 <= N <= 65536`), zero-initialized on C/Rust stack, zero heap allocation, statically proved bounds |
-| **Value Structs** | `@verified_struct class Name:` | Stack-allocated scalar records with field-level Flux/Z3/`FP_FINITE` proofs, keyword constructors, mutation (`st.pos += 1`), helper passing, and Python dataclass marshalling |
+| **Value Structs & Struct Slices** | `@verified_struct class Name:`, `Slice[Struct]`, `MutSlice[Struct]` | Stack-allocated scalar records, zero-copy NumPy structured arrays (`cls.numpy_dtype()`), mixed-type SoA slices, field postconditions (`ensures(result.f >= 0)`, `ensures(finite(result.f))`), mutation, & Python dataclass marshalling |
 | **Multi-Value Returns** | `Tuple[T0, T1, ...]` | Arbitrary-arity scalar tuples compiled via out-pointer ABI |
 
 ### 5.2 Control Flow, Parallelism & Builtins

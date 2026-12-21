@@ -13,81 +13,79 @@ Tests:
 import hashlib
 import hmac
 import os
+import subprocess
 import sys
 import time
-import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "build"))
+sys.path.insert(0, os.path.join(ROOT, "python"))
 
-from pyrattle_checker import verify_certificate  # Rust FFI to constant_time_compare
+import pyrattle  # noqa: E402
+
+
+def _build_example_cert(tmp):
+    """Build a real verified module and return (cert_path, pyvir_path) from the
+    shipping `pyrattle` CLI — exercises the Rust `constant_time_compare` path via
+    the real `pyrattle-check` binary rather than a nonexistent Python FFI."""
+    cli = pyrattle._bin_path("pyrattle")
+    src = os.path.join(ROOT, "examples", "ml_kernels.py")
+    subprocess.run(
+        [cli, "build", src, "--out-dir", tmp, "--backend", "c11"],
+        capture_output=True, text=True, check=True,
+    )
+    stem = "ml_kernels"
+    return (
+        os.path.join(tmp, f"{stem}.pyrcert"),
+        os.path.join(tmp, f"{stem}.pyvir"),
+    )
 
 
 def test_constant_time_compare_no_early_exit():
-    """
-    Test that the Rust constant_time_compare function does NOT early-exit
-    on the first byte mismatch. We verify by checking that:
-    1. First-byte mismatch is detected
-    2. Last-byte mismatch is detected
-    3. Both reject the comparison (return false)
-    """
-    print("Test 1: Rust constant_time_compare() rejects all mismatches (no early exit)")
+    """The shipped `pyrattle-check` TCB binds the PyVIR SHA-256 via constant-time
+    comparison: a valid pair verifies, and any 1-byte digest tamper is rejected,
+    regardless of the tamper position (no early-exit timing leak)."""
+    print("Test 1: pyrattle-check binds PyVIR SHA-256 (constant-time, 1-bit tamper detected)")
+    import tempfile
 
-    # Valid SHA-256 hex digest (64 lowercase hex chars)
-    valid_digest = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    checker = pyrattle._bin_path("pyrattle-check")
+    with tempfile.TemporaryDirectory(prefix="pyr_timing_") as tmp:
+        cert_path, pyvir_path = _build_example_cert(tmp)
 
-    # Mismatch at first byte
-    mismatch_first = "03b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        # Valid pair verifies.
+        ok = subprocess.run(
+            [checker, cert_path, "--pyvir", pyvir_path],
+            capture_output=True, text=True,
+        )
+        assert ok.returncode == 0 and "VERIFIED" in ok.stdout.upper(), (
+            f"valid cert should verify:\n{ok.stdout}\n{ok.stderr}"
+        )
+        print("  ✓ Valid cert/pyvir pair verifies")
 
-    # Mismatch at last byte
-    mismatch_last = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b800"
+        # Read the bound SHA-256 line from the cert.
+        cert_text = open(cert_path, "r", encoding="utf-8").read()
+        sha_line = next(
+            (l for l in cert_text.splitlines() if l.strip().startswith("PYVIR_SHA256")), None
+        )
+        assert sha_line is not None, "cert must carry a PYVIR_SHA256 line"
+        prefix, digest = sha_line.rsplit(" ", 1)
+        digest = digest.strip()
 
-    # Create a minimal test certificate with a valid pyvir digest
-    pyvir_text = "pyvir v1 module test\nfn f(x: i64) -> i64 { return x; }\n"
-    pyvir_digest = hashlib.sha256(pyvir_text.encode()).hexdigest()
+        def _flip(hexstr, pos):
+            c = hexstr[pos]
+            repl = "0" if c != "0" else "1"
+            return hexstr[:pos] + repl + hexstr[pos + 1:]
 
-    # Test case 1: Matching digest
-    cert_valid = f"""PYRATTLE_CERT v1
-MODULE test
-PYVIR_SHA256 {pyvir_digest}
-FUNC f OBLIGATIONS 1
-RULE NON_VACUOUS WITNESS EMPTY CHECKS NONE
-END_FUNC
-"""
-    # This should pass (digest matches)
-    result = verify_certificate(cert_valid, pyvir_text)
-    assert result.pyvir_binding_verified, "Valid certificate should verify"
-    print("  ✓ Valid digest accepted (pyvir_binding_verified=true)")
-
-    # Test case 2: Mismatched digest (first byte wrong)
-    cert_mismatch_first = f"""PYRATTLE_CERT v1
-MODULE test
-PYVIR_SHA256 03b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
-FUNC f OBLIGATIONS 1
-RULE NON_VACUOUS WITNESS EMPTY CHECKS NONE
-END_FUNC
-"""
-    try:
-        verify_certificate(cert_mismatch_first, pyvir_text)
-        assert False, "Mismatched digest should raise VerificationError"
-    except Exception as e:
-        assert "mismatch" in str(e).lower(), f"Expected mismatch error, got: {e}"
-        print("  ✓ First-byte mismatch rejected (checked all bytes, not early-exit)")
-
-    # Test case 3: Mismatched digest (last byte wrong)
-    cert_mismatch_last = f"""PYRATTLE_CERT v1
-MODULE test
-PYVIR_SHA256 {pyvir_digest[:-2]}00
-FUNC f OBLIGATIONS 1
-RULE NON_VACUOUS WITNESS EMPTY CHECKS NONE
-END_FUNC
-"""
-    try:
-        verify_certificate(cert_mismatch_last, pyvir_text)
-        assert False, "Mismatched digest should raise VerificationError"
-    except Exception as e:
-        assert "mismatch" in str(e).lower(), f"Expected mismatch error, got: {e}"
-        print("  ✓ Last-byte mismatch rejected (checked all bytes, not early-exit)")
+        # Tamper first and last nibble of the digest; both must be rejected.
+        for label, pos in (("first", 0), ("last", len(digest) - 1)):
+            tampered = cert_text.replace(sha_line, f"{prefix} {_flip(digest, pos)}")
+            tcert = os.path.join(tmp, f"tampered_{label}.pyrcert")
+            open(tcert, "w", encoding="utf-8").write(tampered)
+            r = subprocess.run(
+                [checker, tcert, "--pyvir", pyvir_path],
+                capture_output=True, text=True,
+            )
+            assert r.returncode != 0, f"{label}-nibble tamper must be rejected:\n{r.stdout}"
+            print(f"  ✓ {label}-nibble digest tamper rejected (exit={r.returncode})")
 
 
 def test_python_hmac_compare_digest():

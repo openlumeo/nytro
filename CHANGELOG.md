@@ -1,5 +1,14 @@
 # Changelog
 
+## `v2.0.0` (2026-12-22)
+- **Full RFC 1951 Dynamic-Huffman DEFLATE (`BTYPE=10`) + RFC 1950 `zlib` & RFC 1952 `gzip` Verified Decompressor (`examples/verified_deflate_full.py`, `test_v35_deflate_zlib_full.py`):**
+  - Zero-heap, bounds-elided, termination-proved multi-block `BFINAL` DEFLATE decoder supporting Stored (`BTYPE=00`), Fixed-Huffman (`BTYPE=01`), and full 1..15-bit Dynamic-Huffman (`BTYPE=10`) with 9-bit / 8-bit fast canonical LUTs, 10..15-bit canonical fallback, Kraft over-subscription check, RFC 1950 Adler-32 verification, and RFC 1952 gzip header (`FEXTRA`/`FNAME`/`FCOMMENT`/`FHCRC`) + CRC-32 + ISIZE verification.
+  - **393 obligations proved & TCB-bound (`380/380` live Z3 `unsat` in `28 ms`)**, 100% bit-exact vs CPython `zlib` (L0/L1/L6/L9) & `gzip` across 35 real-world streams (incl. 15 real Dynamic-Huffman & multi-block streams), **66/66 hostile zip-bombs/corrupted streams blocked (`-1`)**, **`177.6 MiB/s`** on 228 KiB multi-block Dynamic-Huffman `zlib`.
+- **Zero-Copy `Slice[Struct]` / `MutSlice[Struct]` & Struct Field Postconditions (`frontend.rs`, `verifier.rs`, `pyvir_audit.rs`, `examples/verified_struct_slices.py`, `test_v36_struct_slices_docs.py`):**
+  - Added zero-copy `Slice[Order]` / `MutSlice[Order]` over contiguous NumPy structured arrays (`cls.numpy_dtype()`, exact same buffer pointer + Active Borrow Registry aliasing trap) and mixed-type SoA `Slice[Tick]`, plus `ensures(result.<field> >= 0)` & `ensures(finite(result.<field>))` checked in lockstep by `pyrattle-check` and Z3 (`42` obligations, `16/16` Z3 `unsat`).
+- **5-Persona Docs Site & Cookbook (`docs/`, `mkdocs.yml`, `.github/workflows/docs.yml`):**
+  - Added 10 structured MkDocs Material pages covering all 5 personas (`cookbook_quant.md`, `cookbook_ml.md`, `cookbook_security.md`, `cookbook_data.md`, `ide_and_ci.md`, `api_reference.md`, `index.md`, plus existing guides) and automated GitHub Pages deployment.
+
 ## `v1.8.0` (2026-12-22)
 - **Value Structs (`@verified_struct`) Across Compiler, `PyVIR` & Python (`frontend.rs`, `python/pyrattle/__init__.py`, `examples/verified_structs.py`, `test_v34_structs_and_live_data.py`):**
   - Added `@verified_struct` stack-allocated value records with scalar typed fields (`i64`/`i32`/`i8`/`u8`/`f64`/`f32`/`f16`/`bool`), positional & keyword constructors (`BookState(pos=0, filled=0, notional=0)`), mutable fields (`st.pos += 1`), struct copies (`final_cur = cur`), struct parameters & return values (`Quote -> f64`, `-> Fill`, `-> ScanSummary`, `-> AggStats`), helper passing, field-level contracts (`requires(finite(q.bid))`, `invariant(st.pos <= n)`, `decreases(n - st.pos)`), and transparent Python dataclass marshalling.

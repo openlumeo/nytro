@@ -179,7 +179,7 @@ from pyrattle import (
 pkg_file = os.path.realpath(pyrattle.__file__)
 venv_real = os.path.realpath(venv_root)
 assert pkg_file.startswith(venv_real), f"pyrattle imported outside venv: {pkg_file}"
-assert pyrattle.__version__ == "1.8.0"
+assert pyrattle.__version__ == "2.0.0"
 from pyrattle import (
     f16, i8, sin, cos, invariant, decreases, Tuple, doctor, patch_huggingface,
     explain_source, fix_source, verified_udf, verified_struct, LocalArray, local_array, u32, ushr,
@@ -384,7 +384,7 @@ r_mcp = subprocess.run(
     check=True,
 )
 mcp_info = json.loads(r_mcp.stdout.strip())["result"]["serverInfo"]
-assert mcp_info["name"] == "pyrattle-mcp" and mcp_info["version"] == "1.8.0"
+assert mcp_info["name"] == "pyrattle-mcp" and mcp_info["version"] == "2.0.0"
 r_doc = subprocess.run(
     [str(venv_bin / "pyrattle"), "doctor", "--no-self-test", "--json"],
     cwd=str(tmp_dir),
@@ -393,7 +393,7 @@ r_doc = subprocess.run(
     check=True,
 )
 doc_info = json.loads(r_doc.stdout)
-assert doc_info["healthy"] is True and doc_info["version"] == "1.8.0", f"Unexpected doctor output: {doc_info}"
+assert doc_info["healthy"] is True and doc_info["version"] == "2.0.0", f"Unexpected doctor output: {doc_info}"
 r_srv = subprocess.run(
     [str(venv_bin / "pyrattle-serve"), "--help"],
     cwd=str(tmp_dir),
@@ -484,7 +484,7 @@ def main() -> None:
             raise SystemExit(res.returncode)
         print(res.stdout.strip())
 
-    print("\nALL V1.8.0 ZERO-RUSTC SELF-CONTAINED WHEEL & STANDALONE INSTALL TESTS PASSED!")
+    print("\nALL V2.0.0 ZERO-RUSTC SELF-CONTAINED WHEEL & STANDALONE INSTALL TESTS PASSED!")
 
 
 if __name__ == "__main__":

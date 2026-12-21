@@ -2258,13 +2258,16 @@ fn audit_stmt(
             if let Some(expr) = value {
                 let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
                 let rfin = is_vexpr_finite(env, expr);
-                bind_ensures(ensures, rty, r_iv, r_fs, rfin, *line, cur)?;
+                bind_ensures(ensures, None, rty, r_iv, r_fs, rfin, *line, cur)?;
             }
             Ok(())
         }
         VStmt::ReturnTuple { values, line } => {
-            for expr in values {
-                let _ = audit_expr(env, expr, *line, cur)?;
+            for (idx, expr) in values.iter().enumerate() {
+                let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
+                let rfin = is_vexpr_finite(env, expr);
+                let target = format!("__pyr_ret_{idx}");
+                bind_ensures(ensures, Some(&target), rty, r_iv, r_fs, rfin, *line, cur)?;
             }
             Ok(())
         }
@@ -3360,6 +3363,7 @@ fn is_vexpr_finite(env: &AuditEnv, expr: &VExpr) -> bool {
 
 fn bind_ensures(
     ensures: &[(VExpr, usize)],
+    target_var: Option<&str>,
     rty: VTy,
     r_iv: Option<(i128, i128)>,
     r_fs: FSign,
@@ -3367,11 +3371,15 @@ fn bind_ensures(
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
+    let matches_target = |v: &str| match target_var {
+        None => v == "result" || v == "ret",
+        Some(t) => v == t,
+    };
     for (ens, _) in ensures {
         if let VExpr::Call { name, args } = ens {
             if name == "finite"
                 && args.len() == 1
-                && matches!(&args[0], VExpr::Var(v) if v == "result" || v == "ret")
+                && matches!(&args[0], VExpr::Var(v) if matches_target(v))
             {
                 let rule = cur.pop("FP_FINITE", line)?;
                 match rule {
@@ -3397,7 +3405,7 @@ fn bind_ensures(
             }
         }
         if let VExpr::BinOp { op, lhs, rhs } = ens {
-            if matches!(lhs.as_ref(), VExpr::Var(v) if v == "result" || v == "ret") {
+            if matches!(lhs.as_ref(), VExpr::Var(v) if matches_target(v)) {
                 if rty.is_int() {
                     if let Some(bound) = const_int(rhs) {
                         let exp_op = match op.as_str() {

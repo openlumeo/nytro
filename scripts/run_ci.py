@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Local & CI Verification Gate for PyRattle (`v1.8.0`).
+"""Unified Local & CI Verification Gate for PyRattle (`v2.0.0`).
 
 Runs the complete end-to-end verification pipeline from a clean checkout:
   1. `cargo test --workspace` (Rust TCB, AEgraph, VM, Borrow Registry unit tests)
@@ -96,8 +96,8 @@ def main() -> None:
 
     results.append(
         (
-            "1/39 cargo test --workspace",
-            run_step("1/39 Rust workspace unit & soundness tests", ["cargo", "test", "--workspace"], env=env),
+            "1/41 cargo test --workspace",
+            run_step("1/41 Rust workspace unit & soundness tests", ["cargo", "test", "--workspace"], env=env),
         )
     )
 
@@ -111,46 +111,53 @@ def main() -> None:
         results.append(("Core 6 example modules (C11)", build_core_examples(py_inc)))
 
     suites = [
-        ("2/39 Foundational TCB & Completeness (32 attacks)", "benchmarks/test_tcb_completeness.py"),
-        ("3/39 Live Developer Experience (`import pyrattle`)", "examples/live_user_demo.py"),
-        ("4/39 Agent Loop (`pyrattle-mcp` + PEP 740)", "benchmarks/test_agent_loop.py"),
-        ("5/39 v1 Frontier (DLPack, Arrow, AEgraph, VM, CAS)", "benchmarks/test_v1_frontier.py"),
-        ("6/39 v2 Track 3 (GPU Metal/PTX/Lean 4 + 2D GEMM)", "benchmarks/test_v2_track3.py"),
-        ("7/39 v3 Expressiveness (`f32`/`i32` + Helpers + Fuzz)", "benchmarks/test_v3_expressiveness.py"),
-        ("8/39 v4 Native 2D Tensors + Bit-Exact L1/4x8 GEMM", "benchmarks/test_v4_tensor2d.py"),
-        ("9/39 v5 Zero-rustc Release Wheel (1.9 MiB, `/tmp` venv)", "benchmarks/test_v5_release_wheel.py"),
-        ("10/39 v6 C11 vs Rust Equivalence + Borrow Storm + GEMM", "benchmarks/test_v6_c11_backend.py"),
-        ("11/39 v7 Verified Multi-Core `prange` + 217 GFLOP/s GEMM", "benchmarks/test_v7_parallel.py"),
-        ("12/39 v8 Verified 3D FlashAttention + GELU + LogSoftmax", "benchmarks/test_v8_flash_attention.py"),
-        ("13/39 v9 Tiled FlashAttention-2 + GQA + KV-Cache (141 GF)", "benchmarks/test_v9_flash_attention_v2.py"),
-        ("14/39 v10 Live Apple Silicon Metal GPU (`--backend metal`)", "benchmarks/test_v10_metal_gpu.py"),
-        ("15/39 v11 Verified Autograd Backward + torch.library", "benchmarks/test_v11_autograd_torch.py"),
-        ("16/39 v12 Verified f16/i8/q4_0 LLM + Metal FA2 Backward", "benchmarks/test_v12_llm_f16_quant.py"),
-        ("17/39 v13 Batched Metal LLaMA-3 q4_0 Inference & QLoRA", "benchmarks/test_v13_llama_qlora.py"),
-        ("18/39 v14 Zero-Dep GGUF Loader & Llama-3 BPE", "benchmarks/test_v14_gguf_llama3.py"),
-        ("19/39 v15 Production Hardening & 4-Way Diff Fuzzer", "benchmarks/test_v15_hardening_fuzz.py"),
-        ("20/39 v16 Tiled q4_0 Prefill GEMM + q8_0 LM-Head", "benchmarks/test_v16_prefill_q8_qlora.py"),
-        ("21/39 v17 Live PyTorch 2.x torch.compile + gradcheck", "benchmarks/test_v17_pytorch_live.py"),
-        ("22/39 v18 Drop-In pyrattle.torch_nn + Auto-Hybrid", "benchmarks/test_v18_torch_nn.py"),
-        ("23/39 v19 Live Z3 SMT Closure + Dynamic libcuda PTX", "benchmarks/test_v19_smt_cuda.py"),
-        ("24/39 v20 Native Q4_K/Q6_K + Qwen2.5 + pyrattle serve", "benchmarks/test_v20_q4k_qwen_serve.py"),
-        ("25/39 v21 Standalone pyrattle.llm + Fused q4_k GEMM", "benchmarks/test_v21_standalone_qwen25.py"),
-        ("26/39 v22 Verified Lossless Speculative Decoding", "benchmarks/test_v22_speculative_decode.py"),
-        ("27/39 v23 Verified while + decreases (LZ4 & Order-Book)", "benchmarks/test_v23_while_termination.py"),
-        ("28/39 v24 pyrattle doctor, Portable Build & Hygiene", "benchmarks/test_v24_doctor_and_packaging.py"),
-        ("29/39 v25 Multi-Value Tuple Returns & Tier-1 Z3 SMT", "benchmarks/test_v25_tuples_smt_escalation.py"),
-        ("30/39 v26 patch_huggingface, Multi-Slot Serve & CUDA 2D", "benchmarks/test_v26_hf_serve_cuda2d.py"),
-        ("31/39 v27 Security & Soundness Hardening Red-Team", "benchmarks/test_v27_security_hardening.py"),
-        ("32/39 v28 PyPI sdist, diff-proofs & GitHub CI Audit", "benchmarks/test_v28_github_pypi_ci.py"),
-        ("33/39 v29 Z3 Counterexamples, Carets & `pyrattle fix`", "benchmarks/test_v29_z3_counterexamples_fix.py"),
-        ("34/39 v30 Zero-Copy Arrow/Polars/DuckDB `@verified_udf`", "benchmarks/test_v30_arrow_udf.py"),
-        ("35/39 v31 LocalArray, Bit-Ops, CRC-32/JSON/DEFLATE/Protobuf", "benchmarks/test_v31_localarray_codecs.py"),
-        ("36/39 v32 `finite(x)` RULE FP_FINITE & `pyrattle.stdlib`", "benchmarks/test_v32_finite_and_stdlib.py"),
-        ("37/39 v33 Built-in `pyrattle lsp` & VS Code Extension", "benchmarks/test_v33_lsp_server.py"),
-        ("38/39 v34 `@verified_struct` & Chunked/Live Data Integration", "benchmarks/test_v34_structs_and_live_data.py"),
+        ("2/41 Foundational TCB & Completeness (32 attacks)", "benchmarks/test_tcb_completeness.py"),
+        ("3/41 Live Developer Experience (`import pyrattle`)", "examples/live_user_demo.py"),
+        ("4/41 Agent Loop (`pyrattle-mcp` + PEP 740)", "benchmarks/test_agent_loop.py"),
+        ("5/41 v1 Frontier (DLPack, Arrow, AEgraph, VM, CAS)", "benchmarks/test_v1_frontier.py"),
+        ("6/41 v2 Track 3 (GPU Metal/PTX/Lean 4 + 2D GEMM)", "benchmarks/test_v2_track3.py"),
+        ("7/41 v3 Expressiveness (`f32`/`i32` + Helpers + Fuzz)", "benchmarks/test_v3_expressiveness.py"),
+        ("8/41 v4 Native 2D Tensors + Bit-Exact L1/4x8 GEMM", "benchmarks/test_v4_tensor2d.py"),
+        ("9/41 v5 Zero-rustc Release Wheel (2.0 MiB, `/tmp` venv)", "benchmarks/test_v5_release_wheel.py"),
+        ("10/41 v6 C11 vs Rust Equivalence + Borrow Storm + GEMM", "benchmarks/test_v6_c11_backend.py"),
+        ("11/41 v7 Verified Multi-Core `prange` + 217 GFLOP/s GEMM", "benchmarks/test_v7_parallel.py"),
+        ("12/41 v8 Verified 3D FlashAttention + GELU + LogSoftmax", "benchmarks/test_v8_flash_attention.py"),
+        ("13/41 v9 Tiled FlashAttention-2 + GQA + KV-Cache (141 GF)", "benchmarks/test_v9_flash_attention_v2.py"),
+        ("14/41 v10 Live Apple Silicon Metal GPU (`--backend metal`)", "benchmarks/test_v10_metal_gpu.py"),
+        ("15/41 v11 Verified Autograd Backward + torch.library", "benchmarks/test_v11_autograd_torch.py"),
+        ("16/41 v12 Verified f16/i8/q4_0 LLM + Metal FA2 Backward", "benchmarks/test_v12_llm_f16_quant.py"),
+        ("17/41 v13 Batched Metal LLaMA-3 q4_0 Inference & QLoRA", "benchmarks/test_v13_llama_qlora.py"),
+        ("18/41 v14 Zero-Dep GGUF Loader & Llama-3 BPE", "benchmarks/test_v14_gguf_llama3.py"),
+        ("19/41 v15 Production Hardening & 4-Way Diff Fuzzer", "benchmarks/test_v15_hardening_fuzz.py"),
+        ("20/41 v16 Tiled q4_0 Prefill GEMM + q8_0 LM-Head", "benchmarks/test_v16_prefill_q8_qlora.py"),
+        ("21/41 v17 Live PyTorch 2.x torch.compile + gradcheck", "benchmarks/test_v17_pytorch_live.py"),
+        ("22/41 v18 Drop-In pyrattle.torch_nn + Auto-Hybrid", "benchmarks/test_v18_torch_nn.py"),
+        ("23/41 v19 Live Z3 SMT Closure + Dynamic libcuda PTX", "benchmarks/test_v19_smt_cuda.py"),
+        ("24/41 v20 Native Q4_K/Q6_K + Qwen2.5 + pyrattle serve", "benchmarks/test_v20_q4k_qwen_serve.py"),
+        ("25/41 v21 Standalone pyrattle.llm + Fused q4_k GEMM", "benchmarks/test_v21_standalone_qwen25.py"),
+        ("26/41 v22 Verified Lossless Speculative Decoding", "benchmarks/test_v22_speculative_decode.py"),
+        ("27/41 v23 Verified while + decreases (LZ4 & Order-Book)", "benchmarks/test_v23_while_termination.py"),
+        ("28/41 v24 pyrattle doctor, Portable Build & Hygiene", "benchmarks/test_v24_doctor_and_packaging.py"),
+        ("29/41 v25 Multi-Value Tuple Returns & Tier-1 Z3 SMT", "benchmarks/test_v25_tuples_smt_escalation.py"),
+        ("30/41 v26 patch_huggingface, Multi-Slot Serve & CUDA 2D", "benchmarks/test_v26_hf_serve_cuda2d.py"),
+        ("31/41 v27 Security & Soundness Hardening Red-Team", "benchmarks/test_v27_security_hardening.py"),
+        ("32/41 v28 PyPI sdist, diff-proofs & GitHub CI Audit", "benchmarks/test_v28_github_pypi_ci.py"),
+        ("33/41 v29 Z3 Counterexamples, Carets & `pyrattle fix`", "benchmarks/test_v29_z3_counterexamples_fix.py"),
+        ("34/41 v30 Zero-Copy Arrow/Polars/DuckDB `@verified_udf`", "benchmarks/test_v30_arrow_udf.py"),
+        ("35/41 v31 LocalArray, Bit-Ops, CRC-32/JSON/DEFLATE/Protobuf", "benchmarks/test_v31_localarray_codecs.py"),
+        ("36/41 v32 `finite(x)` RULE FP_FINITE & `pyrattle.stdlib`", "benchmarks/test_v32_finite_and_stdlib.py"),
+        ("37/41 v33 Built-in `pyrattle lsp` & VS Code Extension", "benchmarks/test_v33_lsp_server.py"),
+        ("38/41 v34 `@verified_struct` & Chunked/Live Data Integration", "benchmarks/test_v34_structs_and_live_data.py"),
+        ("39/41 v35 Full Dynamic-Huffman DEFLATE / zlib / gzip", "benchmarks/test_v35_deflate_zlib_full.py"),
+        ("40/41 v36 `Slice[Struct]`, Field Postconditions & 5-Persona Docs", "benchmarks/test_v36_struct_slices_docs.py"),
+        # Security hardening suites (SECURITY.md findings)
+        ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
+        ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
+        ("sec3 MEDIUM-2 Float-Safety `ensures(finite)` Proof Gap", "benchmarks/test_v32_float_safety_proofs.py"),
+        ("sec4 MEDIUM-4 Prometheus Label-Injection Blocked", "python/tests/test_prometheus_label_injection_blocked.py"),
     ]
     if not args.skip_benchmarks:
-        suites.append(("39/39 Core 4 Verticals + Borrow Registry Benchmarks", "benchmarks/run_all.py"))
+        suites.append(("41/41 Core 4 Verticals + Borrow Registry Benchmarks", "benchmarks/run_all.py"))
 
     for label, script in suites:
         dt = run_step(label, [py, str(ROOT / script)], env=env)

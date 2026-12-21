@@ -2000,7 +2000,7 @@ impl<'a> FnVerifier<'a> {
                 if let Some(expr) = expr_opt {
                     let (rty, rint, rf64) = self.verify_expr(env, expr, *span)?;
                     let rfin = is_expr_finite(env, expr);
-                    self.check_ensures(rty, rint, rf64, rfin, env.finite_vars.len(), *span)?;
+                    self.check_ensures(None, rty, rint, rf64, rfin, env.finite_vars.len(), *span)?;
                 }
                 Ok(())
             }
@@ -2018,8 +2018,19 @@ impl<'a> FnVerifier<'a> {
                         None,
                     ));
                 }
-                for expr in exprs {
-                    let _ = self.verify_expr(env, expr, *span)?;
+                for (idx, expr) in exprs.iter().enumerate() {
+                    let (rty, rint, rf64) = self.verify_expr(env, expr, *span)?;
+                    let rfin = is_expr_finite(env, expr);
+                    let target = format!("__pyr_ret_{idx}");
+                    self.check_ensures(
+                        Some(&target),
+                        rty,
+                        rint,
+                        rf64,
+                        rfin,
+                        env.finite_vars.len(),
+                        *span,
+                    )?;
                 }
                 Ok(())
             }
@@ -3107,6 +3118,7 @@ impl<'a> FnVerifier<'a> {
 
     fn check_ensures(
         &mut self,
+        target_var: Option<&str>,
         rty: Ty,
         rint: Option<(i128, i128)>,
         rf64: F64Sign,
@@ -3114,11 +3126,15 @@ impl<'a> FnVerifier<'a> {
         n_finite_sources: usize,
         span: Span,
     ) -> Result<(), VerifyError> {
+        let matches_target = |v: &str| match target_var {
+            None => v == "result" || v == "ret",
+            Some(t) => v == t,
+        };
         for (ens, esp) in &self.func.ensures {
             if let Expr::Call { name, args, .. } = ens {
                 if name == "finite"
                     && args.len() == 1
-                    && matches!(&args[0], Expr::Var(v, _) if v == "result" || v == "ret")
+                    && matches!(&args[0], Expr::Var(v, _) if matches_target(v))
                 {
                     if !rfin {
                         return Err(self
@@ -3138,7 +3154,7 @@ impl<'a> FnVerifier<'a> {
                 }
             }
             if let Expr::BinOp { op, lhs, rhs, .. } = ens {
-                if matches!(lhs.as_ref(), Expr::Var(v, _) if v == "result" || v == "ret") {
+                if matches!(lhs.as_ref(), Expr::Var(v, _) if matches_target(v)) {
                     if rty.is_int() {
                         if let Some(bound) = const_int_expr(rhs) {
                             let (rlo, rhi) = rint.unwrap_or((i64::MIN as i128, i64::MAX as i128));
