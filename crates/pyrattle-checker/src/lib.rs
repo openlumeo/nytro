@@ -199,6 +199,7 @@ pub fn verify_certificate(
                     "BOUNDS_SMT" => check_bounds_smt(&tokens[2..], line_no)?,
                     "FP_FINITE" => check_fp_finite(&tokens[2..], line_no)?,
                     "BATCH_INVARIANT" => check_batch_invariant(&tokens[2..], line_no)?,
+                    "CONSTANT_TIME" => check_constant_time(&tokens[2..], line_no)?,
                     other => {
                         return Err(err(line_no, format!("unknown proof rule `{other}`")));
                     }
@@ -630,6 +631,31 @@ fn check_batch_invariant(args: &[&str], line: usize) -> Result<CertRule, CheckEr
         ));
     }
     Ok(CertRule::BatchInvariant { out, line })
+}
+
+/// RULE CONSTANT_TIME SECRETS <n> BRANCH_FREE 1 INDEX_FREE 1 DIV_FREE 1
+fn check_constant_time(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
+    if req_tok(args, 0, line)? != "SECRETS"
+        || req_tok(args, 2, line)? != "BRANCH_FREE"
+        || req_tok(args, 4, line)? != "INDEX_FREE"
+        || req_tok(args, 6, line)? != "DIV_FREE"
+    {
+        return Err(err(
+            line,
+            "malformed CONSTANT_TIME witness (expected SECRETS <n> BRANCH_FREE 1 INDEX_FREE 1 DIV_FREE 1)",
+        ));
+    }
+    let secrets: usize = parse_u(req_tok(args, 1, line)?, line)?;
+    let bf: usize = parse_u(req_tok(args, 3, line)?, line)?;
+    let idxf: usize = parse_u(req_tok(args, 5, line)?, line)?;
+    let divf: usize = parse_u(req_tok(args, 7, line)?, line)?;
+    if secrets == 0 || bf != 1 || idxf != 1 || divf != 1 {
+        return Err(err(
+            line,
+            "CONSTANT_TIME failed: SECRETS must be >= 1 and BRANCH_FREE/INDEX_FREE/DIV_FREE must all be 1",
+        ));
+    }
+    Ok(CertRule::ConstantTime { secrets, line })
 }
 
 /// RULE FLOAT_REASSOC_HIGHAM MAX_N <u64> LANES <u64> TOL <f64>

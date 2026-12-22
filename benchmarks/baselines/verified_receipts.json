@@ -217,6 +217,16 @@
       "fused_swiglu_gbs": 250.2,
       "llama3_1b_tok_s": 171.55,
       "llama3_8b_tok_s": 40.81
+    },
+    "nvidia_l4_v300_baseline.json": {
+      "sha256": "f355e31a04db6f08b2dffcb806163c29e5d01a9564c72899fb6586834ab5f681",
+      "size_bytes": 3446,
+      "gpu": "NVIDIA L4",
+      "version": "3.0.0",
+      "verified_ptx_kernels": 30,
+      "fused_swiglu_gbs": 250.2,
+      "llama3_1b_tok_s": 251.1,
+      "llama3_8b_tok_s": 51.28
     }
   }
 }

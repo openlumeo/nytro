@@ -64,6 +64,7 @@ ALL_14_EXAMPLES = [
     "verified_struct_mask_batch",
     "verified_bounded_exp_finance",
     "verified_llm_finite",
+    "verified_crypto_ct",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""

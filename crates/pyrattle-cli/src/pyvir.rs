@@ -378,6 +378,7 @@ pub enum Stmt {
 pub struct Param {
     pub name: String,
     pub ty: Ty,
+    pub is_secret: bool,
     pub span: Span,
 }
 
@@ -434,7 +435,13 @@ impl Module {
             let params: Vec<String> = f
                 .params
                 .iter()
-                .map(|p| format!("{}: {}", p.name, p.ty))
+                .map(|p| {
+                    if p.is_secret {
+                        format!("{}: Secret[{}]", p.name, p.ty)
+                    } else {
+                        format!("{}: {}", p.name, p.ty)
+                    }
+                })
                 .collect();
             let ret_str = if !f.ret_tuple.is_empty() {
                 let ts: Vec<String> = f.ret_tuple.iter().map(|t| t.to_string()).collect();

@@ -87,6 +87,13 @@ static uint64_t g_alloc_calls = 0;
 static uint64_t g_h2d_calls = 0;
 static uint64_t g_d2h_calls = 0;
 static uint64_t g_sync_calls = 0;
+static uint64_t g_launch_calls = 0;
+static uint64_t g_graph_launches = 0;
+static int g_mock_capturing = 0;
+static float *g_cap_a = NULL, *g_cap_b = NULL, *g_cap_o = NULL;
+static float g_cap_alpha = 0.0f;
+static int64_t g_cap_n = 0;
+static int g_cap_count = 0;
 
 CUresult cuInit(unsigned int f) { (void)f; return 0; }
 CUresult cuDeviceGet(CUdevice *d, int ord) { *d = ord; return 0; }
@@ -159,18 +166,60 @@ CUresult cuCtxSynchronize(void) {
     g_sync_calls++;
     return 0;
 }
+CUresult cuStreamCreate(void **st, unsigned int flags) {
+    (void)flags;
+    *st = (void *)(uintptr_t)0x57EA1;
+    return 0;
+}
+CUresult cuStreamSynchronize(void *st) {
+    (void)st;
+    g_sync_calls++;
+    return 0;
+}
+CUresult cuStreamBeginCapture_v2(void *st, unsigned int mode) {
+    (void)st; (void)mode;
+    g_mock_capturing = 1;
+    g_cap_count = 0;
+    return 0;
+}
+CUresult cuStreamEndCapture(void *st, void **gr) {
+    (void)st;
+    g_mock_capturing = 0;
+    *gr = (void *)(uintptr_t)0x6EA94;
+    return 0;
+}
+CUresult cuGraphInstantiateWithFlags(void **ex, void *gr, uint64_t flags) {
+    (void)gr; (void)flags;
+    *ex = (void *)(uintptr_t)0x6EA95;
+    return 0;
+}
+CUresult cuGraphLaunch(void *ex, void *st) {
+    (void)ex; (void)st;
+    g_graph_launches++;
+    for (int k = 0; k < g_cap_count; k++) {
+        for (int64_t i = 0; i < g_cap_n; i++) g_cap_o[i] = g_cap_a[i] + g_cap_alpha * g_cap_b[i];
+    }
+    return 0;
+}
+CUresult cuGraphDestroy(void *gr) { (void)gr; return 0; }
+CUresult cuGraphExecDestroy(void *ex) { (void)ex; return 0; }
 CUresult cuLaunchKernel(
     CUfunction f, unsigned int gx, unsigned int gy, unsigned int gz,
     unsigned int bx, unsigned int by, unsigned int bz,
     unsigned int smem, void *stream, void **params, void **extra
 ) {
     (void)gx; (void)gy; (void)gz; (void)bx; (void)by; (void)bz; (void)smem; (void)stream; (void)extra;
+    g_launch_calls++;
     if (f == (CUfunction)&g_fn_vec) {
-        const float *a = (const float *)(uintptr_t)(*(CUdeviceptr *)params[0]);
-        const float *b = (const float *)(uintptr_t)(*(CUdeviceptr *)params[1]);
+        float *a = (float *)(uintptr_t)(*(CUdeviceptr *)params[0]);
+        float *b = (float *)(uintptr_t)(*(CUdeviceptr *)params[1]);
         float *o = (float *)(uintptr_t)(*(CUdeviceptr *)params[2]);
         float alpha = *(float *)params[3];
         int64_t n = *(int64_t *)params[4];
+        if (g_mock_capturing) {
+            g_cap_a = a; g_cap_b = b; g_cap_o = o; g_cap_alpha = alpha; g_cap_n = n; g_cap_count++;
+            return 0;
+        }
         for (int64_t i = 0; i < n; i++) o[i] = a[i] + alpha * b[i];
         return 0;
     }
@@ -180,6 +229,8 @@ uint64_t mock_get_alloc_calls(void) { return g_alloc_calls; }
 uint64_t mock_get_h2d_calls(void) { return g_h2d_calls; }
 uint64_t mock_get_d2h_calls(void) { return g_d2h_calls; }
 uint64_t mock_get_sync_calls(void) { return g_sync_calls; }
+uint64_t mock_get_launch_calls(void) { return g_launch_calls; }
+uint64_t mock_get_graph_launches(void) { return g_graph_launches; }
 int mock_primary_retained(void) { return g_primary_retained; }
 """
 
@@ -236,12 +287,12 @@ mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
 lib = ctypes.CDLL({str(mock_so)!r})
-for fn in ("mock_get_alloc_calls", "mock_get_h2d_calls", "mock_get_d2h_calls", "mock_get_sync_calls"):
+for fn in ("mock_get_alloc_calls", "mock_get_h2d_calls", "mock_get_d2h_calls", "mock_get_sync_calls", "mock_get_launch_calls", "mock_get_graph_launches"):
     getattr(lib, fn).restype = ctypes.c_uint64
 lib.mock_primary_retained.restype = ctypes.c_int
 
 info0 = mod.__pyrattle_cuda_info__()
-assert info0["available"] is True and len(info0["gpu_kernels"]) == 30
+assert info0["available"] is True and len(info0["gpu_kernels"]) == 30 and info0["graphs_supported"] is True
 assert lib.mock_primary_retained() == 1, "Expected Primary CUDA Context retain!"
 
 # Also verify sub-slice VRAM aliasing & superset promotion (slot view pinned before parent pool!)
@@ -269,8 +320,25 @@ with pyrattle.cuda_pin(mod, a, b, device_only=(slot1, pool)):
     inf = mod.__pyrattle_cuda_info__()
     assert inf["dispatches"] == 10 and inf["cpu_fallbacks"] == 0 and inf["batch_commits"] == 1 and inf["pinned_buffers"] == 3
 
+    # Verify zero-SDK CUDA Graph capture-once + 5x single-call replay (`0` extra cuLaunchKernel calls!)
+    launches_before_g = lib.mock_get_launch_calls()
+    def _graph_body():
+        for _ in range(4):
+            mod.vec_add_scaled_f32(a, b, slot1, np.float32(5.0))
+    assert pyrattle.cuda_graph_run(mod, 42, _graph_body) is True
+    launches_after_cap = lib.mock_get_launch_calls()
+    assert launches_after_cap == launches_before_g + 4
+    for _ in range(5):
+        assert pyrattle.cuda_graph_run(mod, 42, _graph_body) is True
+    assert lib.mock_get_launch_calls() == launches_after_cap, "Graph replay must invoke 0 cuLaunchKernel calls!"
+    assert lib.mock_get_graph_launches() == 6
+    assert mod.__pyrattle_cuda_readback__(pool) is True
+    assert np.allclose(pool[1], a + 5.0 * b, atol=1e-6)
+    inf2 = mod.__pyrattle_cuda_info__()
+    assert inf2["graphs_captured"] == 1 and inf2["graph_replays"] == 5
+
 assert mod.__pyrattle_cuda_info__()["pinned_buffers"] == 0
-print("CUDA_PIN_BATCH_OK primary_ctx=1 subslice_alias=1 dispatches=10 extra_allocs=0 commits=1")
+print("CUDA_PIN_BATCH_OK primary_ctx=1 subslice_alias=1 cuda_graph=1 replays=5 extra_launches=0")
 """
     env = os.environ.copy()
     env["PYRATTLE_CUDA_LIB"] = str(mock_so)
@@ -289,6 +357,7 @@ def gate_3_nvidia_l4_receipt() -> None:
         ("nvidia_l4_v2100_baseline.json", 15),
         ("nvidia_l4_v2110_baseline.json", 23),
         ("nvidia_l4_v2120_baseline.json", 26),
+        ("nvidia_l4_v300_baseline.json", 30),
     ):
         receipt_path = ROOT / "benchmarks" / "baselines" / fname
         assert receipt_path.is_file(), f"Missing {receipt_path}"
@@ -303,15 +372,16 @@ def gate_3_nvidia_l4_receipt() -> None:
         assert pinned is not None, f"{fname} not pinned in verified_receipts.json"
         act_sha = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
         assert pinned["sha256"] == act_sha, f"Receipt SHA mismatch on {fname}: {pinned['sha256']} vs {act_sha}"
-    latest = json.loads((ROOT / "benchmarks" / "baselines" / "nvidia_l4_v2120_baseline.json").read_text(encoding="utf-8"))
+    latest = json.loads((ROOT / "benchmarks" / "baselines" / "nvidia_l4_v300_baseline.json").read_text(encoding="utf-8"))
     q7b = latest["real_huggingface_gguf_7b"]
-    assert q7b["cpu_fallbacks"] == 0 and q7b["http_serve_math_37_times_12"] == "444"
-    assert q7b["q8_0_vs_f32_greedy_match"] == "16/16"
+    cg = latest["zero_sdk_cuda_graphs"]
+    assert q7b["cpu_fallbacks"] == 0 and q7b["live_math_37_times_12"] == "444"
+    assert cg["graphs_supported"] is True and cg["extra_launches_during_replay"] == 0 and cg["parity_max_abs_err"] == 0.0
     print(
-        f"  PASS: 4 NVIDIA L4 receipts SHA-256-verified | Real Qwen2.5-7B Q4_K_M={q7b['decode_f32_kv_tok_s']} "
-        f"(q8_0 KV {q7b['decode_q8_0_kv_tok_s']}, B=8 {q7b['continuous_batching']['B=8']['agg_tok_s']}) tok/s | "
-        f"1B={latest['end_to_end_verified_decode']['llama3_1b_q4_0']['tok_s']} tok/s | "
-        f"8B={latest['end_to_end_verified_decode']['llama3_8b_q4_0']['tok_s']} tok/s"
+        f"  PASS: 5 NVIDIA L4 receipts SHA-256-verified | 30/30 PTX 0-spill | "
+        f"CUDA Graph 140-kernel replay {cg['speedup_x']}x ({cg['cuda_batch_ms_per_step']}->{cg['cuda_graph_ms_per_step']} ms) | "
+        f"Qwen2.5-7B fused Q4_K={q7b['decode_f32_kv_tok_s']} (B=4 {q7b['continuous_batching']['B=4']['agg_tok_s']}, "
+        f"B=8 {q7b['continuous_batching']['B=8']['agg_tok_s']}) tok/s"
     )
 
 

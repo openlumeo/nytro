@@ -974,6 +974,9 @@ impl<'a> FnVerifier<'a> {
         // 5. Verify structural `ensures(batch_invariant(out))` postconditions (`RULE BATCH_INVARIANT`)
         self.verify_batch_invariant_ensures()?;
 
+        // 6. Verify side-channel constant-time taint freedom (`RULE CONSTANT_TIME`) for `Secret[...]` params
+        self.verify_constant_time()?;
+
         let _ = writeln!(&mut self.smt2_buf, "(pop 1)");
         Ok(self.rules.clone())
     }
@@ -1027,6 +1030,41 @@ impl<'a> FnVerifier<'a> {
             self.rules
                 .push(format!("RULE BATCH_INVARIANT OUT {out_name} ROWS_INDEP 1"));
         }
+        Ok(())
+    }
+
+    /// Formal constant-time side-channel verification (`RULE CONSTANT_TIME`, v3.0.0):
+    /// Proves via flow-sensitive fixpoint secret taint analysis that no `Secret[...]` parameter
+    /// (nor any value derived from it) can ever influence:
+    /// 1. Any branch or loop condition/bound (`if` / `while` / `for` — zero control-flow timing leaks),
+    /// 2. Any memory or stack-array index (`buf[idx]` — zero cache-timing / S-box side channels), or
+    /// 3. Any variable-time hardware division/modulo (`/` / `//` / `%`).
+    fn verify_constant_time(&mut self) -> Result<(), VerifyError> {
+        let secret_params: Vec<String> = self
+            .func
+            .params
+            .iter()
+            .filter(|p| p.is_secret)
+            .map(|p| p.name.clone())
+            .collect();
+        if secret_params.is_empty() {
+            return Ok(());
+        }
+        if let Err((sp, reason)) = check_fn_constant_time(&self.func.body, &secret_params) {
+            return Err(self.fail(
+                "CONSTANT_TIME_VIOLATION",
+                sp,
+                format!("constant-time side-channel check failed: {reason}"),
+                Some(
+                    "Secret values may only flow through constant-time arithmetic/bitwise ops (`+`, `-`, `*`, `&`, `|`, `^`, `<<`, `>>`); use branchless bitmasks instead of secret `if`/indexing/`/`"
+                        .into(),
+                ),
+            ));
+        }
+        self.rules.push(format!(
+            "RULE CONSTANT_TIME SECRETS {} BRANCH_FREE 1 INDEX_FREE 1 DIV_FREE 1",
+            secret_params.len()
+        ));
         Ok(())
     }
 
@@ -5084,4 +5122,262 @@ fn check_fn_batch_invariant(body: &[Stmt], out_name: &str) -> Result<(), String>
         return Err(format!("no per-row loop writing `{out_name}[r, ...]` found"));
     }
     Ok(())
+}
+
+fn expr_is_secret(e: &Expr, tainted: &HashSet<String>) -> bool {
+    match e {
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Len(_, _)
+        | Expr::Rows(_, _)
+        | Expr::Cols(_, _)
+        | Expr::Dim0(_, _)
+        | Expr::Dim1(_, _)
+        | Expr::Dim2(_, _) => false,
+        Expr::Var(v, _) => tainted.contains(v),
+        Expr::Index { buf, index, .. } => tainted.contains(buf) || expr_is_secret(index, tainted),
+        Expr::Index2D { buf, row, col, .. } => {
+            tainted.contains(buf) || expr_is_secret(row, tainted) || expr_is_secret(col, tainted)
+        }
+        Expr::Index3D { buf, i0, i1, i2, .. } => {
+            tainted.contains(buf)
+                || expr_is_secret(i0, tainted)
+                || expr_is_secret(i1, tainted)
+                || expr_is_secret(i2, tainted)
+        }
+        Expr::BinOp { lhs, rhs, .. } => expr_is_secret(lhs, tainted) || expr_is_secret(rhs, tainted),
+        Expr::UnaryOp { expr, .. } => expr_is_secret(expr, tainted),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_is_secret(a, tainted)),
+    }
+}
+
+fn check_expr_ct(e: &Expr, tainted: &HashSet<String>) -> Result<(), (Span, String)> {
+    match e {
+        Expr::Int(_, _)
+        | Expr::Float(_, _)
+        | Expr::Bool(_, _)
+        | Expr::Var(_, _)
+        | Expr::Len(_, _)
+        | Expr::Rows(_, _)
+        | Expr::Cols(_, _)
+        | Expr::Dim0(_, _)
+        | Expr::Dim1(_, _)
+        | Expr::Dim2(_, _) => Ok(()),
+        Expr::Index { buf, index, span } => {
+            check_expr_ct(index, tainted)?;
+            if expr_is_secret(index, tainted) {
+                return Err((
+                    *span,
+                    format!(
+                        "secret-dependent array index `{buf}[{}]` (cache-timing side channel)",
+                        index.format_canonical()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Expr::Index2D { buf, row, col, span } => {
+            check_expr_ct(row, tainted)?;
+            check_expr_ct(col, tainted)?;
+            if expr_is_secret(row, tainted) || expr_is_secret(col, tainted) {
+                return Err((
+                    *span,
+                    format!("secret-dependent 2D array index on `{buf}` (cache-timing side channel)"),
+                ));
+            }
+            Ok(())
+        }
+        Expr::Index3D { buf, i0, i1, i2, span } => {
+            check_expr_ct(i0, tainted)?;
+            check_expr_ct(i1, tainted)?;
+            check_expr_ct(i2, tainted)?;
+            if expr_is_secret(i0, tainted)
+                || expr_is_secret(i1, tainted)
+                || expr_is_secret(i2, tainted)
+            {
+                return Err((
+                    *span,
+                    format!("secret-dependent 3D array index on `{buf}` (cache-timing side channel)"),
+                ));
+            }
+            Ok(())
+        }
+        Expr::BinOp { op, lhs, rhs, span } => {
+            check_expr_ct(lhs, tainted)?;
+            check_expr_ct(rhs, tainted)?;
+            if matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod)
+                && (expr_is_secret(lhs, tainted) || expr_is_secret(rhs, tainted))
+            {
+                return Err((
+                    *span,
+                    format!(
+                        "secret-dependent `{}` operation (variable-time hardware division side channel)",
+                        op.as_str()
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Expr::UnaryOp { expr, .. } => check_expr_ct(expr, tainted),
+        Expr::Call { args, .. } => {
+            for a in args {
+                check_expr_ct(a, tainted)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_block_ct(stmts: &[Stmt], tainted: &mut HashSet<String>) -> Result<(), (Span, String)> {
+    for s in stmts {
+        match s {
+            Stmt::Requires(_, _)
+            | Stmt::Ensures(_, _)
+            | Stmt::LocalArray { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_) => {}
+            Stmt::Let { name, value, .. } => {
+                check_expr_ct(value, tainted)?;
+                if expr_is_secret(value, tainted) {
+                    tainted.insert(name.clone());
+                }
+            }
+            Stmt::AugAssign { name, op, value, span } => {
+                check_expr_ct(value, tainted)?;
+                if matches!(op, BinOp::Div | BinOp::FloorDiv | BinOp::Mod)
+                    && (tainted.contains(name) || expr_is_secret(value, tainted))
+                {
+                    return Err((
+                        *span,
+                        format!(
+                            "secret-dependent `{}=` operation (variable-time hardware division side channel)",
+                            op.as_str()
+                        ),
+                    ));
+                }
+                if expr_is_secret(value, tainted) {
+                    tainted.insert(name.clone());
+                }
+            }
+            Stmt::IndexAssign { buf, index, value, span } => {
+                check_expr_ct(index, tainted)?;
+                if expr_is_secret(index, tainted) {
+                    return Err((
+                        *span,
+                        format!(
+                            "secret-dependent write index `{buf}[{}]` (cache-timing side channel)",
+                            index.format_canonical()
+                        ),
+                    ));
+                }
+                check_expr_ct(value, tainted)?;
+                if expr_is_secret(value, tainted) {
+                    tainted.insert(buf.clone());
+                }
+            }
+            Stmt::Index2DAssign { buf, row, col, value, span } => {
+                check_expr_ct(row, tainted)?;
+                check_expr_ct(col, tainted)?;
+                if expr_is_secret(row, tainted) || expr_is_secret(col, tainted) {
+                    return Err((
+                        *span,
+                        format!("secret-dependent 2D write index on `{buf}` (cache-timing side channel)"),
+                    ));
+                }
+                check_expr_ct(value, tainted)?;
+                if expr_is_secret(value, tainted) {
+                    tainted.insert(buf.clone());
+                }
+            }
+            Stmt::Index3DAssign { buf, i0, i1, i2, value, span } => {
+                check_expr_ct(i0, tainted)?;
+                check_expr_ct(i1, tainted)?;
+                check_expr_ct(i2, tainted)?;
+                if expr_is_secret(i0, tainted)
+                    || expr_is_secret(i1, tainted)
+                    || expr_is_secret(i2, tainted)
+                {
+                    return Err((
+                        *span,
+                        format!("secret-dependent 3D write index on `{buf}` (cache-timing side channel)"),
+                    ));
+                }
+                check_expr_ct(value, tainted)?;
+                if expr_is_secret(value, tainted) {
+                    tainted.insert(buf.clone());
+                }
+            }
+            Stmt::If { cond, then_body, else_body, span } => {
+                check_expr_ct(cond, tainted)?;
+                if expr_is_secret(cond, tainted) {
+                    return Err((
+                        *span,
+                        format!(
+                            "secret-dependent `if {}` branch (control-flow timing side channel)",
+                            cond.format_canonical()
+                        ),
+                    ));
+                }
+                let mut t1 = tainted.clone();
+                let mut t2 = tainted.clone();
+                check_block_ct(then_body, &mut t1)?;
+                check_block_ct(else_body, &mut t2)?;
+                for v in t1.into_iter().chain(t2.into_iter()) {
+                    tainted.insert(v);
+                }
+            }
+            Stmt::ForRange { start, end, body, span, .. } => {
+                check_expr_ct(start, tainted)?;
+                check_expr_ct(end, tainted)?;
+                if expr_is_secret(start, tainted) || expr_is_secret(end, tainted) {
+                    return Err((
+                        *span,
+                        "secret-dependent `for` loop bound (control-flow timing side channel)"
+                            .into(),
+                    ));
+                }
+                // Fixpoint loop-carried taint propagation
+                for _ in 0..=body.len() + 2 {
+                    let before = tainted.len();
+                    check_block_ct(body, tainted)?;
+                    if tainted.len() == before {
+                        break;
+                    }
+                }
+            }
+            Stmt::While { cond, body, span, .. } => {
+                for _ in 0..=body.len() + 2 {
+                    let before = tainted.len();
+                    check_expr_ct(cond, tainted)?;
+                    if expr_is_secret(cond, tainted) {
+                        return Err((
+                            *span,
+                            format!(
+                                "secret-dependent `while {}` loop condition (control-flow timing side channel)",
+                                cond.format_canonical()
+                            ),
+                        ));
+                    }
+                    check_block_ct(body, tainted)?;
+                    if tainted.len() == before {
+                        break;
+                    }
+                }
+            }
+            Stmt::Return(Some(v), _) => check_expr_ct(v, tainted)?,
+            Stmt::Return(None, _) => {}
+            Stmt::ReturnTuple(vs, _) => {
+                for v in vs {
+                    check_expr_ct(v, tainted)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_fn_constant_time(body: &[Stmt], secret_params: &[String]) -> Result<(), (Span, String)> {
+    let mut tainted: HashSet<String> = secret_params.iter().cloned().collect();
+    check_block_ct(body, &mut tainted)
 }

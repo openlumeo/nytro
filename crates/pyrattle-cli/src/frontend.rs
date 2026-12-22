@@ -681,6 +681,7 @@ impl Parser {
                     params.push(Param {
                         name: pname.clone(),
                         ty: if is_mut { Ty::MutSlice2D(e0) } else { Ty::Slice2D(e0) },
+                        is_secret: false,
                         span: pspan,
                     });
                     auto_requires.push((
@@ -708,6 +709,7 @@ impl Parser {
                         params.push(Param {
                             name: col_name.clone(),
                             ty: if is_mut { Ty::MutSlice(e) } else { Ty::Slice(e) },
+                            is_secret: false,
                             span: pspan,
                         });
                         if col_name != first_col {
@@ -745,14 +747,27 @@ impl Parser {
                         params.push(Param {
                             name: format!("{pname}__{fname}"),
                             ty: fty,
+                            is_secret: false,
                             span: pspan,
                         });
                     }
+                } else if matches!(&self.peek().kind, TokKind::Ident(s) if s == "Secret") {
+                    self.bump();
+                    self.expect(TokKind::LBracket)?;
+                    let pty = self.parse_type()?;
+                    self.expect(TokKind::RBracket)?;
+                    params.push(Param {
+                        name: pname,
+                        ty: pty,
+                        is_secret: true,
+                        span: pspan,
+                    });
                 } else {
                     let pty = self.parse_type()?;
                     params.push(Param {
                         name: pname,
                         ty: pty,
+                        is_secret: false,
                         span: pspan,
                     });
                 }

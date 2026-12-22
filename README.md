@@ -1,4 +1,4 @@
-# `pyrattle` (`v2.13.0`) — Formally Verified Everyday Python
+# `pyrattle` (`v3.0.0`) — Formally Verified Everyday Python
 
 > **Native C11 / Apple Metal / NVIDIA CUDA PTX speed from everyday Python — mathematically proved safe on a frozen IR (`PyVIR`) and checked by a zero-dependency Trusted Computing Base (`pyrattle-check`).**
 
@@ -106,7 +106,7 @@ All numbers below are pinned to raw hardware JSON receipts in [`benchmarks/basel
 | [Security & Codecs Cookbook](docs/cookbook_security.md) | `LocalArray[T, N]`, `@verified_struct`, DEFLATE/`zlib`, LZ4, UTF-8, Protobuf |
 | [IDE, LSP & CI Guide](docs/ide_and_ci.md) | `pyrattle lsp`, VS Code extension, `pyrattle-mcp`, `diff-proofs`, GitHub Actions |
 | [API Reference](docs/api_reference.md) | Complete Python decorator, type, runtime, and CLI reference |
-| [PRD](PRD.md) & [Changelog](CHANGELOG.md) | Full product requirements and complete `v0.16 → v2.13.0` release history |
+| [PRD](PRD.md) & [Changelog](CHANGELOG.md) | Full product requirements and complete `v0.16 → v3.0.0` release history |
 
 ---
 

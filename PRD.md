@@ -3,11 +3,11 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `pyrattle` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v2.13.0` (40 Verified LLM Kernels / 30 CUDA PTX + Fused `Q4_K` + `Qwen3`/`Gemma-3`/`MoE` + Live Verified BPE & Paged-KV + Signed Diff Attestation + VS Code `.vsix` + `manylinux_2_28` & Windows `_WIN32`/`nvcuda.dll`) |
+| **Current Version** | `v3.0.0` (Auto-Contract Inference `@verified(infer=True)` + Formally Verified Reverse-Mode Autograd `@verified(autograd=True)` + Zero-SDK CUDA Graphs `2.19×–2.42×` & Live L4 30/30 Fused `Q4_K` PTX + `RULE CONSTANT_TIME` 22nd Rule & Verified RFC 8439 ChaCha20 / FIPS 180-4 SHA-256 / HMAC-SHA256) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` |
 | **Target Platforms** | macOS (`arm64` Apple Silicon + `x86_64`), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Windows (`win_amd64` with `_WIN32` `SRWLOCK` & `nvcuda.dll`), Python `3.9`–`3.13+` (CPython Stable ABI `abi3` + Free-Threaded `3.13t` `Py_MOD_GIL_NOT_USED`) |
 | **Package Footprint** | `1.95 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `355.4 KiB` PEP 625 sdist |
-| **Verification Status** | **65/65 CI stages passing**, **28/28 modules / 2,143 obligations / 1,147/1,147 live Z3 `QF_NIA` VCs `unsat`**, **40 LLM kernels (30 CUDA PTX + fused `Q4_K` Metal & PTX) + `Qwen3`/`Gemma-3`/`MoE`**, **Live Verified Serving Perimeter (GGUF/BPE/Paged-KV/Slots/UTF-8 SSE)**, **Signed Multi-Backend Diff Attestation**, **Free-Threaded `3.13t`**, **21/21 rules in 6-layer lockstep**, **TCB-Bound `PyVIR→C11` TV**, **VS Code `.vsix`** |
+| **Verification Status** | **67/67 CI stages passing**, **29/29 modules / 2,307 obligations / 1,301/1,301 live Z3 `QF_NIA` VCs `unsat`**, **22/22 proof rules in 6-layer lockstep (incl. `RULE CONSTANT_TIME`)**, **Auto-Contract Inference + Verified Reverse-Mode AD**, **Live NVIDIA L4 30/30 PTX 0-spill + Zero-SDK CUDA Graphs (`2.19×–2.42×`) + Fused `Q4_K` 7B**, **Live Verified Serving Perimeter**, **Signed Diff Attestation**, **Free-Threaded `3.13t`**, **TCB-Bound `PyVIR→C11` TV**, **VS Code `.vsix`** |
 | **Audience** | Engineering, Compiler, ML Systems, Quant/FinTech, Security, Data Platform, & DevEx/CI Teams |
 
 ---
@@ -28,7 +28,7 @@ Python is the universal language of ML/AI, quantitative finance, data engineerin
 
 ### 1.3 Competitive Positioning
 
-| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v2.13.0`)** |
+| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v3.0.0`)** |
 |---|---|---|---|---|---|
 | **Authoring Language** | Python | Python / Cython | Python DSL / C++ | `.rt` + AnTT | **Everyday Python (`@verified`)** |
 | **Mathematical Safety Proof** | None | None | None | Full ELF binary proof | **Proved on frozen `PyVIR` + `pyrattle-check` TCB + Live Z3 `QF_NIA` (lowering 4-way fuzzed)** |

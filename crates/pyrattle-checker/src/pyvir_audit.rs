@@ -152,6 +152,10 @@ pub enum CertRule {
         out: String,
         line: usize,
     },
+    ConstantTime {
+        secrets: usize,
+        line: usize,
+    },
     AegraphRewrite {
         #[allow(dead_code)]
         kind: String,
@@ -185,6 +189,7 @@ impl CertRule {
             CertRule::BoundsSmt { .. } => "BOUNDS_SMT",
             CertRule::FpFinite { .. } => "FP_FINITE",
             CertRule::BatchInvariant { .. } => "BATCH_INVARIANT",
+            CertRule::ConstantTime { .. } => "CONSTANT_TIME",
             CertRule::AegraphRewrite { .. } => "AEGRAPH_REWRITE",
         }
     }
@@ -211,6 +216,7 @@ impl CertRule {
             | CertRule::BoundsSmt { line, .. }
             | CertRule::FpFinite { line, .. }
             | CertRule::BatchInvariant { line, .. }
+            | CertRule::ConstantTime { line, .. }
             | CertRule::AegraphRewrite { line, .. } => *line,
         }
     }
@@ -371,6 +377,7 @@ struct VFn {
     name: String,
     start_line: usize,
     params: Vec<(String, VTy)>,
+    secret_params: Vec<String>,
     requires: Vec<(VExpr, usize)>,
     ensures: Vec<(VExpr, usize)>,
     body: Vec<VStmt>,
@@ -392,7 +399,7 @@ fn parse_pyvir_module(text: &str) -> Result<Vec<VFn>, CheckError> {
             continue;
         }
         if let Some(rest) = line.strip_prefix("fn ") {
-            let (name, params) = parse_fn_header(rest, ln)?;
+            let (name, params, secret_params) = parse_fn_header(rest, ln)?;
             i += 1;
             let mut requires = Vec::new();
             let mut ensures = Vec::new();
@@ -405,6 +412,7 @@ fn parse_pyvir_module(text: &str) -> Result<Vec<VFn>, CheckError> {
                 name,
                 start_line: ln,
                 params,
+                secret_params,
                 requires,
                 ensures,
                 body,
@@ -416,21 +424,35 @@ fn parse_pyvir_module(text: &str) -> Result<Vec<VFn>, CheckError> {
     Ok(fns)
 }
 
-fn parse_fn_header(rest: &str, ln: usize) -> Result<(String, Vec<(String, VTy)>), CheckError> {
+fn parse_fn_header(
+    rest: &str,
+    ln: usize,
+) -> Result<(String, Vec<(String, VTy)>, Vec<String>), CheckError> {
     let lp = rest.find('(').ok_or_else(|| err(ln, "malformed PyVIR fn header"))?;
     let rp = rest.find(')').ok_or_else(|| err(ln, "malformed PyVIR fn header"))?;
     let name = rest[..lp].trim().to_string();
     let pstr = rest[lp + 1..rp].trim();
     let mut params = Vec::new();
+    let mut secret_params = Vec::new();
     if !pstr.is_empty() {
         for part in pstr.split(',') {
             let (pn, pt) = part
                 .split_once(':')
                 .ok_or_else(|| err(ln, "malformed PyVIR parameter"))?;
-            params.push((pn.trim().to_string(), parse_ty(pt.trim(), ln)?));
+            let pname = pn.trim().to_string();
+            let pty_str = pt.trim();
+            let inner_ty = if let Some(inner) =
+                pty_str.strip_prefix("Secret[").and_then(|s| s.strip_suffix(']'))
+            {
+                secret_params.push(pname.clone());
+                inner.trim()
+            } else {
+                pty_str
+            };
+            params.push((pname, parse_ty(inner_ty, ln)?));
         }
     }
-    Ok((name, params))
+    Ok((name, params, secret_params))
 }
 
 fn parse_ty(s: &str, ln: usize) -> Result<VTy, CheckError> {
@@ -1420,6 +1442,44 @@ fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // 2c. Independently audit `RULE CONSTANT_TIME` against frozen PyVIR for any `Secret[...]` param!
+    if !vfn.secret_params.is_empty() {
+        let rule = cur.pop("CONSTANT_TIME", vfn.start_line)?;
+        match rule {
+            CertRule::ConstantTime { secrets, line: rln } => {
+                if *secrets != vfn.secret_params.len() {
+                    return Err(err(
+                        *rln,
+                        format!(
+                            "WITNESS_MISMATCH: CONSTANT_TIME claims {secrets} secrets, PyVIR declares {}",
+                            vfn.secret_params.len()
+                        ),
+                    ));
+                }
+                if check_vfn_constant_time(&vfn.body, &vfn.secret_params).is_err() {
+                    return Err(err(
+                        *rln,
+                        format!(
+                            "WITNESS_FABRICATED: CONSTANT_TIME claimed for `{}`, but PyVIR body leaks secret via branch, index, or division",
+                            vfn.name
+                        ),
+                    ));
+                }
+            }
+            other => {
+                return Err(err(
+                    other.line(),
+                    format!(
+                        "OBLIGATION_OMITTED: expected CONSTANT_TIME for `{}` (declares {} Secret param(s)), found `{}`",
+                        vfn.name,
+                        vfn.secret_params.len(),
+                        other.kind_name()
+                    ),
+                ));
             }
         }
     }
@@ -5140,4 +5200,207 @@ fn check_vfn_batch_invariant(body: &[VStmt], out_name: &str) -> Result<(), ()> {
         return Err(());
     }
     Ok(())
+}
+
+fn vexpr_is_secret(e: &VExpr, tainted: &HashSet<String>) -> bool {
+    match e {
+        VExpr::Int(_)
+        | VExpr::Float(_)
+        | VExpr::Bool(_)
+        | VExpr::Len(_)
+        | VExpr::Rows(_)
+        | VExpr::Cols(_)
+        | VExpr::Dim0(_)
+        | VExpr::Dim1(_)
+        | VExpr::Dim2(_) => false,
+        VExpr::Var(v) => tainted.contains(v),
+        VExpr::Index { buf, index } => tainted.contains(buf) || vexpr_is_secret(index, tainted),
+        VExpr::Index2D { buf, row, col } => {
+            tainted.contains(buf) || vexpr_is_secret(row, tainted) || vexpr_is_secret(col, tainted)
+        }
+        VExpr::Index3D { buf, i0, i1, i2 } => {
+            tainted.contains(buf)
+                || vexpr_is_secret(i0, tainted)
+                || vexpr_is_secret(i1, tainted)
+                || vexpr_is_secret(i2, tainted)
+        }
+        VExpr::BinOp { lhs, rhs, .. } => {
+            vexpr_is_secret(lhs, tainted) || vexpr_is_secret(rhs, tainted)
+        }
+        VExpr::UnaryNeg(expr) | VExpr::UnaryNot(expr) => vexpr_is_secret(expr, tainted),
+        VExpr::Call { args, .. } => args.iter().any(|a| vexpr_is_secret(a, tainted)),
+    }
+}
+
+fn check_vexpr_ct(e: &VExpr, tainted: &HashSet<String>) -> Result<(), ()> {
+    match e {
+        VExpr::Int(_)
+        | VExpr::Float(_)
+        | VExpr::Bool(_)
+        | VExpr::Var(_)
+        | VExpr::Len(_)
+        | VExpr::Rows(_)
+        | VExpr::Cols(_)
+        | VExpr::Dim0(_)
+        | VExpr::Dim1(_)
+        | VExpr::Dim2(_) => Ok(()),
+        VExpr::Index { index, .. } => {
+            check_vexpr_ct(index, tainted)?;
+            if vexpr_is_secret(index, tainted) {
+                return Err(());
+            }
+            Ok(())
+        }
+        VExpr::Index2D { row, col, .. } => {
+            check_vexpr_ct(row, tainted)?;
+            check_vexpr_ct(col, tainted)?;
+            if vexpr_is_secret(row, tainted) || vexpr_is_secret(col, tainted) {
+                return Err(());
+            }
+            Ok(())
+        }
+        VExpr::Index3D { i0, i1, i2, .. } => {
+            check_vexpr_ct(i0, tainted)?;
+            check_vexpr_ct(i1, tainted)?;
+            check_vexpr_ct(i2, tainted)?;
+            if vexpr_is_secret(i0, tainted)
+                || vexpr_is_secret(i1, tainted)
+                || vexpr_is_secret(i2, tainted)
+            {
+                return Err(());
+            }
+            Ok(())
+        }
+        VExpr::BinOp { op, lhs, rhs } => {
+            check_vexpr_ct(lhs, tainted)?;
+            check_vexpr_ct(rhs, tainted)?;
+            if matches!(op.as_str(), "/" | "//" | "%")
+                && (vexpr_is_secret(lhs, tainted) || vexpr_is_secret(rhs, tainted))
+            {
+                return Err(());
+            }
+            Ok(())
+        }
+        VExpr::UnaryNeg(expr) | VExpr::UnaryNot(expr) => check_vexpr_ct(expr, tainted),
+        VExpr::Call { args, .. } => {
+            for a in args {
+                check_vexpr_ct(a, tainted)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn check_vblock_ct(stmts: &[VStmt], tainted: &mut HashSet<String>) -> Result<(), ()> {
+    for s in stmts {
+        match s {
+            VStmt::LocalArray { .. } | VStmt::Break | VStmt::Continue => {}
+            VStmt::Let { name, value, .. } => {
+                check_vexpr_ct(value, tainted)?;
+                if vexpr_is_secret(value, tainted) {
+                    tainted.insert(name.clone());
+                }
+            }
+            VStmt::AugAssign { name, op, value, .. } => {
+                check_vexpr_ct(value, tainted)?;
+                if matches!(op.as_str(), "/" | "//" | "%")
+                    && (tainted.contains(name) || vexpr_is_secret(value, tainted))
+                {
+                    return Err(());
+                }
+                if vexpr_is_secret(value, tainted) {
+                    tainted.insert(name.clone());
+                }
+            }
+            VStmt::IndexAssign { buf, index, value, .. } => {
+                check_vexpr_ct(index, tainted)?;
+                if vexpr_is_secret(index, tainted) {
+                    return Err(());
+                }
+                check_vexpr_ct(value, tainted)?;
+                if vexpr_is_secret(value, tainted) {
+                    tainted.insert(buf.clone());
+                }
+            }
+            VStmt::Index2DAssign { buf, row, col, value, .. } => {
+                check_vexpr_ct(row, tainted)?;
+                check_vexpr_ct(col, tainted)?;
+                if vexpr_is_secret(row, tainted) || vexpr_is_secret(col, tainted) {
+                    return Err(());
+                }
+                check_vexpr_ct(value, tainted)?;
+                if vexpr_is_secret(value, tainted) {
+                    tainted.insert(buf.clone());
+                }
+            }
+            VStmt::Index3DAssign { buf, i0, i1, i2, value, .. } => {
+                check_vexpr_ct(i0, tainted)?;
+                check_vexpr_ct(i1, tainted)?;
+                check_vexpr_ct(i2, tainted)?;
+                if vexpr_is_secret(i0, tainted)
+                    || vexpr_is_secret(i1, tainted)
+                    || vexpr_is_secret(i2, tainted)
+                {
+                    return Err(());
+                }
+                check_vexpr_ct(value, tainted)?;
+                if vexpr_is_secret(value, tainted) {
+                    tainted.insert(buf.clone());
+                }
+            }
+            VStmt::If { cond, then_body, else_body, .. } => {
+                check_vexpr_ct(cond, tainted)?;
+                if vexpr_is_secret(cond, tainted) {
+                    return Err(());
+                }
+                let mut t1 = tainted.clone();
+                let mut t2 = tainted.clone();
+                check_vblock_ct(then_body, &mut t1)?;
+                check_vblock_ct(else_body, &mut t2)?;
+                for v in t1.into_iter().chain(t2.into_iter()) {
+                    tainted.insert(v);
+                }
+            }
+            VStmt::ForRange { start, end, body, .. } => {
+                check_vexpr_ct(start, tainted)?;
+                check_vexpr_ct(end, tainted)?;
+                if vexpr_is_secret(start, tainted) || vexpr_is_secret(end, tainted) {
+                    return Err(());
+                }
+                for _ in 0..=body.len() + 2 {
+                    let before = tainted.len();
+                    check_vblock_ct(body, tainted)?;
+                    if tainted.len() == before {
+                        break;
+                    }
+                }
+            }
+            VStmt::While { cond, body, .. } => {
+                for _ in 0..=body.len() + 2 {
+                    let before = tainted.len();
+                    check_vexpr_ct(cond, tainted)?;
+                    if vexpr_is_secret(cond, tainted) {
+                        return Err(());
+                    }
+                    check_vblock_ct(body, tainted)?;
+                    if tainted.len() == before {
+                        break;
+                    }
+                }
+            }
+            VStmt::Return { value: Some(v), .. } => check_vexpr_ct(v, tainted)?,
+            VStmt::Return { value: None, .. } => {}
+            VStmt::ReturnTuple { values, .. } => {
+                for v in values {
+                    check_vexpr_ct(v, tainted)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_vfn_constant_time(body: &[VStmt], secret_params: &[String]) -> Result<(), ()> {
+    let mut tainted: HashSet<String> = secret_params.iter().cloned().collect();
+    check_vblock_ct(body, &mut tainted)
 }

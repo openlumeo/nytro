@@ -29,7 +29,7 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "2.13.0"
+__version__ = "3.0.0"
 
 # Explicit API stability tiers (`stable` | `experimental` | `internal`)
 STABILITY_TIERS: Dict[str, str] = {
@@ -62,6 +62,10 @@ STABILITY_TIERS: Dict[str, str] = {
 }
 
 T = TypeVar("T")
+
+
+class Secret(Generic[T]):
+    """Compile-time secret taint marker (`Secret[Slice[u8]]` / `Secret[i64]`) proving `RULE CONSTANT_TIME`."""
 
 
 class Slice(Generic[T]):
@@ -756,14 +760,34 @@ def verified(
     helpers: Optional[Sequence[Any]] = None,
     backend: Optional[str] = None,
     target: Optional[str] = None,
+    infer: bool = False,
+    autograd: bool = False,
 ) -> Any:
-    """Compile, formally verify, proof-check, and load a Python function as a native `.abi3.so` kernel."""
+    """Compile, formally verify, proof-check, and load a Python function as a native `.abi3.so` kernel.
+
+    - `infer=True`: Symbolically synthesizes minimal sufficient `requires(...)` bounds/shape contracts
+      before handing the code to `pyrattle-check` + Z3 (zero TCB weakening).
+    - `autograd=True`: Symbolically differentiates the forward kernel into a formally proved
+      `<fn>_backward` kernel audited by `pyrattle-check` + Z3 (retrievable via `pyrattle.backward(fn)`).
+    """
 
     def decorator(target_fn: Any) -> Any:
         single_src = _normalize_fn_source(target_fn)
+        inferred_preds: List[str] = []
+        bwd_name: Optional[str] = None
+        bwd_src: Optional[str] = None
+        if infer or autograd:
+            from pyrattle.auto_verify import infer_contracts, synthesize_verified_backward
+
+            if infer:
+                single_src, inferred_preds = infer_contracts(single_src)
+            if autograd:
+                bwd_name, bwd_src = synthesize_verified_backward(single_src)
+
         helper_srcs = _collect_helper_sources(target_fn, single_src, helpers)
         struct_srcs = _collect_struct_sources(target_fn, helper_srcs + [single_src])
-        bundle_src = "\n".join(struct_srcs + helper_srcs + [single_src])
+        extra_srcs = [bwd_src] if bwd_src is not None else []
+        bundle_src = "\n".join(struct_srcs + helper_srcs + [single_src] + extra_srcs)
 
         be = (backend or target or os.environ.get("PYRATTLE_BACKEND") or "c").strip().lower()
         if be in ("rust", "rs"):
@@ -797,6 +821,11 @@ def verified(
                     smt2_path,
                     cache_hit=True,
                 )
+                if inferred_preds:
+                    _REGISTRY[loaded]["inferred_contracts"] = list(inferred_preds)
+                if bwd_name is not None:
+                    _REGISTRY[loaded]["backward"] = getattr(_REGISTRY[loaded]["mod"], bwd_name)
+                    _REGISTRY[loaded]["backward_source"] = bwd_src
                 return _wrap_struct_abi(target_fn, loaded)
             except VerificationError:
                 pass
@@ -901,6 +930,11 @@ def verified(
             smt2_path,
             cache_hit=False,
         )
+        if inferred_preds:
+            _REGISTRY[loaded]["inferred_contracts"] = list(inferred_preds)
+        if bwd_name is not None:
+            _REGISTRY[loaded]["backward"] = getattr(_REGISTRY[loaded]["mod"], bwd_name)
+            _REGISTRY[loaded]["backward_source"] = bwd_src
         return _wrap_struct_abi(target_fn, loaded)
 
     if fn is not None:
@@ -913,6 +947,13 @@ def manifest(fn: Any) -> Dict[str, Any]:
     if fn not in _REGISTRY:
         raise KeyError("Function was not compiled with `@pyrattle.verified`")
     return dict(_REGISTRY[fn])
+
+
+def backward(fn: Any) -> Any:
+    """Return the formally proved reverse-mode backward kernel synthesized by `@verified(autograd=True)`."""
+    if fn not in _REGISTRY or "backward" not in _REGISTRY[fn]:
+        raise KeyError("Function was not compiled with `@pyrattle.verified(autograd=True)`")
+    return _REGISTRY[fn]["backward"]
 
 
 def verify_certificate(fn: Any) -> str:
@@ -1107,6 +1148,31 @@ class cuda_batch:
             if fn is not None:
                 fn()
         return False
+
+
+def cuda_graph_run(mod: Any, key: int, fn: Any) -> bool:
+    """Capture-once & replay a verified CUDA kernel sequence as 1 single `cuGraphLaunch`.
+
+    Requires all buffers touched by `fn` to be pinned via `pyrattle.cuda_pin` so device addresses
+    and shapes remain invariant across replays. Returns `True` if replayed/captured via CUDA Graph,
+    or `False` if executed via standard `cuda_batch` fallback.
+    """
+    if mod in _REGISTRY:
+        mod = _REGISTRY[mod].get("mod")
+    replay = getattr(mod, "__pyrattle_cuda_graph_replay__", None)
+    if replay is not None and replay(int(key)):
+        return True
+    begin = getattr(mod, "__pyrattle_cuda_graph_begin__", None)
+    end = getattr(mod, "__pyrattle_cuda_graph_end__", None)
+    if begin is not None and end is not None and begin(int(key)):
+        try:
+            fn()
+        finally:
+            end(int(key))
+        return True
+    with cuda_batch(mod):
+        fn()
+    return False
 
 
 def aligned_empty(shape: Any, dtype: Any = "float32", align: int = 16384) -> Any:
