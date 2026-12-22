@@ -1,0 +1,100 @@
+name: PyRattle Integrations & Free-Threaded 3.13t Matrix
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: pyrattle-integrations-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytorch-integration:
+    name: PyTorch 2.x CustomOp & Autograd (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build pyrattle CLI & TCB checker
+        run: cargo build --release --locked --workspace
+      - name: Install NumPy & CPU PyTorch 2.x
+        run: |
+          python -m pip install --upgrade pip numpy
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - name: Run live PyTorch verified op & autograd suites
+        run: |
+          python benchmarks/test_v17_pytorch_live.py
+          python benchmarks/test_v18_torch_nn.py
+          python benchmarks/test_v26_hf_serve_cuda2d.py
+
+  arrow-polars-duckdb:
+    name: Apache Arrow, Polars & DuckDB Verified UDFs (ubuntu-latest)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build pyrattle CLI & TCB checker
+        run: cargo build --release --locked --workspace
+      - name: Install NumPy, PyArrow, Polars & DuckDB
+        run: python -m pip install --upgrade pip numpy pyarrow polars duckdb
+      - name: Run zero-copy Arrow / Polars / DuckDB UDF suites
+        run: |
+          python benchmarks/test_v30_arrow_udf.py
+          python benchmarks/test_v34_structs_and_live_data.py
+
+  satellite-packages:
+    name: Satellite Wheels (pyrattle-vllm & langchain-pyrattle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build pyrattle CLI, core wheel & satellite wheels
+        run: |
+          python -m pip install --upgrade pip numpy
+          cargo build --release --locked --workspace
+          python scripts/build_wheel.py --portable
+          python scripts/build_satellites.py
+      - name: Install core + satellites offline & verify No-Proof-No-Tool / vLLM plugin
+        run: |
+          python -m pip install --no-deps --no-index dist/pyrattle-*.whl dist/pyrattle_vllm-*.whl dist/langchain_pyrattle-*.whl
+          python benchmarks/test_v41_satellite_packages.py
+
+  free-threaded-313t:
+    name: Free-Threaded No-GIL Python 3.13t Stress Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13t"
+      - name: Build pyrattle CLI & TCB checker
+        run: cargo build --release --locked --workspace
+      - name: Install NumPy on 3.13t
+        run: python -m pip install --upgrade pip numpy
+      - name: Verify PYTHON_GIL=0 Active Borrow Registry 8-thread stress test
+        env:
+          PYTHON_GIL: "0"
+        run: |
+          python -c "import sys; print('Python:', sys.version, 'GIL enabled:', sys._is_gil_enabled()); assert not sys._is_gil_enabled()"
+          python benchmarks/test_v51_nogil_stress.py
+          python benchmarks/test_v50_verified_serving_boundary.py

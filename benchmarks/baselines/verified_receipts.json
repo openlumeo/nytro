@@ -198,6 +198,16 @@
       "llama3_1b_tok_s": 251.1,
       "llama3_8b_tok_s": 51.28
     },
+    "nvidia_l4_v2120_baseline.json": {
+      "sha256": "a5b99864c81717cdfc59dd6b21e42c2e3cff987b05cee4bbd3788aad16e9b03d",
+      "size_bytes": 4622,
+      "gpu": "NVIDIA L4",
+      "version": "2.12.0",
+      "verified_ptx_kernels": 26,
+      "fused_swiglu_gbs": 250.2,
+      "llama3_1b_tok_s": 251.1,
+      "llama3_8b_tok_s": 51.28
+    },
     "nvidia_l4_v290_baseline.json": {
       "sha256": "be669d5f6bfaa40faa48dc98fab8fc829d8396355d0f37a4032cabbc3609e106",
       "size_bytes": 2736,

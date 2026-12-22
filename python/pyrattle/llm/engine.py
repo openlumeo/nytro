@@ -602,7 +602,10 @@ class VerifiedModelBatchAdapter:
                 decode_reqs.append((req, slot, last_tok, pos))
 
         if decode_reqs:
+            from pyrattle.llm.runtime_guards import verified_check_distinct_slots
+
             batch_items = [(slot, tok, pos) for (_r, slot, tok, pos) in decode_reqs]
+            verified_check_distinct_slots([s for (s, _t, _p) in batch_items], self.max_batch_rows)
             logits_2d = self.model.decode_batch_step(
                 batch_items,
                 self.slot_k_caches,

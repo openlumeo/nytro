@@ -200,6 +200,8 @@ class VerifiedLLMServer:
 
     def oecp_capabilities(self) -> Dict[str, Any]:
         """Return canonical `OECP-1.0` Level-0 discovery document (`GET /.well-known/oecp`)."""
+        from pyrattle.llm.runtime_guards import runtime_guards_status
+
         return {
             "oecp_version": "1.0",
             "level": 0,
@@ -209,6 +211,7 @@ class VerifiedLLMServer:
             "backend": self.proof_meta.get("backend", "c11"),
             "proof_sha256": self.proof_meta.get("pyvir_sha256", ""),
             "cert_verified": bool(self.proof_meta.get("cert_verified", False)),
+            "verified_runtime_guards": runtime_guards_status(),
             "vocab_probe_version": "OECP_VOCAB_PROBE_V1",
             "vocab_size": int(getattr(self.model.cfg, "vocab_size", 0)),
             "vocab_sha256": self._oecp_vocab_sha256,
@@ -246,6 +249,24 @@ class VerifiedLLMServer:
             "backend_fallbacks_total": int(m.get("backend_fallbacks_total", 0)),
             "attestation_failures_total": int(m.get("attestation_failures_total", 0)),
         }
+
+    def health_payload(self) -> Dict[str, Any]:
+        """Build the `/health` JSON payload including verified runtime guard attestations."""
+        info: Dict[str, Any] = {
+            "status": "ok",
+            "model": self.model_id,
+            "kv_slots": self.num_slots,
+            "speculative": self.draft_model is not None,
+            **self.proof_meta,
+        }
+        if hasattr(self.model.mod, "__pyrattle_metal_info__"):
+            info["metal"] = self.model.mod.__pyrattle_metal_info__()
+        if hasattr(self.model.mod, "__pyrattle_cuda_info__"):
+            info["cuda"] = self.model.mod.__pyrattle_cuda_info__()
+        from pyrattle.llm.runtime_guards import runtime_guards_status
+
+        info["verified_runtime_guards"] = runtime_guards_status()
+        return info
 
     def pinnable_kv_buffers(self) -> List[Any]:
         """Return all KV-cache buffers across extra slots so callers can pin them with `metal_pin`."""
@@ -512,18 +533,7 @@ class VerifiedLLMServer:
             def do_GET(self) -> None:
                 route = urllib.parse.urlsplit(self.path).path
                 if route == "/health":
-                    info: Dict[str, Any] = {
-                        "status": "ok",
-                        "model": srv.model_id,
-                        "kv_slots": srv.num_slots,
-                        "speculative": srv.draft_model is not None,
-                        **srv.proof_meta,
-                    }
-                    if hasattr(srv.model.mod, "__pyrattle_metal_info__"):
-                        info["metal"] = srv.model.mod.__pyrattle_metal_info__()
-                    if hasattr(srv.model.mod, "__pyrattle_cuda_info__"):
-                        info["cuda"] = srv.model.mod.__pyrattle_cuda_info__()
-                    self._send_json(200, info)
+                    self._send_json(200, srv.health_payload())
                 elif route == "/ready":
                     self._send_json(
                         200 if srv.proof_meta.get("cert_verified") else 503,
@@ -659,10 +669,18 @@ class VerifiedLLMServer:
                     self._send_proof_headers()
                     self.end_headers()
 
+                    from pyrattle.llm.runtime_guards import verified_utf8_sse_split
+
                     comp_tokens = 0
+                    pending_utf8 = b""
                     try:
                         for _tid, delta in token_iter:
                             comp_tokens += 1
+                            raw_b = delta.encode("utf-8", errors="surrogatepass") if isinstance(delta, str) else bytes(delta)
+                            pending_utf8 += raw_b
+                            safe_text, pending_utf8 = verified_utf8_sse_split(pending_utf8)
+                            if not safe_text and comp_tokens > 1:
+                                continue
                             chunk = {
                                 "id": req_id,
                                 "object": "chat.completion.chunk",
@@ -671,14 +689,26 @@ class VerifiedLLMServer:
                                 "choices": [
                                     {
                                         "index": 0,
-                                        "delta": {"role": "assistant", "content": delta}
+                                        "delta": {"role": "assistant", "content": safe_text}
                                         if comp_tokens == 1
-                                        else {"content": delta},
+                                        else {"content": safe_text},
                                         "finish_reason": None,
                                     }
                                 ],
                             }
                             self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+
+                        if pending_utf8:
+                            rem_text = pending_utf8.decode("utf-8", errors="replace")
+                            rem_chunk = {
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": srv.model_id,
+                                "choices": [{"index": 0, "delta": {"content": rem_text}, "finish_reason": None}],
+                            }
+                            self.wfile.write(f"data: {json.dumps(rem_chunk)}\n\n".encode("utf-8"))
                             self.wfile.flush()
 
                         final_chunk = {

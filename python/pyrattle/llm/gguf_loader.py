@@ -531,13 +531,14 @@ class GGUFReader:
         raise ValueError(f"Unknown GGUF metadata value type: {vtype}")
 
     def _parse(self) -> None:
-        if self._mm[:4] != GGUF_MAGIC:
-            raise ValueError(f"Not a valid GGUF file: {self.path}")
-        self.version, pos = self._read_u32(4)
-        if self.version not in (2, 3):
-            raise ValueError(f"Unsupported GGUF version {self.version}")
-        n_tensors, pos = self._read_u64(pos)
-        n_kv, pos = self._read_u64(pos)
+        from pyrattle.llm.runtime_guards import (
+            verified_validate_gguf_header,
+            verified_validate_gguf_tensor_table,
+        )
+
+        file_len = len(self._mm)
+        self.version, n_tensors, n_kv = verified_validate_gguf_header(self._mm[:24])
+        pos = 24
 
         for _ in range(n_kv):
             key, pos = self._read_str(pos)
@@ -545,6 +546,8 @@ class GGUFReader:
             val, pos = self._read_val(vtype, pos)
             self.meta[key] = val
 
+        tensor_offsets: List[int] = []
+        tensor_nbytes: List[int] = []
         for _ in range(n_tensors):
             name, pos = self._read_str(pos)
             n_dims, pos = self._read_u32(pos)
@@ -556,10 +559,14 @@ class GGUFReader:
             off, pos = self._read_u64(pos)
             # GGUF stores dims innermost-first -> reverse to standard row-major `(M, K)`
             shape = tuple(reversed(dims_gguf))
-            self.tensors[name] = GGUFTensorInfo(name=name, shape=shape, ggml_type=gtype, offset=off)
+            info = GGUFTensorInfo(name=name, shape=shape, ggml_type=gtype, offset=off)
+            self.tensors[name] = info
+            tensor_offsets.append(int(off))
+            tensor_nbytes.append(int(info.nbytes))
 
         align = int(self.meta.get("general.alignment", 32))
         self.data_offset = ((pos + align - 1) // align) * align
+        verified_validate_gguf_tensor_table(tensor_offsets, tensor_nbytes, self.data_offset, file_len)
 
     def tensor_bytes(self, name: str) -> np.ndarray:
         """Return a zero-copy `uint8` NumPy view over the tensor's mmap'd byte range."""

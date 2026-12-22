@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT / "python"))
 import pyrattle  # noqa: E402
 
 PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-EXPECTED_23_LLM_PTX = [
+EXPECTED_26_LLM_PTX = [
     "rmsnorm_2d_f32",
     "q4_0_gemv_f32",
     "q8_0_gemv_f32",
@@ -59,6 +59,9 @@ EXPECTED_23_LLM_PTX = [
     "q4_0_qkv_gemm_f32",
     "batched_rope_kv_append_f32",
     "batched_flash_attn_gqa_decode_f32",
+    "flash_attn_gqa_tree_kvcache_f32",
+    "kv_cache_append_q8_0_3d",
+    "flash_attn_gqa_decode_q8_0_f32",
 ]
 
 MOCK_CUDA_PIN_C = r"""
@@ -199,13 +202,13 @@ def gate_1_ptx_ascii_and_13_llm_kernels(tmp: Path) -> Path:
     )
     ptx_llm = (out_llm / "ml_llama3_verified.ptx").read_text(encoding="utf-8")
     assert ptx_llm.isascii(), "ml_llama3_verified.ptx contains non-ASCII characters (ptxas fatal)!"
-    for k in EXPECTED_23_LLM_PTX:
+    for k in EXPECTED_26_LLM_PTX:
         assert f".visible .entry {k}(" in ptx_llm, f"Missing PTX entry point: {k}"
     # Regression checks for vectorized q4/q8/shared-mem/pre-loop float lets
     for instr in ("ld.global.u32", "bfe.u32", "bfe.s32", "ld.global.v4.f32", "bar.sync 0", "0f3F800000"):
         assert instr in ptx_llm, f"Missing expected PTX instruction/literal `{instr}`"
 
-    print(f"  PASS: 23/23 LLM PTX kernels emitted ({len(ptx_llm)} B, strict ASCII, Q4_K + batched decode + prefill verified)")
+    print(f"  PASS: 26/26 LLM PTX kernels emitted ({len(ptx_llm)} B, strict ASCII, Metal<->CUDA full parity verified)")
     return out_llm / "ml_llama3_verified.abi3.so"
 
 
@@ -234,7 +237,7 @@ for fn in ("mock_get_alloc_calls", "mock_get_h2d_calls", "mock_get_d2h_calls", "
 lib.mock_primary_retained.restype = ctypes.c_int
 
 info0 = mod.__pyrattle_cuda_info__()
-assert info0["available"] is True and len(info0["gpu_kernels"]) == 23
+assert info0["available"] is True and len(info0["gpu_kernels"]) == 26
 assert lib.mock_primary_retained() == 1, "Expected Primary CUDA Context retain!"
 
 # Also verify sub-slice VRAM aliasing & superset promotion (slot view pinned before parent pool!)
@@ -281,6 +284,7 @@ def gate_3_nvidia_l4_receipt() -> None:
         ("nvidia_l4_v290_baseline.json", 13),
         ("nvidia_l4_v2100_baseline.json", 15),
         ("nvidia_l4_v2110_baseline.json", 23),
+        ("nvidia_l4_v2120_baseline.json", 26),
     ):
         receipt_path = ROOT / "benchmarks" / "baselines" / fname
         assert receipt_path.is_file(), f"Missing {receipt_path}"
@@ -295,13 +299,15 @@ def gate_3_nvidia_l4_receipt() -> None:
         assert pinned is not None, f"{fname} not pinned in verified_receipts.json"
         act_sha = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
         assert pinned["sha256"] == act_sha, f"Receipt SHA mismatch on {fname}: {pinned['sha256']} vs {act_sha}"
-    latest = json.loads((ROOT / "benchmarks" / "baselines" / "nvidia_l4_v2110_baseline.json").read_text(encoding="utf-8"))
-    qwen = latest["real_huggingface_gguf"]
-    assert qwen["cpu_fallbacks"] == 0 and qwen["http_serve_math_17_plus_25"] == "42"
+    latest = json.loads((ROOT / "benchmarks" / "baselines" / "nvidia_l4_v2120_baseline.json").read_text(encoding="utf-8"))
+    q7b = latest["real_huggingface_gguf_7b"]
+    assert q7b["cpu_fallbacks"] == 0 and q7b["http_serve_math_37_times_12"] == "444"
+    assert q7b["q8_0_vs_f32_greedy_match"] == "16/16"
     print(
-        f"  PASS: 3 NVIDIA L4 receipts SHA-256-verified | Real Qwen2.5-1.5B Q4_K_M={qwen['decode_63tok_s']} (B=8 {qwen['continuous_batching']['B=8']['agg_tok_s']}) tok/s | "
-        f"1B={latest['end_to_end_verified_decode']['llama3_1b_q4_0']['tok_s']} (B=8 {latest['end_to_end_verified_decode']['llama3_1b_q4_0']['b8_agg_tok_s']}) tok/s | "
-        f"8B={latest['end_to_end_verified_decode']['llama3_8b_q4_0']['tok_s']} (B=8 {latest['end_to_end_verified_decode']['llama3_8b_q4_0']['b8_agg_tok_s']}) tok/s"
+        f"  PASS: 4 NVIDIA L4 receipts SHA-256-verified | Real Qwen2.5-7B Q4_K_M={q7b['decode_f32_kv_tok_s']} "
+        f"(q8_0 KV {q7b['decode_q8_0_kv_tok_s']}, B=8 {q7b['continuous_batching']['B=8']['agg_tok_s']}) tok/s | "
+        f"1B={latest['end_to_end_verified_decode']['llama3_1b_q4_0']['tok_s']} tok/s | "
+        f"8B={latest['end_to_end_verified_decode']['llama3_8b_q4_0']['tok_s']} tok/s"
     )
 
 

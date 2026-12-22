@@ -24,5 +24,6 @@ nav:
       - IDE (LSP), AI Agents & CI: ide_and_ci.md
   - Reference & Architecture:
       - Verification & TCB Model: verification_model.md
+      - Reproducible Benchmarks: benchmarks.md
       - PyTorch & LLM Guide: pytorch_and_llm.md
       - Python, CLI & Rule Reference: api_reference.md

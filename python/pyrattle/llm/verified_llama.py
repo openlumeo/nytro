@@ -547,11 +547,13 @@ class VerifiedLLaMA3Model:
         if self._is_cuda_mod():
             self.mod.__pyrattle_cuda_readback__(arr)
 
-    def pinned_gpu(self) -> Any:
+    def pinned_gpu(self, extra_device_buffers: Optional[Sequence[np.ndarray]] = None) -> Any:
         """Context manager pinning all weights, KV-caches & scratch buffers on Metal OR NVIDIA CUDA."""
         import contextlib
 
         ro, rw = self.gpu_pinnable_buffers_split()
+        if extra_device_buffers:
+            rw = list(rw) + list(extra_device_buffers)
         stack = contextlib.ExitStack()
         if hasattr(self.mod, "__pyrattle_metal_pin__"):
             stack.enter_context(pyrattle.metal_pin(self.mod, *(ro + rw)))
@@ -1269,6 +1271,7 @@ class VerifiedLLaMA3Model:
         ) = self._verify_scratch[T]
         for t, tok in enumerate(tokens):
             x_cur[t, :] = self.tok_emb[int(tok)]
+        self._cuda_upload(x_cur)
 
         # Build per-node RoPE cos/sin table `[T, D/2]` aligned to each tree node's exact depth!
         half_d = c.head_dim // 2
@@ -1283,6 +1286,8 @@ class VerifiedLLaMA3Model:
         def _proj2d(inp: np.ndarray, layer: Dict[str, Any], name: str, out: np.ndarray) -> None:
             if f"{name}_m" in layer:
                 m.q4_k_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], layer[f"{name}_m"], out)
+            elif f"{name}_ql" in layer:
+                m.q6_k_gemm_f32(inp, layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"], out)
             else:
                 m.q4_0_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], out)
 
@@ -1353,10 +1358,15 @@ class VerifiedLLaMA3Model:
                 m.q8_0_gemm_f32(x_norm, self.lm_head_q8, self.lm_head_s, logits_2d)
 
         if use_batch:
-            with pyrattle.metal_batch(m):
-                _body()
+            if self._is_cuda_mod():
+                with pyrattle.cuda_batch(m):
+                    _body()
+            else:
+                with pyrattle.metal_batch(m):
+                    _body()
         else:
             _body()
+        self._cuda_readback(logits_2d)
         return logits_2d.copy()
 
     def _get_batch_decode_scratch(self, B: int) -> Tuple[np.ndarray, ...]:

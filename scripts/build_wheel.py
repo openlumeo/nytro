@@ -212,9 +212,10 @@ def build_wheel(
             rel = py_file.relative_to(py_dir).as_posix()
             add_bytes(zf, records, f"pyrattle/{rel}", py_file.read_bytes(), mode=0o100644)
 
-        llm_kernels_src = ROOT / "examples" / "ml_llama3_verified.py"
-        if llm_kernels_src.is_file():
-            add_bytes(zf, records, "pyrattle/llm/ml_llama3_verified.py", llm_kernels_src.read_bytes(), mode=0o100644)
+        for kname in ("ml_llama3_verified.py", "verified_gguf_bpe.py", "verified_serving_kernels.py"):
+            ksrc = ROOT / "examples" / kname
+            if ksrc.is_file():
+                add_bytes(zf, records, f"pyrattle/llm/{kname}", ksrc.read_bytes(), mode=0o100644)
 
         for bin_name, mode in exe_binaries:
             data = (release_dir / bin_name).read_bytes()
