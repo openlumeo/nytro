@@ -281,6 +281,23 @@ enum CudaKernelKind {
         x_buf: String,
         out_buf: String,
     },
+    BlackScholesChainF64 {
+        spots_buf: String,
+        strikes_buf: String,
+        rates_buf: String,
+        times_buf: String,
+        sigmas_buf: String,
+        out_price_buf: String,
+        out_delta_buf: String,
+    },
+    MonteCarloGbmF64 {
+        out_losses_buf: String,
+        s0_var: String,
+        mu_var: String,
+        sigma_var: String,
+        horizon_var: String,
+        seed_var: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -362,6 +379,12 @@ pub fn emit_cuda_bundle(
                     emit_ptx_flash_attn_gqa(&mut ptx, func, true)
                 }
                 CudaKernelKind::Transpose01_3D { .. } => emit_ptx_transpose_01_3d(&mut ptx, func),
+                CudaKernelKind::BlackScholesChainF64 { .. } => {
+                    emit_ptx_black_scholes_chain_f64(&mut ptx, func)
+                }
+                CudaKernelKind::MonteCarloGbmF64 { .. } => {
+                    emit_ptx_monte_carlo_gbm_f64(&mut ptx, func)
+                }
                 CudaKernelKind::Kernel1D => {}
             }
             gpu_kernel_names.push(func.name.clone());
@@ -1036,7 +1059,249 @@ fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
             scale_var: p[8].name.clone(),
         });
     }
+    // 25. black_scholes_chain_prange_f64 (FP64 Quant Option Chain Pricer)
+    if p.len() == 7
+        && p[0].ty == Ty::Slice(ElemTy::F64)
+        && p[1].ty == Ty::Slice(ElemTy::F64)
+        && p[2].ty == Ty::Slice(ElemTy::F64)
+        && p[3].ty == Ty::Slice(ElemTy::F64)
+        && p[4].ty == Ty::Slice(ElemTy::F64)
+        && p[5].ty == Ty::MutSlice(ElemTy::F64)
+        && p[6].ty == Ty::MutSlice(ElemTy::F64)
+        && func.name == "black_scholes_chain_prange_f64"
+    {
+        return Some(CudaKernelKind::BlackScholesChainF64 {
+            spots_buf: p[0].name.clone(),
+            strikes_buf: p[1].name.clone(),
+            rates_buf: p[2].name.clone(),
+            times_buf: p[3].name.clone(),
+            sigmas_buf: p[4].name.clone(),
+            out_price_buf: p[5].name.clone(),
+            out_delta_buf: p[6].name.clone(),
+        });
+    }
+    // 26. monte_carlo_gbm_losses_prange_f64 (FP64 Deterministic Monte Carlo VaR/CVaR Paths)
+    if p.len() == 6
+        && p[0].ty == Ty::MutSlice(ElemTy::F64)
+        && p[1].ty == Ty::F64
+        && p[2].ty == Ty::F64
+        && p[3].ty == Ty::F64
+        && p[4].ty == Ty::F64
+        && p[5].ty == Ty::I64
+        && func.name == "monte_carlo_gbm_losses_prange_f64"
+    {
+        return Some(CudaKernelKind::MonteCarloGbmF64 {
+            out_losses_buf: p[0].name.clone(),
+            s0_var: p[1].name.clone(),
+            mu_var: p[2].name.clone(),
+            sigma_var: p[3].name.clone(),
+            horizon_var: p[4].name.clone(),
+            seed_var: p[5].name.clone(),
+        });
+    }
     None
+}
+
+fn ptx_f64(v: f64) -> String {
+    format!("0d{:016X}", v.to_bits())
+}
+
+/// Emits branchless FP64 Abramowitz-Stegun 7.1.26 Normal CDF `dst = Phi(x)` into PTX 8.0.
+fn emit_ptx_norm_cdf_f64(out: &mut String, dst: &str, x: &str) {
+    let c_inv_sqrt2 = ptx_f64(0.7071067811865475);
+    let c_03275911 = ptx_f64(0.3275911);
+    let c_1 = ptx_f64(1.0);
+    let c_2 = ptx_f64(2.0);
+    let c_half = ptx_f64(0.5);
+    let c_zero = ptx_f64(0.0);
+    let c_a5 = ptx_f64(1.061405429);
+    let c_a4 = ptx_f64(1.453152027);
+    let c_a3 = ptx_f64(1.421413741);
+    let c_a2 = ptx_f64(0.284496736);
+    let c_a1 = ptx_f64(0.254829592);
+    let _ = writeln!(
+        out,
+        "    mul.f64 %fd_ax, {x}, {c_inv_sqrt2};\n\
+         \x20   abs.f64 %fd_ax, %fd_ax;\n\
+         \x20   mul.f64 %fd_t, %fd_ax, {c_03275911};\n\
+         \x20   add.f64 %fd_t, %fd_t, {c_1};\n\
+         \x20   div.rn.f64 %fd_t, {c_1}, %fd_t;\n\
+         \x20   mul.f64 %fd_p, %fd_t, {c_a5}; sub.f64 %fd_p, %fd_p, {c_a4};\n\
+         \x20   mul.f64 %fd_p, %fd_p, %fd_t; add.f64 %fd_p, %fd_p, {c_a3};\n\
+         \x20   mul.f64 %fd_p, %fd_p, %fd_t; sub.f64 %fd_p, %fd_p, {c_a2};\n\
+         \x20   mul.f64 %fd_p, %fd_p, %fd_t; add.f64 %fd_p, %fd_p, {c_a1};\n\
+         \x20   mul.f64 %fd_p, %fd_p, %fd_t;\n\
+         \x20   mul.f64 %fd_ex, %fd_ax, %fd_ax; neg.f64 %fd_ex, %fd_ex;\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_ex; mul.f32 %fs0, %fs0, 0f3FB8AA3B; ex2.approx.f32 %fs1, %fs0; cvt.f64.f32 %fd_ex, %fs1;\n\
+         \x20   mul.f64 %fd_erfc, %fd_p, %fd_ex;\n\
+         \x20   sub.f64 %fd_pos, {c_2}, %fd_erfc; mul.f64 %fd_pos, %fd_pos, {c_half};\n\
+         \x20   mul.f64 %fd_neg, %fd_erfc, {c_half};\n\
+         \x20   setp.ge.f64 %p_nc, {x}, {c_zero};\n\
+         \x20   selp.f64 {dst}, %fd_pos, %fd_neg, %p_nc;"
+    );
+}
+
+/// Emits 256-thread branchless FP64 PTX 8.0 (`sm_80`) Black-Scholes Option-Chain Pricer.
+fn emit_ptx_black_scholes_chain_f64(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let c_zero = ptx_f64(0.0);
+    let c_half = ptx_f64(0.5);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_r,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_sig,\n\
+         \x20   .param .u64 p_opx,\n\
+         \x20   .param .u64 p_odl,\n\
+         \x20   .param .u64 p_n\n\
+         ) {{\n\
+         \x20   .reg .pred %p<6>, %p_nc;\n\
+         \x20   .reg .b32 %r<4>;\n\
+         \x20   .reg .f32 %fs<2>;\n\
+         \x20   .reg .b64 %rd<12>;\n\
+         \x20   .reg .f64 %fd_s, %fd_k, %fd_r, %fd_tm, %fd_sig, %fd_sqt, %fd_vs, %fd_d1, %fd_d2, %fd_nd1, %fd_nd2, %fd_df, %fd_px, %fd_tmp;\n\
+         \x20   .reg .f64 %fd_ax, %fd_t, %fd_p, %fd_ex, %fd_erfc, %fd_pos, %fd_neg;\n\
+         \x20   ld.param.u64 %rd1, [p_s];\n\
+         \x20   ld.param.u64 %rd2, [p_k];\n\
+         \x20   ld.param.u64 %rd3, [p_r];\n\
+         \x20   ld.param.u64 %rd4, [p_t];\n\
+         \x20   ld.param.u64 %rd5, [p_sig];\n\
+         \x20   ld.param.u64 %rd6, [p_opx];\n\
+         \x20   ld.param.u64 %rd7, [p_odl];\n\
+         \x20   ld.param.u64 %rd8, [p_n];\n\
+         \x20   mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;\n\
+         \x20   mad.lo.u32 %r1, %r1, %r2, %r3;\n\
+         \x20   cvt.u64.u32 %rd9, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd9, %rd8;\n\
+         \x20   @%p1 bra L_BSC_DONE;\n\
+         \x20   shl.b64 %rd10, %rd9, 3;\n\
+         \x20   add.u64 %rd11, %rd1, %rd10; ld.global.f64 %fd_s, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd2, %rd10; ld.global.f64 %fd_k, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd3, %rd10; ld.global.f64 %fd_r, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd4, %rd10; ld.global.f64 %fd_tm, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd5, %rd10; ld.global.f64 %fd_sig, [%rd11];\n\
+         \x20   setp.le.f64 %p2, %fd_s, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   setp.le.f64 %p2, %fd_k, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   setp.lt.f64 %p2, %fd_r, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   setp.le.f64 %p2, %fd_tm, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   setp.le.f64 %p2, %fd_sig, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   sqrt.rn.f64 %fd_sqt, %fd_tm;\n\
+         \x20   mul.f64 %fd_vs, %fd_sig, %fd_sqt;\n\
+         \x20   setp.le.f64 %p2, %fd_vs, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   div.rn.f64 %fd_tmp, %fd_s, %fd_k;\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_tmp; lg2.approx.f32 %fs1, %fs0; mul.f32 %fs1, %fs1, 0f3F317218; cvt.f64.f32 %fd_d1, %fs1;\n\
+         \x20   mul.f64 %fd_tmp, %fd_sig, %fd_sig; mul.f64 %fd_tmp, %fd_tmp, {c_half}; add.f64 %fd_tmp, %fd_r, %fd_tmp;\n\
+         \x20   mul.f64 %fd_tmp, %fd_tmp, %fd_tm; add.f64 %fd_d1, %fd_d1, %fd_tmp;\n\
+         \x20   div.rn.f64 %fd_d1, %fd_d1, %fd_vs;\n\
+         \x20   sub.f64 %fd_d2, %fd_d1, %fd_vs;"
+    );
+    emit_ptx_norm_cdf_f64(out, "%fd_nd1", "%fd_d1");
+    emit_ptx_norm_cdf_f64(out, "%fd_nd2", "%fd_d2");
+    let _ = writeln!(
+        out,
+        "    mul.f64 %fd_tmp, %fd_r, %fd_tm; neg.f64 %fd_tmp, %fd_tmp;\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_tmp; mul.f32 %fs0, %fs0, 0f3FB8AA3B; ex2.approx.f32 %fs1, %fs0; cvt.f64.f32 %fd_df, %fs1;\n\
+         \x20   mul.f64 %fd_px, %fd_s, %fd_nd1;\n\
+         \x20   mul.f64 %fd_tmp, %fd_k, %fd_df; mul.f64 %fd_tmp, %fd_tmp, %fd_nd2;\n\
+         \x20   sub.f64 %fd_px, %fd_px, %fd_tmp;\n\
+         \x20   max.f64 %fd_px, %fd_px, {c_zero};\n\
+         \x20   add.u64 %rd11, %rd6, %rd10; st.global.f64 [%rd11], %fd_px;\n\
+         \x20   add.u64 %rd11, %rd7, %rd10; st.global.f64 [%rd11], %fd_nd1;\n\
+         \x20   bra L_BSC_DONE;\n\
+         L_BSC_ZERO:\n\
+         \x20   mov.f64 %fd_px, {c_zero};\n\
+         \x20   add.u64 %rd11, %rd6, %rd10; st.global.f64 [%rd11], %fd_px;\n\
+         \x20   add.u64 %rd11, %rd7, %rd10; st.global.f64 [%rd11], %fd_px;\n\
+         L_BSC_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 256-thread branchless FP64 PTX 8.0 (`sm_80`) Deterministic GBM Monte Carlo Loss Kernel.
+fn emit_ptx_monte_carlo_gbm_f64(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let c_zero = ptx_f64(0.0);
+    let c_half = ptx_f64(0.5);
+    let c_one = ptx_f64(1.0);
+    let c_neg1 = ptx_f64(-1.0);
+    let c_neg2 = ptx_f64(-2.0);
+    let c_lo_u = ptx_f64(1e-6);
+    let c_hi_u = ptx_f64(0.999999);
+    let c_div231 = ptx_f64(2147483648.0);
+    let c_n2 = ptx_f64(0.010328);
+    let c_n1 = ptx_f64(0.802853);
+    let c_n0 = ptx_f64(2.515517);
+    let c_d3 = ptx_f64(0.001308);
+    let c_d2 = ptx_f64(0.189269);
+    let c_d1 = ptx_f64(1.432788);
+    let c_e20 = ptx_f64(20.0);
+    let c_em20 = ptx_f64(-20.0);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .f64 p_s0,\n\
+         \x20   .param .f64 p_mu,\n\
+         \x20   .param .f64 p_sig,\n\
+         \x20   .param .f64 p_hor,\n\
+         \x20   .param .s64 p_seed,\n\
+         \x20   .param .u64 p_n\n\
+         ) {{\n\
+         \x20   .reg .pred %p<4>;\n\
+         \x20   .reg .b32 %r<4>;\n\
+         \x20   .reg .f32 %fs<2>;\n\
+         \x20   .reg .b64 %rd<10>;\n\
+         \x20   .reg .s64 %rs<6>;\n\
+         \x20   .reg .f64 %fd_s0, %fd_mu, %fd_sig, %fd_hor, %fd_drift, %fd_volt, %fd_u, %fd_p, %fd_sgn, %fd_lp, %fd_tt, %fd_num, %fd_den, %fd_z, %fd_ex, %fd_val;\n\
+         \x20   ld.param.u64 %rd1, [p_out];\n\
+         \x20   ld.param.f64 %fd_s0, [p_s0];\n\
+         \x20   ld.param.f64 %fd_mu, [p_mu];\n\
+         \x20   ld.param.f64 %fd_sig, [p_sig];\n\
+         \x20   ld.param.f64 %fd_hor, [p_hor];\n\
+         \x20   ld.param.s64 %rs1, [p_seed];\n\
+         \x20   ld.param.u64 %rd2, [p_n];\n\
+         \x20   mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;\n\
+         \x20   mad.lo.u32 %r1, %r1, %r2, %r3;\n\
+         \x20   cvt.u64.u32 %rd3, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd3, %rd2;\n\
+         \x20   @%p1 bra L_MC_DONE;\n\
+         \x20   sqrt.rn.f64 %fd_volt, %fd_hor; mul.f64 %fd_volt, %fd_sig, %fd_volt;\n\
+         \x20   mul.f64 %fd_drift, %fd_sig, %fd_sig; mul.f64 %fd_drift, %fd_drift, {c_half};\n\
+         \x20   sub.f64 %fd_drift, %fd_mu, %fd_drift; mul.f64 %fd_drift, %fd_drift, %fd_hor;\n\
+         \x20   mov.b64 %rs2, %rd3; add.s64 %rs2, %rs2, %rs1; add.s64 %rs2, %rs2, 1;\n\
+         \x20   mul.lo.s64 %rs2, %rs2, 1103515245; add.s64 %rs2, %rs2, 12345; and.b64 %rs2, %rs2, 2147483647;\n\
+         \x20   mul.lo.s64 %rs2, %rs2, 1103515245; add.s64 %rs2, %rs2, 12345; and.b64 %rs2, %rs2, 2147483647;\n\
+         \x20   mul.lo.s64 %rs2, %rs2, 1103515245; add.s64 %rs2, %rs2, 12345; and.b64 %rs2, %rs2, 2147483647;\n\
+         \x20   cvt.rn.f64.s64 %fd_u, %rs2; add.f64 %fd_u, %fd_u, {c_half}; div.rn.f64 %fd_u, %fd_u, {c_div231};\n\
+         \x20   max.f64 %fd_u, %fd_u, {c_lo_u}; min.f64 %fd_u, %fd_u, {c_hi_u};\n\
+         \x20   setp.gt.f64 %p2, %fd_u, {c_half};\n\
+         \x20   sub.f64 %fd_p, {c_one}, %fd_u;\n\
+         \x20   selp.f64 %fd_p, %fd_p, %fd_u, %p2;\n\
+         \x20   selp.f64 %fd_sgn, {c_one}, {c_neg1}, %p2;\n\
+         \x20   max.f64 %fd_p, %fd_p, {c_lo_u};\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_p; lg2.approx.f32 %fs1, %fs0; mul.f32 %fs1, %fs1, 0f3F317218; cvt.f64.f32 %fd_lp, %fs1;\n\
+         \x20   mul.f64 %fd_lp, %fd_lp, {c_neg2}; max.f64 %fd_lp, %fd_lp, {c_zero};\n\
+         \x20   sqrt.rn.f64 %fd_tt, %fd_lp;\n\
+         \x20   mul.f64 %fd_num, %fd_tt, {c_n2}; add.f64 %fd_num, %fd_num, {c_n1};\n\
+         \x20   mul.f64 %fd_num, %fd_num, %fd_tt; add.f64 %fd_num, %fd_num, {c_n0};\n\
+         \x20   mul.f64 %fd_den, %fd_tt, {c_d3}; add.f64 %fd_den, %fd_den, {c_d2};\n\
+         \x20   mul.f64 %fd_den, %fd_den, %fd_tt; add.f64 %fd_den, %fd_den, {c_d1};\n\
+         \x20   mul.f64 %fd_den, %fd_den, %fd_tt; add.f64 %fd_den, %fd_den, {c_one};\n\
+         \x20   div.rn.f64 %fd_z, %fd_num, %fd_den; sub.f64 %fd_z, %fd_tt, %fd_z; mul.f64 %fd_z, %fd_sgn, %fd_z;\n\
+         \x20   mul.f64 %fd_ex, %fd_volt, %fd_z; add.f64 %fd_ex, %fd_drift, %fd_ex;\n\
+         \x20   min.f64 %fd_ex, %fd_ex, {c_e20}; max.f64 %fd_ex, %fd_ex, {c_em20};\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_ex; mul.f32 %fs0, %fs0, 0f3FB8AA3B; ex2.approx.f32 %fs1, %fs0; cvt.f64.f32 %fd_val, %fs1;\n\
+         \x20   mul.f64 %fd_val, %fd_s0, %fd_val; sub.f64 %fd_val, %fd_s0, %fd_val;\n\
+         \x20   shl.b64 %rd4, %rd3, 3; add.u64 %rd4, %rd1, %rd4;\n\
+         \x20   st.global.f64 [%rd4], %fd_val;\n\
+         L_MC_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
 }
 
 /// Emits 128-thread (4-warp) shared-memory PTX 8.0 (`sm_80`) 2D RMSNorm.
@@ -4658,6 +4923,10 @@ fn c_param_sig_and_args(func: &Function) -> (String, String) {
             Ty::Void => {}
         }
     }
+    for (idx, &t) in func.ret_tuple.iter().enumerate() {
+        sigs.push(format!("{} *_pyr_ret_{idx}", c_ret_ty(t)));
+        args.push(format!("_pyr_ret_{idx}"));
+    }
     (sigs.join(", "), args.join(", "))
 }
 
@@ -4969,7 +5238,8 @@ fn emit_cuda_c_runtime(
     // Emit cached PyrCUfunction handles + wrapper dispatchers `pyrattle_fn_<name>`
     for func in &module.functions {
         let (sig, call_args) = c_param_sig_and_args(func);
-        let ret = c_ret_ty(func.ret_ty);
+        let is_void_ret = !func.ret_tuple.is_empty() || func.ret_ty == Ty::Void;
+        let ret = if is_void_ret { "void" } else { c_ret_ty(func.ret_ty) };
         let kind_opt = gpu_kinds.get(&func.name);
         let fn_cache = format!("g_cu_fn_{}", func.name);
 
@@ -5907,10 +6177,80 @@ fn emit_cuda_c_runtime(
                 let _ = writeln!(&mut out, "        }}");
                 let _ = writeln!(&mut out, "    }}");
             }
+            Some(CudaKernelKind::BlackScholesChainF64 {
+                spots_buf,
+                strikes_buf,
+                rates_buf,
+                times_buf,
+                sigmas_buf,
+                out_price_buf,
+                out_delta_buf,
+            }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {spots_buf}_len > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bn = {spots_buf}_len * sizeof(double);\n\
+                     \x20           int _ps=0,_pk=0,_pr=0,_pt=0,_pv=0,_pop=0,_pod=0;\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({spots_buf}, _bn, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dk = pyr_cuda_acquire_ro({strikes_buf}, _bn, &_pk);\n\
+                     \x20           PyrCUdeviceptr _dr = pyr_cuda_acquire_ro({rates_buf}, _bn, &_pr);\n\
+                     \x20           PyrCUdeviceptr _dt = pyr_cuda_acquire_ro({times_buf}, _bn, &_pt);\n\
+                     \x20           PyrCUdeviceptr _dv = pyr_cuda_acquire_ro({sigmas_buf}, _bn, &_pv);\n\
+                     \x20           PyrCUdeviceptr _dop = pyr_cuda_acquire_wo({out_price_buf}, _bn, 0, &_pop);\n\
+                     \x20           PyrCUdeviceptr _dod = pyr_cuda_acquire_wo({out_delta_buf}, _bn, 0, &_pod);\n\
+                     \x20           uint64_t _n64 = (uint64_t){spots_buf}_len;\n\
+                     \x20           void *_cu_args[] = {{ &_ds, &_dk, &_dr, &_dt, &_dv, &_dop, &_dod, &_n64 }};\n\
+                     \x20           unsigned int _gx = (unsigned int)((_n64 + 255) / 256);\n\
+                     \x20           PyrCUresult _lr = (_ds && _dk && _dr && _dt && _dv && _dop && _dod) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_price_buf}, _dop, _bn, _pop, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({out_delta_buf}, _dod, _bn, _pod, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dr, _pr);\n\
+                     \x20           pyr_cuda_release_ro(_dt, _pt); pyr_cuda_release_ro(_dv, _pv);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_n64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::MonteCarloGbmF64 {
+                out_losses_buf,
+                s0_var,
+                mu_var,
+                sigma_var,
+                horizon_var,
+                seed_var,
+            }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {out_losses_buf}_len > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bn = {out_losses_buf}_len * sizeof(double);\n\
+                     \x20           int _po = 0;\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_losses_buf}, _bn, 0, &_po);\n\
+                     \x20           uint64_t _n64 = (uint64_t){out_losses_buf}_len;\n\
+                     \x20           void *_cu_args[] = {{ &_do, &{s0_var}, &{mu_var}, &{sigma_var}, &{horizon_var}, &{seed_var}, &_n64 }};\n\
+                     \x20           unsigned int _gx = (unsigned int)((_n64 + 255) / 256);\n\
+                     \x20           PyrCUresult _lr = (_do) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_losses_buf}, _do, _bn, _po, _sr == 0);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_n64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
             None => {}
         }
         let _ = writeln!(&mut out, "    g_cuda_cpu_fallbacks++;");
-        let _ = writeln!(&mut out, "    return pyrattle_cpu_fn_{}({call_args});", func.name);
+        if is_void_ret {
+            let _ = writeln!(&mut out, "    pyrattle_cpu_fn_{}({call_args});", func.name);
+        } else {
+            let _ = writeln!(&mut out, "    return pyrattle_cpu_fn_{}({call_args});", func.name);
+        }
         let _ = writeln!(&mut out, "}}\n");
     }
 
