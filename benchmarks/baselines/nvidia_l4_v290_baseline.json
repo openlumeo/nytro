@@ -1,0 +1,93 @@
+{
+  "schema": "pyrattle.nvidia_hardware_receipt.v1",
+  "version": "2.9.0",
+  "hardware": {
+    "gpu": "NVIDIA L4",
+    "vram_mib": 23034,
+    "compute_capability": "8.9",
+    "peak_memory_bandwidth_gbs": 300.0,
+    "driver": "580.82.07",
+    "os": "Ubuntu 24.04 Linux x86_64",
+    "compiler": "GCC 13.3.0",
+    "python": "3.13.18",
+    "pytorch": "2.14.1+cu130",
+    "z3": "4.8.12"
+  },
+  "ptx_module": {
+    "name": "ml_llama3_verified",
+    "ptx_bytes": 43010,
+    "ptx_sha256": "d64061cf683458b87e0c14375911acdf2171d500453c5acb99d864c4c9bc14a3",
+    "verified_ptx_kernels": 13,
+    "gpu_kernels": [
+      "rmsnorm_2d_f32",
+      "q4_0_gemv_f32",
+      "q8_0_gemv_f32",
+      "q4_0_gemm_f32",
+      "rope_3d_pos_f32",
+      "kv_cache_append_3d_f32",
+      "flash_attn_gqa_decode_f32",
+      "swiglu_f32",
+      "vec_add_scaled_f32",
+      "q6_k_gemv_f32",
+      "add_bias_2d_f32",
+      "q4_0_gate_up_swiglu_gemv_f32",
+      "q4_0_qkv_gemv_f32"
+    ],
+    "ptxas_sm89_verified": true,
+    "strict_ascii": true
+  },
+  "parity_max_err_vs_f64": {
+    "rmsnorm_2d_f32": 5.089e-07,
+    "add_bias_2d_f32": 0.0,
+    "q4_0_gemv_f32": 2.855e-06,
+    "q4_0_gemm_f32": 2.488e-06,
+    "q4_0_gate_up_swiglu_gemv_f32": 3.165e-05,
+    "q4_0_qkv_gemv_f32": 2.855e-06,
+    "q8_0_gemv_f32": 7.114e-06,
+    "q6_k_gemv_f32": 1.596e-06,
+    "rope_3d_pos_f32": 4.768e-07,
+    "kv_cache_append_3d_f32": 0.0,
+    "flash_attn_gqa_decode_f32": 2.738e-07,
+    "swiglu_f32": 6.251e-07,
+    "vec_add_scaled_f32": 2.384e-07
+  },
+  "microbenchmarks": {
+    "q4_0_gemv_14336x4096_l2_hot_us": 58.3,
+    "q4_0_gemv_14336x4096_l2_hot_gbs": 567.5,
+    "q4_0_gate_up_swiglu_14336x4096_dram_us": 264.4,
+    "q4_0_gate_up_swiglu_14336x4096_dram_gbs": 250.2,
+    "q4_0_gate_up_swiglu_pct_l4_peak_bw": 83.4,
+    "pytorch_fp16_gate_up_swiglu_14336x4096_us": 862.4,
+    "speedup_vs_pytorch_fp16_gate_up_swiglu": 3.26
+  },
+  "end_to_end_verified_decode": {
+    "llama3_1b_q4_0": {
+      "model": "Llama-3.2 1B (L=16, D=2048, D_ff=8192, V=128K, Q4_0)",
+      "tok_s": 171.55,
+      "ms_per_tok": 5.83,
+      "weight_gb": 0.695,
+      "eff_bw_gbs": 119.3,
+      "pct_l4_peak_bw": 39.8,
+      "verified_ptx_kernels_per_tok": 210,
+      "commits_per_tok": 1.0,
+      "cpu_fallbacks": 0
+    },
+    "llama3_8b_q4_0": {
+      "model": "Llama-3.1 8B (L=32, D=4096, D_ff=14336, V=128K, Q4_0)",
+      "tok_s": 40.81,
+      "ms_per_tok": 24.5,
+      "weight_gb": 4.222,
+      "eff_bw_gbs": 172.3,
+      "pct_l4_peak_bw": 57.4,
+      "verified_ptx_kernels_per_tok": 418,
+      "commits_per_tok": 1.0,
+      "cpu_fallbacks": 0
+    }
+  },
+  "ubuntu_x86_64_smt_audit": {
+    "modules_verified": 28,
+    "obligations_verified": 2033,
+    "smt_vcs_unsat": 1128,
+    "z3_version": "4.8.12"
+  }
+}

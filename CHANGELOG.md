@@ -1,5 +1,21 @@
 # Changelog
 
+## `v2.9.0` (2026-12-22)
+- **Live NVIDIA L4 (`sm_89`, 24 GB) Hardware Validation & 5 Real-Hardware/Linux Bugs Fixed (`crates/pyrattle-cli/src/codegen_cuda.rs`, `codegen_c_abi3.rs`, `verifier.rs`, `pyrattle-checker/src/{main,pyvir_audit}.rs`):**
+  - Caught and fixed 5 real bugs directly on live NVIDIA L4 + Ubuntu 24.04 `x86_64` hardware:
+    1. Strict 7-bit ASCII PTX invariant (`ptxas` rejected UTF-8 em-dash `—` in line-1 comment; added `debug_assert!(ptx.is_ascii())` and `CU_JIT_ERROR_LOG_BUFFER` driver diagnostic capture).
+    2. `exp(f64)` in 1D PTX omitted `mul`/`ex2.approx.f32` (now lowers cleanly via `%ft1` -> `max_err=8.942e-08` on `gpu_swiglu` live on L4).
+    3. Pre-loop scalar float `Let` bindings (`one: f32 = f32(1.0)` in `swiglu_f32`) were omitted before the `prange` body (now emitted + strictly variable-binding-checked -> `max_err=6.251e-07` live on L4).
+    4. Ubuntu 24.04 LTS `Z3 4.8.12` `nla2bv` timeout on `QF_NIA` nonlinear bounds (added `tactic.default_tactic=smt` across compiler + TCB -> **28/28 modules, 2,033 obligations, 1,128/1,128 VCs `unsat` in `5.7s` on Ubuntu 24.04**).
+    5. PyTorch CUDA context mismatch in mixed processes (switched to `cuDevicePrimaryCtxRetain` + `cuCtxSetCurrent` so PyRattle and PyTorch share the exact same Primary CUDA Context seamlessly).
+- **13-Kernel Verified LLM PTX 8.0 Suite + Persistent VRAM Pinning (`pyrattle.cuda_pin`) & Deferred-Sync Batching (`pyrattle.cuda_batch`):**
+  - Expanded `--backend cuda` PTX 8.0 (`sm_80`, assembled with `ptxas -arch=sm_89` at 0 errors, 0 spills, 12–40 regs/thread) from 5 → **13 verified LLM kernels**: 128-thread vectorized `ld.global.u32` + `bfe.u32`/`bfe.s32` + `ld.global.v4.f32` `q4_0_gemv_f32`, `q4_0_gemm_f32`, `q4_0_gate_up_swiglu_gemv_f32`, `q4_0_qkv_gemv_f32`, `q8_0_gemv_f32`, `q6_k_gemv_f32`, 128-thread `rmsnorm_2d_f32`, `add_bias_2d_f32`, `rope_3d_pos_f32`, `kv_cache_append_3d_f32`, warp-parallel shared-mem `flash_attn_gqa_decode_f32`, `swiglu_f32`, and `vec_add_scaled_f32`.
+  - Added O(1) 4096-entry persistent VRAM pin table (`__pyrattle_cuda_pin__`, `__pyrattle_cuda_pin_device__`, `__pyrattle_cuda_upload__`, `__pyrattle_cuda_readback__`, `__pyrattle_cuda_unpin_all__`) + cached `CUfunction` handles + `pyrattle.cuda_batch(mod)` deferred sync (`1` commit/token).
+- **SHA-256-Pinned Live NVIDIA L4 Hardware Receipt (`benchmarks/baselines/nvidia_l4_v290_baseline.json`, `benchmarks/test_v49_nvidia_cuda_l4.py`, `scripts/sync_docs_numbers.py`):**
+  - **13/13 LLM PTX kernels** verified live on NVIDIA L4 (`max_err = 0.000e+00` to `3.165e-05` vs NumPy `f64`, `cpu_fallbacks=0`).
+  - **Fused `q4_0_gate_up_swiglu` `[14336×4096]`:** **`264.4 µs` (`250.2 GB/s` = 83.4% of L4 300 GB/s peak)** vs PyTorch `2.14.1+cu130` fp16 `862.4 µs` (**`3.26×` faster**).
+  - **End-to-End Verified Full Decode (`0` fallbacks, `1.0` commit/tok):** Llama-3.2 1B (`Q4_0`, `V=128K`) **`171.55 tok/s` (`5.83 ms/tok`, `119.3 GB/s`, `210` PTX kernels/tok)**; Llama-3.1 8B (`Q4_0`, `V=128K`) **`40.81 tok/s` (`24.50 ms/tok`, `172.3 GB/s` = 57.4% peak, `418` PTX kernels/tok)**.
+
 ## `v2.8.0` (2026-12-22)
 - **Upgrade 1 — Receipt-Locked Docs/Benchmarks & Strict 5-Rule AST Import-Boundary Linter (`scripts/sync_docs_numbers.py`, `scripts/check_import_boundaries.py`, `benchmarks/baselines/verified_receipts.json`, `.github/workflows/ci.yml`):**
   - Pinned all committed Apple M3 Pro hardware baseline JSONs (`v2.5.0`, `v2.6.0`, `v2.7.0`) via NIST SHA-256 in `verified_receipts.json` and wired `--check` into CI so `README.md`, `PRD.md`, `CHANGELOG.md`, and `pyproject.toml` fail CI immediately if any headline tok/s or version claim drifts.

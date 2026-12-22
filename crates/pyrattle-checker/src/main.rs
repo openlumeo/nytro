@@ -305,6 +305,8 @@ fn run_external_smt(smt_path: &str, solver_override: Option<&str>, require_exter
     let mut cmd = Command::new(&bin);
     if solver_name.contains("cvc5") {
         cmd.arg("--lang").arg("smt2").arg(smt_path);
+    } else if solver_name.contains("z3") {
+        cmd.arg("tactic.default_tactic=smt").arg(smt_path);
     } else {
         cmd.arg(smt_path);
     }

@@ -4711,7 +4711,7 @@ fn run_z3_check_and_model(
         }
     }
     let Ok(mut child) = Command::new(z3)
-        .args(["-in", "-T:2"])
+        .args(["-in", "-T:2", "tactic.default_tactic=smt"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

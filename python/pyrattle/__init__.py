@@ -29,7 +29,7 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "2.8.0"
+__version__ = "2.9.0"
 
 # Explicit API stability tiers (`stable` | `experimental` | `internal`)
 STABILITY_TIERS: Dict[str, str] = {
@@ -58,6 +58,7 @@ STABILITY_TIERS: Dict[str, str] = {
     "backend:lean4": "experimental",
     "llm.speculative": "experimental",
     "metal_batch": "experimental",
+    "cuda_batch": "experimental",
 }
 
 T = TypeVar("T")
@@ -1040,6 +1041,69 @@ class metal_batch:
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
         for m in reversed(self._mods):
             fn = getattr(m, "__pyrattle_metal_batch_end__", None)
+            if fn is not None:
+                fn()
+        return False
+
+
+class cuda_pin:
+    """Context manager pinning buffers persistently in NVIDIA GPU VRAM for zero per-call PCIe copies.
+
+    Usage:
+        with pyrattle.cuda_pin(mod, w_q4, scales, device_only=(scratch_out,)):
+            with pyrattle.cuda_batch(mod):
+                mod.q4_0_gemv_f32(w_q4, scales, x, scratch_out)
+            mod.__pyrattle_cuda_readback__(scratch_out)
+    Transparent no-op on hosts without an NVIDIA GPU.
+    """
+
+    def __init__(self, target: Any, *arrays: Any, device_only: Sequence[Any] = ()) -> None:
+        if target in _REGISTRY:
+            target = _REGISTRY[target].get("mod")
+        self._mod = target
+        self._arrays = arrays
+        self._device_only = tuple(device_only)
+
+    def __enter__(self) -> "cuda_pin":
+        pin_fn = getattr(self._mod, "__pyrattle_cuda_pin__", None)
+        pin_dev_fn = getattr(self._mod, "__pyrattle_cuda_pin_device__", None)
+        if pin_fn is not None:
+            for arr in self._arrays:
+                pin_fn(arr)
+        if pin_dev_fn is not None:
+            for arr in self._device_only:
+                pin_dev_fn(arr)
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        unpin_all = getattr(self._mod, "__pyrattle_cuda_unpin_all__", None)
+        if unpin_all is not None:
+            unpin_all()
+        return False
+
+
+class cuda_batch:
+    """Context manager deferring `cuCtxSynchronize()` across verified CUDA PTX dispatches (1 commit/batch)."""
+
+    def __init__(self, *targets: Any) -> None:
+        mods = []
+        for t in targets:
+            if t in _REGISTRY:
+                t = _REGISTRY[t].get("mod")
+            if t is not None and t not in mods:
+                mods.append(t)
+        self._mods = mods
+
+    def __enter__(self) -> "cuda_batch":
+        for m in self._mods:
+            fn = getattr(m, "__pyrattle_cuda_batch_begin__", None)
+            if fn is not None:
+                fn()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+        for m in reversed(self._mods):
+            fn = getattr(m, "__pyrattle_cuda_batch_end__", None)
             if fn is not None:
                 fn()
         return False

@@ -73,10 +73,24 @@ def build_manifest() -> Dict[str, Any]:
             "size_bytes": p.stat().st_size,
             "models": summary,
         }
+    nvidia_receipts: Dict[str, Any] = {}
+    for p in sorted(BASELINES_DIR.glob("nvidia_*_baseline.json")):
+        data = json.loads(p.read_text(encoding="utf-8"))
+        nvidia_receipts[p.name] = {
+            "sha256": _sha256_file(p),
+            "size_bytes": p.stat().st_size,
+            "gpu": data.get("hardware", {}).get("gpu"),
+            "version": data.get("version"),
+            "verified_ptx_kernels": data.get("ptx_module", {}).get("verified_ptx_kernels"),
+            "fused_swiglu_gbs": data.get("microbenchmarks", {}).get("q4_0_gate_up_swiglu_14336x4096_dram_gbs"),
+            "llama3_1b_tok_s": data.get("end_to_end_verified_decode", {}).get("llama3_1b_q4_0", {}).get("tok_s"),
+            "llama3_8b_tok_s": data.get("end_to_end_verified_decode", {}).get("llama3_8b_q4_0", {}).get("tok_s"),
+        }
     return {
         "schema": "pyrattle.verified_receipts.v1",
         "latest_baseline": sorted(receipts.keys())[-1] if receipts else "",
         "receipts": receipts,
+        "nvidia_receipts": nvidia_receipts,
     }
 
 
@@ -113,6 +127,23 @@ def check_all() -> List[str]:
                 if bv.get("cpu_fallbacks", 1) != 0:
                     errors.append(f"Receipt `{fname}` `{mname}` `{bk}` has cpu_fallbacks={bv.get('cpu_fallbacks')}")
 
+    nv_disk = sorted(p.name for p in BASELINES_DIR.glob("nvidia_*_baseline.json"))
+    nv_pinned = sorted(manifest.get("nvidia_receipts", {}).keys())
+    if nv_disk != nv_pinned:
+        errors.append(f"NVIDIA baseline file mismatch: on disk={nv_disk} vs pinned={nv_pinned}")
+    for fname, entry in manifest.get("nvidia_receipts", {}).items():
+        fp = BASELINES_DIR / fname
+        if not fp.is_file():
+            errors.append(f"Missing pinned NVIDIA baseline file: {fp}")
+            continue
+        act_sha = _sha256_file(fp)
+        if act_sha != entry.get("sha256"):
+            errors.append(f"NVIDIA RECEIPT SHA-256 MISMATCH on `{fname}`: expected={entry.get('sha256')}, actual={act_sha}")
+        nv_raw = json.loads(fp.read_text(encoding="utf-8"))
+        for mk, mv in nv_raw.get("end_to_end_verified_decode", {}).items():
+            if mv.get("cpu_fallbacks", 1) != 0:
+                errors.append(f"NVIDIA receipt `{fname}` `{mk}` has cpu_fallbacks={mv.get('cpu_fallbacks')}")
+
     # 2. Verify version lockstep across pyproject.toml, __init__.py, README.md, PRD.md, CHANGELOG.md
     ver_py = _extract_version_pyproject()
     ver_init = _extract_version_init()
@@ -146,6 +177,22 @@ def check_all() -> List[str]:
                 errors.append(f"README.md missing receipt-pinned `{label}` = `{num_str}` from `{latest_name}`")
             if num_str not in changelog:
                 errors.append(f"CHANGELOG.md missing receipt-pinned `{label}` = `{num_str}` from `{latest_name}`")
+
+    # 4. Verify latest NVIDIA L4 hardware receipt headline numbers in README.md & CHANGELOG.md!
+    nv_map = manifest.get("nvidia_receipts", {})
+    if nv_map:
+        nv_latest = sorted(nv_map.keys())[-1]
+        nv_e = nv_map[nv_latest]
+        nv_checks = [
+            ("NVIDIA L4 Llama-3.2 1B tok/s", f"{nv_e['llama3_1b_tok_s']:.2f}"),
+            ("NVIDIA L4 Llama-3.1 8B tok/s", f"{nv_e['llama3_8b_tok_s']:.2f}"),
+            ("NVIDIA L4 Fused SwiGLU GB/s", f"{nv_e['fused_swiglu_gbs']:.1f}"),
+        ]
+        for label, num_str in nv_checks:
+            if num_str not in readme:
+                errors.append(f"README.md missing receipt-pinned `{label}` = `{num_str}` from `{nv_latest}`")
+            if num_str not in changelog:
+                errors.append(f"CHANGELOG.md missing receipt-pinned `{label}` = `{num_str}` from `{nv_latest}`")
 
     return errors
 

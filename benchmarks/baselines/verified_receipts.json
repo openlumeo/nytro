@@ -176,5 +176,17 @@
         }
       }
     }
+  },
+  "nvidia_receipts": {
+    "nvidia_l4_v290_baseline.json": {
+      "sha256": "be669d5f6bfaa40faa48dc98fab8fc829d8396355d0f37a4032cabbc3609e106",
+      "size_bytes": 2736,
+      "gpu": "NVIDIA L4",
+      "version": "2.9.0",
+      "verified_ptx_kernels": 13,
+      "fused_swiglu_gbs": 250.2,
+      "llama3_1b_tok_s": 171.55,
+      "llama3_8b_tok_s": 40.81
+    }
   }
 }
