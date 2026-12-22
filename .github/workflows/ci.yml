@@ -58,6 +58,11 @@ jobs:
       - name: Run live CI speed-regression & parity ruler (zero-theater)
         run: python scripts/bench_llm_regression.py --live-ci --no-profile --steps 10
 
+      - name: Verify SHA-256-pinned benchmark receipts & strict AST import boundaries
+        run: |
+          python scripts/sync_docs_numbers.py --check
+          python scripts/check_import_boundaries.py
+
       - name: Run PR proof-diff audit & publish step summary
         run: |
           PYTHONPATH=python python -m pyrattle.ci_tools \

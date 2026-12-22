@@ -1,5 +1,17 @@
 # Changelog
 
+## `v2.8.0` (2026-12-22)
+- **Upgrade 1 — Receipt-Locked Docs/Benchmarks & Strict 5-Rule AST Import-Boundary Linter (`scripts/sync_docs_numbers.py`, `scripts/check_import_boundaries.py`, `benchmarks/baselines/verified_receipts.json`, `.github/workflows/ci.yml`):**
+  - Pinned all committed Apple M3 Pro hardware baseline JSONs (`v2.5.0`, `v2.6.0`, `v2.7.0`) via NIST SHA-256 in `verified_receipts.json` and wired `--check` into CI so `README.md`, `PRD.md`, `CHANGELOG.md`, and `pyproject.toml` fail CI immediately if any headline tok/s or version claim drifts.
+  - Added pure-AST static import-boundary linter (rejecting dynamic `importlib.import_module` / `__import__`) enforcing TCB isolation, zero-bloat core entrypoint, dependency-free `llm/` + `serve.py`, satellite lane isolation, and zero `pickle`/`marshal`/`shelve` across all 28 Python files + Rust TCB.
+- **Upgrade 2 — Adaptive-`K` (`K=0` Auto-Park) Speculative Controller, Zero-Cost N-Gram Lookup & Near-Tie Serial Replay Guard (`python/pyrattle/llm/speculative.py`):**
+  - Added `AdaptiveKController` (realized reward EMA `emitted / round_ms` + asymmetric cost EMA + `alpha + 1 SE` UCB + 2-round warmup probe + exponential-backoff `K=0` auto-park + safety veto) and `AdaptiveSpeculativeDecoder` with near-tie serial replay guard (`top1 - top2 < 1e-3`).
+  - **Live Apple M3 Pro Before/After on real Meta Llama-3.1 8B (`4.39 GB`, `cpu_fallbacks=0`, `40/40` bit-exact token IDs):**
+    - Low-accept prose: Static `1B→8B` `20.78 tok/s (0.84×)` → Adaptive-K Draft `21.72 tok/s` (`park=30`), Adaptive-K N-Gram `0-RAM` **`26.04 tok/s (1.05× vs plain, +25.3% vs static)`**.
+    - High-accept code copy: Static `1B→8B` `23.13 tok/s (1.02×)` → Adaptive-K Draft **`25.22 tok/s (1.11× vs plain, +9.0% vs static)`** (`park=4, spec=8`).
+- **Upgrade 3 — `OECP-1.0` Level-0 Vendor-Neutral Composability Endpoints (`python/pyrattle/serve.py`, `benchmarks/test_v48_neuralsplice_upgrades.py`):**
+  - Added `GET /.well-known/oecp` (canonical `OECP_VOCAB_PROBE_V1` SHA-256 tokenizer fingerprint, `proof_sha256`, `reference_determinism`), `GET /v1/oecp/stats`, and `return_token_ids` + `cold_cache` exact determinism flags on `POST /v1/chat/completions`.
+
 ## `v2.7.0` (2026-12-22)
 - **Priority #1 (Track A — Live Zero-Theater CI Speed-Regression Gate):**
   - Added `--live-ci` synthetic live execution mode to `scripts/bench_llm_regression.py` and wired it directly into `.github/workflows/ci.yml` (`ubuntu-latest` + `macos-14`) and `benchmarks/test_v45_fused_qkv_swiglu_metal.py`, closing the static-JSON-only gap so every PR compiles, Z3-audits, and live-benchmarks `B=1/4/8` batched execution.

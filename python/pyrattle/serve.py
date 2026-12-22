@@ -14,6 +14,7 @@ on 100% formally verified PyRattle kernels with:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import os
@@ -177,6 +178,73 @@ class VerifiedLLMServer:
             "speculative_accepted_total": 0,
             "speculative_proposed_total": 0,
             "slot_hits_total": 0,
+        }
+        self._oecp_vocab_sha256: str = self._compute_oecp_vocab_probe_sha256()
+
+    def _compute_oecp_vocab_probe_sha256(self) -> str:
+        """Compute canonical `OECP_VOCAB_PROBE_V1` SHA-256 tokenizer fingerprint."""
+        probes = (
+            "Hello, world!",
+            "0123456789",
+            "def verified(x: int) -> int:\n    return x + 1\n",
+            "PyRattle formal verification",
+        )
+        parts: List[str] = [f"vocab_size={int(getattr(self.model.cfg, 'vocab_size', 0))}"]
+        for s in probes:
+            try:
+                ids = self.tokenizer.encode(s)
+            except Exception:
+                ids = []
+            parts.append(",".join(str(int(t)) for t in ids))
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()
+
+    def oecp_capabilities(self) -> Dict[str, Any]:
+        """Return canonical `OECP-1.0` Level-0 discovery document (`GET /.well-known/oecp`)."""
+        return {
+            "oecp_version": "1.0",
+            "level": 0,
+            "engine": "pyrattle-serve",
+            "engine_version": pyrattle.__version__,
+            "model_id": self.model_id,
+            "backend": self.proof_meta.get("backend", "c11"),
+            "proof_sha256": self.proof_meta.get("pyvir_sha256", ""),
+            "cert_verified": bool(self.proof_meta.get("cert_verified", False)),
+            "vocab_probe_version": "OECP_VOCAB_PROBE_V1",
+            "vocab_size": int(getattr(self.model.cfg, "vocab_size", 0)),
+            "vocab_sha256": self._oecp_vocab_sha256,
+            "reference_determinism": {
+                "supported": True,
+                "temperature_zero": True,
+                "cold_cache_supported": True,
+                "return_token_ids": True,
+            },
+            "capabilities": {
+                "streaming_sse": True,
+                "continuous_batching": bool(self._cb_engine is not None),
+                "spec_decode_active": bool(self.draft_model is not None),
+                "max_slots": int(self.num_slots),
+                "max_seq_len": int(getattr(self.model.cfg, "max_seq_len", 0)),
+            },
+        }
+
+    def oecp_stats(self) -> Dict[str, Any]:
+        """Return live `OECP-1.0` Level-0 telemetry (`GET /v1/oecp/stats`)."""
+        m = self.metrics
+        prop = max(1, int(m["speculative_proposed_total"]))
+        return {
+            "oecp_version": "1.0",
+            "engine": "pyrattle-serve",
+            "proof_sha256": self.proof_meta.get("pyvir_sha256", ""),
+            "requests_total": int(m["requests_total"]),
+            "prompt_tokens_total": int(m["prompt_tokens_total"]),
+            "completion_tokens_total": int(m["completion_tokens_total"]),
+            "prefix_cached_tokens_total": int(m["prefix_cached_tokens_total"]),
+            "generation_seconds_total": round(float(m["generation_seconds_total"]), 6),
+            "spec_accept_rate": round(float(m["speculative_accepted_total"]) / prop, 6)
+            if m["speculative_proposed_total"] > 0
+            else 0.0,
+            "backend_fallbacks_total": int(m.get("backend_fallbacks_total", 0)),
+            "attestation_failures_total": int(m.get("attestation_failures_total", 0)),
         }
 
     def pinnable_kv_buffers(self) -> List[Any]:
@@ -483,6 +551,10 @@ class VerifiedLLMServer:
                     self._send_proof_headers()
                     self.end_headers()
                     self.wfile.write(body)
+                elif route == "/.well-known/oecp":
+                    self._send_json(200, srv.oecp_capabilities())
+                elif route == "/v1/oecp/stats":
+                    self._send_json(200, srv.oecp_stats())
                 elif route == "/v1/models":
                     if not self._check_auth():
                         return
@@ -552,15 +624,21 @@ class VerifiedLLMServer:
                     self._send_json(400, {"error": f"Invalid sampling parameter: {exc}"})
                     return
                 stream = bool(req.get("stream", False))
+                return_token_ids = bool(req.get("return_token_ids", False))
+                cold_cache = bool(req.get("cold_cache", False))
                 req_id = f"chatcmpl-pyr-{uuid.uuid4().hex[:12]}"
                 created = int(time.time())
 
-                if srv._cb_engine is not None and temperature == 0.0 and rep_pen == 1.0:
+                if srv._cb_engine is not None and temperature == 0.0 and rep_pen == 1.0 and not cold_cache:
                     prompt_tokens, reused_tokens, slot_id, token_iter = srv._run_continuous_batch_completion(
                         messages, max_tokens=max_tokens
                     )
                 else:
                     with srv._lock:
+                        if cold_cache:
+                            srv.model.reset_kv_cache()
+                            for sl in srv._slots:
+                                sl.cached_tokens.clear()
                         prompt_tokens, reused_tokens, slot_id, token_iter = srv._stream_completion(
                             messages,
                             max_tokens=max_tokens,
@@ -628,36 +706,38 @@ class VerifiedLLMServer:
                     return
 
                 out_chunks: List[str] = []
+                out_token_ids: List[int] = []
                 comp_tokens = 0
                 for _tid, delta in token_iter:
                     comp_tokens += 1
+                    out_token_ids.append(int(_tid))
                     out_chunks.append(delta)
                 full_text = "".join(out_chunks)
 
-                self._send_json(
-                    200,
-                    {
-                        "id": req_id,
-                        "object": "chat.completion",
-                        "created": created,
-                        "model": srv.model_id,
-                        "choices": [
-                            {
-                                "index": 0,
-                                "message": {"role": "assistant", "content": full_text},
-                                "finish_reason": "stop",
-                            }
-                        ],
-                        "usage": {
-                            "prompt_tokens": prompt_tokens,
-                            "prefix_cached_tokens": reused_tokens,
-                            "kv_slot": slot_id,
-                            "completion_tokens": comp_tokens,
-                            "total_tokens": prompt_tokens + comp_tokens,
-                        },
-                        "pyrattle_proof": srv.proof_meta,
+                resp_body: Dict[str, Any] = {
+                    "id": req_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": srv.model_id,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": full_text},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": prompt_tokens,
+                        "prefix_cached_tokens": reused_tokens,
+                        "kv_slot": slot_id,
+                        "completion_tokens": comp_tokens,
+                        "total_tokens": prompt_tokens + comp_tokens,
                     },
-                )
+                    "pyrattle_proof": srv.proof_meta,
+                }
+                if return_token_ids:
+                    resp_body["token_ids"] = out_token_ids
+                self._send_json(200, resp_body)
 
         return Handler
 

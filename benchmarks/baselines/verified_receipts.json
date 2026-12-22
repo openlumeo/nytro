@@ -1,0 +1,180 @@
+{
+  "schema": "pyrattle.verified_receipts.v1",
+  "latest_baseline": "m3_pro_v270_baseline.json",
+  "receipts": {
+    "m3_pro_v250_baseline.json": {
+      "sha256": "83fdeb3262d746d06b1a75e508df37a949a3ac2bf69b9e2405e420e91d54e1af",
+      "size_bytes": 4450,
+      "models": {
+        "Llama-3.2-1B-Instruct-Q4_0.gguf": {
+          "device": "Apple M3 Pro",
+          "pyrattle_version": "2.5.0",
+          "weight_gb": 0.777,
+          "b4_vs_b1_max_logit_err": 6.199e-06,
+          "batches": {
+            "B=1": {
+              "agg_tok_s": 117.12,
+              "eff_weight_gb_s": 91.5,
+              "dispatches_per_step": 274.0,
+              "cpu_fallbacks": 0
+            },
+            "B=4": {
+              "agg_tok_s": 223.11,
+              "eff_weight_gb_s": 45.3,
+              "dispatches_per_step": 770.0,
+              "cpu_fallbacks": 0
+            },
+            "B=8": {
+              "agg_tok_s": 232.96,
+              "eff_weight_gb_s": 23.0,
+              "dispatches_per_step": 1346.0,
+              "cpu_fallbacks": 0
+            }
+          }
+        },
+        "Meta-Llama-3.1-8B-Instruct.Q4_0.gguf": {
+          "device": "Apple M3 Pro",
+          "pyrattle_version": "2.5.0",
+          "weight_gb": 4.386,
+          "b4_vs_b1_max_logit_err": 5.245e-06,
+          "batches": {
+            "B=1": {
+              "agg_tok_s": 23.51,
+              "eff_weight_gb_s": 105.1,
+              "dispatches_per_step": 546.0,
+              "cpu_fallbacks": 0
+            },
+            "B=4": {
+              "agg_tok_s": 46.67,
+              "eff_weight_gb_s": 51.3,
+              "dispatches_per_step": 1538.0,
+              "cpu_fallbacks": 0
+            },
+            "B=8": {
+              "agg_tok_s": 42.39,
+              "eff_weight_gb_s": 23.3,
+              "dispatches_per_step": 2690.0,
+              "cpu_fallbacks": 0
+            }
+          }
+        }
+      }
+    },
+    "m3_pro_v260_baseline.json": {
+      "sha256": "a6a2cfa79d167f113a115221d84e0dd04c6e335f4eae2ad577e85ff4ece32310",
+      "size_bytes": 4450,
+      "models": {
+        "Llama-3.2-1B-Instruct-Q4_0.gguf": {
+          "device": "Apple M3 Pro",
+          "pyrattle_version": "2.5.0",
+          "weight_gb": 0.777,
+          "b4_vs_b1_max_logit_err": 3.076e-05,
+          "batches": {
+            "B=1": {
+              "agg_tok_s": 124.43,
+              "eff_weight_gb_s": 98.7,
+              "dispatches_per_step": 210.0,
+              "cpu_fallbacks": 0
+            },
+            "B=4": {
+              "agg_tok_s": 225.74,
+              "eff_weight_gb_s": 44.3,
+              "dispatches_per_step": 706.0,
+              "cpu_fallbacks": 0
+            },
+            "B=8": {
+              "agg_tok_s": 306.97,
+              "eff_weight_gb_s": 30.2,
+              "dispatches_per_step": 1282.0,
+              "cpu_fallbacks": 0
+            }
+          }
+        },
+        "Meta-Llama-3.1-8B-Instruct.Q4_0.gguf": {
+          "device": "Apple M3 Pro",
+          "pyrattle_version": "2.5.0",
+          "weight_gb": 4.386,
+          "b4_vs_b1_max_logit_err": 4.005e-05,
+          "batches": {
+            "B=1": {
+              "agg_tok_s": 23.5,
+              "eff_weight_gb_s": 106.4,
+              "dispatches_per_step": 418.0,
+              "cpu_fallbacks": 0
+            },
+            "B=4": {
+              "agg_tok_s": 50.07,
+              "eff_weight_gb_s": 55.1,
+              "dispatches_per_step": 1410.0,
+              "cpu_fallbacks": 0
+            },
+            "B=8": {
+              "agg_tok_s": 73.91,
+              "eff_weight_gb_s": 40.6,
+              "dispatches_per_step": 2562.0,
+              "cpu_fallbacks": 0
+            }
+          }
+        }
+      }
+    },
+    "m3_pro_v270_baseline.json": {
+      "sha256": "d601e129cb76141798482d6b0b46fc833c66682927d6d03056eef5d5d693d459",
+      "size_bytes": 4449,
+      "models": {
+        "Llama-3.2-1B-Instruct-Q4_0.gguf": {
+          "device": "Apple M3 Pro",
+          "pyrattle_version": "2.6.0",
+          "weight_gb": 0.777,
+          "b4_vs_b1_max_logit_err": 3.064e-05,
+          "batches": {
+            "B=1": {
+              "agg_tok_s": 124.71,
+              "eff_weight_gb_s": 97.4,
+              "dispatches_per_step": 210.0,
+              "cpu_fallbacks": 0
+            },
+            "B=4": {
+              "agg_tok_s": 277.02,
+              "eff_weight_gb_s": 54.7,
+              "dispatches_per_step": 162.0,
+              "cpu_fallbacks": 0
+            },
+            "B=8": {
+              "agg_tok_s": 418.91,
+              "eff_weight_gb_s": 41.6,
+              "dispatches_per_step": 162.0,
+              "cpu_fallbacks": 0
+            }
+          }
+        },
+        "Meta-Llama-3.1-8B-Instruct.Q4_0.gguf": {
+          "device": "Apple M3 Pro",
+          "pyrattle_version": "2.6.0",
+          "weight_gb": 4.386,
+          "b4_vs_b1_max_logit_err": 4.292e-05,
+          "batches": {
+            "B=1": {
+              "agg_tok_s": 25.61,
+              "eff_weight_gb_s": 112.4,
+              "dispatches_per_step": 418.0,
+              "cpu_fallbacks": 0
+            },
+            "B=4": {
+              "agg_tok_s": 57.2,
+              "eff_weight_gb_s": 63.1,
+              "dispatches_per_step": 322.0,
+              "cpu_fallbacks": 0
+            },
+            "B=8": {
+              "agg_tok_s": 97.17,
+              "eff_weight_gb_s": 53.5,
+              "dispatches_per_step": 322.0,
+              "cpu_fallbacks": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}
