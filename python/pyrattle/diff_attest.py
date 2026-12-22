@@ -19,6 +19,7 @@ import hmac
 import importlib.machinery
 import importlib.util
 import json
+import math
 import os
 import subprocess
 import sys
@@ -114,6 +115,23 @@ def generate_diff_attestation(
                 raise RuntimeError(f"PyVIR SHA-256 mismatch across backends: {ref_pyvir_sha} vs {pv_sha} ({be})")
 
             mod = _load_so(so_p, mod_name)
+            # Do NOT vacuously attest GPU backends whose device is unavailable or has 0 GPU kernels!
+            if be == "cuda":
+                cinfo = mod.__pyrattle_cuda_info__() if hasattr(mod, "__pyrattle_cuda_info__") else {}
+                if not cinfo.get("available", False) or not cinfo.get("gpu_kernels"):
+                    backend_meta[be] = {
+                        "status": "skipped",
+                        "reason": cinfo.get("last_error") or "NVIDIA CUDA device unavailable on host",
+                    }
+                    continue
+            elif be == "metal":
+                minfo = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+                if not minfo.get("available", False) or not minfo.get("gpu_kernels"):
+                    backend_meta[be] = {
+                        "status": "skipped",
+                        "reason": minfo.get("last_error") or "Apple Metal GPU device unavailable on host",
+                    }
+                    continue
             built_mods[be] = mod
             backend_meta[be] = {
                 "status": "tested",
@@ -127,11 +145,13 @@ def generate_diff_attestation(
 
         fn_reports: Dict[str, Dict[str, Any]] = {}
         overall_max_err = 0.0
+        overall_nonfinite = False
         all_passed = True
 
         for fn_name, cases in cases_by_fn.items():
             fn_max_err = 0.0
-            per_be: Dict[str, float] = {}
+            fn_nonfinite = False
+            per_be: Dict[str, Any] = {}
             for case_args in cases:
                 ref_args = _clone_args(case_args)
                 ref_ret = getattr(ref_mod, fn_name)(*ref_args)
@@ -141,21 +161,57 @@ def generate_diff_attestation(
                     test_args = _clone_args(case_args)
                     test_ret = getattr(mod, fn_name)(*test_args)
                     err = 0.0
+                    nonfinite = False
                     if isinstance(ref_ret, (int, float)) and isinstance(test_ret, (int, float)):
-                        err = max(err, abs(float(ref_ret) - float(test_ret)))
+                        rv, tv = float(ref_ret), float(test_ret)
+                        if not (math.isfinite(rv) and math.isfinite(tv)):
+                            nonfinite = True
+                        else:
+                            err = max(err, abs(rv - tv))
                     for ra, ta in zip(ref_args, test_args):
                         if isinstance(ra, np.ndarray) and isinstance(ta, np.ndarray):
-                            err = max(err, float(np.max(np.abs(ra.astype(np.float64) - ta.astype(np.float64)))))
-                    per_be[be] = max(per_be.get(be, 0.0), err)
-                    fn_max_err = max(fn_max_err, err)
-            if fn_max_err > atol:
+                            ra64 = ra.astype(np.float64)
+                            ta64 = ta.astype(np.float64)
+                            if not (np.all(np.isfinite(ra64)) and np.all(np.isfinite(ta64))):
+                                nonfinite = True
+                            else:
+                                d = float(np.max(np.abs(ra64 - ta64)))
+                                if not math.isfinite(d):
+                                    nonfinite = True
+                                else:
+                                    err = max(err, d)
+                    if nonfinite:
+                        fn_nonfinite = True
+                        overall_nonfinite = True
+                        per_be[be] = "NaN/Inf"
+                    else:
+                        prev = per_be.get(be, 0.0)
+                        if isinstance(prev, float):
+                            per_be[be] = max(prev, err)
+                        fn_max_err = max(fn_max_err, err)
+
+            # Verify GPU backends actually dispatched on GPU with 0 CPU fallbacks
+            for be, mod in built_mods.items():
+                if be == "cuda" and hasattr(mod, "__pyrattle_cuda_info__"):
+                    ci = mod.__pyrattle_cuda_info__()
+                    if ci.get("cpu_fallbacks", 0) > 0:
+                        all_passed = False
+                        backend_meta[be]["cpu_fallbacks"] = ci["cpu_fallbacks"]
+                elif be == "metal" and hasattr(mod, "__pyrattle_metal_info__"):
+                    mi = mod.__pyrattle_metal_info__()
+                    if mi.get("cpu_fallbacks", 0) > 0:
+                        all_passed = False
+                        backend_meta[be]["cpu_fallbacks"] = mi["cpu_fallbacks"]
+
+            fn_ok = (not fn_nonfinite) and (fn_max_err <= atol)
+            if not fn_ok:
                 all_passed = False
             overall_max_err = max(overall_max_err, fn_max_err)
             fn_reports[fn_name] = {
                 "cases": len(cases),
-                "max_abs_err": round(fn_max_err, 12),
-                "per_backend_max_err": {k: round(v, 12) for k, v in per_be.items()},
-                "passed": fn_max_err <= atol,
+                "max_abs_err": "NaN/Inf" if fn_nonfinite else float(fn_max_err),
+                "per_backend_max_err": per_be,
+                "passed": fn_ok,
             }
 
     doc: Dict[str, Any] = {
@@ -165,11 +221,11 @@ def generate_diff_attestation(
         "pyvir_sha256": ref_pyvir_sha,
         "cert_sha256": ref_cert_sha,
         "atol": float(atol),
-        "overall_max_abs_err": round(overall_max_err, 12),
+        "overall_max_abs_err": "NaN/Inf" if overall_nonfinite else float(overall_max_err),
         "backends_tested": sorted(built_mods.keys()),
         "backends": backend_meta,
         "functions": fn_reports,
-        "passed": bool(all_passed and len(built_mods) >= 1),
+        "passed": bool(all_passed and not overall_nonfinite and len(built_mods) >= 2),
     }
     doc["attestation_sha256"] = _sha256_bytes(_canonical_payload_bytes(doc))
 

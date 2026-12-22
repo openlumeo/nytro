@@ -812,7 +812,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--max-seq-len", type=int, default=512)
     parser.add_argument("--lm-head-quant", default="auto", choices=["auto", "q6_k", "q8_0", "q4_0"])
-    parser.add_argument("--backend", default=None, choices=["c", "metal", "cuda"])
+    parser.add_argument("--backend", default=None, choices=["auto", "c", "metal", "cuda"])
     parser.add_argument("--slots", type=int, default=4, help="Number of isolated KV-cache slots (default: 4)")
     parser.add_argument("--speculative-draft", default=None, help="Optional draft GGUF for verified speculative decode")
     parser.add_argument("--gamma", type=int, default=3, help="Speculative draft lookahead gamma (default: 3)")
@@ -820,6 +820,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--max-tokens-limit", type=int, default=4096, help="Hard ceiling on per-request max_tokens (default: 4096)")
     parser.add_argument("--api-key", default=os.environ.get("PYRATTLE_API_KEY"), help="Optional Bearer API key (or PYRATTLE_API_KEY env)")
     args = parser.parse_args(argv)
+
+    import importlib.util
+    if importlib.util.find_spec("numpy") is None:
+        print(
+            "Error: `pyrattle-serve` requires optional dependency `numpy`. "
+            "Install with: pip install 'pyrattle[llm]' (or `pip install numpy`).",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
 
     from pyrattle.llm import load_verified_gguf
 

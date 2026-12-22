@@ -122,7 +122,6 @@ def buggy_rmsnorm(x: Slice[f64], out: MutSlice[f64], eps: f64) -> f64:
                 "module_name": mod_name,
                 "source": patched,
                 "out_dir": OUT_DIR,
-                "runtime_lib": RUNTIME_LIB,
             },
         )
         assert not is_err and b_res["status"] == "BUILT", f"Build failed for {mod_name}: {b_res}"
@@ -209,7 +208,6 @@ def fake_rmsnorm(x: Slice[f64], out: MutSlice[f64], eps: f64) -> f64:
                 "module_name": mod_name,
                 "source": src,
                 "out_dir": OUT_DIR,
-                "runtime_lib": RUNTIME_LIB,
             },
         )
         assert is_err_b and b_res["status"] == "REJECT_GAMING"

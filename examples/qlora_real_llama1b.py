@@ -254,7 +254,7 @@ def main() -> None:
     ap.add_argument(
         "gguf",
         nargs="?",
-        default="~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf",
+        default=os.path.expanduser("~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf"),
     )
     ap.add_argument("--steps", type=int, default=25)
     ap.add_argument("--rank", type=int, default=8)

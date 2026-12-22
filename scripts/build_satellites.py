@@ -111,6 +111,11 @@ def build_satellite(spec: Dict[str, object], out_dir: Path) -> Tuple[Path, Path]
         ).encode("utf-8")
         records.append(_zip_write(zf, f"{dist_info}/WHEEL", wheel_meta))
         records.append(_zip_write(zf, f"{dist_info}/top_level.txt", f"{pkg}\n".encode("utf-8")))
+        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+            lic_p = ROOT / lic_name
+            if lic_p.is_file():
+                lic_b = lic_p.read_bytes()
+                records.append(_zip_write(zf, f"{dist_info}/licenses/{lic_name}", lic_b))
         ep = str(spec["entry_points"])
         if ep:
             records.append(_zip_write(zf, f"{dist_info}/entry_points.txt", ep.encode("utf-8")))
@@ -135,6 +140,10 @@ def build_satellite(spec: Dict[str, object], out_dir: Path) -> Tuple[Path, Path]
             fp = sdir / fname
             if fp.is_file():
                 add_bytes(f"{stem}/{fname}", fp.read_bytes())
+        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+            lic_p = ROOT / lic_name
+            if lic_p.is_file():
+                add_bytes(f"{stem}/{lic_name}", lic_p.read_bytes())
         for p in sorted((sdir / pkg).rglob("*.py")):
             rel = p.relative_to(sdir).as_posix()
             add_bytes(f"{stem}/{rel}", p.read_bytes())

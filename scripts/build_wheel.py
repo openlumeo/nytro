@@ -181,6 +181,8 @@ def build_wheel(
         f"Requires-Python: >=3.9\n"
         f"Provides-Extra: numpy\n"
         f"Requires-Dist: numpy>=1.24; extra == \"numpy\"\n"
+        f"Provides-Extra: llm\n"
+        f"Requires-Dist: numpy>=1.24; extra == \"llm\"\n"
         f"Provides-Extra: torch\n"
         f"Requires-Dist: numpy>=1.24; extra == \"torch\"\n"
         f"Requires-Dist: torch>=2.2; extra == \"torch\"\n"
@@ -229,11 +231,12 @@ def build_wheel(
         add_bytes(zf, records, f"{dist_info}/METADATA", metadata, mode=0o100644)
         add_bytes(zf, records, f"{dist_info}/WHEEL", wheel_meta, mode=0o100644)
         add_bytes(zf, records, f"{dist_info}/entry_points.txt", entry_points, mode=0o100644)
-        license_path = ROOT / "LICENSE"
-        if license_path.is_file():
-            lic_bytes = license_path.read_bytes()
-            add_bytes(zf, records, f"{dist_info}/LICENSE", lic_bytes, mode=0o100644)
-            add_bytes(zf, records, f"{dist_info}/licenses/LICENSE", lic_bytes, mode=0o100644)
+        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+            lic_path = ROOT / lic_name
+            if lic_path.is_file():
+                lic_bytes = lic_path.read_bytes()
+                add_bytes(zf, records, f"{dist_info}/{lic_name}", lic_bytes, mode=0o100644)
+                add_bytes(zf, records, f"{dist_info}/licenses/{lic_name}", lic_bytes, mode=0o100644)
 
         record_arc = f"{dist_info}/RECORD"
         record_lines = [f"{arc},{h},{sz}" for arc, h, sz in records]

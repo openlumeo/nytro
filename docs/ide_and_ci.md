@@ -9,7 +9,7 @@ PyRattle ships a built-in zero-dependency **LSP 3.17** server directly inside th
 - **1-Click Quick Fix (`Code Action`):** Applies TCB-certified CEGIS `WorkspaceEdit` repairs.
 
 ### VS Code / Cursor
-Install from `editors/vscode/` (`cd editors/vscode && npm install`) or point any LSP client at `pyrattle lsp`.
+Install the packaged `.vsix` from GitHub Releases (`code --install-extension pyrattle-vscode-3.0.0.vsix`) or build locally with `python3 scripts/build_vsix.py`.
 
 ### Neovim
 ```lua
@@ -24,16 +24,16 @@ vim.lsp.enable("pyrattle")
 ## 2. Self-Healing CLI (`pyrattle fix`) & AI Agent Loop (`pyrattle-mcp`)
 
 ```bash
-# Preview unified diff without modifying files:
+# Preview unified diff without modifying files (safe default):
 pyrattle fix broken_kernel.py
 
-# Apply TCB-verified repair atomically:
+# Apply TCB-verified repair atomically (explicit opt-in):
 pyrattle fix broken_kernel.py --apply
 ```
 
 For AI coding agents (Claude Code, Antigravity, Cursor), connect `pyrattle-mcp` over stdio JSON-RPC 2.0:
 - `pyrattle_explain` — Caret diagnostic + live Z3 model + candidate verified patch
-- `pyrattle_repair` — Multi-step CEGIS repair (fixes up to 4 simultaneous bugs, blocks vacuous specs)
+- `pyrattle_repair` — Multi-step CEGIS repair (proposes unified diff without writing files by default)
 - `pyrattle_verify` / `pyrattle_audit_spec` / `pyrattle_check_cert` / `pyrattle_build`
 
 ## 3. GitHub Actions PR Proof Gate (`pyrattle diff-proofs`)
@@ -41,8 +41,8 @@ For AI coding agents (Claude Code, Antigravity, Cursor), connect `pyrattle-mcp` 
 Add `.github/workflows/pyrattle.yml` to block PRs if any `@verified` kernel regresses or fails Z3:
 
 ```yaml
-- uses: pyrattle/pyrattle@v2.0.0
+- uses: pyrattle/pyrattle@v3.0.0
   with:
-    files: "examples/ml_kernels.py examples/finance_engine.py"
+    paths: "examples/ml_kernels.py examples/finance_engine.py"
     require-smt: "true"
 ```

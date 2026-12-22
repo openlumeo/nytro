@@ -1,4 +1,4 @@
-name: Release PyRattle (GitHub Releases + PyPI)
+name: Release PyRattle (GitHub Releases + TestPyPI / PyPI)
 
 on:
   push:
@@ -6,23 +6,55 @@ on:
       - "v*.*.*"
   workflow_dispatch:
     inputs:
-      publish_pypi:
-        description: "Publish artifacts to PyPI via OIDC Trusted Publishing"
-        type: boolean
-        default: false
+      publish_target:
+        description: "Publish target via OIDC Trusted Publishing"
+        type: choice
+        options:
+          - none
+          - testpypi
+          - pypi
+        default: none
 
 permissions:
   contents: read
 
 jobs:
+  pre-release-gate:
+    name: Pre-Release Integrity, Gate Teeth & Docs Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
+      - name: Install NumPy & Z3
+        run: |
+          python -m pip install --upgrade pip numpy
+          sudo apt-get update && sudo apt-get install -y z3
+      - name: Run full CI, Z3 closure, receipts, boundaries & gate-teeth checks
+        run: |
+          cargo test --workspace --locked
+          python scripts/run_ci.py
+          python benchmarks/test_v19_smt_cuda.py --require-smt
+          python scripts/sync_docs_numbers.py --check
+          python scripts/check_import_boundaries.py
+          python benchmarks/test_gate_teeth.py
+
   build-macos-wheel:
     name: Build Wheel (macosx_11_0_arm64)
+    needs: [pre-release-gate]
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
       - name: Build portable macOS arm64 wheel & standalone pyrattle-check
@@ -31,7 +63,7 @@ jobs:
           python scripts/build_checker_dist.py
           python -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
           pyrattle doctor --json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-macos-arm64
           path: |
@@ -40,6 +72,7 @@ jobs:
 
   build-linux-wheels:
     name: Build Wheel (${{ matrix.arch }})
+    needs: [pre-release-gate]
     runs-on: ${{ matrix.runner }}
     container:
       image: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
@@ -52,21 +85,26 @@ jobs:
           - arch: aarch64
             runner: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        # Supply-chain defense: pin Rust toolchain version via dtolnay action
-        # to prevent unpinned rustup bootstrap attack (HIGH-2).
-        # Uses pinned GitHub Actions, not inline shell curl piped to sh.
-      - name: Build portable manylinux_2_28 wheel, standalone TCB tarball & ldd audit
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust 1.88.0 inside manylinux_2_28 container
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.88.0
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          "$HOME/.cargo/bin/rustc" --version
+      - name: Build portable manylinux_2_28 wheel, standalone TCB tarball & glibc/ldd audit
         run: |
           PY=/opt/python/cp311-cp311/bin/python
           PYRATTLE_PORTABLE=1 "$PY" scripts/build_wheel.py --manylinux --portable
           "$PY" scripts/build_checker_dist.py
           ldd target/release/pyrattle-check
+          if readelf -V target/release/pyrattle-check | grep -E 'GLIBC_2\.(29|[3-9][0-9])'; then
+            echo "ERROR: pyrattle-check requires glibc > 2.28!" >&2
+            exit 1
+          fi
           "$PY" -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
           /opt/python/cp311-cp311/bin/pyrattle doctor --json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-linux-${{ matrix.arch }}
           path: |
@@ -74,13 +112,18 @@ jobs:
             dist/pyrattle-check-*.tar.gz
 
   build-windows-wheel:
-    name: Build Wheel (win_amd64)
+    # Deferred until native MSVC `.pyd`/`.exe` runtime & wheel packaging are validated on live Windows CI.
+    if: false
+    name: Build Wheel (win_amd64 — Deferred)
+    needs: [pre-release-gate]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
+        with:
+          toolchain: "1.88.0"
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
       - name: Build portable Windows x86_64 wheel & smoke-test
@@ -89,17 +132,18 @@ jobs:
           PYRATTLE_PORTABLE=1 python scripts/build_wheel.py --portable
           python -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
           pyrattle doctor --json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-windows-amd64
           path: dist/pyrattle-*.whl
 
   build-sdist:
     name: Build Source Distribution, Satellite Wheels & VS Code VSIX
+    needs: [pre-release-gate]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
       - name: Build deterministic PEP 625 sdist, satellite wheels & VS Code VSIX
@@ -107,7 +151,7 @@ jobs:
           python scripts/build_sdist.py
           python scripts/build_satellites.py
           python scripts/build_vsix.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sdist-and-satellites
           path: |
@@ -117,89 +161,101 @@ jobs:
             dist/pyrattle-vscode-*.vsix
 
   publish-github-release:
-    name: Create GitHub Release & Checksums & SBOM & Provenance
-    needs: [build-macos-wheel, build-linux-wheels, build-windows-wheel, build-sdist]
+    name: Assemble Release, Checksums, Deterministic SBOM & Provenance
+    needs: [pre-release-gate, build-macos-wheel, build-linux-wheels, build-windows-wheel, build-sdist]
+    if: >-
+      always() &&
+      needs.pre-release-gate.result == 'success' &&
+      needs.build-macos-wheel.result == 'success' &&
+      needs.build-linux-wheels.result == 'success' &&
+      needs.build-sdist.result == 'success' &&
+      (needs.build-windows-wheel.result == 'success' || needs.build-windows-wheel.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.11"
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-dist
           merge-multiple: true
-      - name: Generate unified SHA256SUMS.txt
+      - name: Generate unified SHA256SUMS.txt, CycloneDX 1.5 SBOM & PROVENANCE.txt
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_SHA: ${{ github.sha }}
+          GH_REF_NAME: ${{ github.ref_name }}
+          GH_REF: ${{ github.ref }}
         run: |
-          cd release-dist
-          sha256sum pyrattle-*.whl pyrattle-*.tar.gz pyrattle-check-*.tar.gz 2>/dev/null > SHA256SUMS.txt || sha256sum pyrattle-*.whl pyrattle-*.tar.gz > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Generate SBOM (CycloneDX JSON)
-        run: |
-          python -m pip install --upgrade cyclonedx-bom
-          cd release-dist
-          cyclonedx-py environment --of JSON -o sbom.json || printf '{"bomFormat":"CycloneDX","specVersion":"1.5","components":[]}\n' > sbom.json
-          ls -lh sbom.json
-      - name: Generate PROVENANCE.txt
-        run: |
-          BUILD_TIMESTAMP=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
-          COMMIT_MSG=$(git log -1 --format=%B)
-          COMMIT_AUTHOR=$(git log -1 --format='%an <%ae>')
-          COMMIT_DATE=$(git log -1 --format=%aI)
-          WHEELS=$(ls -1 release-dist/pyrattle-*.whl 2>/dev/null | xargs -I {} basename {} || echo "none")
-          SDIST=$(ls -1 release-dist/pyrattle-*.tar.gz 2>/dev/null | xargs -I {} basename {} || echo "none")
-          SBOM_STATUS=$([ -f release-dist/sbom.json ] && echo "sbom.json" || echo "none")
+          python - << 'PYEOF'
+          import datetime, hashlib, json, os, subprocess
+          from pathlib import Path
 
-          cat > release-dist/PROVENANCE.txt << EOF
-          PyRattle Release Provenance
-          =============================
+          dist = Path("release-dist")
+          files = sorted(
+              p for p in dist.iterdir()
+              if p.is_file() and p.name not in {"SHA256SUMS.txt", "PROVENANCE.txt", "sbom.json"}
+          )
+          sums = []
+          components = []
+          for p in files:
+              digest = hashlib.sha256(p.read_bytes()).hexdigest()
+              sums.append(f"{digest}  {p.name}")
+              components.append({
+                  "type": "file",
+                  "name": p.name,
+                  "hashes": [{"alg": "SHA-256", "content": digest}],
+              })
+          (dist / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
 
-          Repository: https://github.com/${{ github.repository }}
-          Commit: ${{ github.sha }}
-          Tag: ${{ github.ref_name }}
-          Workflow: Release Build
-          Build Timestamp: ${BUILD_TIMESTAMP}
-          Branch: ${{ github.ref }}
+          now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "timestamp": now,
+                  "component": {
+                      "type": "library",
+                      "name": "pyrattle",
+                      "version": os.environ.get("GH_REF_NAME", "dev").lstrip("v"),
+                      "licenses": [{"expression": "Apache-2.0 OR MIT"}],
+                  },
+              },
+              "components": components,
+          }
+          (dist / "sbom.json").write_text(json.dumps(sbom, indent=2) + "\n", encoding="utf-8")
 
-          Git Info:
-          ---------
-          Commit Message:
-          ${COMMIT_MSG}
-
-          Commit Author: ${COMMIT_AUTHOR}
-          Commit Date: ${COMMIT_DATE}
-
-          Artifact Manifests:
-          -------------------
-          Wheels:
-          ${WHEELS}
-
-          Source Distribution:
-          ${SDIST}
-
-          SBOM:
-          ${SBOM_STATUS}
-
-          Verification:
-          ============
-          SHA256 checksums in SHA256SUMS.txt
-          CycloneDX SBOM available in sbom.json
-
-          Supply Chain Defense Notes:
-          -  Rust toolchain pinned via dtolnay/rust-toolchain
-          -  Python 3.11 build environment reproducible across platforms
-          -  manylinux_2_28 compliant wheels (glibc 2.28+)
-          -  PEP 740 attestations via OIDC Trusted Publishing
-
-          Generated via GitHub Actions workflow: release.yml
-          EOF
-          cat release-dist/PROVENANCE.txt
+          commit_subject = subprocess.check_output(["git", "log", "-1", "--format=%s"], text=True).strip()
+          commit_date = subprocess.check_output(["git", "log", "-1", "--format=%aI"], text=True).strip()
+          prov = "\n".join([
+              "PyRattle Release Provenance",
+              "===========================",
+              f"Repository: https://github.com/{os.environ.get('GH_REPO', '')}",
+              f"Commit: {os.environ.get('GH_SHA', '')}",
+              f"Ref: {os.environ.get('GH_REF', '')}",
+              f"Tag: {os.environ.get('GH_REF_NAME', '')}",
+              f"Commit Subject: {commit_subject}",
+              f"Commit Date: {commit_date}",
+              f"Build Timestamp: {now}",
+              "Rust Toolchain: 1.88.0 (pinned)",
+              "Artifacts:",
+              *[f"  - {p.name}" for p in files],
+              "",
+              "Verification:",
+              "  sha256sum -c SHA256SUMS.txt",
+              "  PEP 740 attestations published alongside PyPI wheels via OIDC Trusted Publishing.",
+              "",
+          ])
+          (dist / "PROVENANCE.txt").write_text(prov, encoding="utf-8")
+          print((dist / "SHA256SUMS.txt").read_text(encoding="utf-8"))
+          PYEOF
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           generate_release_notes: true
           files: |
@@ -213,10 +269,39 @@ jobs:
             release-dist/PROVENANCE.txt
             release-dist/sbom.json
 
-  publish-pypi:
-    name: Publish to PyPI (OIDC Trusted Publishing)
+  publish-testpypi:
+    name: Publish Core Package to TestPyPI (OIDC Dry Run)
     needs: [publish-github-release]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_pypi == true
+    if: inputs.publish_target == 'testpypi'
+    runs-on: ubuntu-latest
+    environment:
+      name: testpypi
+      url: https://test.pypi.org/p/pyrattle
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: release-dist
+          merge-multiple: true
+      - name: Stage ONLY core PyRattle wheels & sdist for PyPI
+        run: |
+          mkdir -p pypi-dist
+          cp release-dist/pyrattle-[0-9]*.whl release-dist/pyrattle-[0-9]*.tar.gz pypi-dist/
+          ls -la pypi-dist/
+      - name: Publish core package to TestPyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: pypi-dist/
+          attestations: true
+
+  publish-pypi:
+    name: Publish Core Package to PyPI (OIDC Trusted Publishing)
+    needs: [publish-github-release]
+    if: (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || inputs.publish_target == 'pypi'
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -226,12 +311,17 @@ jobs:
       attestations: write
     steps:
       - name: Download all release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-dist
           merge-multiple: true
-      - name: Publish wheels & sdist to PyPI with PEP 740 attestations
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Stage ONLY core PyRattle wheels & sdist for PyPI
+        run: |
+          mkdir -p pypi-dist
+          cp release-dist/pyrattle-[0-9]*.whl release-dist/pyrattle-[0-9]*.tar.gz pypi-dist/
+          ls -la pypi-dist/
+      - name: Publish core wheels & sdist to PyPI with PEP 740 attestations
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          packages-dir: release-dist/
+          packages-dir: pypi-dist/
           attestations: true

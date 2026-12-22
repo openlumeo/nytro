@@ -5,6 +5,11 @@
     "m3_pro_v250_baseline.json": {
       "sha256": "83fdeb3262d746d06b1a75e508df37a949a3ac2bf69b9e2405e420e91d54e1af",
       "size_bytes": 4450,
+      "semver": [
+        2,
+        5,
+        0
+      ],
       "models": {
         "Llama-3.2-1B-Instruct-Q4_0.gguf": {
           "device": "Apple M3 Pro",
@@ -63,6 +68,11 @@
     "m3_pro_v260_baseline.json": {
       "sha256": "a6a2cfa79d167f113a115221d84e0dd04c6e335f4eae2ad577e85ff4ece32310",
       "size_bytes": 4450,
+      "semver": [
+        2,
+        6,
+        0
+      ],
       "models": {
         "Llama-3.2-1B-Instruct-Q4_0.gguf": {
           "device": "Apple M3 Pro",
@@ -121,6 +131,11 @@
     "m3_pro_v270_baseline.json": {
       "sha256": "d601e129cb76141798482d6b0b46fc833c66682927d6d03056eef5d5d693d459",
       "size_bytes": 4449,
+      "semver": [
+        2,
+        7,
+        0
+      ],
       "models": {
         "Llama-3.2-1B-Instruct-Q4_0.gguf": {
           "device": "Apple M3 Pro",
@@ -178,55 +193,70 @@
     }
   },
   "nvidia_receipts": {
+    "nvidia_l4_v290_baseline.json": {
+      "sha256": "be669d5f6bfaa40faa48dc98fab8fc829d8396355d0f37a4032cabbc3609e106",
+      "size_bytes": 2736,
+      "semver": [
+        2,
+        9,
+        0
+      ],
+      "gpu": "NVIDIA L4",
+      "version": "2.9.0",
+      "verified_ptx_kernels": 13,
+      "provenance_verified_on_ci": false
+    },
     "nvidia_l4_v2100_baseline.json": {
       "sha256": "4b9e16c9e7a49f524b3f10f3645a453775e4123ac4d517476c5e33e7d7f52450",
       "size_bytes": 2510,
+      "semver": [
+        2,
+        10,
+        0
+      ],
       "gpu": "NVIDIA L4",
       "version": "2.10.0",
       "verified_ptx_kernels": 15,
-      "fused_swiglu_gbs": 250.2,
-      "llama3_1b_tok_s": 247.0,
-      "llama3_8b_tok_s": 50.2
+      "provenance_verified_on_ci": false
     },
     "nvidia_l4_v2110_baseline.json": {
       "sha256": "e9e0b28561ab9370ed058b8ad2c86c7d22909abbcad429613bbab424f448c299",
       "size_bytes": 3240,
+      "semver": [
+        2,
+        11,
+        0
+      ],
       "gpu": "NVIDIA L4",
       "version": "2.11.0",
       "verified_ptx_kernels": 23,
-      "fused_swiglu_gbs": 250.2,
-      "llama3_1b_tok_s": 251.1,
-      "llama3_8b_tok_s": 51.28
+      "provenance_verified_on_ci": false
     },
     "nvidia_l4_v2120_baseline.json": {
       "sha256": "a5b99864c81717cdfc59dd6b21e42c2e3cff987b05cee4bbd3788aad16e9b03d",
       "size_bytes": 4622,
+      "semver": [
+        2,
+        12,
+        0
+      ],
       "gpu": "NVIDIA L4",
       "version": "2.12.0",
       "verified_ptx_kernels": 26,
-      "fused_swiglu_gbs": 250.2,
-      "llama3_1b_tok_s": 251.1,
-      "llama3_8b_tok_s": 51.28
-    },
-    "nvidia_l4_v290_baseline.json": {
-      "sha256": "be669d5f6bfaa40faa48dc98fab8fc829d8396355d0f37a4032cabbc3609e106",
-      "size_bytes": 2736,
-      "gpu": "NVIDIA L4",
-      "version": "2.9.0",
-      "verified_ptx_kernels": 13,
-      "fused_swiglu_gbs": 250.2,
-      "llama3_1b_tok_s": 171.55,
-      "llama3_8b_tok_s": 40.81
+      "provenance_verified_on_ci": false
     },
     "nvidia_l4_v300_baseline.json": {
       "sha256": "f355e31a04db6f08b2dffcb806163c29e5d01a9564c72899fb6586834ab5f681",
       "size_bytes": 3446,
+      "semver": [
+        3,
+        0,
+        0
+      ],
       "gpu": "NVIDIA L4",
       "version": "3.0.0",
       "verified_ptx_kernels": 30,
-      "fused_swiglu_gbs": 250.2,
-      "llama3_1b_tok_s": 251.1,
-      "llama3_8b_tok_s": 51.28
+      "provenance_verified_on_ci": false
     }
   }
 }

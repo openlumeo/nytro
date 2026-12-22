@@ -274,34 +274,54 @@ def _repo_root() -> str:
     return os.path.dirname(os.path.dirname(_pkg_dir()))
 
 
+def _is_native_executable(path: str) -> bool:
+    """Reject Python console-script wrappers (prevents infinite os.execv loops)."""
+    if not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "rb") as f:
+            head = f.read(256)
+        if head.startswith(b"#!") and (b"python" in head.lower() or b"pyrattle._cli" in head):
+            return False
+    except OSError:
+        return False
+    return True
+
+
 def _bin_path(name: str) -> str:
     env_key = f"PYRATTLE_{name.upper().replace('-', '_')}_BIN"
     if env_key in os.environ:
-        return os.environ[env_key]
-    for candidate in (
-        os.path.join(_pkg_dir(), "_bin", name),
-        os.path.join(_repo_root(), "target", "release", name),
-    ):
-        if os.path.isfile(candidate):
-            return candidate
-    which = shutil.which(name)
-    if which:
-        return which
+        cand = os.environ[env_key]
+        if _is_native_executable(cand):
+            return cand
+        raise FileNotFoundError(f"Environment variable `{env_key}` points to invalid binary: {cand}")
+    names = (name, f"{name}.exe") if os.name == "nt" else (name,)
+    for nm in names:
+        for candidate in (
+            os.path.join(_pkg_dir(), "_bin", nm),
+            os.path.join(_repo_root(), "target", "release", nm),
+        ):
+            if _is_native_executable(candidate):
+                return candidate
+    for nm in names:
+        which = shutil.which(nm)
+        if which and _is_native_executable(which):
+            return which
     raise FileNotFoundError(
-        f"PyRattle binary `{name}` not found in `_bin/`, `{_repo_root()}/target/release/`, or PATH. "
-        f"Run `cargo build --release` in {_repo_root()}."
+        f"Native PyRattle binary `{name}` not found in `_bin/`, `{_repo_root()}/target/release/`, or PATH. "
+        "Install a prebuilt PyRattle wheel or build native binaries with `cargo build --release --workspace`."
     )
 
 
 def _runtime_lib_path() -> str:
     if "PYRATTLE_RUNTIME_LIB" in os.environ:
-        return os.environ["PYRATTLE_RUNTIME_LIB"]
+        return os.path.realpath(os.environ["PYRATTLE_RUNTIME_LIB"])
     for candidate in (
         os.path.join(_pkg_dir(), "_bin", "libpyrattle_runtime.a"),
         os.path.join(_repo_root(), "target", "release", "libpyrattle_runtime.a"),
     ):
         if os.path.isfile(candidate):
-            return candidate
+            return os.path.realpath(candidate)
     raise FileNotFoundError(
         f"PyRattle runtime staticlib `libpyrattle_runtime.a` not found. "
         f"Run `cargo build --release` in {_repo_root()}."
@@ -310,16 +330,16 @@ def _runtime_lib_path() -> str:
 
 def _python_include_dir() -> str:
     if os.environ.get("PYRATTLE_PYTHON_INCLUDE"):
-        return os.environ["PYRATTLE_PYTHON_INCLUDE"]
+        return os.path.realpath(os.environ["PYRATTLE_PYTHON_INCLUDE"])
     inc = sysconfig.get_path("include")
     if inc and os.path.isfile(os.path.join(inc, "Python.h")):
-        return inc
+        return os.path.realpath(inc)
     for cand in (
         "/opt/homebrew/opt/python@3.11/Frameworks/Python.framework/Versions/3.11/include/python3.11",
         "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/Headers",
     ):
         if os.path.isfile(os.path.join(cand, "Python.h")):
-            return cand
+            return os.path.realpath(cand)
     return ""
 
 
@@ -701,7 +721,7 @@ def _load_and_verify_so(
                 code="BINARY_TAMPERED",
             )
         expected_so_sha = open(so_sha_path, "r", encoding="utf-8").read().strip()
-        if expected_so_sha != actual_so_sha:
+        if not hmac.compare_digest(expected_so_sha, actual_so_sha):
             raise VerificationError(
                 f"Cached `.abi3.so` SHA-256 mismatch for `{fn_name}` (possible cache tampering!)",
                 code="BINARY_TAMPERED",
@@ -859,11 +879,14 @@ def verified(
                     "arguments": req_args,
                 },
             }
+            mcp_env = dict(os.environ)
+            mcp_env["PYRATTLE_MCP_ALLOW_CUSTOM_TOOLCHAIN"] = "1"
             proc = subprocess.run(
                 [mcp_bin],
                 input=json.dumps(req) + "\n",
                 capture_output=True,
                 text=True,
+                env=mcp_env,
             )
             if proc.returncode != 0 or not proc.stdout.strip():
                 raise VerificationError(f"pyrattle-mcp failed: {proc.stderr.strip()}")

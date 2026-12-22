@@ -56,15 +56,16 @@ def build_checker_tarball(out_dir: Path | None = None) -> Path:
         ti.mtime = 1700000000
         tf.addfile(ti, io.BytesIO(bin_bytes))
 
-        # 2. LICENSE
-        lic_path = ROOT / "LICENSE"
-        if lic_path.is_file():
-            lic_bytes = lic_path.read_bytes()
-            ti_l = tarfile.TarInfo(name=f"{stem}/LICENSE")
-            ti_l.size = len(lic_bytes)
-            ti_l.mode = 0o644
-            ti_l.mtime = 1700000000
-            tf.addfile(ti_l, io.BytesIO(lic_bytes))
+        # 2. Dual-license files (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`)
+        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+            lic_path = ROOT / lic_name
+            if lic_path.is_file():
+                lic_bytes = lic_path.read_bytes()
+                ti_l = tarfile.TarInfo(name=f"{stem}/{lic_name}")
+                ti_l.size = len(lic_bytes)
+                ti_l.mode = 0o644
+                ti_l.mtime = 1700000000
+                tf.addfile(ti_l, io.BytesIO(lic_bytes))
 
         # 3. THREAT_MODEL.txt
         ti_t = tarfile.TarInfo(name=f"{stem}/THREAT_MODEL.txt")

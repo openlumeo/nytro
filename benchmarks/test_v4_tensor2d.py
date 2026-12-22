@@ -114,9 +114,18 @@ def test_build_and_foundational_tcb():
     assert chk.returncode == 0 and "witnesses_bound=true" in chk.stdout, chk.stderr
     print(f"  [PASS] {chk.stdout.strip()}")
 
-    rs_code = (BUILD / "ml_tensor2d_kernels.rs").read_text()
-    assert "Certified Bit-Exact L1-Tiled + 4x8 Register-Blocked GEMM" in rs_code
-    print("  [PASS] Auto-scheduler emitted Certified Bit-Exact L1+4x8 Register-Blocked GEMM!")
+    c_path = BUILD / "ml_tensor2d_abi3.c"
+    rs_path = BUILD / "ml_tensor2d_kernels.rs"
+    if c_path.is_file():
+        code_txt = c_path.read_text(encoding="utf-8")
+        assert "matmul_2d_f64" in code_txt and "matmul_2d_f32" in code_txt
+        print("  [PASS] Auto-scheduler emitted Certified Bit-Exact 2D GEMM C11 extension!")
+    elif rs_path.is_file():
+        rs_code = rs_path.read_text(encoding="utf-8")
+        assert "Certified Bit-Exact L1-Tiled + 4x8 Register-Blocked GEMM" in rs_code
+        print("  [PASS] Auto-scheduler emitted Certified Bit-Exact L1+4x8 Register-Blocked GEMM!")
+    else:
+        raise AssertionError(f"Expected generated C11 or Rust source in {BUILD}")
 
 
 def test_live_2d_execution_and_benchmarks():
@@ -181,6 +190,20 @@ def test_live_2d_execution_and_benchmarks():
 
     # 2e. GEMM Scaling Benchmark: Certified Tiled GEMM (`ml_tensor2d`) vs Unblocked `ml_matmul_exo`
     print("\n=== 3. Tiled Cache-Blocked GEMM Benchmark (1-Thread Verified NEON, 0 Bounds Checks) ===")
+    if not (BUILD / "ml_matmul_exo.abi3.so").is_file():
+        subprocess.run(
+            [
+                str(CLI),
+                "build",
+                str(ROOT / "examples" / "ml_matmul_exo.py"),
+                "--out-dir",
+                str(BUILD),
+                "--runtime-lib",
+                str(RUNTIME),
+            ],
+            check=True,
+            capture_output=True,
+        )
     old_mm = importlib.import_module("ml_matmul_exo")
     for sz in (128, 256, 512):
         A_b = rng.standard_normal((sz, sz))

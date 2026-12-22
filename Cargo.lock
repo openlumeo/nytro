@@ -4,15 +4,15 @@ version = 4
 
 [[package]]
 name = "pyrattle-checker"
-version = "0.1.0"
+version = "3.0.0"
 
 [[package]]
 name = "pyrattle-cli"
-version = "0.1.0"
+version = "3.0.0"
 dependencies = [
  "pyrattle-checker",
 ]
 
 [[package]]
 name = "pyrattle-runtime"
-version = "0.1.0"
+version = "3.0.0"

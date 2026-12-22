@@ -175,6 +175,7 @@ def main() -> None:
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
         ("sec3 MEDIUM-2 Float-Safety `ensures(finite)` Proof Gap", "benchmarks/test_v32_float_safety_proofs.py"),
         ("sec4 MEDIUM-4 Prometheus Label-Injection Blocked", "python/tests/test_prometheus_label_injection_blocked.py"),
+        ("teeth Permanent Gate-Teeth Regression Suite", "benchmarks/test_gate_teeth.py"),
     ]
     if not args.skip_benchmarks:
         suites.append(("49/49 Core 4 Verticals + Borrow Registry Benchmarks", "benchmarks/run_all.py"))

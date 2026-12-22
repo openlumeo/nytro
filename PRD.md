@@ -3,11 +3,11 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `pyrattle` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v3.0.0` (Auto-Contract Inference `@verified(infer=True)` + Formally Verified Reverse-Mode Autograd `@verified(autograd=True)` + Zero-SDK CUDA Graphs `2.19×–2.42×` & Live L4 30/30 Fused `Q4_K` PTX + `RULE CONSTANT_TIME` 22nd Rule & Verified RFC 8439 ChaCha20 / FIPS 180-4 SHA-256 / HMAC-SHA256) |
-| **License** | Dual-licensed `Apache-2.0 OR MIT` |
-| **Target Platforms** | macOS (`arm64` Apple Silicon + `x86_64`), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Windows (`win_amd64` with `_WIN32` `SRWLOCK` & `nvcuda.dll`), Python `3.9`–`3.13+` (CPython Stable ABI `abi3` + Free-Threaded `3.13t` `Py_MOD_GIL_NOT_USED`) |
-| **Package Footprint** | `1.95 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `355.4 KiB` PEP 625 sdist |
-| **Verification Status** | **67/67 CI stages passing**, **29/29 modules / 2,307 obligations / 1,301/1,301 live Z3 `QF_NIA` VCs `unsat`**, **22/22 proof rules in 6-layer lockstep (incl. `RULE CONSTANT_TIME`)**, **Auto-Contract Inference + Verified Reverse-Mode AD**, **Live NVIDIA L4 30/30 PTX 0-spill + Zero-SDK CUDA Graphs (`2.19×–2.42×`) + Fused `Q4_K` 7B**, **Live Verified Serving Perimeter**, **Signed Diff Attestation**, **Free-Threaded `3.13t`**, **TCB-Bound `PyVIR→C11` TV**, **VS Code `.vsix`** |
+| **Current Version** | `v3.0.0` (Auto-Contract Inference `@verified(infer=True)` + Formally Verified Reverse-Mode Autograd `@verified(autograd=True)` + Experimental Zero-SDK CUDA Graphs & 30/30 Fused `Q4_K` PTX + `RULE CONSTANT_TIME` 22nd Rule & Verified RFC 8439 ChaCha20 / FIPS 180-4 SHA-256 / HMAC-SHA256) |
+| **License** | Dual-licensed `Apache-2.0 OR MIT` (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`) |
+| **Target Platforms** | macOS (`arm64` Apple Silicon), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Windows (`win_amd64` deferred pending live CI validation), Python `3.9`–`3.13+` (CPython Stable ABI `abi3` + Free-Threaded `3.13t` `Py_MOD_GIL_NOT_USED`) |
+| **Package Footprint** | `~2.3 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `~550 KiB` PEP 625 sdist |
+| **Verification Status** | **68/68 CI stages passing (incl. permanent `test_gate_teeth.py`)**, **29/29 modules / 2,307 obligations / 1,301/1,301 live Z3 `QF_NIA` VCs `unsat`**, **22/22 proof rules in 6-layer lockstep (incl. `RULE CONSTANT_TIME`)**, **Auto-Contract Inference + Verified Reverse-Mode AD**, **Apple M3 Pro Metal Verified LLM Serving**, **Experimental `--backend cuda` (mock-ABI tested on CI; no NVIDIA GPU in CI)**, **Free-Threaded `3.13t`**, **TCB-Bound `PyVIR→C11` TV**, **VS Code `.vsix`** |
 | **Audience** | Engineering, Compiler, ML Systems, Quant/FinTech, Security, Data Platform, & DevEx/CI Teams |
 
 ---
@@ -33,7 +33,7 @@ Python is the universal language of ML/AI, quantitative finance, data engineerin
 | **Authoring Language** | Python | Python / Cython | Python DSL / C++ | `.rt` + AnTT | **Everyday Python (`@verified`)** |
 | **Mathematical Safety Proof** | None | None | None | Full ELF binary proof | **Proved on frozen `PyVIR` + `pyrattle-check` TCB + Live Z3 `QF_NIA` (lowering 4-way fuzzed)** |
 | **Zero-Copy Python Seam** | Native | Partial / GIL-bound | PyTorch-only | None (standalone ELF) | **CPython `abi3` (PEP 3118, DLPack, Arrow C Data Interface) + No-GIL Borrow Registry** |
-| **End-User Install** | `pip` | `pip` + LLVM / C++ | CUDA Toolkit | Rattle toolchain | **`1.95 MiB` wheel, zero `rustc`, zero external Rust/Py deps** |
+| **End-User Install** | `pip` | `pip` + LLVM / C++ | CUDA Toolkit | Rattle toolchain | **`~2.3 MiB` wheel, zero `rustc`, zero external Rust/Py deps** |
 | **CPU Multi-Core + GPU** | NumPy BLAS only | CPU / partial CUDA | NVIDIA GPU only | x86-64 AVX2/512 | **C11 NEON/AVX2 `prange` + Rust + Apple Metal GPU + Dynamic `libcuda` PTX** |
 | **AI Agent Self-Healing** | Unit tests only | Unit tests only | Unit tests only | Manual / proof agent | **Live Z3 `(get-model)` counterexamples + `pyrattle fix` + MCP v2** |
 
@@ -65,7 +65,7 @@ Python is the universal language of ML/AI, quantitative finance, data engineerin
 
 ## 3. Target User Personas, Use Cases & Measured Impact
 
-PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` maps directly to at least one persona's production workflow.
+PyRattle serves **5 primary engineering personas**. Every feature in `v3.0.0` maps directly to at least one persona's production workflow.
 
 ---
 
@@ -78,11 +78,11 @@ PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` ma
   3. **Standalone Verified LLM Serving:** `pyrattle-serve Meta-Llama-3.1-8B-Instruct.Q4_0.gguf --port 8080 --slots 4` (OpenAI-compatible `/v1/chat/completions` + SSE + Prometheus `/metrics` + optional `--speculative-draft`).
 - **Before vs. After:**
 
-| Metric | Pure Python / PyTorch | Unchecked C++ / Triton / `llama.cpp` | **PyRattle (`v1.6.0`)** |
+| Metric | Pure Python / PyTorch | Unchecked C++ / Triton / `llama.cpp` | **PyRattle (`v3.0.0`, Apple M3 Pro)** |
 |---|---|---|---|
-| **Meta Llama-3.1 8B (`Q4_0` + `q8_0`)** | Slow / heavy stack | Opaque C++, unproved | **`76.6 tok/s` prefill, `22.8 tok/s` decode (`96.4 GB/s` = 64.3% M3 Pro peak)**, `546` verified GPU kernels in `1` commit, `0` fallbacks |
-| **Meta Llama-3.2 1B & Qwen2.5-1.5B** | Heavy stack | Unproved kernels | **`476.5 / 113.6 tok/s` (1B)**; **`137.2 / 61.1 tok/s` (Qwen2.5 `Q4_K_M`)**; live verified QLoRA (`2.47s`, NLL `7.38 -> 0.0006`) |
-| **PyTorch 2.16 Drop-In (`torch_nn`)** | Baseline PyTorch | Manual C++ / graph breaks | **Beats PyTorch 2.16 on 5/5 ops** (`RMSNorm 1.70×`, `LogSoftmax 1.74×`, `FA2 Fwd+Bwd 1.19×`), **`0` graph breaks** |
+| **Meta Llama-3.1 8B (`Q4_0` + `Q6_K`)** | Slow / heavy stack | Opaque C++, unproved | **`25.61 tok/s` B=1 (`112.4 GB/s` = 74.9% M3 Pro peak), `57.20 tok/s` B=4, `97.17 tok/s` B=8**, `322` Metal dispatches (`B>1`), `0` fallbacks |
+| **Meta Llama-3.2 1B & Qwen2.5-1.5B** | Heavy stack | Unproved kernels | **`124.71 tok/s` B=1 / `277.02 tok/s` B=4 / `418.91 tok/s` B=8 (1B)**; **`61.1 tok/s` (Qwen2.5 `Q4_K_M`)**; live verified QLoRA |
+| **PyTorch 2.16.0 CPU Drop-In (`torch_nn`)** | Baseline PyTorch | Manual C++ / graph breaks | **Beats PyTorch `2.16.0` CPU on 3/4 verified LLM ops** (`RMSNorm 1.21×`, `SwiGLU 1.21×`, `Logit Softcap 2.03×`; `GeGLU 0.88×`), **`0` graph breaks** |
 | **FlashAttention-2 GQA (`32Q/8KV × 1024 × 64`)** | `145.23 ms` (`128 MiB` $O(T^2)$) | Hand-written GPU, race risk | **`23.92 ms` CPU (`179.8 GF/s`, `6.07×`, `0 MiB`)**; **`671.5 GF/s` Fwd / `710.3 GF/s` Bwd on Metal** |
 | **2048×2048 `f16` GEMM & 4M GELU** | `6.20–10.06 ms` (NumPy) | Unproved memory safety | **`4.37 TFLOP/s` Metal `f16` GEMM (`3.93 ms`)**; **`0.87 ms` GELU (`7.16×–11.6×`)**; GPU write races blocked pre-codegen |
 
@@ -166,7 +166,7 @@ PyRattle serves **5 primary engineering personas**. Every feature in `v1.6.0` ma
 | **Bug Diagnosis** | Guesswork from test failures | Heuristic warnings | **Live Z3 `(get-model)` concrete counterexamples** (`i=1, len(a)=2`) + Rust-style caret diagnostics |
 | **Autonomous Repair (`pyrattle fix` / MCP v2)** | Blind retry loops | None | **Multi-step CEGIS repairs 3+ bugs in 1 shot**, blocks vacuous specs, gates writes on `pyrattle-check` |
 | **PR Proof Gate (`pyrattle diff-proofs`)** | Partial test coverage | Style/type checks only | **Blocks PRs on any unproved kernel or regressed obligation** (`<1s` per PR, Markdown + JSON) |
-| **Proof Closure & CI Speed** | No formal proof | No solver backing | **19/19 modules, `1,024` obs, `520/520` Z3 `unsat`**; **39/39 CI stages in `94.3s`** |
+| **Proof Closure & CI Speed** | No formal proof | No solver backing | **29/29 modules, `2,307` obs, `1,301/1,301` Z3 `unsat`**; **68/68 CI stages (incl. `test_gate_teeth.py`)** |
 | **Environment Diagnostics & Hygiene** | Manual setup | Ad-hoc checks | **`pyrattle doctor --json`** live self-test, `pyrattle-mcp` injection hardening, PEP 740 attestations |
 
 - **Proof Scope:** Final `pyrattle-check` verification can never be bypassed by repair hooks; `pyrattle fix` defaults to dry-run preview (`--apply` requires explicit opt-in).
@@ -253,6 +253,7 @@ flowchart TD
 | `FLOAT_REASSOC_HIGHAM` | Certified Higham error bound enabling 4-lane SIMD tree reductions | TCB |
 | `AEGRAPH_REWRITE` | Certified algebraic rewrite (`x * 2 -> x << 1`, exact identities) | TCB |
 | `POST_INT` / `POST_F64` | Function `ensures(...)` postconditions hold on every return path | TCB + Z3 |
+| `CONSTANT_TIME` | Cryptographic secret-independence (forbids secret-dependent branches & secret-indexed loads/stores) | TCB |
 
 ---
 
@@ -309,7 +310,7 @@ flowchart TD
 ```text
 pyrattle/
 ├── Cargo.toml                         # Rust workspace (zero external crate dependencies)
-├── pyproject.toml                     # PyPI METADATA 2.1 package config (v1.6.0)
+├── pyproject.toml                     # PyPI METADATA 2.1 package config (v3.0.0)
 ├── action.yml                         # Reusable GitHub Action (`pyrattle diff-proofs`)
 ├── .github/workflows/
 │   ├── ci.yml                         # Multi-OS (macOS-14 + Ubuntu) × Python 3.9/3.11/3.13 abi3 + live Z3 CI
@@ -328,10 +329,10 @@ pyrattle/
 │   ├── llm/                           # Standalone `verified_llama`, `gguf_loader`, `speculative`
 │   ├── torch_nn.py, torch_bridge.py, hf_patch.py, autograd.py
 │   ├── fix.py, doctor.py, ci_tools.py, serve.py, _cli.py
-├── examples/                          # 19 verified modules (all proved `unsat` in Z3) + demos
-├── benchmarks/                        # 36 verification, red-team, fuzz, & benchmark suites (`test_v1`..`v32`)
+├── examples/                          # 29 verified modules (all proved `unsat` in Z3) + demos
+├── benchmarks/                        # Verification, red-team, fuzz, gate-teeth & benchmark suites
 ├── scripts/
-│   ├── run_ci.py                      # Unified 39-stage local & CI verification gate
+│   ├── run_ci.py                      # Unified 68-stage local & CI verification gate
 │   ├── build_wheel.py                 # Zero-dep PEP 427 platform wheel builder (`--portable`, `--manylinux`)
 │   └── build_sdist.py                 # Zero-dep deterministic PEP 625 sdist builder
 └── docs/                              # `quickstart.md`, `verification_model.md`, `pytorch_and_llm.md`
@@ -342,13 +343,13 @@ pyrattle/
 # 1. Verify local toolchain + live self-test
 python3 -m pyrattle._cli doctor
 
-# 2. Run the full 39-stage CI gate (Rust unit tests, release build, 36 Python suites, wheel venv test)
+# 2. Run the full 68-stage CI gate (Rust unit tests, release build, Python suites, gate teeth, wheel venv test)
 python3 scripts/run_ci.py
 
-# 3. Run strict external Z3 SMT closure across all 19/19 example modules (520/520 VCs unsat)
+# 3. Run strict external Z3 SMT closure across all 29/29 example modules (1,301/1,301 VCs unsat)
 python3 benchmarks/test_v19_smt_cuda.py --require-smt
 
-# 4. Build release wheel (~1.95 MiB) + source distribution (~355 KiB) + SHA256SUMS.txt
+# 4. Build release wheel (~2.3 MiB) + source distribution (~550 KiB) + SHA256SUMS.txt
 python3 scripts/build_wheel.py --portable
 python3 scripts/build_sdist.py
 ```
@@ -367,7 +368,7 @@ Whenever an engineer adds a new statement, builtin, or proof rule, **all 6 layer
 ## 9. Packaging, CI/CD & Release Pipeline
 
 - **PEP 427 Self-Contained Wheel (`scripts/build_wheel.py`):** Bundles `pyrattle`, `pyrattle-check`, `pyrattle-mcp`, the `8.4 KiB` C11 `libpyrattle_runtime.a`, all Python modules (`pyrattle.stdlib`, `pyrattle.llm`, `pyrattle.arrow_udf`, etc.), `LICENSE`, and full PyPI `METADATA 2.1` + `RECORD` SHA-256 hashes. Verified in `test_v5_release_wheel.py` inside a clean `/tmp` venv with **zero `rustc`** and **zero `numpy`**.
-- **PEP 625 Source Distribution (`scripts/build_sdist.py`):** Deterministic `tar.gz` (`355.4 KiB`, 95 files) containing Rust sources, Python package, examples, tests, and docs.
+- **PEP 625 Source Distribution (`scripts/build_sdist.py`):** Deterministic `tar.gz` (`~550 KiB`) containing Rust sources, Python package, examples, tests, licenses, and docs.
 - **GitHub Actions CI (`.github/workflows/ci.yml`):** Runs on `macos-14` (`arm64`) and `ubuntu-latest` (`x86_64`) across a **Python 3.9 / 3.11 / 3.13 `abi3` matrix**, enforcing live Z3 closure on both OSes and `PYRATTLE_PORTABLE=1` builds.
 - **GitHub Release & PyPI OIDC (`.github/workflows/release.yml`):** On tag push (`v*`), builds `macosx_11_0_arm64`, `manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`, and `sdist`, generates `SHA256SUMS.txt` + PEP 740 build provenance attestations, publishes a GitHub Release, and uploads to PyPI via OIDC Trusted Publishing.
 

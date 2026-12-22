@@ -29,6 +29,8 @@ INCLUDE_ROOT_FILES = [
     "SECURITY.md",
     "CODE_OF_CONDUCT.md",
     "LICENSE",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "action.yml",
 ]
 
@@ -40,8 +42,37 @@ INCLUDE_DIRS = [
     "examples",
 ]
 
-EXCLUDE_PARTS = {"__pycache__", ".pytest_cache", "target", "build", "dist", ".git", ".venv_torch"}
-EXCLUDE_SUFFIXES = {".pyc", ".pyo", ".so", ".dylib", ".a", ".o", ".whl", ".DS_Store"}
+EXCLUDE_PARTS = {
+    "__pycache__",
+    ".pytest_cache",
+    "target",
+    "build",
+    "dist",
+    ".git",
+    ".venv",
+    "venv",
+    ".venv_torch",
+    "models",
+}
+EXCLUDE_SUFFIXES = {
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dylib",
+    ".dll",
+    ".pyd",
+    ".a",
+    ".o",
+    ".whl",
+    ".vsix",
+    ".gguf",
+    ".safetensors",
+    ".pt",
+    ".pth",
+    ".key",
+    ".pem",
+    ".DS_Store",
+}
 
 
 def read_version() -> str:
@@ -87,7 +118,7 @@ def collect_source_files() -> List[Path]:
                 continue
             if any(part in EXCLUDE_PARTS for part in p.parts):
                 continue
-            if p.suffix in EXCLUDE_SUFFIXES or p.name == ".DS_Store":
+            if p.suffix in EXCLUDE_SUFFIXES or p.name == ".DS_Store" or p.name.startswith(".env"):
                 continue
             files.append(p)
     return sorted(set(files))

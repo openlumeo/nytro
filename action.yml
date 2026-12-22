@@ -18,7 +18,7 @@ inputs:
     required: false
     default: "true"
   pyrattle-version:
-    description: "PyRattle version to install from PyPI (leave empty to use local checkout)"
+    description: "PyRattle version to install from PyPI (leave empty to use local checkout if present)"
     required: false
     default: ""
 
@@ -39,10 +39,14 @@ runs:
 
     - name: Install PyRattle (when not already installed)
       shell: bash
+      env:
+        PYRATTLE_VERSION: ${{ inputs.pyrattle-version }}
       run: |
         if ! command -v pyrattle >/dev/null 2>&1; then
-          if [ -n "${{ inputs.pyrattle-version }}" ]; then
-            python3 -m pip install "pyrattle==${{ inputs.pyrattle-version }}"
+          if [ -n "$PYRATTLE_VERSION" ]; then
+            python3 -m pip install -- "pyrattle==$PYRATTLE_VERSION"
+          elif [ -f pyproject.toml ] && [ -d crates/pyrattle-cli ]; then
+            python3 -m pip install --no-build-isolation .
           else
             python3 -m pip install pyrattle
           fi
@@ -50,12 +54,16 @@ runs:
 
     - name: Run `pyrattle diff-proofs` & write GitHub Step Summary
       shell: bash
+      env:
+        INPUT_GIT_BASE: ${{ inputs.git-base }}
+        INPUT_REQUIRE_SMT: ${{ inputs.require-smt }}
+        INPUT_PATHS: ${{ inputs.paths }}
       run: |
         ARGS=()
-        if [ -n "${{ inputs.git-base }}" ]; then
-          ARGS+=(--git-base "${{ inputs.git-base }}")
+        if [ -n "$INPUT_GIT_BASE" ]; then
+          ARGS+=(--git-base "$INPUT_GIT_BASE")
         fi
-        if [ "${{ inputs.require-smt }}" = "true" ]; then
+        if [ "$INPUT_REQUIRE_SMT" = "true" ]; then
           ARGS+=(--require-smt)
         else
           ARGS+=(--smt)
@@ -63,5 +71,9 @@ runs:
         if [ -n "$GITHUB_STEP_SUMMARY" ]; then
           ARGS+=(--markdown "$GITHUB_STEP_SUMMARY")
         fi
-        # shellcheck disable=SC2086
-        pyrattle diff-proofs "${ARGS[@]}" ${{ inputs.paths }}
+        if [ -n "$INPUT_PATHS" ]; then
+          read -r -a PATH_ARGS <<< "$INPUT_PATHS"
+          pyrattle diff-proofs "${ARGS[@]}" "${PATH_ARGS[@]}"
+        else
+          pyrattle diff-proofs "${ARGS[@]}"
+        fi

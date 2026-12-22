@@ -166,7 +166,7 @@ def main() -> None:
         p = ROOT / "docs" / rel
         assert p.is_file() and p.stat().st_size > 200, f"Missing or empty docs page: {p}"
     wf_txt = (ROOT / ".github" / "workflows" / "docs.yml").read_text(encoding="utf-8")
-    assert "mkdocs build --strict" in wf_txt and "deploy-pages@v4" in wf_txt
+    assert "mkdocs build --strict" in wf_txt and "actions/deploy-pages@" in wf_txt
     print(f"  PASS: {len(md_refs)} docs pages (all 5 persona cookbooks + API + TCB) & GitHub Pages workflow verified")
 
     print("\nALL v36 `Slice[Struct]`, FIELD POSTCONDITIONS & 5-PERSONA DOCS GATES PASSED!")

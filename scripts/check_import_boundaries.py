@@ -42,12 +42,33 @@ HEAVY_OPTIONAL_ECOSYSTEM = {
 }
 
 
+def _is_type_checking_guard(test: ast.expr) -> bool:
+    if isinstance(test, ast.Name) and test.id == "TYPE_CHECKING":
+        return True
+    if isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING":
+        return True
+    return False
+
+
 def _collect_imports(py_file: Path, *, top_level_only: bool = False) -> List[Tuple[int, str]]:
     """Return `(lineno, module_name)` for all static & dynamic imports in `py_file`."""
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
     found: List[Tuple[int, str]] = []
 
-    def _visit_nodes(nodes: Iterable[ast.AST]) -> None:
+    def _record_call(node: ast.Call) -> None:
+        fn_name = ""
+        if isinstance(node.func, ast.Name):
+            fn_name = node.func.id
+        elif isinstance(node.func, ast.Attribute):
+            fn_name = node.func.attr
+        if fn_name in ("__import__", "import_module"):
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                found.append((node.lineno, node.args[0].value))
+            for kw in node.keywords:
+                if kw.arg == "name" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, str):
+                    found.append((node.lineno, kw.value.value))
+
+    def _visit_all(nodes: Iterable[ast.AST]) -> None:
         for node in nodes:
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -56,26 +77,34 @@ def _collect_imports(py_file: Path, *, top_level_only: bool = False) -> List[Tup
                 if node.module:
                     found.append((node.lineno, node.module))
             elif isinstance(node, ast.Call):
-                # Catch dynamic `__import__("foo")` or `importlib.import_module("foo")`
-                fn_name = ""
-                if isinstance(node.func, ast.Name):
-                    fn_name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    fn_name = node.func.attr
-                if fn_name in ("__import__", "import_module") and node.args:
-                    if isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
-                        found.append((node.lineno, node.args[0].value))
+                _record_call(node)
+
+    def _visit_top_level_stmts(stmts: Iterable[ast.stmt]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            if isinstance(stmt, ast.If):
+                _visit_all(ast.walk(stmt.test))
+                if not _is_type_checking_guard(stmt.test):
+                    _visit_top_level_stmts(stmt.body)
+                _visit_top_level_stmts(stmt.orelse)
+            elif isinstance(stmt, ast.Try):
+                _visit_top_level_stmts(stmt.body)
+                for h in stmt.handlers:
+                    _visit_top_level_stmts(h.body)
+                _visit_top_level_stmts(stmt.orelse)
+                _visit_top_level_stmts(stmt.finalbody)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+                _visit_top_level_stmts(stmt.body)
+                if hasattr(stmt, "orelse"):
+                    _visit_top_level_stmts(stmt.orelse)
+            else:
+                _visit_all(ast.walk(stmt))
 
     if top_level_only:
-        _visit_nodes(tree.body)
-        # Also inspect top-level `if` / `try` blocks (excluding `if TYPE_CHECKING:`)
-        for stmt in tree.body:
-            if isinstance(stmt, ast.Try):
-                _visit_nodes(stmt.body)
-                for h in stmt.handlers:
-                    _visit_nodes(h.body)
+        _visit_top_level_stmts(tree.body)
     else:
-        _visit_nodes(ast.walk(tree))
+        _visit_all(ast.walk(tree))
     return found
 
 
@@ -93,7 +122,9 @@ def check_boundaries() -> List[str]:
     for raw in cargo_toml.splitlines():
         s = raw.strip()
         if s.startswith("["):
-            in_deps = s == "[dependencies]"
+            in_deps = s == "[dependencies]" or s == "[build-dependencies]" or (
+                s.startswith("[target.") and s.endswith(".dependencies]")
+            )
             continue
         if in_deps and s and not s.startswith("#"):
             violations.append(f"TCB violation: `crates/pyrattle-checker/Cargo.toml` has external dep `{s}`")
@@ -108,8 +139,8 @@ def check_boundaries() -> List[str]:
         if _root_pkg(mod) in HEAVY_OPTIONAL_ECOSYSTEM:
             violations.append(f"Core entrypoint bloat: `python/pyrattle/__init__.py:{ln}` eagerly imports `{mod}`")
 
-    # Rule 3: Core `llm/` and `serve.py` stay dependency-free of heavy ML/data frameworks
-    llm_files = list((ROOT / "python" / "pyrattle" / "llm").glob("*.py")) + [ROOT / "python" / "pyrattle" / "serve.py"]
+    # Rule 3: Core `llm/**` and `serve.py` stay dependency-free of heavy ML/data frameworks
+    llm_files = list((ROOT / "python" / "pyrattle" / "llm").rglob("*.py")) + [ROOT / "python" / "pyrattle" / "serve.py"]
     for pf in sorted(llm_files):
         for ln, mod in _collect_imports(pf, top_level_only=False):
             if _root_pkg(mod) in HEAVY_OPTIONAL_ECOSYSTEM:

@@ -14,6 +14,7 @@ from `verified_gguf_bpe.py` and `verified_serving_kernels.py`:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import os
@@ -62,12 +63,18 @@ def _build_and_audit_guard(mod_name: str, filename: str) -> Tuple[Any, Dict[str,
     base = Path(os.environ.get("PYRATTLE_CACHE_DIR", str(Path.home() / ".cache" / "pyrattle")))
     out_dir = base / "guards" / f"{pyrattle.__version__}_{src_hash}" / "c"
     out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(out_dir, 0o700)
+    except OSError:
+        pass
 
     so_path = out_dir / f"{mod_name}.abi3.so"
+    so_sha_path = out_dir / f"{mod_name}.abi3.so.sha256"
     cert_path = out_dir / f"{mod_name}.pyrcert"
     pyvir_path = out_dir / f"{mod_name}.pyvir"
 
-    if not (so_path.is_file() and cert_path.is_file() and pyvir_path.is_file()):
+    cache_hit = so_path.is_file() and so_sha_path.is_file() and cert_path.is_file() and pyvir_path.is_file()
+    if not cache_hit:
         cli = pyrattle._bin_path("pyrattle")
         rt = pyrattle._runtime_lib_path()
         cmd = [cli, "build", str(src_path), "--out-dir", str(out_dir), "--backend", "c", "--runtime-lib", rt]
@@ -78,16 +85,32 @@ def _build_and_audit_guard(mod_name: str, filename: str) -> Tuple[Any, Dict[str,
         if proc.returncode != 0:
             raise RuntimeError(f"Failed to build verified guard `{mod_name}`:\n{proc.stdout}\n{proc.stderr}")
 
+    # 1. Independently verify `.pyrcert` against frozen `.pyvir` BEFORE dlopen!
     checker = pyrattle._bin_path("pyrattle-check")
     chk = subprocess.run(
         [checker, str(cert_path), "--pyvir", str(pyvir_path)],
         capture_output=True,
         text=True,
     )
-    if chk.returncode != 0 or "VERIFIED OK" not in chk.stdout:
+    if chk.returncode != 0 or "VERIFIED OK" not in chk.stdout or "witnesses_bound=true" not in chk.stdout:
         raise RuntimeError(
             f"No-Proof-No-Guard: `pyrattle-check` rejected `{mod_name}`:\n{chk.stdout}\n{chk.stderr}"
         )
+
+    # 2. Verify `.abi3.so` SHA-256 sidecar BEFORE dlopen (constant-time)!
+    actual_so_sha = hashlib.sha256(so_path.read_bytes()).hexdigest()
+    if cache_hit:
+        if not so_sha_path.is_file():
+            raise RuntimeError(f"No-Proof-No-Guard: missing binary integrity sidecar `{so_sha_path}`")
+        expected_so_sha = so_sha_path.read_text(encoding="utf-8").strip()
+        if not hmac.compare_digest(expected_so_sha, actual_so_sha):
+            raise RuntimeError(
+                f"No-Proof-No-Guard: `.abi3.so` SHA-256 mismatch for cached guard `{mod_name}` (possible tampering)"
+            )
+    else:
+        tmp_sha = out_dir / f"{mod_name}.abi3.so.sha256.tmp.{os.getpid()}"
+        tmp_sha.write_text(actual_so_sha + "\n", encoding="utf-8")
+        os.replace(tmp_sha, so_sha_path)
 
     loader = importlib.machinery.ExtensionFileLoader(mod_name, str(so_path))
     spec = importlib.util.spec_from_loader(mod_name, loader)
@@ -95,7 +118,21 @@ def _build_and_audit_guard(mod_name: str, filename: str) -> Tuple[Any, Dict[str,
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
 
+    # 3. Bind loaded native module's compiled-in PyVIR SHA-256 to `.pyvir` AND `.pyrcert`!
     pyvir_sha = hashlib.sha256(pyvir_path.read_bytes()).hexdigest()
+    manifest_fn = getattr(mod, "__pyrattle_manifest__", None)
+    if manifest_fn is None:
+        raise RuntimeError(f"No-Proof-No-Guard: `{mod_name}` missing __pyrattle_manifest__()")
+    mod_sha = str(manifest_fn().get("pyvir_sha256", ""))
+    if not hmac.compare_digest(mod_sha, pyvir_sha):
+        raise RuntimeError(
+            f"No-Proof-No-Guard: loaded binary pyvir_sha256 `{mod_sha}` != `.pyvir` SHA-256 `{pyvir_sha}`"
+        )
+    expected_cert_line = f"PYVIR_SHA256 {pyvir_sha}"
+    cert_lines = cert_path.read_text(encoding="utf-8").splitlines()
+    if not any(hmac.compare_digest(ln.strip(), expected_cert_line) for ln in cert_lines):
+        raise RuntimeError(f"No-Proof-No-Guard: `.pyrcert` does not bind `{pyvir_sha}` for `{mod_name}`")
+
     meta = {
         "module": mod_name,
         "pyvir_sha256": pyvir_sha,

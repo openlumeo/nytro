@@ -134,12 +134,18 @@ def build_verified_llm_kernels(
     base = Path(cache_dir or os.environ.get("PYRATTLE_CACHE_DIR", str(Path.home() / ".cache" / "pyrattle")))
     out_dir = base / "llm" / f"{pyrattle.__version__}_{src_hash}" / be
     out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(out_dir, 0o700)
+    except OSError:
+        pass
 
     so_path = out_dir / "ml_llama3_verified.abi3.so"
+    so_sha_path = out_dir / "ml_llama3_verified.abi3.so.sha256"
     cert_path = out_dir / "ml_llama3_verified.pyrcert"
     pyvir_path = out_dir / "ml_llama3_verified.pyvir"
 
-    if not (so_path.is_file() and cert_path.is_file() and pyvir_path.is_file()):
+    cache_hit = so_path.is_file() and so_sha_path.is_file() and cert_path.is_file() and pyvir_path.is_file()
+    if not cache_hit:
         cli = pyrattle._bin_path("pyrattle")
         rt = pyrattle._runtime_lib_path()
         cmd = [cli, "build", str(src_path), "--out-dir", str(out_dir), "--backend", be, "--runtime-lib", rt]
@@ -149,6 +155,34 @@ def build_verified_llm_kernels(
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(f"Failed to build verified LLM kernels ({be}):\n{proc.stdout}\n{proc.stderr}")
+
+    # 1. No-Proof-No-Run: audit `.pyrcert` via independent `pyrattle-check` BEFORE dlopen!
+    import hmac
+    checker = pyrattle._bin_path("pyrattle-check")
+    chk = subprocess.run(
+        [checker, str(cert_path), "--pyvir", str(pyvir_path)],
+        capture_output=True,
+        text=True,
+    )
+    if chk.returncode != 0 or "VERIFIED OK" not in chk.stdout or "witnesses_bound=true" not in chk.stdout:
+        raise RuntimeError(
+            f"No-Proof-No-Serve: `pyrattle-check` rejected `ml_llama3_verified` before dlopen:\n{chk.stdout}\n{chk.stderr}"
+        )
+
+    # 2. Verify `.abi3.so` SHA-256 integrity sidecar BEFORE dlopen!
+    actual_so_sha = hashlib.sha256(so_path.read_bytes()).hexdigest()
+    if cache_hit:
+        if not so_sha_path.is_file():
+            raise RuntimeError(f"No-Proof-No-Serve: missing binary integrity sidecar `{so_sha_path}`")
+        expected_so_sha = so_sha_path.read_text(encoding="utf-8").strip()
+        if not hmac.compare_digest(expected_so_sha, actual_so_sha):
+            raise RuntimeError(
+                "No-Proof-No-Serve: cached `ml_llama3_verified.abi3.so` SHA-256 mismatch (possible cache tampering)"
+            )
+    else:
+        tmp_sha = out_dir / f"ml_llama3_verified.abi3.so.sha256.tmp.{os.getpid()}"
+        tmp_sha.write_text(actual_so_sha + "\n", encoding="utf-8")
+        os.replace(tmp_sha, so_sha_path)
 
     loader = importlib.machinery.ExtensionFileLoader("ml_llama3_verified", str(so_path))
     spec = importlib.util.spec_from_loader("ml_llama3_verified", loader)

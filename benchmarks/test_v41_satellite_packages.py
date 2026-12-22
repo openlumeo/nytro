@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import subprocess
 import sys
@@ -16,14 +17,23 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "python"))
-sys.path.insert(0, str(ROOT / "packages" / "pyrattle-vllm"))
-sys.path.insert(0, str(ROOT / "packages" / "langchain-pyrattle"))
+INSTALLED_MODE = "--installed" in sys.argv
+if not INSTALLED_MODE:
+    sys.path.insert(0, str(ROOT / "python"))
+    sys.path.insert(0, str(ROOT / "packages" / "pyrattle-vllm"))
+    sys.path.insert(0, str(ROOT / "packages" / "langchain-pyrattle"))
 
 import numpy as np  # noqa: E402
 import pyrattle  # noqa: E402
 import pyrattle_vllm  # noqa: E402
 import langchain_pyrattle  # noqa: E402
+
+if INSTALLED_MODE:
+    for _mod in (pyrattle, pyrattle_vllm, langchain_pyrattle):
+        _p = str(Path(_mod.__file__).resolve())
+        assert str(ROOT / "packages") not in _p and str(ROOT / "python") not in _p, (
+            f"--installed expected installed site-packages wheel, got source tree: {_p}"
+        )
 
 
 def gate1_pyrattle_vllm() -> None:
