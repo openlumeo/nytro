@@ -826,7 +826,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             api_key=args.api_key,
         )
         ro_bufs, rw_bufs = model.gpu_pinnable_buffers_split()
-        rw_bufs = list(rw_bufs) + srv.pinnable_kv_buffers()
+        rw_bufs = list(srv.pinnable_kv_buffers()) + list(rw_bufs)
         if draft_model is not None:
             d_ro, d_rw = draft_model.gpu_pinnable_buffers_split()
             ro_bufs = list(ro_bufs) + list(d_ro)

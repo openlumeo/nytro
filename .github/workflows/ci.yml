@@ -52,7 +52,7 @@ jobs:
       - name: Run full PyRattle CI + zero-rustc standalone wheel verification
         run: python scripts/run_ci.py
 
-      - name: Verify live 27/27 Z3 SMT closure on Linux & macOS
+      - name: Verify live 28/28 Z3 SMT closure on Linux & macOS
         run: python benchmarks/test_v19_smt_cuda.py --require-smt
 
       - name: Run live CI speed-regression & parity ruler (zero-theater)
@@ -110,3 +110,4 @@ jobs:
         run: |
           python -m pip install --no-deps --no-index dist/pyrattle-*.whl
           pyrattle doctor --json
+          python -c "import pyrattle; print('Installed pyrattle', pyrattle.__version__)"

@@ -1,5 +1,16 @@
 # Changelog
 
+## `v2.11.0` (2026-12-22)
+- **23-Kernel Verified LLM PTX 8.0 Suite (`Q4_K` + `T_TILE=4` Weight-Reusing Batched GEMMs + 1-Dispatch Batched Attention) & Sub-Slice VRAM Aliasing (`codegen_cuda.rs`, `verified_llama.py`, `serve.py`):**
+  - Expanded `--backend cuda` from 15 → **23 verified LLM PTX 8.0 (`sm_80`) kernels** (`124,550 B` strict 7-bit ASCII PTX, assembled by `ptxas -arch=sm_89` with **0 errors and 0 register spills**, 12–60 regs/thread), adding `q4_k_gemv_f32`, `q4_k_gemm_f32`, `q6_k_gemm_f32`, `q8_0_gemm_f32`, `q4_0_gate_up_swiglu_gemm_f32`, `q4_0_qkv_gemm_f32`, `batched_rope_kv_append_f32`, and `batched_flash_attn_gqa_decode_f32`, plus upgrading all quantized GEMMs to 4-row (`T_TILE=4`) weight-reusing CTA tiling.
+  - Added sub-slice VRAM aliasing + superset promotion in `pyr_cuda_pin_find_range` so zero-copy `slot_k_caches[s][l]` views share exact VRAM offsets inside unified `k_pools[l]` with zero duplicate allocation or stale-cache copies.
+- **Live NVIDIA L4 (`sm_89`, Ubuntu 24.04) Real HuggingFace `Q4_K_M` GGUF & Multi-Client `B=1/4/8` Continuous Batching (`benchmarks/baselines/nvidia_l4_v2110_baseline.json`):**
+  - **Real HuggingFace `Qwen/Qwen2.5-1.5B-Instruct-GGUF` (`qwen2.5-1.5b-instruct-q4_k_m.gguf`, `L=28`, `V=151,936`, `Q4_K + Q6_K`, `0.81 GB`, `808/808` pinned VRAM buffers, `0` fallbacks):** **`169.64 tok/s`** prefill, **`105.84 tok/s`** streaming decode generating fluent English + live HTTP `pyrattle-serve --backend cuda` (`X-PyRattle-Backend: cuda`, `17+25 => '42'`), and continuous batching **`117.64 (B=1) → 283.70 (B=4, parity 1.001e-05) → 324.08 tok/s (B=8)`**.
+  - **Continuous Batching (`Q4_0`, `V=128K`, `0` fallbacks):** Llama-3.2 1B **`251.10 (B=1) → 622.91 (B=4) → 694.99 tok/s (B=8, 162 disp/step)`**; Llama-3.1 8B **`51.28 (B=1) → 120.42 (B=4) → 131.95 tok/s (B=8, 322 disp/step)`**; fused SwiGLU **`250.2 GB/s`** (`3.26×` PyTorch CUDA fp16).
+- **Public Launch Readiness (`README.md`, `.github/workflows/{ci,release}.yml`):**
+  - Rewrote `README.md` into a developer-ready GitHub landing page with quickstart, side-by-side receipt-locked Apple M3 Pro + NVIDIA L4 tables, 5-persona overview, and links to `docs/` & `CHANGELOG.md`.
+  - Hardened `.github/workflows/ci.yml` (`28/28` Z3 label, offline wheel version probe) and `.github/workflows/release.yml` (dynamic `${{ github.repository }}`, CycloneDX v4+ SBOM command + JSON fallback, standalone `pyrattle-check` release tarball).
+
 ## `v2.10.0` (2026-12-22)
 - **Out-of-the-Box `pyrattle-serve --backend cuda`, 15-Kernel Full Prefill+Decode PTX 8.0 & Multithreaded CUDA Context Binding (`codegen_cuda.rs`, `python/pyrattle/llm/{__init__,verified_llama}.py`, `python/pyrattle/serve.py`):**
   - Added 2 verified prefill PTX kernels (`transpose_01_3d_f32` and causal `flash_attn_gqa_kvcache_f32` -> **15/15** verified LLM PTX kernels assembled cleanly by `ptxas -arch=sm_89` at `49,122 B` PTX) so **both prefill and decode** execute 100% on NVIDIA GPU with `0` CPU fallbacks.

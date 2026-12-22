@@ -1,147 +1,144 @@
-# `pyrattle` (v2.10.0 — Formally Verified Everyday Python: Live NVIDIA L4 `pyrattle-serve --backend cuda` `247.00` / `50.20 tok/s` + Apple M3 Pro `419` / `97.2 tok/s` + TCB-Bound `PyVIR→C11` TV + Ubuntu `x86_64` 28/28 Z3 Closure)
+# `pyrattle` (`v2.11.0`) — Formally Verified Everyday Python
 
-**PyRattle hardens the everyday Python layer** (formally verified `f16` mixed-precision & `int8`/`q4_0` quantized LLM inference, `RoPE` / `SwiGLU`, Transformer forward + backward autograd kernels, zero-copy PyTorch `torch.library` / `torch.compile` integration, Apple Silicon Metal GPU GEMM & FlashAttention-2, LLaMA-3 / Qwen GQA & KV-cache prefill/decode, columnar data pipelines, fixed-point financial engines, zero-copy security parsers/codecs, multi-core CPU `prange`, and Hopper PTX) by compiling a `@verified` Python subset through a frozen `PyVIR` IR into:
+> **Native C11 / Apple Metal / NVIDIA CUDA PTX speed from everyday Python — mathematically proved safe on a frozen IR (`PyVIR`) and checked by a zero-dependency Trusted Computing Base (`pyrattle-check`).**
 
-0. **Real Meta Llama-3.1 8B & Llama-3.2 1B End-to-End Formally Verified GGUF Inference + Live Real QLoRA Fine-Tuning ([ml_llama3_verified.py](examples/ml_llama3_verified.py) + [verified_llama.py](examples/verified_llama.py) + [gguf_loader.py](examples/gguf_loader.py) + [run_verified_llama_gguf.py](examples/run_verified_llama_gguf.py) + [qlora_real_llama1b.py](examples/qlora_real_llama1b.py))** — 16 verified kernels (140 obligations, `witnesses_bound=true`) in one `.abi3.so` + a zero-dependency mmap GGUF v2/v3 parser (`F32`/`F16`/`Q4_0`/`Q4_1`/`Q8_0`/`Q4_K`/`Q6_K`, bit-exact `Q4_0` repack, interleaved→NeoX RoPE row un-permutation, `rope_freqs.weight`, embedded byte-level Llama-3 BPE tokenizer) run **real Meta Llama-3 checkpoints with zero PyTorch / zero llama.cpp / zero CPU fallbacks**. `with pyrattle.metal_batch(mod):` + dynamic RAII `pyrattle.metal_pin(...)` execute an entire 32-layer decode step (**546 verified GPU kernels**) in **1 single `MTLCommandBuffer` commit**, with **fused-dequant-in-SRAM `32×32` `simdgroup_float8x8` Metal `q4_0` prefill GEMM (`1.33 TFLOP/s` on `[128,4096]×[4096,4096]`)**, verified **`q8_0_gemv_f32` (`20.6×` more accurate LM-head preserving `Q6_K` precision)**, 128-thread `float4` SIMD-group Metal RMSNorm, 4-lane `D=128` FlashAttention-2, and `68.2 GB/s` `uchar4` `q4_0` GEMV. **Live on Apple M3 Pro (150 GB/s unified RAM):**
-   - **Real Meta Llama-3.1 8B Instruct (`Q4_0` + `q8_0` LM-head, 4.48 GB, 32 layers, 128K vocab):** **76.64 tok/s** prefill (`3.78×` speedup via fused `simdgroup_float8x8`), **20.84–22.83 tok/s** decode (**93.4–96.4 GB/s effective = up to 64.3% of M3 Pro peak**), `546` verified GPU kernels in `1.00` commit/tok, `0` CPU fallbacks.
-   - **Real Meta Llama-3.2 1B Instruct (`Q4_0` + `q8_0` LM-head, 0.83 GB, 16 layers):** **476.52 tok/s** prefill (`4.28×` speedup!), **100.75–113.63 tok/s** decode (**83.3 GB/s effective**), `274` verified GPU kernels in `1.00` commit/tok, `0` CPU fallbacks.
-   - **Live Real Meta Llama-3.2 1B Verified QLoRA Fine-Tuning (`qlora_real_llama1b.py`):** 25 verified Adam steps in **2.47s** over frozen 4-bit weights (`1,042,432` LoRA params = `0.084%` of 1.24B, NLL `7.386 -> 0.0006`, frozen-weight SHA-256 bit-identical), shifting live greedy output from `'PyRattle is PyRattle.'` to `'Titanium-Falcon verified engine.'`.
-   - **Drop-In `pyrattle.torch_nn` + Auto-Hybrid Metal/C11 (`test_v18_torch_nn.py`):** 1-line `VerifiedRMSNorm`, `VerifiedGELU`, `VerifiedLogSoftmax`, `VerifiedFlashAttention`, `VerifiedTransformerBlock`, and `replace_with_verified(model)` (4/4 layers swapped in-place, `dx_err=2.33e-9`). With NEON-vectorized `pyr_vec_expf`/`pyr_vec_tanhf` C11 + Metal GPU FlashAttention-2 (sharing identical `PyVIR` SHA-256), PyRattle beats native PyTorch 2.16 on **5/5 ops** (`RMSNorm 1.70×`, `GELU 1.04×`, `LogSoftmax 1.74×`, `FA2 Fwd 1.10×`, `FA2 Fwd+Bwd 1.19×`) with `0` graph breaks under `torch.compile(fullgraph=True)`.
-   - **Standalone `pyrattle.llm` + Fused `q4_k_gemm_f32` (`1.69 TFLOP/s`) & Live Real Qwen2.5-1.5B `Q4_K_M` (`test_v21_standalone_qwen25.py`):** 20 verified LLM kernels (185 obligations, `41/41` Z3 `unsat`) packaged directly inside the wheel alongside `pyrattle-serve`; live Apple M3 Pro Metal GPU inference on HuggingFace `Qwen2.5-1.5B-Instruct-Q4_K_M.gguf` (`L=28, V=151,936, Q6_K` LM-head, `1.07 GB`, `808/808` zero-copy pinned Metal buffers, `0` fallbacks) achieves **137.2 tok/s prefill** and **61.1 tok/s decode**.
-   - **100% Verified Lossless Speculative Decoding (`pyrattle.llm.speculative`, `test_v22_speculative_decode.py`):** Pairs verified `Llama-3.2 1B` (draft) + `Llama-3.1 8B` (target) with KV-offset multi-token target verification (`verify_tokens_at_pos`, `err=1.43e-6`), small-`T` weight-reusing Metal GEMM fast path, and O(1) KV-cache rollback (`48/48 = 100.0%` bit-exact greedy parity with standalone 8B).
-   - **Verified `while` Loops + `decreases(...)` Termination Proofs & Path-Sensitive `if/elif/else` (`examples/verified_while_demos.py`, `test_v23_while_termination.py`):** Full inductive `invariant(...)` + well-founded `decreases(...)` termination verification (`RULE WHILE_TERM` in `.pyrcert`, lockstep `pyrattle-check` TCB audit, `66/66` live Z3 `unsat`), powering a formally verified **LZ4 Block Decompressor** (**`18.16 GB/s`**, `1,305.5×` Python, 64/64 hostile zip-bombs safely returning `-1`), **Limit Order-Book Matching Engine** (**`182.4M fills/s`**, `73.3×` Python), and **Binary Search** (`0.35 µs/query`, `13.5×` Python).
-   - **Multi-Value `Tuple[T0, T1, ...]` Returns + Tier-1 Z3 SMT Escalation (`examples/verified_v11_expressiveness.py`, `test_v25_tuples_smt_escalation.py`):** Arbitrary-arity verified tuple returns across C11/Rust/`abi3`/VM/TCB + automatic Tier-1 Z3 `QF_NIA` escalation (`RULE BOUNDS_SMT <buf> VC_SHA256 <hex>`) independently reconstructed & re-verified by `pyrattle-check`, powering a **2.96 GB/s RFC 3629 UTF-8 Validator**, **Streaming LEB128 Varint Decoder**, **Modulo Ring Buffer**, and **Nonlinear Strided Tile Buffer** (`37/37` Z3 `unsat` in `8 ms`).
-   - **1-Line `pyrattle.patch_huggingface(model)` + Multi-Slot `pyrattle-serve` + 2D/LLM `--backend cuda` PTX (`test_v26_hf_serve_cuda2d.py`):** In-place No-Proof-No-Patch hardener for HuggingFace Llama/Qwen2/Mistral (`RMSNorm`, `SwiGLU MLP`, `GELU`, `LogSoftmax`; `eval_err=9.54e-7`, `grad_err=1.19e-6` on PyTorch 2.16), multi-slot KV-cache pool (`--slots N`) + `--speculative-draft` + Prometheus `/metrics` in `pyrattle-serve`, and warp-shuffle PTX 8.0 (`sm_80`) `rmsnorm_2d_f32` / `q4_0_gemv_f32` / `add_bias_2d_f32` / `swiglu_f32` kernels (`7,705` bytes PTX, `0` fallbacks).
-   - **v2.10.0 Out-of-the-Box `pyrattle-serve --backend cuda`, 15-Kernel Full Prefill+Decode PTX & Multithreaded CUDA Context Binding (`verified_llama.py`, `llm/__init__.py`, `serve.py`, `codegen_cuda.rs`, `nvidia_l4_v2100_baseline.json`):**
-     - Added 2 verified prefill PTX kernels (`transpose_01_3d_f32`, `flash_attn_gqa_kvcache_f32` -> **15/15** verified LLM PTX kernels assembled cleanly by `ptxas -arch=sm_89`) and per-thread `cuCtxSetCurrent` binding in `pyr_cuda_init()` so multithreaded `ThreadingHTTPServer` workers execute with `0` CPU fallbacks.
-     - Wired `gpu_pinnable_buffers_split()`, `pinned_gpu()`, `cuda_batch`, `_cuda_upload`/`_cuda_readback`, auto NVIDIA GPU detection (`backend="auto"`), `--backend cuda` CLI, and `/health` CUDA telemetry across `VerifiedLLaMA3Model`, `pyrattle.llm`, and `pyrattle-serve`.
-     - **Live NVIDIA L4 (`sm_89`, Ubuntu 24.04) through real `VerifiedLLaMA3Model` + `pyrattle-serve --backend cuda` (`0` CPU fallbacks, `1.0` commit/tok):**
-       - CUDA vs CPU C11 parity: `prefill_err = 4.053e-06`, `decode_err = 5.841e-06`, `13/13` bit-exact tokens, `prefix_reused = 8`, multithreaded HTTP `/v1/chat/completions` (`1,625` GPU dispatches, `0` fallbacks).
-       - **Llama-3.2 1B (`Q4_0`, `V=128K`):** **`247.00 tok/s` (`4.05 ms/tok`, `171.7 GB/s` = 57.2% peak)** + `204.6 tok/s` prefill.
-       - **Llama-3.1 8B (`Q4_0`, `V=128K`):** **`50.20 tok/s` (`19.92 ms/tok`, `211.9 GB/s` = 70.6% of L4 300 GB/s peak)** + `35.2 tok/s` prefill.
-   - **v2.9.0 Live NVIDIA L4 (`sm_89`) Hardware Validation, 13-Kernel PTX 8.0 LLM Suite & Ubuntu 24.04 `x86_64` Closure (`codegen_cuda.rs`, `test_v49_nvidia_cuda_l4.py`, `benchmarks/baselines/nvidia_l4_v290_baseline.json`):**
-     - Expanded zero-CUDA-SDK `--backend cuda` PTX 8.0 (`sm_80`, assembled cleanly by `ptxas -arch=sm_89` with 0 errors and 12–40 regs/thread) from 5 → **13 verified LLM kernels** (`rmsnorm_2d_f32`, `add_bias_2d_f32`, `q4_0_gemv_f32`, `q4_0_gemm_f32`, `q4_0_gate_up_swiglu_gemv_f32`, `q4_0_qkv_gemv_f32`, `q8_0_gemv_f32`, `q6_k_gemv_f32`, `rope_3d_pos_f32`, `kv_cache_append_3d_f32`, `flash_attn_gqa_decode_f32`, `swiglu_f32`, `vec_add_scaled_f32`) with persistent VRAM pinning (`pyrattle.cuda_pin`), deferred-sync batching (`pyrattle.cuda_batch`), and Primary CUDA Context interop (`cuDevicePrimaryCtxRetain`) alongside PyTorch CUDA.
-     - **Live NVIDIA L4 (24 GB, 300 GB/s GDDR6, Driver `580.82.07`, Ubuntu 24.04 `x86_64`, PyTorch `2.14.1+cu130`, `cpu_fallbacks=0`):**
-       - **13/13 LLM PTX kernels** bit-accurate vs NumPy `f64` (`max_err = 0.000e+00` to `3.165e-05`), plus `gpu_swiglu`/`gpu_axpy_relu` (`8.94e-08` / `8.88e-16`).
-       - **Fused `q4_0_gate_up_swiglu` `[14336×4096]`:** **`264.4 µs` (`250.2 GB/s` = 83.4% of L4 peak, `3.26×` faster than PyTorch CUDA fp16 `862.4 µs`)**.
-       - **Full End-to-End Verified Decode (`0` fallbacks, `1.0` commit/tok):** Llama-3.2 1B (`Q4_0`, `V=128K`) **`171.55 tok/s` (`5.83 ms/tok`, `119.3 GB/s`, `210` PTX kernels/tok)**; Llama-3.1 8B (`Q4_0`, `V=128K`) **`40.81 tok/s` (`24.50 ms/tok`, `172.3 GB/s` = 57.4% peak, `418` PTX kernels/tok)**.
-     - **Ubuntu 24.04 `x86_64` Live Validation (`GCC 13.3.0`, `Python 3.13.18`, `Z3 4.8.12`):** Fixed `tactic.default_tactic=smt` across compiler + TCB so all **28/28 modules (`2,033` obligations, `1,128/1,128` SMT-LIB2 VCs)** prove `unsat` in `5.7s` on Ubuntu LTS Z3 4.8.12!
-   - **v2.8.0 Receipt-Locked Docs, AST Boundaries, Adaptive-K Speculation & `OECP-1.0` L0 (`test_v48_neuralsplice_upgrades.py`):**
-     - SHA-256-pinned hardware receipts (`scripts/sync_docs_numbers.py --check`) + 5-rule AST import-boundary linter (`scripts/check_import_boundaries.py`), `AdaptiveKController` (`K=0` auto-park + zero-RAM N-gram lookup + near-tie serial replay guard: prose `20.78 → 26.04 tok/s`, code `23.13 → 25.22 tok/s`, `40/40` bit-exact), and `OECP-1.0` Level-0 (`/.well-known/oecp`, `/v1/oecp/stats`, `return_token_ids`, `cold_cache`) in `pyrattle-serve`.
-   - **v2.7.0 Track-A Moat & Track-B Throughput (`test_v46_track_a_moat.py`, `test_v47_track_b_spec_q8kv_batched.py`):**
-     - **Track A (Verification Moat):** Live zero-theater `--live-ci` speed-regression gate in CI, production LLM `FP_FINITE` closure (`examples/verified_llm_finite.py`, 5 Transformer kernels proved NaN/Inf-free via lockstep `max`-dominance + finite-trichotomy + `MutSlice` write checks), and **TCB-bound Certified `PyVIR→C11` Translation Validation** (`pyrattle-check --tv --c-src`, `297/297` live Z3 `unsat` across loops, 2D/3D strides & `q4_0` bit-ops in `7.6 ms`, rejecting 1-byte C11/SMT2 tampering).
-     - **Track B (Bandwidth-Wall & Concurrency):** **33 verified kernels** in `ml_llama3_verified.py` (`438` obligations, **`108/108` Z3 `unsat`**) adding verified Tree-Attention speculation (`VerifiedTreeSpeculativeDecoder`), **4×-compressed `q8_0` KV-cache** (`25.8 tok/s` & `17.8 MB` vs `67.1 MB` on real Llama-3.1 8B, `16/16` greedy match), and **1-dispatch batched multi-slot Metal attention** (`2,562 → 322` dispatches/step, `rope_kv_attn` `27.14 → 2.42 ms` = **`11.2×` faster**):
-       - Real Meta Llama-3.2 1B (`0.78 GB`): `B=1` **`124.71 tok/s`**, `B=4` **`277.02 tok/s (+22.7%)`**, `B=8` **`418.91 tok/s (+36.5%)`** (`162` disp, `cpu_fallbacks=0`).
-       - Real Meta Llama-3.1 8B (`4.39 GB`): `B=1` **`25.61 tok/s` (`112.4 GB/s` = 74.9% peak)**, `B=4` **`57.20 tok/s (+14.2%)`**, `B=8` **`97.17 tok/s (+31.5%)`** (`322` disp, `cpu_fallbacks=0`).
-   - **v2.6.0 Fused QKV & Gate+Up+SwiGLU + `8×32` `simdgroup_float8x8` Small-T Metal Matrix-Core GEMM & Speed-Regression Ruler (`scripts/bench_llm_regression.py`, `test_v45_fused_qkv_swiglu_metal.py`):**
-     - 4 newly verified fused kernels (**28 verified kernels**, `305` obligations, **`69/69` live Z3 `unsat`**) + 5 KiB `8×32` `simdgroup_float8x8` small-T GEMM (`T <= 8`) gated against the `v2.5.0` hardware baseline on Apple M3 Pro (`cpu_fallbacks=0`, `1.00` commit/step):
-       - Real Meta Llama-3.2 1B (`0.78 GB`, `B=4` parity `3.08e-5`): `B=1` **`124.43 tok/s` (`+6.2%`, `98.7 GB/s`, `210` disp)**, `B=4` **`225.74 tok/s`**, `B=8` **`306.97 tok/s` (`+31.8%`)**.
-       - Real Meta Llama-3.1 8B (`4.39 GB`, `B=4` parity `4.00e-5`): `B=1` **`41.22 ms` (`106.4 GB/s` = 70.9% of M3 Pro peak, `418` disp)**, `B=4` **`50.07 tok/s` (`+7.3%`)**, `B=8` **`73.91 tok/s` (`+74.4%`, `ffn_down` `2.69×` faster)**!
-   - **v2.5.0 Zero-SRAM Batched LM-Head Metal GEMMs, Bounded `exp(x)` `FP_FINITE` & Certified `PyVIR→C11` Translation Validation (`test_v43`–`test_v44`):**
-     - **Metal Continuous-Batching Rocket Boost (`test_v43_batched_lmhead_metal.py`):** Zero-SRAM `pyr_mtl_q4_0_gemm_f32_smallt` PSO + verified `q6_k_gemm_f32` / `q8_0_gemm_f32` batched 128K LM-head shaders (24 verified kernels in `ml_llama3_verified.py`, `46/46` Z3 `unsat`) + per-slot isolated scratch pushing live Apple M3 Pro real-GGUF scaling to **Llama-3.2 1B `108.6 (B=1) → 225.2 (B=4) → 226.4 tok/s (B=8, 2.09×)`** and **Llama-3.1 8B `21.1 (B=1) → 45.0 tok/s (B=4, 2.13×)`** (`cpu_fallbacks=0`).
-     - **Bounded `exp(x)` `FP_FINITE` Lemma & Certified `PyVIR→C11` TV (`examples/verified_bounded_exp_finance.py`, `pyrattle.translation_validation`, `test_v44_exp_finite_and_tv.py`):** Lockstep `float_upper` (`x <= 80.0`, `exp(-nonneg)`, `exp(min(..., 0.0))`) proving Black-Scholes & Softmax `NaN`/`Inf`-free while still rejecting unbounded `exp(x)`, plus live Z3 `QF_UFNRA` symbolic translation validation proving C11 lowering equivalence and catching 1-op C11 tampering.
-   - **v2.4.0 Live Batched Metal GGUF Serving, Satellite Packages & Governance (`test_v40`–`test_v42`):**
-     - **Live Metal Continuous-Batching GGUF Serving (`test_v40_live_batched_metal_serving.py`):** 22 verified kernels in `ml_llama3_verified.py` (`43/43` Z3 `unsat`), `decode_batch_step(...)` executing `B` concurrent sequences in 1 `MTLCommandBuffer` commit (`max_logit_err=1.46e-06`), wired into `VerifiedLLMServer(continuous_batching=True)`. **Live M3 Pro measured real-GGUF scaling (`cpu_fallbacks=0`):** Llama-3.2 1B `100.94 (B=1) → 138.02 (B=4) → 145.86 tok/s (B=8)`; Llama-3.1 8B `20.69 (B=1) → 29.99 (B=4) → 33.20 tok/s (B=8)`.
-     - **Zero-Core-Bloat Satellite Packages & Standalone TCB (`packages/pyrattle-vllm/`, `packages/langchain-pyrattle/`, `scripts/build_checker_dist.py`, `test_v41_satellite_packages.py`):** `pyrattle-vllm` (`No-Proof-No-Register` + CUDA-graph replay gate), `langchain-pyrattle` (`No-Proof-No-Tool`), and standalone `pyrattle-check` auditor tarball (`368 KiB`).
-     - **Repair Hooks, JSONL Proof Events & Conformance Kit (`pyrattle.repair_hooks`, `pyrattle.proof_events`, `pyrattle.conformance`, `test_v42_hooks_events_conformance.py`):** `SpecFreeze`, `RepairBudget`, default-deny `ApprovalGate`, read-only `pyrattle.proof_event.v1` JSONL stream, `BackendConformance`/`ArrowUDFConformance`, and versioned `compute_jit_cache_key(...)`.
-   - **Phase 1–3 Local LLM Serving Throughput, Modern MoE/FP4/FP8 & Engineering Discipline (`v2.3.0`, `test_v37`–`test_v39`):**
-     - **Discipline & Lockstep (`test_v37_phase1_discipline.py`):** Automated 6-layer lockstep parity across **21/21 proof rules**, explicit attested `KernelTable` with zero silent fallback (`No-Proof-No-Select`), `.pyrcert` `FORMAT_VERSION` (`v1`/`v2`) + threat-model caps, `STABILITY_TIERS`, `AGENTS.md`, `CODEOWNERS`, and `f64` logit-KL model-accuracy gate (`max_KL=5.61e-05`).
-     - **High-Throughput Local Serving (`examples/verified_serving_kernels.py`, `pyrattle.llm.engine`, `test_v38_phase2_serving_throughput.py`):** 6 formally verified serving kernels (**81 obligations, `29/29` Z3 `unsat`** — `paged_kv_write_f32`, `paged_kv_write_q8_0` 4× KV compression, `paged_attention_decode_f32`, `sliding_window_kv_write_f32`, draft-free `ngram_draft_lookup_i32`, `verify_distinct_slots_i32`), continuous-batching single-owner engine (`plan_step` + chunked prefill + `PagedKVAllocator` + proof-bound SHA-256 `HashPrefixCache`), lossless `T > 0` speculative sampling, `/ready` + `/load` + Prometheus metrics, and `1/4/8` client concurrency scaling.
-     - **Verified GGUF/BPE, NVFP4/MXFP8/MoE & `RULE BATCH_INVARIANT` (`examples/verified_gguf_bpe.py`, `examples/verified_moe_nvfp4.py`, `examples/verified_struct_mask_batch.py`, `test_v39_phase3_gguf_moe_mask.py`):** Formally verified GGUF v2/v3 header & tensor-table validator + bounded BPE merge loop + UTF-8 safe SSE splitter (`49/49` Z3 `unsat`), native E2M1 `NVFP4` & E4M3 `MXFP8` GEMV + fused Top-K MoE SwiGLU (`32/32` Z3 `unsat`), structured-output vocab bitmask, and structural **`RULE BATCH_INVARIANT`** (`ensures(batch_invariant(out))`) proving bit-exact batch=1 vs batch=8 invariance (`3/3` Z3 `unsat`).
-   - **Independent Z3 SMT-LIB 2.6 Closure + `pyrattle doctor` & Portable Packaging (`test_v19_smt_cuda.py`, `test_v24_doctor_and_packaging.py`):** **26/26 verified example modules (`1,709` obligations, `1,051/1,051` SMT-LIB2 VCs including nonlinear `QF_NIA`, `WHILE_TERM`, `LocalArray`, `FP_FINITE`, `Slice[Struct]`, Dynamic-Huffman DEFLATE/`zlib`/`gzip`, Paged-KV, GGUF/BPE, NVFP4/MXFP8/MoE, and `BATCH_INVARIANT`) proved `unsat` live via `z3 5.5.0`**.
-   - **Full Dynamic-Huffman `zlib`/`gzip`, Zero-Copy `Slice[Struct]` & 5-Persona Docs Site (`test_v35_deflate_zlib_full.py`, `test_v36_struct_slices_docs.py`):**
-     - **Full RFC 1951 Dynamic-Huffman DEFLATE + RFC 1950 `zlib` + RFC 1952 `gzip` (`examples/verified_deflate_full.py`):** **393 obligations (`380/380` Z3 `unsat`)**, zero heap, bit-exact vs CPython `zlib`/`gzip` across L0/L1/L6/L9 & multi-block streams at **`177.6 MiB/s`**, `66/66` hostile zip-bombs/corrupt streams returning `-1`.
-     - **Zero-Copy `Slice[Struct]` / `MutSlice[Struct]` & Field Postconditions (`examples/verified_struct_slices.py`):** Direct zero-copy NumPy structured arrays (`cls.numpy_dtype()`), mixed-type SoA `Slice[Tick]`, and `ensures(result.<field> >= 0)` / `ensures(finite(result.<field>))` audited in lockstep by `pyrattle-check` (`42` obligations, `16/16` Z3 `unsat`).
-     - **5-Persona Docs Site (`docs/` + `mkdocs.yml` + `.github/workflows/docs.yml`):** 10-page MkDocs Material documentation & cookbooks ready for GitHub Pages.
-   - **Built-In `pyrattle lsp` IDE Server & `@verified_struct` Value Records (`test_v33_lsp_server.py`, `test_v34_structs_and_live_data.py`):**
-     - **IDE DX (`pyrattle lsp` + `editors/vscode/`):** Zero-dependency LSP 3.17 stdio server with live Z3 concrete counterexample squiggles, TCB-certified Hover & CodeLens proof badges, and **1-click CEGIS Quick Fix (`WorkspaceEdit`)** gated by `pyrattle-check`.
-     - **Value Structs (`@verified_struct`) & Chunked Arrow:** Stack-allocated scalar structs (`Quote`, `BookState`, `Fill`, `ParseCursor`, `ScanSummary`, `AggStats`) with field-level Flux/Z3/`FP_FINITE` proofs, positional & keyword constructors, mutable fields, helper passing, and zero-copy `ArrowColumn.slice` / `ArrowChunkedColumn`.
-   - **All-Persona v1.4–v1.6 Upgrades (`test_v30_arrow_udf.py`, `test_v31_localarray_codecs.py`, `test_v32_finite_and_stdlib.py`):**
-     - **Data / Analytics (`pyrattle.arrow_udf`):** 1-line `@verified_udf` over zero-copy Apache Arrow C Data Interface (`__arrow_c_array__`) with nullable columns (`null_count > 0`, `offset > 0`), UTF-8 string views (`format=b'u'`), Polars/DuckDB adapters, and **57.5×** speedup on 100K-row nullable z-score.
-     - **Backend / Security (`LocalArray[T, N]` + Bit-Ops):** Compile-time-bounded stack arrays (`1..=65536`) + `^`/`u32`/`ushr`/`popcount`/`ctz`/`bitrev` powering verified **IEEE CRC-32 (`0.32 GB/s`)**, **RFC 8259 JSON Tokenizer**, **RFC 1951 DEFLATE (Stored + Fixed-Huffman) Decompressor** bit-exact vs `zlib`, and **Protobuf Wire Scanner** (233 obligations Z3 `unsat`).
-     - **Quant / Finance & Everyday Level-1 (`finite(x)` + `pyrattle.stdlib`):** End-to-end `finite(x)` / `RULE FP_FINITE` (compiler + TCB + `abi3` `isfinite` boundary traps) + bundled pre-verified `pyrattle.stdlib` (`ml`, `finance`, `codecs`, `data`).
-   - **Native Verified `Q4_K`/`Q6_K` + Qwen2.5 + OpenAI-Compatible `pyrattle-serve` (`test_v20_q4k_qwen_serve.py`):** 19 verified kernels (173 obligations, `40/40` Z3 `unsat`), native zero-loss GGML `Q4_K` (`5.0 bpp`) & `Q6_K` (`6.56 bpp`, real Meta Llama-3.2 1B `Q6_K` LM-head at **`102.37 tok/s`** in `0.78 GB`), Qwen2.5 `attn_q/k/v.bias` + ChatML, verified sampling (`top_k`/`top_p`/`temperature`/`repetition_penalty`), multi-turn KV-cache prefix reuse (`71%` skipped, `max_err=1.61e-6`), and zero-dep OpenAI `/v1/chat/completions` streaming HTTP server with `X-PyRattle-Proof-SHA256` attestation headers & **No-Proof-No-Serve**.
-1. **Formally Verified `f16` Mixed-Precision, Quantized `int8`/`q4_0` LLM Kernels & 710 GFLOP/s Tiled Metal FlashAttention-2 Backward ([ml_llm_quant.py](examples/ml_llm_quant.py))** — native `f16` / `i8` + `sin`/`cos` across `C11`, `Rust`, `Metal`, and the `PyVIR` VM Oracle with hardware Apple Silicon **`simdgroup_half8x8 -> simdgroup_float8x8` 64×64 GEMM hitting 4.37 TFLOP/s (`3.93 ms`, 2.94×–3.33× faster than NumPy Apple Accelerate AMX)** on `2048×2048 f16`, **2-pass atomic-free SRAM Tiled Metal FlashAttention-2 Backward (`dQ/dK/dV`, 0 MiB $O(T^2)$) hitting 710.3 GFLOP/s (`5.67 ms`, 13.79× faster than 12-core CPU)** on `[12, 1024, 64]` with live Metal GPU `gradcheck`, coalesced SIMD-group **`q4_0` 4-bit block-quantized** (`7.1×` weight compression, `0.76 ms` on `4096×4096` with `RULE DIV_BOUND` proving `k // 2 < cols(w_q4)` & `k // 32 < cols(scales)`) & **`int8` (`0.65 ms`) GEMV**, **35.5× faster** `f16` SwiGLU (`0.83 ms`), and **14.9× faster** 3D NeoX RoPE (`0.13 ms`),
-2. **Formally Verified Autograd Backward Kernels & PyTorch `torch.library` / `torch.compile` Seam (`pyrattle.autograd` + `pyrattle.torch_bridge`)** — 7 end-to-end formally verified Transformer training kernels (`rmsnorm_2d_fwd_f32`, `rmsnorm_2d_bwd_dx_f32`, atomic-free column-parallel `rmsnorm_2d_bwd_dw_f32`, `gelu_tanh_bwd_f32`, `log_softmax_2d_bwd_f32`, `flash_attn_causal_fwd_lse_f32`, and zero-$O(T^2)$-memory `flash_attn_causal_bwd_f32`) audited via central finite-difference `gradcheck` on CPU & live Metal GPU, live 30-step verified Causal Transformer training (`NLL 3.47 -> 0.00`, 100% accuracy), **7.79× faster** 4M GELU backward on Metal GPU (`1.29 ms`), **5.42× faster** Log-Softmax backward on CPU (`0.33 ms`), and zero-copy `torch.library.custom_op` + `register_fake` + `register_autograd` with **No-Proof-No-Op** certificate enforcement,
-3. **Live Apple Silicon Metal GPU Execution (`--backend metal` / `@verified(target="metal")`)** — compiles formally verified 1D/2D/3D `prange` / `gpu_grid` kernels directly to **`Metal.framework` + zero-copy unified memory (`newBufferWithBytesNoCopy`)** with `simdgroup_half8x8` (`4.37 TFLOP/s`) & `simdgroup_float8x8` (`2.13 TFLOP/s`) GEMM, zero-spill `float4` SRAM **Metal FlashAttention-2** hitting **671.5 GFLOP/s (`26.85×`)** on LLaMA-3 8B GQA & **710.3 GFLOP/s** on FlashAttention-2 Backward, transparent verified C11 CPU fallback for `f64`/headless hosts, and live `__pyrattle_metal_info__()` telemetry,
-4. **Formally verified, bounds-elided, multi-core native CPU code (`--backend c` default, `--backend rust` optional)** — zero-`rustc` single-TU C11/LLVM (`restrict` + `-O3 -mcpu=native` / `-march=native` + certifying `AEgraph` rewrites + **Higham-certified 4-lane SIMD tree reductions** + **Verified Data-Race-Free Multi-Core `prange` (`RULE PAR_RACE_FREE`)** over a persistent POSIX `pthread` work-stealing pool + **Multi-Core Certified L1 + 4×8 Register-Blocked GEMM** hitting **217.2 GFLOP/s `f32`** & **132.6 GFLOP/s `f64`** + **CPU Block-Tiled FlashAttention-2** hitting **141.3 GFLOP/s** on LLaMA-3 GQA and **0.19 ms** (**10.0×**) on zero-copy pre-allocated 2048-token KV-cache decode),
-5. **A tiny direct CPython Stable ABI (`abi3`) `.abi3.so` extension** (**~51–135 KiB** on C11 / Metal backends — PEP 3118 + zero-copy 1D/2D/3D DLPack `"dltensor"` + Apache Arrow `"arrow_array"` PyCapsules across `f64/f32/f16/i64/i32/i8/u8`, `METH_FASTCALL`, runs unmodified across Python 3.9–3.13+),
-6. **Zero-copy No-GIL safety** via `pyrattle-runtime`'s sharded `[lo, hi)` Active Borrow Interval Registry (traps aliasing BEFORE CPU or GPU dispatch!) + N-D strided self-aliasing guard + persistent `pthread` work-stealing pool (pure C11 `<stdatomic.h>` embedded runtime / **~9 KiB** archive + matching Rust crate),
-7. **Machine-checkable `.pyrcert` proof certificates + SMT-LIB 2.6 (`QF_NIA`) `.smt2` + Unified `.lean` + `.metal` + `.ptx` + PEP 740 bundles + Zero-TCB Proof-CAS**, independently re-verified by the zero-dependency `pyrattle-check` TCB binary (foundational lockstep `PyVIR` semantic witness binder), and
-8. **`pyrattle-mcp` stdio JSON-RPC 2.0 server** + **`pyrattle-serve` OpenAI-compatible multi-slot HTTP server (with `/metrics` & `--speculative-draft`)** + **`pyrattle doctor`** + **`pyrattle.patch_huggingface`** + standalone **`pyrattle.llm`** subpackage + safe `PyVIR` VM Oracle differential fuzzer + **~1.8 MiB self-contained PEP 427 platform wheel (`pip install dist/pyrattle-1.1.0-*.whl`)** requiring **zero `rustc`** on end-user machines.
+`pyrattle` compiles a typed `@verified` Python subset into bounds-elided, multi-core CPU (`C11`/`Rust`) and GPU (`Metal` / zero-CUDA-SDK dynamic `libcuda` PTX 8.0) `abi3` native extensions — with **zero external Rust crate dependencies**, **zero required Python runtime dependencies**, and **no `rustc` required on end-user machines** (`~2.2 MiB` self-contained PEP 427 wheel).
 
-## Workspace Architecture
+- **No proof, no run:** Every kernel ships with a SHA-256-bound `.pyrcert` certificate independently audited by `pyrattle-check` (+ optional live external Z3 `QF_NIA` SMT closure and TCB-bound `PyVIR → C11` translation validation).
+- **Zero-copy No-GIL safety:** Sharded `[lo, hi)` Active Borrow Registry traps buffer aliasing before CPU or GPU dispatch across PEP 3118, NumPy, PyTorch DLPack, and Apache Arrow C Data Interface.
+- **Full-stack verified LLM serving:** Built-in zero-dependency GGUF loader (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, `F32`), OpenAI-compatible `pyrattle-serve` (`--backend metal | cuda | c | auto`), continuous batching, Adaptive-K speculation, and `OECP-1.0` endpoints.
 
-- `crates/pyrattle-runtime` — Minimal no-GIL safety TCB: 64-shard cache-line-aligned `[lo, hi)` Active Borrow Registry + N-D strided injectivity guard + persistent work-stealing POSIX `pthread` pool (`csrc/pyrattle_runtime.c` + matching Rust crate).
-- `crates/pyrattle-checker` — Standalone independent Foundational Proof-Certificate Checker (`pyrattle-check`): FIPS 180-4 SHA-256 `PyVIR` binding, **lockstep foundational semantic witness binder (`pyvir_audit.rs`)** closing omitted-obligation (`OBLIGATION_OMITTED`) AND fabricated-witness / rule-swapping (`WITNESS_FABRICATED` / `WITNESS_MISMATCH` / `EXTRA_UNBOUND_RULE`) attacks across CPU 1D/2D/3D, `DIV_BOUND`, `LOG_DOMAIN_F64`, IEEE-754 NaN-safe float narrowing, `prange`, and GPU rules, plus optional external `--smt` (`cvc5`/`z3`) & `--lean` (`lean`) prover runners.
-- `crates/pyrattle-cli` — End-to-end `pyrattle` compiler (`frontend`, hygienic `inline`, frozen `pyvir`, certifying `aegraph`, Tier-0 Flux `verifier` with `DIV_BOUND` & 3-var additive bounds, safe `vm` oracle + 1D/2D/3D/GQA/KV-cache fuzzer, zero-TCB `cas`, anti-gaming `audit`, **zero-`rustc` multi-core C11/LLVM `codegen_c_kernels`**, **live Apple Silicon Metal GPU `codegen_metal` (`simdgroup_float8x8` GEMM + `float4` SRAM FlashAttention-2 + general 1D/2D/3D MSL + zero-copy Objective-C runtime)**, multi-core `codegen_rust`, unified 1D/2D/3D PEP-3118/DLPack/Arrow `codegen_c_abi3`, Track 3 Hopper PTX `codegen_gpu` & `codegen_lean4`) + `pyrattle-mcp` stdio JSON-RPC 2.0 server.
-- `python/pyrattle/` & `pyproject.toml` — Installable Python package (`import pyrattle`, `@verified(backend="c"|"rust"|"metal")` / `@verified(target="metal")`, `pyrattle.autograd` reverse-mode tape & `gradcheck`, `pyrattle.torch_bridge` zero-copy `torch.library` / `torch.compile` / `register_autograd` seam, `metal_info`, `prange`, `Slice`/`MutSlice`/`Slice2D`/`MutSlice2D`/`Slice3D`/`MutSlice3D`, `rows`/`cols`/`dim0`/`dim1`/`dim2`, `log`/`tanh`/`sin`/`cos`/`exp`/`sqrt`, `f16`/`f32`/`f64`/`i8`/`i32`/`i64`/`u8`, `VerificationError`, console entrypoints `pyrattle`, `pyrattle-check`, `pyrattle-mcp`).
-- `scripts/` & `.github/workflows/` — Zero-dependency PEP 427 wheel, PEP 625 sdist & standalone `pyrattle-check` auditor tarball builders (`scripts/build_wheel.py`, `scripts/build_sdist.py`, `scripts/build_checker_dist.py`), unified 49-suite (55-stage) CI runner (`scripts/run_ci.py`), multi-OS / Python 3.9–3.13 `abi3` CI (`ci.yml`), tagged multi-platform GitHub Release + PyPI OIDC Trusted Publishing (`release.yml`), GitHub Pages docs deploy (`docs.yml`), and reusable `action.yml` (`pyrattle diff-proofs`).
-- `examples/` — 4 everyday verticals (`ml_kernels.py`, `data_pipelines.py`, `finance_engine.py`, `parser_codecs.py`), `ml_f32_helpers.py`, `ml_tensor2d.py`, `ml_parallel.py`, `ml_flash_attention.py`, `ml_flash_attention_v2.py`, `ml_autograd.py`, `ml_llm_quant.py` (7 verified `f16` / `i8` / `q4_0` / RoPE / SwiGLU LLM kernels), `ml_matmul_exo.py`, `gpu_ml_kernels.py`, `live_user_demo.py`, and adversarial negative tests.
-- `benchmarks/` — `run_all.py`, `test_agent_loop.py`, `test_v1_frontier.py`, `test_v2_track3.py`, `test_tcb_completeness.py` (32-attack TCB red-team), `test_v3_expressiveness.py`, `test_v4_tensor2d.py`, `test_v5_release_wheel.py`, `test_v6_c11_backend.py`, `test_v7_parallel.py`, `test_v8_flash_attention.py`, `test_v9_flash_attention_v2.py`, `test_v10_metal_gpu.py`, `test_v11_autograd_torch.py`, `test_v17_pytorch_live.py` (live PyTorch 2.x `torch.library.opcheck`, `torch.autograd.gradcheck`, `torch.compile(fullgraph=True)` zero graph breaks, Metal GPU benchmarks), `test_v16_prefill_q8_qlora.py` (`1.33 TFLOP/s` fused `simdgroup_float8x8` `q4_0` prefill GEMM, `q8_0` LM-head `20.6×` accuracy & fuzzing, 16-kernel `pyrattle-check`), `test_v15_hardening_fuzz.py` (8-thread concurrent `metal_batch`, dynamic RAII `PyCapsule` `metal_pin`, 4-way VM/C11/Rust/Metal differential fuzzer, soft-`f16` Linux fallback & `SECURITY.md` hygiene), `test_v14_gguf_llama3.py`, `test_v13_llama_qlora.py`, and `test_v12_llm_f16_quant.py`.
+---
 
-## Quick Start
+## 30-Second Quick Start
+
+### 1. Install & Check Your Host
 
 ```bash
-# 1. Check your environment, auto-fix failing proofs, start IDE LSP, run PR proof-diff, & run the full 41-suite (43-stage) CI gate
-pyrattle doctor
-pyrattle lsp
-pyrattle fix broken_kernel.py --apply
-pyrattle diff-proofs examples/ml_kernels.py examples/verified_v11_expressiveness.py --require-smt
-python3 scripts/run_ci.py
-
-# 2. Run live Apple Silicon Metal GPU, PyTorch `torch_nn` / `patch_huggingface`, Z3 SMT, & security suites
-.venv_torch/bin/python benchmarks/test_v18_torch_nn.py --require-torch --require-gpu
-.venv_torch/bin/python benchmarks/test_v26_hf_serve_cuda2d.py --require-torch
-python3 benchmarks/test_v19_smt_cuda.py --require-smt
-python3 benchmarks/test_v27_security_hardening.py
-python3 benchmarks/test_v28_github_pypi_ci.py
-pyrattle-serve ~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf --port 8080 --slots 4
-
-# 3. Build a ~1.9 MiB self-contained PEP 427 wheel + PEP 625 sdist + SHA256SUMS.txt (zero external build deps)
-python3 scripts/build_wheel.py --portable
-python3 scripts/build_sdist.py
-pip install --no-deps --force-reinstall dist/pyrattle-2.0.0-*.whl
-
-# 4. Build verified mixed-precision f16 & quantized q4_0 LLM kernels for CPU C11, Metal GPU, or Rust
-pyrattle build examples/ml_llm_quant.py --out-dir build --backend metal
-pyrattle-check build/ml_llm_quant.pyrcert --pyvir build/ml_llm_quant.pyvir
+pip install pyrattle          # or build locally: python3 scripts/build_wheel.py --portable
+pyrattle doctor               # checks C11/Metal/CUDA/Z3 capabilities
 ```
+
+### 2. Write a Formally Verified Native Kernel in Everyday Python
+
+```python
+import numpy as np
+import pyrattle
+from pyrattle import verified, requires, ensures, prange, Slice, MutSlice, f32, i64
+
+@verified
+def rmsnorm_vec(x: Slice[f32], w: Slice[f32], out: MutSlice[f32], eps: f32) -> i64:
+    requires(len(x) >= 1)
+    requires(len(w) == len(x))
+    requires(len(out) == len(x))
+    requires(eps > f32(0.0))
+
+    n: i64 = len(x)
+    ss: f32 = f32(0.0)
+    for i in range(0, n):
+        ss = ss + x[i] * x[i]
+    inv: f32 = f32(1.0) / sqrt(ss / f32(n) + eps)
+    for i in prange(0, n):
+        out[i] = x[i] * inv * w[i]
+    return n
+```
+
+```bash
+pyrattle build my_kernel.py --backend metal --out-dir build   # or --backend c / --backend cuda
+pyrattle-check build/my_kernel.pyrcert --pyvir build/my_kernel.pyvir
+pyrattle fix broken_kernel.py --apply                          # Z3 counterexample + 1-click repair
+```
+
+### 3. Serve Any Local GGUF Model on Mac (Metal) or Linux (NVIDIA CUDA)
+
+```bash
+# Auto-detects Apple Silicon Metal or NVIDIA libcuda (zero CUDA SDK required)
+pyrattle-serve Qwen2.5-1.5B-Instruct-Q4_K_M.gguf --port 8080 --slots 4 --backend auto
+# Every HTTP response carries X-PyRattle-Backend & X-PyRattle-Proof-SHA256 attestation headers!
+```
+
+---
+
+## Live Measured Hardware Benchmarks (SHA-256 Receipt-Locked)
+
+All numbers below are pinned to raw hardware JSON receipts in [`benchmarks/baselines/`](benchmarks/baselines/) and automatically verified against this `README.md` in CI by [`scripts/sync_docs_numbers.py --check`](scripts/sync_docs_numbers.py).
+
+> **Scope honesty:** Memory safety, integer/float bounds, `FP_FINITE`, termination (`WHILE_TERM`), and `PAR_RACE_FREE` are **proved on frozen `PyVIR`** and independently checked by `pyrattle-check` + Z3 (`28/28` modules, `2,033` obligations, `1,128/1,128` VCs `unsat` on both macOS Z3 `5.5.0` and Ubuntu 24.04 Z3 `4.8.12`). GPU/C11 lowering is differential-fuzzed 4-way against the `PyVIR` VM oracle, with TCB-bound `PyVIR → C11` translation validation (`pyrattle-check --tv`).
+
+### Verified LLM Serving — Apple M3 Pro (Metal) vs. NVIDIA L4 (`--backend cuda` PTX 8.0)
+
+| Hardware & Backend | Model & Checkpoint Type | Quant | `B=1` Decode | `B=4` Batched | `B=8` Batched | GPU Kernels / Step | Fallbacks |
+|---|---|---|---:|---:|---:|---:|---:|
+| **NVIDIA L4** (`sm_89`, 24 GB, 300 GB/s) | **Real HF `Qwen2.5-1.5B-Instruct`** (`Q4_K_M`, 0.81 GB, `V=152K`) | `Q4_K + Q6_K` | **105.84–117.64 tok/s** (`169.64` prefill) | **283.70 tok/s** (`1.00e-5` err) | **324.08 tok/s** | `478` PTX (`0` spills) | **`0`** |
+| **NVIDIA L4** (`sm_89`, 24 GB, 300 GB/s) | Llama-3.2 1B *(pre-packed synthetic `Q4_0`, `V=128K`)* | `Q4_0` | **251.10 tok/s** (`3.98 ms`) | **622.91 tok/s** | **694.99 tok/s** | `162` PTX | **`0`** |
+| **NVIDIA L4** (`sm_89`, 24 GB, 300 GB/s) | Llama-3.1 8B *(pre-packed synthetic `Q4_0`, `V=128K`)* | `Q4_0` | **51.28 tok/s** (`70.6%` peak BW) | **120.42 tok/s** | **131.95 tok/s** | `322` PTX | **`0`** |
+| **Apple M3 Pro** (150 GB/s unified) | **Real Meta `Llama-3.2-1B-Instruct`** (`0.78 GB`, `V=128K`) | `Q4_0 + Q6_K` | **124.71 tok/s** (`476.5` prefill) | **277.02 tok/s** | **418.91 tok/s** | `162` Metal | **`0`** |
+| **Apple M3 Pro** (150 GB/s unified) | **Real Meta `Llama-3.1-8B-Instruct`** (`4.39 GB`, `V=128K`) | `Q4_0 + Q6_K` | **25.61 tok/s** (`74.9%` peak BW) | **57.20 tok/s** | **97.17 tok/s** | `322` Metal | **`0`** |
+| **Apple M3 Pro** (150 GB/s unified) | **Real HF `Qwen2.5-1.5B-Instruct`** (`1.07 GB`, `V=152K`) | `Q4_K + Q6_K` | **61.1 tok/s** (`137.2` prefill) | — | — | `808` pinned | **`0`** |
+
+- **NVIDIA L4 fused microbenchmark:** `q4_0_gate_up_swiglu` `[14336×4096]` achieves **`250.2 GB/s`** (`264.4 µs`, `83.4%` of L4 peak, **`3.26×`** faster than PyTorch `2.14.1+cu130` CUDA `fp16` `862.4 µs`).
+- **Live NVIDIA L4 real-GGUF verification:** `Qwen2.5-1.5B-Instruct-Q4_K_M.gguf` served via `pyrattle-serve --backend cuda` passes live English generation + HTTP `/v1/chat/completions` (`X-PyRattle-Backend: cuda`, `17+25 => '42'`, `0` CPU fallbacks) across all **23/23** `ptxas -arch=sm_89` verified PTX kernels (`0` register spills).
+
+### Everyday Python Domains (Apple M3 Pro, Formally Proved on `PyVIR`)
+
+| Persona / Domain | Workload | Measured Speed | Proof Guarantee |
+|---|---|---:|---|
+| **ML / PyTorch** | `pyrattle.torch_nn` (`RMSNorm`, `GELU`, `LogSoftmax`, `FA2`) + `patch_huggingface` | Beats PyTorch 2.16 CPU/Metal on **5/5 ops** (`0` `torch.compile` graph breaks) | `BOUNDS`, `PAR_RACE_FREE`, `FP_FINITE`, `No-Proof-No-Op` |
+| **Quant / FinTech** | Order-Book Matching, 100K-Tick VWAP, Bounded-`exp` Black-Scholes | **182.4M fills/s** (`73.3×` Python), `Slice[Struct]` zero-copy NumPy | `OVERFLOW_INT`, `WHILE_TERM`, `FP_FINITE` |
+| **Data / Analytics** | `@verified_udf` over zero-copy Apache Arrow (`PyArrow` / `Polars` / `DuckDB`) | **57.5×** speedup on 100K-row nullable z-score UDF | `BOUNDS`, nullable validity + offset proofs |
+| **Security / Codecs** | Full RFC 1951 Dynamic-Huffman `zlib`/`gzip`, LZ4, RFC 3629 UTF-8, JSON, Protobuf | **18.16 GB/s** LZ4 (`1,305×` Python), **177.6 MiB/s** `zlib`/`gzip`, **2.96 GB/s** UTF-8 | `WHILE_TERM`, `LocalArray` bounds, `66/66` zip-bombs rejected |
+| **AI Agents & IDE** | `pyrattle lsp` (VS Code) + `pyrattle-mcp` + `pyrattle fix` | Live Z3 `(get-model)` concrete counterexamples + 1-click CEGIS repair | `pyrattle-check` gate + `SpecFreeze` + default-deny `ApprovalGate` |
+
+---
+
+## Documentation & Cookbooks
+
+| Guide | What You'll Learn |
+|---|---|
+| [Quickstart](docs/quickstart.md) | Install, first `@verified` kernel, `pyrattle doctor`, and TCB audit |
+| [Verification Model](docs/verification_model.md) | Frozen `PyVIR`, 21 proof rules, `pyrattle-check` TCB, Z3 `QF_NIA`, and `PyVIR → C11` TV |
+| [PyTorch & LLM Serving](docs/pytorch_and_llm.md) | `pyrattle.torch_nn`, `patch_huggingface`, `pyrattle.llm`, `pyrattle-serve`, Metal & CUDA PTX |
+| [ML Cookbook](docs/cookbook_ml.md) | Custom FlashAttention-2, quantized GEMV/GEMM, and QLoRA |
+| [Quant & Finance Cookbook](docs/cookbook_quant.md) | Fixed-point `i64` VWAP, `Slice[Struct]` order books, `finite(x)` Black-Scholes |
+| [Data & Arrow UDF Cookbook](docs/cookbook_data.md) | Zero-copy `@verified_udf` for PyArrow, Polars, and DuckDB |
+| [Security & Codecs Cookbook](docs/cookbook_security.md) | `LocalArray[T, N]`, `@verified_struct`, DEFLATE/`zlib`, LZ4, UTF-8, Protobuf |
+| [IDE, LSP & CI Guide](docs/ide_and_ci.md) | `pyrattle lsp`, VS Code extension, `pyrattle-mcp`, `diff-proofs`, GitHub Actions |
+| [API Reference](docs/api_reference.md) | Complete Python decorator, type, runtime, and CLI reference |
+| [PRD](PRD.md) & [Changelog](CHANGELOG.md) | Full product requirements and complete `v0.16 → v2.11.0` release history |
+
+---
+
+## Workspace Layout
+
+- [`crates/pyrattle-checker`](crates/pyrattle-checker) — Zero-dependency independent TCB (`pyrattle-check`): FIPS 180-4 SHA-256 `PyVIR` binding, lockstep foundational witness binder across all 21 proof rules, `PyVIR → C11` translation validation (`--tv`), and optional external Z3/Lean runners.
+- [`crates/pyrattle-runtime`](crates/pyrattle-runtime) — Minimal No-GIL safety runtime: 64-shard `[lo, hi)` Active Borrow Registry + N-D strided self-aliasing guard + persistent POSIX `pthread` work-stealing pool.
+- [`crates/pyrattle-cli`](crates/pyrattle-cli) — Compiler (`frontend`, `pyvir`, certifying `aegraph`, Tier-0 Flux + Tier-1 Z3 `QF_NIA` verifier, safe `vm` oracle, C11/Rust/Metal/CUDA PTX 8.0/CPython `abi3` codegen, `pyrattle-mcp`, `pyrattle lsp`, `pyrattle fix`).
+- [`python/pyrattle`](python/pyrattle) — Zero-dep Python frontend (`@verified`, `torch_nn`, `patch_huggingface`, `arrow_udf`, `stdlib`, `llm/`, `serve.py`, `translation_validation.py`, `conformance.py`).
+- [`packages/`](packages/) — Zero-core-bloat satellite packages: [`pyrattle-vllm`](packages/pyrattle-vllm) (`No-Proof-No-Register`) and [`langchain-pyrattle`](packages/langchain-pyrattle) (`No-Proof-No-Tool`).
+- [`scripts/`](scripts/) & [`benchmarks/`](benchmarks/) — 60-stage CI runner (`scripts/run_ci.py`), receipt-locked docs verifier (`scripts/sync_docs_numbers.py`), AST import-boundary linter (`scripts/check_import_boundaries.py`), PEP 427 wheel / PEP 625 sdist / standalone `pyrattle-check` tarball builders.
+
+---
+
+## Running the Full Test & Verification Suite Locally
+
+```bash
+python3 scripts/run_ci.py                                # 60-stage full CI gate
+python3 benchmarks/test_v19_smt_cuda.py --require-smt    # 28/28 modules, 1,128/1,128 live Z3 unsat
+python3 scripts/sync_docs_numbers.py --check             # SHA-256 hardware receipt lock check
+python3 scripts/check_import_boundaries.py               # 5-rule AST architecture boundary check
+python3 scripts/build_wheel.py --portable                # ~2.2 MiB zero-rustc platform wheel
+python3 scripts/build_sdist.py                           # deterministic PEP 625 sdist
+python3 scripts/build_checker_dist.py                    # standalone pyrattle-check auditor tarball
+```
+
+---
 
 ## Supply Chain Security & Artifact Verification
 
-PyRattle prioritizes supply chain transparency and reproducibility via:
-
-### SBOM & Provenance
-
-Each release includes:
-- **SBOM (CycloneDX JSON)** — Software Bill of Materials with all runtime dependencies for vulnerability scanning
-- **PROVENANCE.txt** — Signed source commit, build timestamp, and verification instructions
-- **SHA256SUMS.txt** — Artifact checksums for integrity verification
-- **PEP 740 Attestations** — SLSA provenance via OIDC Trusted Publishing on PyPI
-
-### Verifying Downloaded Artifacts
+Every tagged release via [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes deterministic `macosx_arm64` + `manylinux_2_28` wheels, sdist, standalone `pyrattle-check` tarball, `SHA256SUMS.txt`, CycloneDX `sbom.json`, `PROVENANCE.txt`, and PyPI PEP 740 OIDC attestations:
 
 ```bash
-# Verify wheel/sdist checksums
 sha256sum -c SHA256SUMS.txt
-
-# Inspect dependencies for CVE/GHSA
-jq '.components[] | {name, version, purl}' sbom.json
-
-# Verify build provenance (commit, timestamp)
-cat PROVENANCE.txt
-
-# Validate OIDC attestation on PyPI
-pip install --dry-run --verbose pyrattle
-# Look for X-PyRattle-Proof-SHA256 and attestation headers
 ```
 
-### Supply Chain Defense Layers
-
-1. **Toolchain Pinning** — Rust stable via dtolnay action; prevents rustup bootstrap attack (HIGH-2)
-2. **Build Reproducibility** — PEP 427 deterministic wheels + manylinux_2_28 Linux portability
-3. **Zero External Deps** — Wheels ship self-contained; no runtime dependency fetches
-4. **OIDC Trusted Publishing** — Long-lived PyPI tokens eliminated; SLSA attestations replace them
-
-For security questions, see [`SECURITY.md`](SECURITY.md).
+See [`SECURITY.md`](SECURITY.md) and [`CONTRIBUTING.md`](CONTRIBUTING.md) for security reporting, TCB review policy (`CODEOWNERS`), and contribution guidelines. Dual-licensed under **Apache-2.0 OR MIT** ([`LICENSE`](LICENSE)).

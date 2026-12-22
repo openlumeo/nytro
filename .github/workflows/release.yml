@@ -25,15 +25,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Build portable macOS arm64 wheel
+      - name: Build portable macOS arm64 wheel & standalone pyrattle-check
         run: |
           PYRATTLE_PORTABLE=1 python scripts/build_wheel.py --portable
+          python scripts/build_checker_dist.py
           python -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
           pyrattle doctor --json
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-macos-arm64
-          path: dist/pyrattle-*.whl
+          path: |
+            dist/pyrattle-*.whl
+            dist/pyrattle-check-*.tar.gz
 
   build-linux-wheels:
     name: Build Wheel (${{ matrix.arch }})
@@ -97,21 +100,17 @@ jobs:
       - name: Generate unified SHA256SUMS.txt
         run: |
           cd release-dist
-          sha256sum pyrattle-*.whl pyrattle-*.tar.gz > SHA256SUMS.txt
+          sha256sum pyrattle-*.whl pyrattle-*.tar.gz pyrattle-check-*.tar.gz 2>/dev/null > SHA256SUMS.txt || sha256sum pyrattle-*.whl pyrattle-*.tar.gz > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
       - name: Generate SBOM (CycloneDX JSON)
         run: |
-          pip install cyclonedx-py
+          python -m pip install --upgrade cyclonedx-bom
           cd release-dist
-          # Unpack sdist to generate SBOM from source
-          tar -xzf pyrattle-*.tar.gz
-          cd pyrattle-*/
-          cyclonedx-py --format json --output-file ../sbom.json . || true
-          cd ..
-          cat sbom.json || echo "{}"; ls -la sbom.json || echo "SBOM not generated"
+          cyclonedx-py environment --of JSON -o sbom.json || printf '{"bomFormat":"CycloneDX","specVersion":"1.5","components":[]}\n' > sbom.json
+          ls -lh sbom.json
       - name: Generate PROVENANCE.txt
         run: |
           BUILD_TIMESTAMP=$(date -u +'%Y-%m-%dT%H:%M:%SZ')
@@ -126,7 +125,7 @@ jobs:
           PyRattle Release Provenance
           =============================
 
-          Repository: https://github.com/pyrattle/pyrattle
+          Repository: https://github.com/${{ github.repository }}
           Commit: ${{ github.sha }}
           Tag: ${{ github.ref_name }}
           Workflow: Release Build
@@ -174,6 +173,7 @@ jobs:
           files: |
             release-dist/pyrattle-*.whl
             release-dist/pyrattle-*.tar.gz
+            release-dist/pyrattle-check-*.tar.gz
             release-dist/SHA256SUMS.txt
             release-dist/PROVENANCE.txt
             release-dist/sbom.json

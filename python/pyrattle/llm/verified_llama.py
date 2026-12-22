@@ -827,11 +827,14 @@ class VerifiedLLaMA3Model:
             if f"{name}_m" in layer:
                 m.q4_k_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], layer[f"{name}_m"], out)
             elif f"{name}_ql" in layer:
-                for t_i in range(T):
-                    m.q6_k_gemv_f32(
-                        layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"],
-                        np.ascontiguousarray(inp[t_i]), out[t_i],
-                    )
+                if hasattr(m, "q6_k_gemm_f32"):
+                    m.q6_k_gemm_f32(inp, layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"], out)
+                else:
+                    for t_i in range(T):
+                        m.q6_k_gemv_f32(
+                            layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"],
+                            np.ascontiguousarray(inp[t_i]), out[t_i],
+                        )
             elif self.mode == "q4_0":
                 m.q4_0_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], out)
             else:
@@ -913,11 +916,17 @@ class VerifiedLLaMA3Model:
                 assert logits_2d is not None
                 lm_mode = getattr(self, "lm_head_mode", self.mode)
                 if lm_mode == "q6_k":
-                    for t_i in range(T):
-                        m.q6_k_gemv_f32(self.lm_head_ql, self.lm_head_qh, self.lm_head_s, np.ascontiguousarray(x_norm[t_i]), logits_2d[t_i])
+                    if hasattr(m, "q6_k_gemm_f32"):
+                        m.q6_k_gemm_f32(x_norm, self.lm_head_ql, self.lm_head_qh, self.lm_head_s, logits_2d)
+                    else:
+                        for t_i in range(T):
+                            m.q6_k_gemv_f32(self.lm_head_ql, self.lm_head_qh, self.lm_head_s, np.ascontiguousarray(x_norm[t_i]), logits_2d[t_i])
                 elif lm_mode == "q8_0":
-                    for t_i in range(T):
-                        m.q8_0_gemv_f32(self.lm_head_q8, self.lm_head_s, np.ascontiguousarray(x_norm[t_i]), logits_2d[t_i])
+                    if hasattr(m, "q8_0_gemm_f32"):
+                        m.q8_0_gemm_f32(x_norm, self.lm_head_q8, self.lm_head_s, logits_2d)
+                    else:
+                        for t_i in range(T):
+                            m.q8_0_gemv_f32(self.lm_head_q8, self.lm_head_s, np.ascontiguousarray(x_norm[t_i]), logits_2d[t_i])
                 elif lm_mode == "q4_0":
                     m.q4_0_gemm_f32(x_norm, self.lm_head_q4, self.lm_head_s, logits_2d)
                 else:
@@ -1042,10 +1051,20 @@ class VerifiedLLaMA3Model:
         ) = cache[T]
         for t, tok in enumerate(tokens):
             x_cur[t, :] = self.tok_emb[tok]
+        self._cuda_upload(x_cur)
 
         def _proj2d(inp: np.ndarray, layer: Dict[str, Any], name: str, out: np.ndarray) -> None:
             if f"{name}_m" in layer:
                 m.q4_k_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], layer[f"{name}_m"], out)
+            elif f"{name}_ql" in layer:
+                if hasattr(m, "q6_k_gemm_f32"):
+                    m.q6_k_gemm_f32(inp, layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"], out)
+                else:
+                    for t_i in range(T):
+                        m.q6_k_gemv_f32(
+                            layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"],
+                            np.ascontiguousarray(inp[t_i]), out[t_i],
+                        )
             elif self.mode == "q4_0":
                 m.q4_0_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], out)
             else:
@@ -1147,6 +1166,7 @@ class VerifiedLLaMA3Model:
         else:
             _body()
 
+        self._cuda_readback(logits_2d)
         lm_mode = getattr(self, "lm_head_mode", self.mode)
         if lm_mode not in ("q4_0", "q6_k", "q8_0") or (lm_mode == "q6_k" and not hasattr(m, "q6_k_gemm_f32")) or (lm_mode == "q8_0" and not hasattr(m, "q8_0_gemm_f32")):
             for t_i in range(T):
@@ -1444,17 +1464,23 @@ class VerifiedLLaMA3Model:
             slot_ids_arr[b_i] = int(slot_idx)
             pos_arr[b_i] = int(pos)
             x_cur[b_i, :] = self.tok_emb[int(tok)]
+        self._cuda_upload(x_cur)
+        self._cuda_upload(slot_ids_arr)
+        self._cuda_upload(pos_arr)
 
         def _proj2d(inp: np.ndarray, layer: Dict[str, Any], name: str, out: np.ndarray) -> None:
             if f"{name}_m" in layer:
                 m.q4_k_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], layer[f"{name}_m"], out)
             elif f"{name}_ql" in layer:
-                for b_i in range(B):
-                    m.extract_row_2d_f32(inp, self._x_norm_1d if inp.shape[1] == c.dim else self._swiglu_1d, b_i)
-                    tmp_in = self._x_norm_1d if inp.shape[1] == c.dim else self._swiglu_1d
-                    tmp_out = self._o_1d if out.shape[1] == c.dim else (self._k_1d if out.shape[1] == c.kv_dim else self._gate_1d)
-                    m.q6_k_gemv_f32(layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"], tmp_in, tmp_out)
-                    m.insert_row_2d_f32(tmp_out, out, b_i)
+                if hasattr(m, "q6_k_gemm_f32"):
+                    m.q6_k_gemm_f32(inp, layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"], out)
+                else:
+                    for b_i in range(B):
+                        m.extract_row_2d_f32(inp, self._x_norm_1d if inp.shape[1] == c.dim else self._swiglu_1d, b_i)
+                        tmp_in = self._x_norm_1d if inp.shape[1] == c.dim else self._swiglu_1d
+                        tmp_out = self._o_1d if out.shape[1] == c.dim else (self._k_1d if out.shape[1] == c.kv_dim else self._gate_1d)
+                        m.q6_k_gemv_f32(layer[f"{name}_ql"], layer[f"{name}_qh"], layer[f"{name}_s"], tmp_in, tmp_out)
+                        m.insert_row_2d_f32(tmp_out, out, b_i)
             elif self.mode == "q4_0":
                 m.q4_0_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], out)
             else:
@@ -1585,11 +1611,16 @@ class VerifiedLLaMA3Model:
                 m.f16_to_f32_vec(lf16.reshape(-1), logits_2d.reshape(-1))
 
         if use_batch:
-            with pyrattle.metal_batch(m):
-                _body()
+            if self._is_cuda_mod():
+                with pyrattle.cuda_batch(m):
+                    _body()
+            else:
+                with pyrattle.metal_batch(m):
+                    _body()
         else:
             _body()
 
+        self._cuda_readback(logits_2d)
         return logits_2d.copy()
 
     def prefill_streaming(
