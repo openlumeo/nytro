@@ -19,6 +19,8 @@ struct ExternalOpts {
     smt_solver: Option<String>,
     lean_path: Option<String>,
     lean_bin: Option<String>,
+    tv_path: Option<String>,
+    c_src_path: Option<String>,
     require_external: bool,
 }
 
@@ -39,6 +41,8 @@ fn main() {
         smt_solver: None,
         lean_path: None,
         lean_bin: None,
+        tv_path: None,
+        c_src_path: None,
         require_external: false,
     };
 
@@ -69,6 +73,14 @@ fn main() {
                 i += 1;
                 ext.lean_bin = args.get(i).cloned();
             }
+            "--tv" => {
+                i += 1;
+                ext.tv_path = args.get(i).cloned();
+            }
+            "--c-src" => {
+                i += 1;
+                ext.c_src_path = args.get(i).cloned();
+            }
             "--require-external" => {
                 ext.require_external = true;
             }
@@ -85,7 +97,7 @@ fn main() {
 
     if let Some(bp) = bundle_path {
         verify_bundle_cli(Path::new(&bp));
-        run_external_provers(&ext);
+        run_external_provers(&ext, None);
         return;
     }
 
@@ -106,7 +118,7 @@ fn main() {
     });
 
     let t0 = Instant::now();
-    match verify_certificate(&cert_text, pyvir_text.as_deref()) {
+    let verified_pyvir_sha = match verify_certificate(&cert_text, pyvir_text.as_deref()) {
         Ok(rep) => {
             let us = t0.elapsed().as_micros();
             println!(
@@ -120,23 +132,125 @@ fn main() {
                 rep.completeness_audited,
                 rep.semantic_witnesses_bound,
             );
+            rep.pyvir_sha256
         }
         Err(e) => {
             eprintln!("VERIFICATION REJECTED: {e}");
             process::exit(1);
         }
-    }
+    };
 
-    run_external_provers(&ext);
+    run_external_provers(&ext, Some(&verified_pyvir_sha));
 }
 
-fn run_external_provers(ext: &ExternalOpts) {
+fn run_external_provers(ext: &ExternalOpts, expected_pyvir_sha: Option<&str>) {
     if let Some(smt_path) = &ext.smt_path {
         run_external_smt(smt_path, ext.smt_solver.as_deref(), ext.require_external);
     }
     if let Some(lean_path) = &ext.lean_path {
         run_external_lean(lean_path, ext.lean_bin.as_deref(), ext.require_external);
     }
+    if let Some(tv_path) = &ext.tv_path {
+        verify_tv_attestation(
+            Path::new(tv_path),
+            ext.c_src_path.as_deref(),
+            expected_pyvir_sha,
+            ext.smt_solver.as_deref(),
+            ext.require_external,
+        );
+    }
+}
+
+fn verify_tv_attestation(
+    tv_path: &Path,
+    c_src_path: Option<&str>,
+    expected_pyvir_sha: Option<&str>,
+    smt_solver: Option<&str>,
+    require_external: bool,
+) {
+    let t0 = Instant::now();
+    let txt = fs::read_to_string(tv_path).unwrap_or_else(|e| {
+        eprintln!("TV REJECTED: cannot read `{}`: {e}", tv_path.display());
+        process::exit(1);
+    });
+    let dir = tv_path.parent().unwrap_or_else(|| Path::new("."));
+
+    let get_str = |key: &str| -> String {
+        let needle = format!("\"{key}\": \"");
+        let start = txt.find(&needle).unwrap_or_else(|| {
+            eprintln!("TV REJECTED: missing field `{key}` in `{}`", tv_path.display());
+            process::exit(1);
+        }) + needle.len();
+        let end = txt[start..].find('"').unwrap_or_else(|| {
+            eprintln!("TV REJECTED: unterminated field `{key}`");
+            process::exit(1);
+        });
+        txt[start..start + end].to_string()
+    };
+
+    let schema = get_str("schema");
+    if schema != "pyrattle.tv.v1" {
+        eprintln!("TV REJECTED: unsupported schema `{schema}`");
+        process::exit(1);
+    }
+    let status = get_str("status");
+    if status != "VERIFIED_UNSAT" {
+        eprintln!("TV REJECTED: status is `{status}`, expected `VERIFIED_UNSAT`");
+        process::exit(1);
+    }
+    let tv_pyvir_sha = get_str("pyvir_sha256");
+    if let Some(exp_sha) = expected_pyvir_sha {
+        if tv_pyvir_sha != exp_sha {
+            eprintln!(
+                "TV REJECTED: TV_PYVIR_MISMATCH! cert pyvir_sha256={exp_sha}, tv pyvir_sha256={tv_pyvir_sha}"
+            );
+            process::exit(1);
+        }
+    }
+    let tv_c11_sha = get_str("c11_sha256");
+    let Some(c_p) = c_src_path else {
+        eprintln!("TV REJECTED: `--tv` requires `--c-src <module_abi3.c>` to cryptographically bind lowered C11");
+        process::exit(1);
+    };
+    let c_bytes = fs::read(c_p).unwrap_or_else(|e| {
+        eprintln!("TV REJECTED: cannot read C11 source `{c_p}`: {e}");
+        process::exit(1);
+    });
+    let act_c11_sha = sha256_hex(&c_bytes);
+    if act_c11_sha != tv_c11_sha {
+        eprintln!(
+            "TV REJECTED: TV_C11_TAMPERED on `{c_p}`! expected={tv_c11_sha}, actual={act_c11_sha}"
+        );
+        process::exit(1);
+    }
+    let smt_file = get_str("tv_smt2_filename");
+    let smt_sha_exp = get_str("tv_smt2_sha256");
+    let smt_full = dir.join(&smt_file);
+    let smt_bytes = fs::read(&smt_full).unwrap_or_else(|e| {
+        eprintln!("TV REJECTED: missing `{}`: {e}", smt_full.display());
+        process::exit(1);
+    });
+    let smt_sha_act = sha256_hex(&smt_bytes);
+    if smt_sha_act != smt_sha_exp {
+        eprintln!(
+            "TV REJECTED: TV_SMT2_TAMPERED on `{}`! expected={smt_sha_exp}, actual={smt_sha_act}",
+            smt_full.display()
+        );
+        process::exit(1);
+    }
+
+    // Independently re-run Z3 inside the TCB on every TV equivalence VC!
+    let smt_full_str = smt_full.to_string_lossy().to_string();
+    run_external_smt(&smt_full_str, smt_solver, require_external);
+
+    let us = t0.elapsed().as_micros();
+    println!(
+        "TV VERIFIED OK: pyvir_sha256={}..{} c11_sha256={}..{} smt2_bound=true ({us} us)",
+        &tv_pyvir_sha[..12],
+        &tv_pyvir_sha[52..],
+        &act_c11_sha[..12],
+        &act_c11_sha[52..],
+    );
 }
 
 fn find_executable(candidates: &[&str]) -> Option<PathBuf> {

@@ -63,6 +63,7 @@ ALL_14_EXAMPLES = [
     "verified_moe_nvfp4",
     "verified_struct_mask_batch",
     "verified_bounded_exp_finance",
+    "verified_llm_finite",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""

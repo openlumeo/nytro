@@ -2,7 +2,7 @@
   "name": "pyrattle-vscode",
   "displayName": "PyRattle Formal Verification",
   "description": "Real-time formal verification, Z3 concrete counterexamples, TCB proof badges, and 1-click Quick Fix for @verified Python kernels via `pyrattle lsp`.",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "publisher": "pyrattle",
   "license": "Apache-2.0 OR MIT",
   "engines": {

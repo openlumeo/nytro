@@ -465,6 +465,8 @@ struct FluxEnv {
     finite_vars: HashSet<String>,
     /// Sound upper bounds `v <= u` for float variables (used by bounded `exp(x)` `FP_FINITE` lemma).
     float_upper: HashMap<String, f64>,
+    /// Sound pairwise float dominance `a <= b` (e.g., from `b = max(a, c)` -> `a - b <= 0.0`).
+    float_le_pairs: HashSet<(String, String)>,
 }
 
 impl FluxEnv {
@@ -480,7 +482,12 @@ impl FluxEnv {
             expr_defs: HashMap::new(),
             finite_vars: HashSet::new(),
             float_upper: HashMap::new(),
+            float_le_pairs: HashSet::new(),
         }
+    }
+
+    fn invalidate_float_rel(&mut self, var: &str) {
+        self.float_le_pairs.retain(|(a, b)| a != var && b != var);
     }
 
     fn invalidate_expr_def(&mut self, var: &str) {
@@ -530,6 +537,7 @@ impl FluxEnv {
                     self.graph.add_diff(&other, name, d);
                 }
             } else if ty.is_float() {
+                self.invalidate_float_rel(name);
                 let sa = a.f64_signs.get(name).copied().unwrap_or(F64Sign::Any);
                 let sb = b.f64_signs.get(name).copied().unwrap_or(F64Sign::Any);
                 self.f64_signs.insert(name.clone(), sa.join(sb));
@@ -543,6 +551,7 @@ impl FluxEnv {
                 }
             }
         }
+        self.float_le_pairs.retain(|p| a.float_le_pairs.contains(p) && b.float_le_pairs.contains(p));
         self.graph.close();
     }
 }
@@ -1492,11 +1501,24 @@ impl<'a> FnVerifier<'a> {
                         env.expr_defs.insert(name.clone(), value.clone());
                     }
                 } else if resolved_ty.is_float() {
+                    env.invalidate_float_rel(name);
                     env.f64_signs.insert(name.clone(), val_f64);
                     if let Some(u) = expr_float_upper(env, value) {
                         env.float_upper.insert(name.clone(), u);
                     } else {
                         env.float_upper.remove(name);
+                    }
+                    // `m = max(a, b)` implies `a <= m` and `b <= m` (for `exp(a - m)` / `exp(b - m)` finiteness!).
+                    if let Expr::Call { name: cname, args, .. } = value {
+                        if cname == "max" && args.len() == 2 {
+                            for arg in args {
+                                if let Expr::Var(av, _) = arg {
+                                    if av != name {
+                                        env.float_le_pairs.insert((av.clone(), name.clone()));
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -1507,6 +1529,7 @@ impl<'a> FnVerifier<'a> {
                 })?;
                 let (_, rhs_int, rhs_f64) = self.verify_expr(env, value, *span)?;
                 if var_ty.is_float() {
+                    env.invalidate_float_rel(name);
                     env.float_upper.remove(name);
                     if !(env.finite_vars.contains(name) && is_expr_finite(env, value)) {
                         env.finite_vars.remove(name);
@@ -1609,6 +1632,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 self.verify_bounds(env, buf, index, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
+                self.check_ensured_buf_finite(env, buf, value, *span)?;
                 Ok(())
             }
             Stmt::Index2DAssign { buf, row, col, value, span } => {
@@ -1638,6 +1662,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 self.verify_bounds_2d_native(env, buf, row, col, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
+                self.check_ensured_buf_finite(env, buf, value, *span)?;
                 Ok(())
             }
             Stmt::Index3DAssign { buf, i0, i1, i2, value, span } => {
@@ -1667,6 +1692,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 self.verify_bounds_3d_native(env, buf, i0, i1, i2, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
+                self.check_ensured_buf_finite(env, buf, value, *span)?;
                 Ok(())
             }
             Stmt::ForRange { var, start, end, step, parallel, body, span } => {
@@ -2036,7 +2062,8 @@ impl<'a> FnVerifier<'a> {
                 }
 
                 let mut else_env = env.clone();
-                if !is_float_cmp(cond, env) {
+                // IEEE-754 trichotomy: negating a float comparison is sound iff both operands are proved finite (no NaN)!
+                if !is_float_cmp(cond, env) || is_expr_finite(env, cond) {
                     if let Some(neg) = negate_cmp(cond) {
                         self.assume_expr(&mut else_env, &neg, false, *span)?;
                     }
@@ -3197,6 +3224,44 @@ impl<'a> FnVerifier<'a> {
         Ok((r_lo, r_hi))
     }
 
+    fn check_ensured_buf_finite(
+        &mut self,
+        env: &FluxEnv,
+        buf: &str,
+        value: &Expr,
+        span: Span,
+    ) -> Result<(), VerifyError> {
+        let needs_finite = self.func.ensures.iter().any(|(ens, _)| {
+            matches!(
+                ens,
+                Expr::Call { name, args, .. }
+                    if name == "finite"
+                        && args.len() == 1
+                        && matches!(&args[0], Expr::Var(v, _) if v == buf)
+            )
+        });
+        if !needs_finite {
+            return Ok(());
+        }
+        if !is_expr_finite(env, value) {
+            return Err(self
+                .fail(
+                    "FP_NON_FINITE",
+                    span,
+                    format!(
+                        "write to `{buf}` not proved finite for `ensures(finite({buf}))` (unconstrained float input or unbounded exp)"
+                    ),
+                    Some(format!("{buf}[...] = NaN or Inf")),
+                )
+                .with_details(
+                    Some(vec![(buf.to_string(), "NaN/Inf".into())]),
+                    Some("ensure every input is `finite(...)` and every `exp(x)` has a proved upper bound `x <= 80.0`".into()),
+                ));
+        }
+        self.rules.push(format!("RULE FP_FINITE SOURCES {}", env.finite_vars.len()));
+        Ok(())
+    }
+
     fn check_ensures(
         &mut self,
         target_var: Option<&str>,
@@ -3385,6 +3450,14 @@ fn expr_float_upper(env: &FluxEnv, expr: &Expr) -> Option<f64> {
             } else {
                 None
             }
+        }
+        Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. } => {
+            if let (Expr::Var(a, _), Expr::Var(b, _)) = (lhs.as_ref(), rhs.as_ref()) {
+                if a == b || env.float_le_pairs.contains(&(a.clone(), b.clone())) {
+                    return Some(0.0);
+                }
+            }
+            None
         }
         Expr::Call { name, args, .. } if name == "min" && args.len() == 2 => {
             match (expr_float_upper(env, &args[0]), expr_float_upper(env, &args[1])) {

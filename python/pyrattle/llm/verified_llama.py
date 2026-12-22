@@ -401,9 +401,34 @@ class VerifiedLLaMA3Model:
         else:
             self.lm_head_f16 = _aligned_copy(w_lm.T, np.float16)
 
+        # Optional 4x-compressed `q8_0` KV-cache mode (`kv_quant="f32"` default, `"q8_0"` via `enable_q8_kv_cache()`)
+        self.kv_quant: str = "f32"
+        self.k_caches_q8: List[np.ndarray] = []
+        self.k_caches_s: List[np.ndarray] = []
+        self.v_caches_q8: List[np.ndarray] = []
+        self.v_caches_s: List[np.ndarray] = []
+
         # Static 16 KiB-aligned decode scratch buffers (zero allocation per token!)
         self._init_decode_scratch()
         self.reset_kv_cache()
+
+    def enable_q8_kv_cache(self) -> Tuple[int, int]:
+        """Switch KV-cache storage to verified 4x-compressed block-32 `q8_0` (`i8` + `f16` scales).
+
+        Returns `(q8_bytes, f32_bytes)` total KV-cache footprint across all layers.
+        """
+        c = self.cfg
+        assert c.head_dim % 32 == 0, f"q8_0 KV-cache requires head_dim % 32 == 0, got {c.head_dim}"
+        n_blk = c.head_dim // 32
+        self.k_caches_q8 = [pyrattle.aligned_empty((c.n_kv_heads, c.max_seq_len, c.head_dim), np.int8) for _ in range(c.n_layers)]
+        self.k_caches_s = [pyrattle.aligned_empty((c.n_kv_heads, c.max_seq_len, n_blk), np.float16) for _ in range(c.n_layers)]
+        self.v_caches_q8 = [pyrattle.aligned_empty((c.n_kv_heads, c.max_seq_len, c.head_dim), np.int8) for _ in range(c.n_layers)]
+        self.v_caches_s = [pyrattle.aligned_empty((c.n_kv_heads, c.max_seq_len, n_blk), np.float16) for _ in range(c.n_layers)]
+        self.kv_quant = "q8_0"
+        self.reset_kv_cache()
+        q8_b = sum(a.nbytes + b.nbytes + d.nbytes + e.nbytes for a, b, d, e in zip(self.k_caches_q8, self.k_caches_s, self.v_caches_q8, self.v_caches_s))
+        f32_b = sum(a.nbytes + b.nbytes for a, b in zip(self.k_caches, self.v_caches))
+        return q8_b, f32_b
 
     def _init_decode_scratch(self) -> None:
         c = self.cfg
@@ -455,6 +480,16 @@ class VerifiedLLaMA3Model:
         for kc, vc in zip(self.k_caches, self.v_caches):
             kc.fill(0.0)
             vc.fill(0.0)
+        for a, b, d, e in zip(
+            getattr(self, "k_caches_q8", ()),
+            getattr(self, "k_caches_s", ()),
+            getattr(self, "v_caches_q8", ()),
+            getattr(self, "v_caches_s", ()),
+        ):
+            a.fill(0)
+            b.fill(np.float16(1.0))
+            d.fill(0)
+            e.fill(np.float16(1.0))
         self._cached_tokens: List[int] = []
 
     def gpu_pinnable_buffers(self) -> List[np.ndarray]:
@@ -475,6 +510,11 @@ class VerifiedLLaMA3Model:
             bufs.append(self.lm_head_f16)
         bufs.extend(self.k_caches)
         bufs.extend(self.v_caches)
+        if getattr(self, "kv_quant", "f32") == "q8_0":
+            bufs.extend(self.k_caches_q8)
+            bufs.extend(self.k_caches_s)
+            bufs.extend(self.v_caches_q8)
+            bufs.extend(self.v_caches_s)
         bufs.extend([
             self._x_cur, self._x_norm, self._x_mid,
             self._q_1d, self._q_tmp_1d, self._q_rot,
@@ -587,22 +627,34 @@ class VerifiedLLaMA3Model:
                 if "bv" in layer:
                     m.vec_add_scaled_f32(self._v_tmp_1d, layer["bv"], self._v_1d, np.float32(1.0))
 
-                # 2. Position-offset RoPE + zero-copy KV-Cache Append
+                # 2. Position-offset RoPE + zero-copy KV-Cache Append (`f32` or 4x-compressed `q8_0`)
                 m.rope_3d_pos_f32(self._q_3d, self.cos_t, self.sin_t, self._q_rot, pos)
                 m.rope_3d_pos_f32(self._k_3d, self.cos_t, self.sin_t, self._k_rot, pos)
-                m.kv_cache_append_3d_f32(self._k_rot, self.k_caches[l_idx], pos)
-                m.kv_cache_append_3d_f32(self._v_3d, self.v_caches[l_idx], pos)
-
-                # 3. GQA FlashAttention-2 Decode over `[0 .. pos+1)`
-                m.flash_attn_gqa_decode_f32(
-                    self._q_rot,
-                    self.k_caches[l_idx],
-                    self.v_caches[l_idx],
-                    self._att_3d,
-                    c.kv_groups,
-                    pos + 1,
-                    self.scale,
-                )
+                if getattr(self, "kv_quant", "f32") == "q8_0":
+                    m.kv_cache_append_q8_0_3d(self._k_rot, self.k_caches_q8[l_idx], self.k_caches_s[l_idx], pos)
+                    m.kv_cache_append_q8_0_3d(self._v_3d, self.v_caches_q8[l_idx], self.v_caches_s[l_idx], pos)
+                    m.flash_attn_gqa_decode_q8_0_f32(
+                        self._q_rot,
+                        self.k_caches_q8[l_idx], self.k_caches_s[l_idx],
+                        self.v_caches_q8[l_idx], self.v_caches_s[l_idx],
+                        self._att_3d,
+                        c.kv_groups,
+                        pos + 1,
+                        self.scale,
+                    )
+                else:
+                    m.kv_cache_append_3d_f32(self._k_rot, self.k_caches[l_idx], pos)
+                    m.kv_cache_append_3d_f32(self._v_3d, self.v_caches[l_idx], pos)
+                    # 3. GQA FlashAttention-2 Decode over `[0 .. pos+1)`
+                    m.flash_attn_gqa_decode_f32(
+                        self._q_rot,
+                        self.k_caches[l_idx],
+                        self.v_caches[l_idx],
+                        self._att_3d,
+                        c.kv_groups,
+                        pos + 1,
+                        self.scale,
+                    )
 
                 # 4. Output projection + Residual
                 if self.mode == "f16":
@@ -776,6 +828,9 @@ class VerifiedLLaMA3Model:
                 m.rope_3d_pos_f32(k_htd, self.cos_t, self.sin_t, k_rot, 0)
                 m.kv_cache_append_3d_f32(k_rot, self.k_caches[l_idx], 0)
                 m.kv_cache_append_3d_f32(v_htd, self.v_caches[l_idx], 0)
+                if getattr(self, "kv_quant", "f32") == "q8_0":
+                    m.kv_cache_append_q8_0_3d(k_rot, self.k_caches_q8[l_idx], self.k_caches_s[l_idx], 0)
+                    m.kv_cache_append_q8_0_3d(v_htd, self.v_caches_q8[l_idx], self.v_caches_s[l_idx], 0)
 
                 m.flash_attn_gqa_kvcache_f32(
                     q_rot,
@@ -958,9 +1013,27 @@ class VerifiedLLaMA3Model:
         def _body() -> None:
             for l_idx, layer in enumerate(self.layers):
                 m.rmsnorm_2d_f32(x_cur, layer["norm_att"], x_norm, self.eps)
-                _proj2d(x_norm, layer, "wq", q_pre if "bq" in layer else q_2d)
-                _proj2d(x_norm, layer, "wk", k_pre if "bk" in layer else k_2d)
-                _proj2d(x_norm, layer, "wv", v_pre if "bv" in layer else v_2d)
+                _qv = q_pre if "bq" in layer else q_2d
+                _kv = k_pre if "bk" in layer else k_2d
+                _vv = v_pre if "bv" in layer else v_2d
+                if (
+                    self.mode == "q4_0"
+                    and hasattr(m, "q4_0_qkv_gemm_f32")
+                    and "wq_m" not in layer and "wq_ql" not in layer
+                    and "wk_m" not in layer and "wk_ql" not in layer
+                    and "wv_m" not in layer and "wv_ql" not in layer
+                ):
+                    m.q4_0_qkv_gemm_f32(
+                        x_norm,
+                        layer["wq_q4"], layer["wq_s"],
+                        layer["wk_q4"], layer["wk_s"],
+                        layer["wv_q4"], layer["wv_s"],
+                        _qv, _kv, _vv,
+                    )
+                else:
+                    _proj2d(x_norm, layer, "wq", _qv)
+                    _proj2d(x_norm, layer, "wk", _kv)
+                    _proj2d(x_norm, layer, "wv", _vv)
                 if "bq" in layer:
                     m.add_bias_2d_f32(q_pre, layer["bq"], q_2d)
                 if "bk" in layer:
@@ -991,9 +1064,22 @@ class VerifiedLLaMA3Model:
                 m.vec_add_scaled_f32(x_cur.reshape(-1), o_2d.reshape(-1), x_mid.reshape(-1), np.float32(1.0))
 
                 m.rmsnorm_2d_f32(x_mid, layer["norm_ffn"], x_norm, self.eps)
-                _proj2d(x_norm, layer, "wgate", gate_2d)
-                _proj2d(x_norm, layer, "wup", up_2d)
-                m.swiglu_f32(gate_2d.reshape(-1), up_2d.reshape(-1), swiglu_2d.reshape(-1))
+                if (
+                    self.mode == "q4_0"
+                    and hasattr(m, "q4_0_gate_up_swiglu_gemm_f32")
+                    and "wgate_m" not in layer and "wgate_ql" not in layer
+                    and "wup_m" not in layer and "wup_ql" not in layer
+                ):
+                    m.q4_0_gate_up_swiglu_gemm_f32(
+                        x_norm,
+                        layer["wgate_q4"], layer["wgate_s"],
+                        layer["wup_q4"], layer["wup_s"],
+                        swiglu_2d,
+                    )
+                else:
+                    _proj2d(x_norm, layer, "wgate", gate_2d)
+                    _proj2d(x_norm, layer, "wup", up_2d)
+                    m.swiglu_f32(gate_2d.reshape(-1), up_2d.reshape(-1), swiglu_2d.reshape(-1))
                 _proj2d(swiglu_2d, layer, "wdown", ffn_2d)
                 m.vec_add_scaled_f32(x_mid.reshape(-1), ffn_2d.reshape(-1), x_cur.reshape(-1), np.float32(1.0))
 
@@ -1001,6 +1087,10 @@ class VerifiedLLaMA3Model:
             lm_mode = getattr(self, "lm_head_mode", self.mode)
             if lm_mode == "q4_0":
                 m.q4_0_gemm_f32(x_norm, self.lm_head_q4, self.lm_head_s, logits_2d)
+            elif lm_mode == "q6_k" and hasattr(m, "q6_k_gemm_f32"):
+                m.q6_k_gemm_f32(x_norm, self.lm_head_ql, self.lm_head_qh, self.lm_head_s, logits_2d)
+            elif lm_mode == "q8_0" and hasattr(m, "q8_0_gemm_f32"):
+                m.q8_0_gemm_f32(x_norm, self.lm_head_q8, self.lm_head_s, logits_2d)
 
         if use_batch:
             with pyrattle.metal_batch(m):
@@ -1009,7 +1099,7 @@ class VerifiedLLaMA3Model:
             _body()
 
         lm_mode = getattr(self, "lm_head_mode", self.mode)
-        if lm_mode != "q4_0":
+        if lm_mode not in ("q4_0", "q6_k", "q8_0") or (lm_mode == "q6_k" and not hasattr(m, "q6_k_gemm_f32")) or (lm_mode == "q8_0" and not hasattr(m, "q8_0_gemm_f32")):
             for t_i in range(T):
                 x_norm_rows[t_i][:] = x_norm[t_i]
             def _lm() -> None:
@@ -1032,6 +1122,172 @@ class VerifiedLLaMA3Model:
             for t_i in range(T):
                 logits_2d[t_i, :] = logits_rows[t_i]
 
+        return logits_2d.copy()
+
+    def pinnable_verify_buffers(self, lengths: Sequence[int] = (5, 6, 8)) -> List[np.ndarray]:
+        """Pre-allocate and return all aligned `verify_tokens_at_pos`/`verify_tree_at_pos` scratch buffers for `metal_pin`."""
+        c = self.cfg
+        cache = getattr(self, "_verify_scratch", None)
+        if cache is None:
+            cache = {}
+            self._verify_scratch = cache
+        bufs: List[np.ndarray] = []
+        for T in lengths:
+            T = int(T)
+            if T not in cache:
+                cache[T] = (
+                    pyrattle.aligned_empty((T, c.dim), np.float32),
+                    pyrattle.aligned_empty((T, c.dim), np.float32),
+                    pyrattle.aligned_empty((T, c.dim), np.float32),
+                    pyrattle.aligned_empty((T, c.dim), np.float32),
+                    pyrattle.aligned_empty((T, c.kv_dim), np.float32),
+                    pyrattle.aligned_empty((T, c.kv_dim), np.float32),
+                    pyrattle.aligned_empty((T, c.dim), np.float32),
+                    pyrattle.aligned_empty((T, c.kv_dim), np.float32),
+                    pyrattle.aligned_empty((T, c.kv_dim), np.float32),
+                    pyrattle.aligned_empty((c.n_heads, T, c.head_dim), np.float32),
+                    pyrattle.aligned_empty((c.n_kv_heads, T, c.head_dim), np.float32),
+                    pyrattle.aligned_empty((c.n_kv_heads, T, c.head_dim), np.float32),
+                    pyrattle.aligned_empty((c.n_heads, T, c.head_dim), np.float32),
+                    pyrattle.aligned_empty((c.n_kv_heads, T, c.head_dim), np.float32),
+                    pyrattle.aligned_empty((c.n_heads, T, c.head_dim), np.float32),
+                    pyrattle.aligned_empty((T, c.n_heads, c.head_dim), np.float32),
+                    pyrattle.aligned_empty((T, c.dim), np.float32),
+                    pyrattle.aligned_empty((T, c.hidden_dim), np.float32),
+                    pyrattle.aligned_empty((T, c.hidden_dim), np.float32),
+                    pyrattle.aligned_empty((T, c.hidden_dim), np.float32),
+                    pyrattle.aligned_empty((T, c.dim), np.float32),
+                    pyrattle.aligned_empty((T, c.vocab_size), np.float32),
+                    [pyrattle.aligned_empty((c.dim,), np.float32) for _ in range(T)],
+                    [pyrattle.aligned_empty((c.vocab_size,), np.float32) for _ in range(T)],
+                )
+            for item in cache[T]:
+                if isinstance(item, list):
+                    bufs.extend(item)
+                else:
+                    bufs.append(item)
+        return bufs
+
+    def verify_tree_at_pos(
+        self,
+        tokens: Sequence[int],
+        tree_mask: np.ndarray,
+        node_depths: Sequence[int],
+        start_pos: int,
+        use_batch: bool = True,
+    ) -> np.ndarray:
+        """Multi-branch verified speculative tree forward pass in ONE fused Metal commit!
+
+        - `tokens`: `[T]` candidate tree node token IDs (root at index 0).
+        - `tree_mask`: `[T, T]` int32 ancestor mask (`1` iff node `j` is ancestor of or equal to `i`).
+        - `node_depths`: `[T]` depth offset of each node from `start_pos` (`pos[i] = start_pos + node_depths[i]`).
+        Uses fused `q4_0_qkv_gemm_f32`, `q4_0_gate_up_swiglu_gemm_f32`, `flash_attn_gqa_tree_kvcache_f32`,
+        and batched LM-head (`q6_k_gemm_f32` / `q8_0_gemm_f32` / `q4_0_gemm_f32`).
+        """
+        c = self.cfg
+        m = self.mod
+        T = len(tokens)
+        assert T >= 1 and 1 <= start_pos and start_pos + T <= c.max_seq_len
+        tm_arr = pyrattle.aligned_empty((T, T), np.int32)
+        tm_arr[:] = np.asarray(tree_mask, dtype=np.int32)
+
+        # Reuse verify_tokens_at_pos scratch cache
+        self.verify_tokens_at_pos([int(tokens[0])] * T, start_pos=start_pos, use_batch=use_batch) if getattr(self, "_verify_scratch", None) is None or T not in self._verify_scratch else None
+        (
+            x_cur, x_norm, x_mid, q_2d, k_2d, v_2d, q_pre, k_pre, v_pre,
+            q_htd, k_htd, v_htd, q_rot, k_rot, att_htd, att_thd, o_2d,
+            gate_2d, up_2d, swiglu_2d, ffn_2d, logits_2d, _xr, _lr,
+        ) = self._verify_scratch[T]
+        for t, tok in enumerate(tokens):
+            x_cur[t, :] = self.tok_emb[int(tok)]
+
+        # Build per-node RoPE cos/sin table `[T, D/2]` aligned to each tree node's exact depth!
+        half_d = c.head_dim // 2
+        tree_cos = pyrattle.aligned_empty((T, half_d), np.float32)
+        tree_sin = pyrattle.aligned_empty((T, half_d), np.float32)
+        for t, d_off in enumerate(node_depths):
+            p = start_pos + int(d_off)
+            assert 0 <= p < c.max_seq_len
+            tree_cos[t, :] = self.cos_t[p]
+            tree_sin[t, :] = self.sin_t[p]
+
+        def _proj2d(inp: np.ndarray, layer: Dict[str, Any], name: str, out: np.ndarray) -> None:
+            if f"{name}_m" in layer:
+                m.q4_k_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], layer[f"{name}_m"], out)
+            else:
+                m.q4_0_gemm_f32(inp, layer[f"{name}_q4"], layer[f"{name}_s"], out)
+
+        def _body() -> None:
+            for l_idx, layer in enumerate(self.layers):
+                m.rmsnorm_2d_f32(x_cur, layer["norm_att"], x_norm, self.eps)
+                _qv = q_pre if "bq" in layer else q_2d
+                _kv = k_pre if "bk" in layer else k_2d
+                _vv = v_pre if "bv" in layer else v_2d
+                if self.mode == "q4_0" and hasattr(m, "q4_0_qkv_gemm_f32") and "wq_m" not in layer and "wq_ql" not in layer:
+                    m.q4_0_qkv_gemm_f32(
+                        x_norm,
+                        layer["wq_q4"], layer["wq_s"],
+                        layer["wk_q4"], layer["wk_s"],
+                        layer["wv_q4"], layer["wv_s"],
+                        _qv, _kv, _vv,
+                    )
+                else:
+                    _proj2d(x_norm, layer, "wq", _qv)
+                    _proj2d(x_norm, layer, "wk", _kv)
+                    _proj2d(x_norm, layer, "wv", _vv)
+                if "bq" in layer:
+                    m.add_bias_2d_f32(q_pre, layer["bq"], q_2d)
+                if "bk" in layer:
+                    m.add_bias_2d_f32(k_pre, layer["bk"], k_2d)
+                if "bv" in layer:
+                    m.add_bias_2d_f32(v_pre, layer["bv"], v_2d)
+
+                m.transpose_01_3d_f32(q_2d.reshape(T, c.n_heads, c.head_dim), q_htd)
+                m.transpose_01_3d_f32(k_2d.reshape(T, c.n_kv_heads, c.head_dim), k_htd)
+                m.transpose_01_3d_f32(v_2d.reshape(T, c.n_kv_heads, c.head_dim), v_htd)
+
+                m.rope_3d_pos_f32(q_htd, tree_cos, tree_sin, q_rot, 0)
+                m.rope_3d_pos_f32(k_htd, tree_cos, tree_sin, k_rot, 0)
+                m.kv_cache_append_3d_f32(k_rot, self.k_caches[l_idx], start_pos)
+                m.kv_cache_append_3d_f32(v_htd, self.v_caches[l_idx], start_pos)
+
+                m.flash_attn_gqa_tree_kvcache_f32(
+                    q_rot, self.k_caches[l_idx], self.v_caches[l_idx],
+                    tm_arr, att_htd, c.kv_groups, start_pos, self.scale,
+                )
+                m.transpose_01_3d_f32(att_htd, att_thd)
+                _proj2d(att_thd.reshape(T, c.dim), layer, "wo", o_2d)
+                m.vec_add_scaled_f32(x_cur.reshape(-1), o_2d.reshape(-1), x_mid.reshape(-1), np.float32(1.0))
+
+                m.rmsnorm_2d_f32(x_mid, layer["norm_ffn"], x_norm, self.eps)
+                if self.mode == "q4_0" and hasattr(m, "q4_0_gate_up_swiglu_gemm_f32") and "wgate_m" not in layer and "wgate_ql" not in layer:
+                    m.q4_0_gate_up_swiglu_gemm_f32(
+                        x_norm,
+                        layer["wgate_q4"], layer["wgate_s"],
+                        layer["wup_q4"], layer["wup_s"],
+                        swiglu_2d,
+                    )
+                else:
+                    _proj2d(x_norm, layer, "wgate", gate_2d)
+                    _proj2d(x_norm, layer, "wup", up_2d)
+                    m.swiglu_f32(gate_2d.reshape(-1), up_2d.reshape(-1), swiglu_2d.reshape(-1))
+                _proj2d(swiglu_2d, layer, "wdown", ffn_2d)
+                m.vec_add_scaled_f32(x_mid.reshape(-1), ffn_2d.reshape(-1), x_cur.reshape(-1), np.float32(1.0))
+
+            m.rmsnorm_2d_f32(x_cur, self.norm_out, x_norm, self.eps)
+            lm_mode = getattr(self, "lm_head_mode", self.mode)
+            if lm_mode == "q4_0":
+                m.q4_0_gemm_f32(x_norm, self.lm_head_q4, self.lm_head_s, logits_2d)
+            elif lm_mode == "q6_k":
+                m.q6_k_gemm_f32(x_norm, self.lm_head_ql, self.lm_head_qh, self.lm_head_s, logits_2d)
+            elif lm_mode == "q8_0":
+                m.q8_0_gemm_f32(x_norm, self.lm_head_q8, self.lm_head_s, logits_2d)
+
+        if use_batch:
+            with pyrattle.metal_batch(m):
+                _body()
+        else:
+            _body()
         return logits_2d.copy()
 
     def _get_batch_decode_scratch(self, B: int) -> Tuple[np.ndarray, ...]:
@@ -1066,6 +1322,10 @@ class VerifiedLLaMA3Model:
                 [pyrattle.aligned_empty((c.n_heads, 1, c.head_dim), np.float32) for _ in range(B)],
                 [pyrattle.aligned_empty((c.n_kv_heads, 1, c.head_dim), np.float32) for _ in range(B)],
                 [pyrattle.aligned_empty((c.n_heads, 1, c.head_dim), np.float32) for _ in range(B)],
+                # Batched 1-dispatch RoPE + FlashAttention scratch (`q_rot_2d`, `slot_ids`, `positions`)
+                pyrattle.aligned_empty((B, c.dim), np.float32),
+                pyrattle.aligned_empty((B,), np.int32),
+                pyrattle.aligned_empty((B,), np.int32),
             )
         return cache[B]
 
@@ -1087,6 +1347,8 @@ class VerifiedLLaMA3Model:
         slot_k_caches: Sequence[List[np.ndarray]],
         slot_v_caches: Sequence[List[np.ndarray]],
         use_batch: bool = True,
+        k_pools: Optional[Sequence[np.ndarray]] = None,
+        v_pools: Optional[Sequence[np.ndarray]] = None,
     ) -> np.ndarray:
         """Execute `B` concurrent autoregressive decode steps in ONE single batched Metal GPU commit!
 
@@ -1114,10 +1376,24 @@ class VerifiedLLaMA3Model:
             x_cur, x_norm, x_mid, q_2d, k_2d, v_2d, q_pre, k_pre, v_pre,
             att_2d, o_2d, gate_2d, up_2d, swiglu_2d, ffn_2d, logits_2d,
             q_slots, k_slots, v_slots, q_rot_slots, k_rot_slots, att_slots,
+            q_rot_2d, slot_ids_arr, pos_arr,
         ) = self._get_batch_decode_scratch(B)
 
-        for b_i, (_slot_idx, tok, pos) in enumerate(batch_items):
+        use_fused_batched_attn = (
+            k_pools is not None
+            and v_pools is not None
+            and hasattr(m, "batched_rope_kv_append_f32")
+            and hasattr(m, "batched_flash_attn_gqa_decode_f32")
+        )
+        max_slots = (k_pools[0].shape[0] // c.n_kv_heads) if (use_fused_batched_attn and k_pools) else len(slot_k_caches)
+        seen_slots: set[int] = set()
+        for b_i, (slot_idx, tok, pos) in enumerate(batch_items):
             assert 0 <= pos < c.max_seq_len
+            if use_fused_batched_attn:
+                assert slot_idx not in seen_slots, f"Duplicate slot_idx {slot_idx} in batch"
+                seen_slots.add(int(slot_idx))
+            slot_ids_arr[b_i] = int(slot_idx)
+            pos_arr[b_i] = int(pos)
             x_cur[b_i, :] = self.tok_emb[int(tok)]
 
         def _proj2d(inp: np.ndarray, layer: Dict[str, Any], name: str, out: np.ndarray) -> None:
@@ -1171,27 +1447,40 @@ class VerifiedLLaMA3Model:
                 if "bv" in layer:
                     m.add_bias_2d_f32(v_pre, layer["bv"], v_2d)
 
-                # 2. Per-Slot RoPE + KV Append + GQA FlashAttention-2 (isolated slot scratch -> 0 WAW hazards!)
-                for b_i, (slot_idx, _tok, pos) in enumerate(batch_items):
-                    qs, ks, vs = q_slots[b_i], k_slots[b_i], v_slots[b_i]
-                    qr, kr, atts = q_rot_slots[b_i], k_rot_slots[b_i], att_slots[b_i]
-                    m.extract_row_2d_f32(q_2d, qs, b_i)
-                    m.extract_row_2d_f32(k_2d, ks, b_i)
-                    m.extract_row_2d_f32(v_2d, vs, b_i)
-                    m.rope_3d_pos_f32(qs.reshape(c.n_heads, 1, c.head_dim), self.cos_t, self.sin_t, qr, pos)
-                    m.rope_3d_pos_f32(ks.reshape(c.n_kv_heads, 1, c.head_dim), self.cos_t, self.sin_t, kr, pos)
-                    m.kv_cache_append_3d_f32(kr, slot_k_caches[slot_idx][l_idx], pos)
-                    m.kv_cache_append_3d_f32(vs.reshape(c.n_kv_heads, 1, c.head_dim), slot_v_caches[slot_idx][l_idx], pos)
-                    m.flash_attn_gqa_decode_f32(
-                        qr,
-                        slot_k_caches[slot_idx][l_idx],
-                        slot_v_caches[slot_idx][l_idx],
-                        atts,
-                        c.kv_groups,
-                        pos + 1,
-                        self.scale,
+                # 2. Batched 1-dispatch RoPE + KV-Append + GQA FlashAttention-2 (or per-slot fallback)
+                if use_fused_batched_attn and k_pools is not None and v_pools is not None:
+                    m.batched_rope_kv_append_f32(
+                        q_2d, k_2d, v_2d, self.cos_t, self.sin_t,
+                        slot_ids_arr, pos_arr, q_rot_2d,
+                        k_pools[l_idx], v_pools[l_idx],
+                        c.n_heads, c.n_kv_heads, c.head_dim, max_slots,
                     )
-                    m.insert_row_2d_f32(atts.reshape(-1), att_2d, b_i)
+                    m.batched_flash_attn_gqa_decode_f32(
+                        q_rot_2d, k_pools[l_idx], v_pools[l_idx],
+                        slot_ids_arr, pos_arr, att_2d,
+                        c.n_heads, c.n_kv_heads, c.kv_groups, c.head_dim, max_slots, self.scale,
+                    )
+                else:
+                    for b_i, (slot_idx, _tok, pos) in enumerate(batch_items):
+                        qs, ks, vs = q_slots[b_i], k_slots[b_i], v_slots[b_i]
+                        qr, kr, atts = q_rot_slots[b_i], k_rot_slots[b_i], att_slots[b_i]
+                        m.extract_row_2d_f32(q_2d, qs, b_i)
+                        m.extract_row_2d_f32(k_2d, ks, b_i)
+                        m.extract_row_2d_f32(v_2d, vs, b_i)
+                        m.rope_3d_pos_f32(qs.reshape(c.n_heads, 1, c.head_dim), self.cos_t, self.sin_t, qr, pos)
+                        m.rope_3d_pos_f32(ks.reshape(c.n_kv_heads, 1, c.head_dim), self.cos_t, self.sin_t, kr, pos)
+                        m.kv_cache_append_3d_f32(kr, slot_k_caches[slot_idx][l_idx], pos)
+                        m.kv_cache_append_3d_f32(vs.reshape(c.n_kv_heads, 1, c.head_dim), slot_v_caches[slot_idx][l_idx], pos)
+                        m.flash_attn_gqa_decode_f32(
+                            qr,
+                            slot_k_caches[slot_idx][l_idx],
+                            slot_v_caches[slot_idx][l_idx],
+                            atts,
+                            c.kv_groups,
+                            pos + 1,
+                            self.scale,
+                        )
+                        m.insert_row_2d_f32(atts.reshape(-1), att_2d, b_i)
 
                 # 3. Shared Weight-Reusing O-Proj + Residual
                 _proj2d(att_2d, layer, "wo", o_2d)

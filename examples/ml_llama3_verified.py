@@ -37,6 +37,7 @@ from pyrattle import (
     exp,
     f16,
     f32,
+    i32,
     i64,
     i8,
     prange,
@@ -1005,6 +1006,412 @@ def q4_0_qkv_gemm_f32(
                 k_out[t, r] = acc_k
                 v_out[t, r] = acc_v
     return m_q
+
+
+@verified
+def flash_attn_gqa_tree_kvcache_f32(
+    q: Slice3D[f32],
+    k: Slice3D[f32],
+    v: Slice3D[f32],
+    tree_mask: Slice2D[i32],
+    out: MutSlice3D[f32],
+    kv_groups: i64,
+    past_len: i64,
+    scale: f32,
+) -> i64:
+    """Verified GQA Tree-Attention FlashAttention-2 for multi-branch speculative tree verification.
+
+    Attends causally over `[0..past_len)` AND over every tree node `tj in 0..T_q` with
+    `tree_mask[i, tj] != 0` (at KV index `past_len + tj`), proving all 3D/2D bounds & `l_i > 0`.
+    """
+    requires(dim0(q) >= 1)
+    requires(dim1(q) >= 1)
+    requires(dim2(q) >= 1)
+    requires(dim0(k) >= 1)
+    requires(dim1(k) >= 1)
+    requires(kv_groups >= 1)
+    requires(past_len >= 1)
+    requires(dim0(q) == dim0(k) * kv_groups)
+    requires(past_len + dim1(q) <= dim1(k))
+    requires(dim2(k) == dim2(q))
+    requires(dim0(v) == dim0(k))
+    requires(dim1(v) == dim1(k))
+    requires(dim2(v) == dim2(k))
+    requires(rows(tree_mask) == dim1(q))
+    requires(cols(tree_mask) == dim1(q))
+    requires(dim0(out) == dim0(q))
+    requires(dim1(out) == dim1(q))
+    requires(dim2(out) == dim2(q))
+    requires(scale > 0.0)
+
+    heads: i64 = dim0(q)
+    seq_q: i64 = dim1(q)
+    head_dim: i64 = dim2(q)
+
+    for h in prange(0, heads):
+        kv_h: i64 = h // kv_groups
+        for i in range(0, seq_q):
+            s0: f32 = f32(0.0)
+            for d in range(0, head_dim):
+                s0 += q[h, i, d] * k[kv_h, 0, d]
+            m_i: f32 = s0 * scale
+            l_i: f32 = f32(1.0)
+            for d in range(0, head_dim):
+                out[h, i, d] = v[kv_h, 0, d]
+
+            for j in range(1, past_len):
+                s: f32 = f32(0.0)
+                for d in range(0, head_dim):
+                    s += q[h, i, d] * k[kv_h, j, d]
+                s = s * scale
+                m_new: f32 = max(m_i, s)
+                alpha: f32 = exp(m_i - m_new)
+                p: f32 = exp(s - m_new)
+                l_i = l_i * alpha + p
+                m_i = m_new
+                for d in range(0, head_dim):
+                    out[h, i, d] = out[h, i, d] * alpha + p * v[kv_h, j, d]
+
+            for tj in range(0, seq_q):
+                if tree_mask[i, tj] != 0:
+                    s2: f32 = f32(0.0)
+                    for d in range(0, head_dim):
+                        s2 += q[h, i, d] * k[kv_h, past_len + tj, d]
+                    s2 = s2 * scale
+                    m_new2: f32 = max(m_i, s2)
+                    alpha2: f32 = exp(m_i - m_new2)
+                    p2: f32 = exp(s2 - m_new2)
+                    l_i = l_i * alpha2 + p2
+                    m_i = m_new2
+                    for d in range(0, head_dim):
+                        out[h, i, d] = out[h, i, d] * alpha2 + p2 * v[kv_h, past_len + tj, d]
+
+            inv_l: f32 = f32(1.0) / l_i
+            for d in range(0, head_dim):
+                out[h, i, d] = out[h, i, d] * inv_l
+
+    return heads
+
+
+@verified
+def kv_cache_append_q8_0_3d(
+    src: Slice3D[f32],
+    dst_q8: MutSlice3D[i8],
+    dst_s: MutSlice3D[f16],
+    past_len: i64,
+) -> i64:
+    """Verified 4x-compressed block-32 `q8_0` KV-cache append (`[H_kv, T_q, D] -> i8 + f16 scales`)."""
+    requires(dim0(src) >= 1)
+    requires(dim1(src) >= 1)
+    requires(dim2(src) >= 32)
+    requires(past_len >= 0)
+    requires(dim0(dst_q8) == dim0(src))
+    requires(past_len + dim1(src) <= dim1(dst_q8))
+    requires(dim2(dst_q8) == dim2(src))
+    requires(dim0(dst_s) == dim0(src))
+    requires(dim1(dst_s) == dim1(dst_q8))
+    requires(dim2(dst_s) >= 1)
+    requires(dim2(dst_s) <= 256)
+    requires(dim2(src) == dim2(dst_s) * 32)
+
+    h_kv: i64 = dim0(src)
+    t_q: i64 = dim1(src)
+    n_blk: i64 = dim2(dst_s)
+    d_lim: i64 = dim2(src)
+    inv_127: f32 = f32(1.0) / f32(127.0)
+    for h in prange(0, h_kv):
+        for t in range(0, t_q):
+            for b in range(0, n_blk):
+                amax: f32 = f32(0.0)
+                for u in range(0, 32):
+                    d_idx: i64 = b * 32 + u
+                    if d_idx < d_lim:
+                        av: f32 = abs(src[h, t, d_idx])
+                        amax = max(amax, av)
+                sc: f32 = amax * inv_127
+                if sc <= f32(0.0):
+                    dst_s[h, past_len + t, b] = f16(f32(1.0))
+                    for u in range(0, 32):
+                        d_idx2: i64 = b * 32 + u
+                        if d_idx2 < d_lim:
+                            dst_q8[h, past_len + t, d_idx2] = i8(0)
+                else:
+                    inv_sc: f32 = f32(1.0) / sc
+                    dst_s[h, past_len + t, b] = f16(sc)
+                    for u in range(0, 32):
+                        d_idx3: i64 = b * 32 + u
+                        if d_idx3 < d_lim:
+                            qf: f32 = src[h, t, d_idx3] * inv_sc
+                            qi: i64 = 0
+                            if qf >= f32(0.0):
+                                qi = i64(qf + f32(0.5))
+                            else:
+                                qi = i64(qf - f32(0.5))
+                            if qi > 127:
+                                qi = 127
+                            if qi < -127:
+                                qi = -127
+                            dst_q8[h, past_len + t, d_idx3] = i8(qi)
+    return h_kv
+
+
+@verified
+def flash_attn_gqa_decode_q8_0_f32(
+    q: Slice3D[f32],
+    k_q8: Slice3D[i8],
+    k_s: Slice3D[f16],
+    v_q8: Slice3D[i8],
+    v_s: Slice3D[f16],
+    out: MutSlice3D[f32],
+    kv_groups: i64,
+    cache_len: i64,
+    scale: f32,
+) -> i64:
+    """Verified GQA FlashAttention-2 Decode reading 4x-compressed `q8_0` K/V caches (`RULE DIV_BOUND`)."""
+    requires(dim0(q) >= 1)
+    requires(dim1(q) >= 1)
+    requires(dim2(q) >= 32)
+    requires(dim0(k_q8) >= 1)
+    requires(dim1(k_q8) >= 1)
+    requires(kv_groups >= 1)
+    requires(cache_len >= 1)
+    requires(cache_len <= dim1(k_q8))
+    requires(dim0(q) == dim0(k_q8) * kv_groups)
+    requires(dim2(k_q8) == dim2(q))
+    requires(dim0(k_s) == dim0(k_q8))
+    requires(dim1(k_s) == dim1(k_q8))
+    requires(dim2(k_s) >= 1)
+    requires(dim2(q) == dim2(k_s) * 32)
+    requires(dim0(v_q8) == dim0(k_q8))
+    requires(dim1(v_q8) == dim1(k_q8))
+    requires(dim2(v_q8) == dim2(q))
+    requires(dim0(v_s) == dim0(k_q8))
+    requires(dim1(v_s) == dim1(k_q8))
+    requires(dim2(v_s) == dim2(k_s))
+    requires(dim0(out) == dim0(q))
+    requires(dim1(out) == dim1(q))
+    requires(dim2(out) == dim2(q))
+    requires(scale > 0.0)
+
+    heads: i64 = dim0(q)
+    seq_q: i64 = dim1(q)
+    head_dim: i64 = dim2(q)
+
+    for h in prange(0, heads):
+        kv_h: i64 = h // kv_groups
+        for i in range(0, seq_q):
+            s0: f32 = f32(0.0)
+            for d in range(0, head_dim):
+                blk: i64 = d // 32
+                s0 += q[h, i, d] * (f32(k_q8[kv_h, 0, d]) * f32(k_s[kv_h, 0, blk]))
+            m_i: f32 = s0 * scale
+            l_i: f32 = f32(1.0)
+            for d in range(0, head_dim):
+                blk0: i64 = d // 32
+                out[h, i, d] = f32(v_q8[kv_h, 0, d]) * f32(v_s[kv_h, 0, blk0])
+
+            for j in range(1, cache_len):
+                s: f32 = f32(0.0)
+                for d in range(0, head_dim):
+                    blkj: i64 = d // 32
+                    s += q[h, i, d] * (f32(k_q8[kv_h, j, d]) * f32(k_s[kv_h, j, blkj]))
+                s = s * scale
+                m_new: f32 = max(m_i, s)
+                alpha: f32 = exp(m_i - m_new)
+                p: f32 = exp(s - m_new)
+                l_i = l_i * alpha + p
+                m_i = m_new
+                for d in range(0, head_dim):
+                    blkv: i64 = d // 32
+                    vv: f32 = f32(v_q8[kv_h, j, d]) * f32(v_s[kv_h, j, blkv])
+                    out[h, i, d] = out[h, i, d] * alpha + p * vv
+
+            inv_l: f32 = f32(1.0) / l_i
+            for d in range(0, head_dim):
+                out[h, i, d] = out[h, i, d] * inv_l
+
+    return heads
+
+
+@verified
+def batched_rope_kv_append_f32(
+    q_2d: Slice2D[f32],
+    k_2d: Slice2D[f32],
+    v_2d: Slice2D[f32],
+    cos_t: Slice2D[f32],
+    sin_t: Slice2D[f32],
+    slot_ids: Slice[i32],
+    positions: Slice[i32],
+    q_rot_2d: MutSlice2D[f32],
+    k_pool: MutSlice3D[f32],
+    v_pool: MutSlice3D[f32],
+    n_heads: i64,
+    n_kv_heads: i64,
+    head_dim: i64,
+    max_slots: i64,
+) -> i64:
+    """Fused 1-dispatch batched NeoX RoPE (Q+K) + KV-pool append across ALL `B` concurrent slots!
+
+    Replaces `7 * B` per-slot Metal dispatches per layer (`extract_row x3 + rope x2 + kv_append x2`)
+    with 1 single verified GPU kernel launch.
+    """
+    requires(rows(q_2d) >= 1)
+    requires(n_heads >= 1)
+    requires(n_heads <= 256)
+    requires(n_kv_heads >= 1)
+    requires(n_kv_heads <= 256)
+    requires(head_dim >= 2)
+    requires(head_dim <= 512)
+    requires(max_slots >= 1)
+    requires(max_slots <= 1024)
+    requires(cols(q_2d) == n_heads * head_dim)
+    requires(rows(k_2d) == rows(q_2d))
+    requires(cols(k_2d) == n_kv_heads * head_dim)
+    requires(rows(v_2d) == rows(q_2d))
+    requires(cols(v_2d) == n_kv_heads * head_dim)
+    requires(cols(v_2d) == cols(k_2d))
+    requires(rows(q_rot_2d) == rows(q_2d))
+    requires(cols(q_rot_2d) == cols(q_2d))
+    requires(rows(cos_t) >= 1)
+    requires(cols(cos_t) >= 1)
+    requires(head_dim == cols(cos_t) * 2)
+    requires(rows(sin_t) == rows(cos_t))
+    requires(cols(sin_t) == cols(cos_t))
+    requires(len(slot_ids) == rows(q_2d))
+    requires(len(positions) == rows(q_2d))
+    requires(dim0(k_pool) == max_slots * n_kv_heads)
+    requires(dim1(k_pool) == rows(cos_t))
+    requires(dim2(k_pool) == head_dim)
+    requires(dim0(v_pool) == dim0(k_pool))
+    requires(dim1(v_pool) == dim1(k_pool))
+    requires(dim2(v_pool) == head_dim)
+
+    b_len: i64 = rows(q_2d)
+    half_d: i64 = cols(cos_t)
+    max_seq: i64 = rows(cos_t)
+    q_cols: i64 = cols(q_2d)
+    k_cols: i64 = cols(k_2d)
+    pool_d0: i64 = dim0(k_pool)
+    for b in range(0, b_len):
+        slot: i64 = i64(slot_ids[b])
+        pos: i64 = i64(positions[b])
+        if slot >= 0 and slot < max_slots and pos >= 0 and pos < max_seq:
+            for h in range(0, n_heads):
+                base_q: i64 = h * head_dim
+                for p in range(0, half_d):
+                    qi0: i64 = base_q + p
+                    qi1: i64 = base_q + half_d + p
+                    if qi0 >= 0 and qi0 < q_cols and qi1 >= 0 and qi1 < q_cols:
+                        c_v: f32 = cos_t[pos, p]
+                        s_v: f32 = sin_t[pos, p]
+                        x0: f32 = q_2d[b, qi0]
+                        x1: f32 = q_2d[b, qi1]
+                        q_rot_2d[b, qi0] = x0 * c_v - x1 * s_v
+                        q_rot_2d[b, qi1] = x0 * s_v + x1 * c_v
+            for kh in range(0, n_kv_heads):
+                pool_h: i64 = slot * n_kv_heads + kh
+                base_k: i64 = kh * head_dim
+                if pool_h >= 0 and pool_h < pool_d0:
+                    for p in range(0, half_d):
+                        ki0: i64 = base_k + p
+                        ki1: i64 = base_k + half_d + p
+                        p1: i64 = half_d + p
+                        if ki0 >= 0 and ki0 < k_cols and ki1 >= 0 and ki1 < k_cols and p1 < head_dim:
+                            c_v2: f32 = cos_t[pos, p]
+                            s_v2: f32 = sin_t[pos, p]
+                            k0: f32 = k_2d[b, ki0]
+                            k1: f32 = k_2d[b, ki1]
+                            k_pool[pool_h, pos, p] = k0 * c_v2 - k1 * s_v2
+                            k_pool[pool_h, pos, p1] = k0 * s_v2 + k1 * c_v2
+                            v_pool[pool_h, pos, p] = v_2d[b, ki0]
+                            v_pool[pool_h, pos, p1] = v_2d[b, ki1]
+    return b_len
+
+
+@verified
+def batched_flash_attn_gqa_decode_f32(
+    q_rot_2d: Slice2D[f32],
+    k_pool: Slice3D[f32],
+    v_pool: Slice3D[f32],
+    slot_ids: Slice[i32],
+    positions: Slice[i32],
+    att_2d: MutSlice2D[f32],
+    n_heads: i64,
+    n_kv_heads: i64,
+    kv_groups: i64,
+    head_dim: i64,
+    max_slots: i64,
+    scale: f32,
+) -> i64:
+    """Fused 1-dispatch batched GQA FlashAttention-2 Decode across ALL `B` concurrent slots!
+
+    Replaces `2 * B` per-slot dispatches (`flash_attn_gqa_decode_f32` + `insert_row_2d_f32`)
+    with 1 single verified GPU launch (`grid=(n_heads, B, 1)` on Metal).
+    """
+    requires(rows(q_rot_2d) >= 1)
+    requires(n_heads >= 1)
+    requires(n_heads <= 256)
+    requires(n_kv_heads >= 1)
+    requires(n_kv_heads <= 256)
+    requires(kv_groups >= 1)
+    requires(n_heads == n_kv_heads * kv_groups)
+    requires(head_dim >= 1)
+    requires(head_dim <= 512)
+    requires(max_slots >= 1)
+    requires(max_slots <= 1024)
+    requires(cols(q_rot_2d) == n_heads * head_dim)
+    requires(rows(att_2d) == rows(q_rot_2d))
+    requires(cols(att_2d) == cols(q_rot_2d))
+    requires(len(slot_ids) == rows(q_rot_2d))
+    requires(len(positions) == rows(q_rot_2d))
+    requires(dim0(k_pool) == max_slots * n_kv_heads)
+    requires(dim1(k_pool) >= 1)
+    requires(dim2(k_pool) == head_dim)
+    requires(dim0(v_pool) == dim0(k_pool))
+    requires(dim1(v_pool) == dim1(k_pool))
+    requires(dim2(v_pool) == head_dim)
+    requires(scale > 0.0)
+
+    b_len: i64 = rows(q_rot_2d)
+    max_seq: i64 = dim1(k_pool)
+    q_cols: i64 = cols(q_rot_2d)
+    pool_d0: i64 = dim0(k_pool)
+    for b in prange(0, b_len):
+        slot: i64 = i64(slot_ids[b])
+        pos: i64 = i64(positions[b])
+        if slot >= 0 and slot < max_slots and pos >= 0 and pos < max_seq:
+            cache_len: i64 = pos + 1
+            for h in range(0, n_heads):
+                kv_h: i64 = h // kv_groups
+                pool_h: i64 = slot * n_kv_heads + kv_h
+                base_q: i64 = h * head_dim
+                if pool_h >= 0 and pool_h < pool_d0 and base_q >= 0 and base_q + head_dim <= q_cols:
+                    s0: f32 = f32(0.0)
+                    for d in range(0, head_dim):
+                        s0 += q_rot_2d[b, base_q + d] * k_pool[pool_h, 0, d]
+                    m_i: f32 = s0 * scale
+                    l_i: f32 = f32(1.0)
+                    for d in range(0, head_dim):
+                        att_2d[b, base_q + d] = v_pool[pool_h, 0, d]
+
+                    for j in range(1, cache_len):
+                        s: f32 = f32(0.0)
+                        for d in range(0, head_dim):
+                            s += q_rot_2d[b, base_q + d] * k_pool[pool_h, j, d]
+                        s = s * scale
+                        m_new: f32 = max(m_i, s)
+                        alpha: f32 = exp(m_i - m_new)
+                        p: f32 = exp(s - m_new)
+                        l_i = l_i * alpha + p
+                        m_i = m_new
+                        for d in range(0, head_dim):
+                            att_2d[b, base_q + d] = att_2d[b, base_q + d] * alpha + p * v_pool[pool_h, j, d]
+
+                    inv_l: f32 = f32(1.0) / l_i
+                    for d in range(0, head_dim):
+                        att_2d[b, base_q + d] = att_2d[b, base_q + d] * inv_l
+    return b_len
+
 
 
 

@@ -1068,6 +1068,7 @@ struct AuditEnv {
     expr_defs: HashMap<String, VExpr>,
     finite_vars: HashSet<String>,
     float_upper: HashMap<String, f64>,
+    float_le_pairs: HashSet<(String, String)>,
 }
 
 impl AuditEnv {
@@ -1083,7 +1084,12 @@ impl AuditEnv {
             expr_defs: HashMap::new(),
             finite_vars: HashSet::new(),
             float_upper: HashMap::new(),
+            float_le_pairs: HashSet::new(),
         }
+    }
+
+    fn invalidate_float_rel(&mut self, var: &str) {
+        self.float_le_pairs.retain(|(a, b)| a != var && b != var);
     }
 
     fn invalidate_expr_def(&mut self, var: &str) {
@@ -1127,6 +1133,7 @@ impl AuditEnv {
                     self.dbm.add_diff(&other, name, d);
                 }
             } else if ty.is_float() {
+                self.invalidate_float_rel(name);
                 let sa = a.f64_signs.get(name).copied().unwrap_or(FSign::Any);
                 let sb = b.f64_signs.get(name).copied().unwrap_or(FSign::Any);
                 self.f64_signs.insert(name.clone(), sa.join(sb));
@@ -1140,6 +1147,7 @@ impl AuditEnv {
                 }
             }
         }
+        self.float_le_pairs.retain(|p| a.float_le_pairs.contains(p) && b.float_le_pairs.contains(p));
         self.dbm.close();
     }
 }
@@ -1753,11 +1761,23 @@ fn audit_stmt(
                     env.expr_defs.insert(name.clone(), value.clone());
                 }
             } else if rty.is_float() {
+                env.invalidate_float_rel(name);
                 env.f64_signs.insert(name.clone(), vfs);
                 if let Some(u) = vexpr_float_upper(env, value) {
                     env.float_upper.insert(name.clone(), u);
                 } else {
                     env.float_upper.remove(name);
+                }
+                if let VExpr::Call { name: cname, args } = value {
+                    if cname == "max" && args.len() == 2 {
+                        for arg in args {
+                            if let VExpr::Var(av) = arg {
+                                if av != name {
+                                    env.float_le_pairs.insert((av.clone(), name.clone()));
+                                }
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1770,6 +1790,7 @@ fn audit_stmt(
                 .ok_or_else(|| err(*line, format!("unbound variable `{name}` in PyVIR")))?;
             let (_, r_iv, r_fs) = audit_expr(env, value, *line, cur)?;
             if vty.is_float() {
+                env.invalidate_float_rel(name);
                 if !(env.finite_vars.contains(name) && is_vexpr_finite(env, value)) {
                     env.finite_vars.remove(name);
                 }
@@ -1888,6 +1909,7 @@ fn audit_stmt(
             }
             bind_bounds(env, buf, index, *line, cur)?;
             let _ = audit_expr(env, value, *line, cur)?;
+            bind_ensured_buf_finite(ensures, env, buf, value, *line, cur)?;
             Ok(())
         }
         VStmt::Index2DAssign { buf, row, col, value, line } => {
@@ -1907,6 +1929,7 @@ fn audit_stmt(
             }
             bind_bounds_2d_native(env, buf, row, col, *line, cur)?;
             let _ = audit_expr(env, value, *line, cur)?;
+            bind_ensured_buf_finite(ensures, env, buf, value, *line, cur)?;
             Ok(())
         }
         VStmt::Index3DAssign { buf, i0, i1, i2, value, line } => {
@@ -1926,6 +1949,7 @@ fn audit_stmt(
             }
             bind_bounds_3d_native(env, buf, i0, i1, i2, *line, cur)?;
             let _ = audit_expr(env, value, *line, cur)?;
+            bind_ensured_buf_finite(ensures, env, buf, value, *line, cur)?;
             Ok(())
         }
         VStmt::ForRange { var, start, end, step, parallel, body, line } => {
@@ -2292,7 +2316,7 @@ fn audit_stmt(
                 audit_block(&mut then_env, then_body, ensures, loop_max_iters, cur, saw_higham)?;
             }
             let mut else_env = env.clone();
-            if !is_float_cmp(cond, env) {
+            if !is_float_cmp(cond, env) || is_vexpr_finite(env, cond) {
                 if let Some(neg) = negate_cmp(cond) {
                     assume_expr(&mut else_env, &neg, None, *line)?;
                 }
@@ -3482,6 +3506,14 @@ fn vexpr_float_upper(env: &AuditEnv, expr: &VExpr) -> Option<f64> {
                 None
             }
         }
+        VExpr::BinOp { op, lhs, rhs } if op == "-" => {
+            if let (VExpr::Var(a), VExpr::Var(b)) = (lhs.as_ref(), rhs.as_ref()) {
+                if a == b || env.float_le_pairs.contains(&(a.clone(), b.clone())) {
+                    return Some(0.0);
+                }
+            }
+            None
+        }
         VExpr::Call { name, args } if name == "min" && args.len() == 2 => {
             match (vexpr_float_upper(env, &args[0]), vexpr_float_upper(env, &args[1])) {
                 (Some(a), Some(b)) => Some(a.min(b)),
@@ -3494,6 +3526,45 @@ fn vexpr_float_upper(env: &AuditEnv, expr: &VExpr) -> Option<f64> {
             vexpr_float_upper(env, &args[0])
         }
         _ => None,
+    }
+}
+
+fn bind_ensured_buf_finite(
+    ensures: &[(VExpr, usize)],
+    env: &AuditEnv,
+    buf: &str,
+    value: &VExpr,
+    line: usize,
+    cur: &mut RuleCursor<'_>,
+) -> Result<(), CheckError> {
+    let needs_finite = ensures.iter().any(|(ens, _)| {
+        matches!(
+            ens,
+            VExpr::Call { name, args }
+                if name == "finite"
+                    && args.len() == 1
+                    && matches!(&args[0], VExpr::Var(v) if v == buf)
+        )
+    });
+    if !needs_finite {
+        return Ok(());
+    }
+    if !is_vexpr_finite(env, value) {
+        return Err(err(
+            line,
+            format!("WITNESS_FABRICATED: write to `{buf}` at PyVIR line {line} not proved finite for `ensures(finite({buf}))`"),
+        ));
+    }
+    let rule = cur.pop("FP_FINITE", line)?;
+    match rule {
+        CertRule::FpFinite { .. } => Ok(()),
+        other => Err(err(
+            other.line(),
+            format!(
+                "OBLIGATION_OMITTED: expected FP_FINITE for write to `{buf}` at PyVIR line {line}, found `{}`",
+                other.kind_name()
+            ),
+        )),
     }
 }
 

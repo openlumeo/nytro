@@ -52,8 +52,11 @@ jobs:
       - name: Run full PyRattle CI + zero-rustc standalone wheel verification
         run: python scripts/run_ci.py
 
-      - name: Verify live 16/16 Z3 SMT closure on Linux & macOS
+      - name: Verify live 27/27 Z3 SMT closure on Linux & macOS
         run: python benchmarks/test_v19_smt_cuda.py --require-smt
+
+      - name: Run live CI speed-regression & parity ruler (zero-theater)
+        run: python scripts/bench_llm_regression.py --live-ci --no-profile --steps 10
 
       - name: Run PR proof-diff audit & publish step summary
         run: |

@@ -514,17 +514,28 @@ class VerifiedModelBatchAdapter:
         self.temperature = float(temperature)
         cfg = model.cfg
 
-        # Slot 0 reuses model's primary KV caches; slots 1..max_batch_rows-1 get aligned caches
-        self.slot_k_caches: List[List[np.ndarray]] = [list(model.k_caches)]
-        self.slot_v_caches: List[List[np.ndarray]] = [list(model.v_caches)]
-        for _ in range(1, self.max_batch_rows):
-            kl = [pyrattle.aligned_empty((cfg.n_kv_heads, cfg.max_seq_len, cfg.head_dim), np.float32) for _ in range(cfg.n_layers)]
-            vl = [pyrattle.aligned_empty((cfg.n_kv_heads, cfg.max_seq_len, cfg.head_dim), np.float32) for _ in range(cfg.n_layers)]
-            for kc, vc in zip(kl, vl):
-                kc.fill(0.0)
-                vc.fill(0.0)
-            self.slot_k_caches.append(kl)
-            self.slot_v_caches.append(vl)
+        # Unified 16 KiB-aligned contiguous KV pools `[max_slots * n_kv_heads, max_seq_len, head_dim]`
+        # backing both zero-copy per-slot views AND 1-dispatch batched Metal RoPE + FlashAttention-2!
+        self.k_pools: List[np.ndarray] = []
+        self.v_pools: List[np.ndarray] = []
+        for _ in range(cfg.n_layers):
+            kp = pyrattle.aligned_empty((self.max_batch_rows * cfg.n_kv_heads, cfg.max_seq_len, cfg.head_dim), np.float32)
+            vp = pyrattle.aligned_empty((self.max_batch_rows * cfg.n_kv_heads, cfg.max_seq_len, cfg.head_dim), np.float32)
+            kp.fill(0.0)
+            vp.fill(0.0)
+            self.k_pools.append(kp)
+            self.v_pools.append(vp)
+
+        self.slot_k_caches: List[List[np.ndarray]] = []
+        self.slot_v_caches: List[List[np.ndarray]] = []
+        for s in range(self.max_batch_rows):
+            h0 = s * cfg.n_kv_heads
+            h1 = (s + 1) * cfg.n_kv_heads
+            self.slot_k_caches.append([self.k_pools[l][h0:h1] for l in range(cfg.n_layers)])
+            self.slot_v_caches.append([self.v_pools[l][h0:h1] for l in range(cfg.n_layers)])
+        # Point model's primary slot-0 caches into the unified pool so zero copies occur!
+        model.k_caches = self.slot_k_caches[0]
+        model.v_caches = self.slot_v_caches[0]
 
         self._slot_cached_tokens: List[List[int]] = [[] for _ in range(self.max_batch_rows)]
         self._free_slots: List[int] = list(range(self.max_batch_rows - 1, -1, -1))
@@ -534,9 +545,9 @@ class VerifiedModelBatchAdapter:
         self.prefix_reused_tokens: int = 0
 
     def pinnable_buffers(self, batch_sizes: Sequence[int] = (2, 4, 8)) -> List[np.ndarray]:
-        """Collect all extra slot KV-caches + continuous-batching scratch buffers for `metal_pin`."""
-        bufs: List[np.ndarray] = []
-        for s in range(1, self.max_batch_rows):
+        """Collect unified KV pools, slot views & continuous-batching scratch buffers for `metal_pin`."""
+        bufs: List[np.ndarray] = list(self.k_pools) + list(self.v_pools)
+        for s in range(self.max_batch_rows):
             bufs.extend(self.slot_k_caches[s])
             bufs.extend(self.slot_v_caches[s])
         bufs.extend(self.model.pinnable_batch_buffers(batch_sizes=batch_sizes))
@@ -597,6 +608,8 @@ class VerifiedModelBatchAdapter:
                 self.slot_k_caches,
                 self.slot_v_caches,
                 use_batch=self.use_batch,
+                k_pools=self.k_pools,
+                v_pools=self.v_pools,
             )
             self.batched_decode_steps += 1
             self.batched_decode_tokens += len(decode_reqs)

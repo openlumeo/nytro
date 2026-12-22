@@ -1,5 +1,23 @@
 # Changelog
 
+## `v2.7.0` (2026-12-22)
+- **Priority #1 (Track A — Live Zero-Theater CI Speed-Regression Gate):**
+  - Added `--live-ci` synthetic live execution mode to `scripts/bench_llm_regression.py` and wired it directly into `.github/workflows/ci.yml` (`ubuntu-latest` + `macos-14`) and `benchmarks/test_v45_fused_qkv_swiglu_metal.py`, closing the static-JSON-only gap so every PR compiles, Z3-audits, and live-benchmarks `B=1/4/8` batched execution.
+- **Priority #2 (Track A — End-to-End `FP_FINITE` Closure on Production LLM Kernels):**
+  - Added lockstep `max`-dominance difference tracking (`float_le_pairs`: `m = max(a, b) => a - m <= 0`, `b - m <= 0`), IEEE-754 finite-trichotomy `else`-branch refinement, and full 1D/2D/3D `MutSlice` write finiteness checking (`check_ensured_buf_finite` / `bind_ensured_buf_finite`) across `verifier.rs` and `pyrattle-checker/src/pyvir_audit.rs`.
+  - Proved `ensures(finite(out))` on 5 production Transformer kernels in `examples/verified_llm_finite.py` (`rmsnorm_2d_finite_f32`, `online_softmax_2d_finite_f32`, `flash_attn_gqa_decode_finite_f32` with zero artificial clamps, `swiglu_stable_finite_f32`, and `q4_0_gate_up_swiglu_finite_f32`; `55` obligations, `9/9` live Z3 `unsat`), rejecting swapped-sign `exp(m_new - s)` with `FP_NON_FINITE`.
+- **Priority #3 (Track A — TCB-Bound Certified `PyVIR → C11` Translation Validation):**
+  - Expanded `pyrattle.translation_validation` to follow hoisted `prange` workers (`_pyr_par_worker_N`), prove `for`/`prange` loop bounds, 2D/3D stride linearizations, and bitwise `q4_0` ops in a single batched Z3 session (`297/297` live Z3 `unsat` VCs across all 28/33 LLM kernels in `7.6 ms`).
+  - Integrated `--tv <module.tv.json> --c-src <module_abi3.c>` directly into the zero-dependency Rust `pyrattle-check` TCB, independently re-hashing `.pyvir`, `_abi3.c`, and `.tv.smt2` and re-running Z3 (`TV VERIFIED OK`, rejecting 1-byte C11/SMT2 tampers with `TV_C11_TAMPERED` / `TV_SMT2_TAMPERED`).
+- **Priority #4 (Track B — Verified Fused Multi-Token & Tree Speculative Decoding):**
+  - Added formally verified `flash_attn_gqa_tree_kvcache_f32` + Metal shader, upgraded `verify_tokens_at_pos` to use fused QKV/SwiGLU/LM-head GEMMs with pinned verify scratch (`pinnable_verify_buffers`), and added `VerifiedTreeSpeculativeDecoder` (draft-model tree & zero-weight N-gram tree, `100%` bit-exact greedy parity vs standalone 8B).
+- **Priority #5 (Track B — Verified `q8_0` 4× KV-Cache Quantization + 1-Dispatch Batched Multi-Slot Metal Attention):**
+  - Added `kv_cache_append_q8_0_3d` + `flash_attn_gqa_decode_q8_0_f32` + `VerifiedLLaMA3Model.enable_q8_kv_cache()` (**`3.76×` smaller KV RAM**: `17.8 MB` vs `67.1 MB` on real Llama-3.1 8B, **`25.79–25.97 tok/s`**, `16/16` greedy match, `cpu_fallbacks=0`).
+  - Added 1-dispatch `batched_rope_kv_append_f32` + `batched_flash_attn_gqa_decode_f32` backed by unified aligned `k_pools`/`v_pools` (**33 verified kernels** in `ml_llama3_verified.py`, `438` obligations, **`108/108` live Z3 `unsat`**), slashing `B=8` `rope_kv_attn_ms` on Llama-3.1 8B from **`27.14 ms → 2.42 ms` (`11.2×` faster)** and total dispatches from **`2,562 → 322` (`8.0×` fewer)**!
+  - **Live Apple M3 Pro Speed-Regression Gate (`v2.6.0 → v2.7.0`, `cpu_fallbacks=0`, `1.00` commit/step):**
+    - Real Meta Llama-3.2 1B (`0.78 GB`, `B=4` parity `3.06e-05`): `B=1` **`124.71 tok/s`**, `B=4` **`225.74 → 277.02 tok/s (+22.7%, 706→162 disp)`**, `B=8` **`306.97 → 418.91 tok/s (+36.5%, 1282→162 disp)`**.
+    - Real Meta Llama-3.1 8B (`4.39 GB`, `B=4` parity `4.29e-05`): `B=1` **`23.50 → 25.61 tok/s (+9.0%, 112.4 GB/s = 74.9% of peak)`**, `B=4` **`50.07 → 57.20 tok/s (+14.2%, 1410→322 disp)`**, `B=8` **`73.91 → 97.17 tok/s (+31.5%, 2562→322 disp)`**.
+
 ## `v2.6.0` (2026-12-22)
 - **Step 1 — Repeatable Speed-Regression Harness & Per-Phase Metal GPU Profiler (`scripts/bench_llm_regression.py`, `benchmarks/baselines/m3_pro_v250_baseline.json`, `benchmarks/baselines/m3_pro_v260_baseline.json`):**
   - Added `--save-baseline` / `--check-baseline --max-regression-pct` hardware ruler auditing `ml_llama3_verified` via `pyrattle-check` + Z3, asserting `cpu_fallbacks == 0` and `B=4` vs `B=1` real-GGUF logit parity (`< 1e-4`), and profiling per-phase GPU milliseconds (`rmsnorm`, `qkv_proj`, `rope_kv_attn`, `o_proj_res`, `ffn_gate_up_swiglu`, `ffn_down_res`, `lm_head`).

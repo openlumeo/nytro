@@ -35,6 +35,7 @@ import numpy as np  # noqa: E402
 import pyrattle  # noqa: E402
 from pyrattle.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
 from pyrattle.llm.gguf_loader import load_verified_llama3_from_gguf  # noqa: E402
+from pyrattle.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
 
 PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
 CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
@@ -184,7 +185,12 @@ def _profile_phases_batched(model: Any, adapter: VerifiedModelBatchAdapter, B: i
         x_cur, x_norm, x_mid, q_2d, k_2d, v_2d, _qp, _kp, _vp,
         att_2d, o_2d, gate_2d, up_2d, swiglu_2d, ffn_2d, logits_2d,
         q_slots, k_slots, v_slots, q_rot_slots, k_rot_slots, att_slots,
+        q_rot_2d, slot_ids_arr, pos_arr,
     ) = model._get_batch_decode_scratch(B)
+    for b_i in range(B):
+        slot_ids_arr[b_i] = b_i
+        pos_arr[b_i] = pos
+    max_slots = adapter.k_pools[0].shape[0] // c.n_kv_heads
 
     def _proj(inp, layer, name, out):
         if f"{name}_m" in layer:
@@ -230,22 +236,36 @@ def _profile_phases_batched(model: Any, adapter: VerifiedModelBatchAdapter, B: i
                 _proj(x_norm, layer, "wv", v_2d)
 
     def _p_attn():
+        use_batched = hasattr(m, "batched_rope_kv_append_f32") and hasattr(m, "batched_flash_attn_gqa_decode_f32")
         for l_idx in range(len(model.layers)):
-            for b_i in range(B):
-                qs, ks, vs = q_slots[b_i], k_slots[b_i], v_slots[b_i]
-                qr, kr, atts = q_rot_slots[b_i], k_rot_slots[b_i], att_slots[b_i]
-                m.extract_row_2d_f32(q_2d, qs, b_i)
-                m.extract_row_2d_f32(k_2d, ks, b_i)
-                m.extract_row_2d_f32(v_2d, vs, b_i)
-                m.rope_3d_pos_f32(qs.reshape(c.n_heads, 1, c.head_dim), model.cos_t, model.sin_t, qr, pos)
-                m.rope_3d_pos_f32(ks.reshape(c.n_kv_heads, 1, c.head_dim), model.cos_t, model.sin_t, kr, pos)
-                m.kv_cache_append_3d_f32(kr, adapter.slot_k_caches[b_i][l_idx], pos)
-                m.kv_cache_append_3d_f32(vs.reshape(c.n_kv_heads, 1, c.head_dim), adapter.slot_v_caches[b_i][l_idx], pos)
-                m.flash_attn_gqa_decode_f32(
-                    qr, adapter.slot_k_caches[b_i][l_idx], adapter.slot_v_caches[b_i][l_idx],
-                    atts, c.kv_groups, pos + 1, model.scale,
+            if use_batched:
+                m.batched_rope_kv_append_f32(
+                    q_2d, k_2d, v_2d, model.cos_t, model.sin_t,
+                    slot_ids_arr, pos_arr, q_rot_2d,
+                    adapter.k_pools[l_idx], adapter.v_pools[l_idx],
+                    c.n_heads, c.n_kv_heads, c.head_dim, max_slots,
                 )
-                m.insert_row_2d_f32(atts.reshape(-1), att_2d, b_i)
+                m.batched_flash_attn_gqa_decode_f32(
+                    q_rot_2d, adapter.k_pools[l_idx], adapter.v_pools[l_idx],
+                    slot_ids_arr, pos_arr, att_2d,
+                    c.n_heads, c.n_kv_heads, c.kv_groups, c.head_dim, max_slots, model.scale,
+                )
+            else:
+                for b_i in range(B):
+                    qs, ks, vs = q_slots[b_i], k_slots[b_i], v_slots[b_i]
+                    qr, kr, atts = q_rot_slots[b_i], k_rot_slots[b_i], att_slots[b_i]
+                    m.extract_row_2d_f32(q_2d, qs, b_i)
+                    m.extract_row_2d_f32(k_2d, ks, b_i)
+                    m.extract_row_2d_f32(v_2d, vs, b_i)
+                    m.rope_3d_pos_f32(qs.reshape(c.n_heads, 1, c.head_dim), model.cos_t, model.sin_t, qr, pos)
+                    m.rope_3d_pos_f32(ks.reshape(c.n_kv_heads, 1, c.head_dim), model.cos_t, model.sin_t, kr, pos)
+                    m.kv_cache_append_3d_f32(kr, adapter.slot_k_caches[b_i][l_idx], pos)
+                    m.kv_cache_append_3d_f32(vs.reshape(c.n_kv_heads, 1, c.head_dim), adapter.slot_v_caches[b_i][l_idx], pos)
+                    m.flash_attn_gqa_decode_f32(
+                        qr, adapter.slot_k_caches[b_i][l_idx], adapter.slot_v_caches[b_i][l_idx],
+                        atts, c.kv_groups, pos + 1, model.scale,
+                    )
+                    m.insert_row_2d_f32(atts.reshape(-1), att_2d, b_i)
 
     def _p_oproj():
         for layer in model.layers:
@@ -364,7 +384,10 @@ def benchmark_model(
                     model.v_caches = adapter.slot_v_caches[s_idx]
                     lg = model.prefill(prompts[s_idx], last_only=True, use_batch=True)
                     items.append((s_idx, int(np.argmax(lg)), len(prompts[s_idx])))
-                bat_lg = model.decode_batch_step(items, adapter.slot_k_caches, adapter.slot_v_caches, use_batch=True)
+                bat_lg = model.decode_batch_step(
+                    items, adapter.slot_k_caches, adapter.slot_v_caches,
+                    use_batch=True, k_pools=adapter.k_pools, v_pools=adapter.v_pools,
+                )
                 parity_err = max(float(np.max(np.abs(bat_lg[i] - seq_lg[i]))) for i in range(4))
             results["b4_vs_b1_max_logit_err"] = float(f"{parity_err:.3e}")
 
@@ -380,7 +403,10 @@ def benchmark_model(
 
                 for _ in range(warmup):
                     items = [(i, cur_toks[i], positions[i]) for i in range(B)]
-                    lg2d = model.decode_batch_step(items, adapter.slot_k_caches, adapter.slot_v_caches, use_batch=True)
+                    lg2d = model.decode_batch_step(
+                        items, adapter.slot_k_caches, adapter.slot_v_caches,
+                        use_batch=True, k_pools=adapter.k_pools, v_pools=adapter.v_pools,
+                    )
                     for i in range(B):
                         cur_toks[i] = int(np.argmax(lg2d[i]))
                         positions[i] += 1
@@ -391,7 +417,10 @@ def benchmark_model(
                 for _ in range(steps):
                     ts = time.perf_counter()
                     items = [(i, cur_toks[i], positions[i]) for i in range(B)]
-                    lg2d = model.decode_batch_step(items, adapter.slot_k_caches, adapter.slot_v_caches, use_batch=True)
+                    lg2d = model.decode_batch_step(
+                        items, adapter.slot_k_caches, adapter.slot_v_caches,
+                        use_batch=True, k_pools=adapter.k_pools, v_pools=adapter.v_pools,
+                    )
                     step_times_ms.append((time.perf_counter() - ts) * 1000.0)
                     for i in range(B):
                         cur_toks[i] = int(np.argmax(lg2d[i]))
@@ -489,9 +518,189 @@ def _compare_baseline(cur_all: Dict[str, Any], base_all: Dict[str, Any], max_reg
     return ok
 
 
+def _run_loaded_model_benchmark(
+    model_name: str,
+    model: Any,
+    mod: Any,
+    audit: Dict[str, Any],
+    prompts: List[List[int]],
+    *,
+    batch_sizes: Sequence[int],
+    steps: int,
+    warmup: int,
+    run_profile: bool,
+) -> Dict[str, Any]:
+    max_b = max(batch_sizes)
+    adapter = VerifiedModelBatchAdapter(model, max_batch_rows=max_b, use_batch=True)
+    pin_bufs = model.gpu_pinnable_buffers() + adapter.pinnable_buffers(
+        batch_sizes=[b for b in batch_sizes if b >= 2]
+    )
+
+    layer_bytes, _ = model.weight_bytes()
+    lm_mode = getattr(model, "lm_head_mode", model.mode)
+    if lm_mode == "q6_k":
+        lm_bytes = model.lm_head_ql.nbytes + model.lm_head_qh.nbytes + model.lm_head_s.nbytes
+    elif lm_mode == "q8_0":
+        lm_bytes = model.lm_head_q8.nbytes + model.lm_head_s.nbytes
+    else:
+        lm_bytes = model.lm_head_q4.nbytes + model.lm_head_s.nbytes
+    total_weight_gb = (layer_bytes + lm_bytes) / 1e9
+
+    results: Dict[str, Any] = {
+        "model_file": model_name,
+        "git_rev": _git_rev(),
+        "pyrattle_version": pyrattle.__version__,
+        "machine": platform.machine(),
+        "weight_gb": round(total_weight_gb, 5),
+        "lm_head_mode": lm_mode,
+        "audit": audit,
+        "batches": {},
+        "phase_profiles": {},
+    }
+
+    with pyrattle.metal_pin(mod, *pin_bufs):
+        mtl_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+        results["device"] = mtl_info.get("device", "cpu") if mtl_info.get("available", False) else "cpu-c11"
+        results["metal_available"] = bool(mtl_info.get("available", False))
+        results["pinned_count"] = mtl_info.get("pinned_count", 0)
+
+        parity_err = 0.0
+        if 4 in batch_sizes:
+            seq_lg = []
+            for s_idx in range(4):
+                model.k_caches = adapter.slot_k_caches[s_idx]
+                model.v_caches = adapter.slot_v_caches[s_idx]
+                lg = model.prefill(prompts[s_idx], last_only=True, use_batch=True)
+                t0_id = int(np.argmax(lg))
+                seq_lg.append(model.decode_step(t0_id, pos=len(prompts[s_idx]), use_batch=True))
+            items = []
+            for s_idx in range(4):
+                model.k_caches = adapter.slot_k_caches[s_idx]
+                model.v_caches = adapter.slot_v_caches[s_idx]
+                lg = model.prefill(prompts[s_idx], last_only=True, use_batch=True)
+                items.append((s_idx, int(np.argmax(lg)), len(prompts[s_idx])))
+            bat_lg = model.decode_batch_step(
+                items, adapter.slot_k_caches, adapter.slot_v_caches,
+                use_batch=True, k_pools=adapter.k_pools, v_pools=adapter.v_pools,
+            )
+            parity_err = max(float(np.max(np.abs(bat_lg[i] - seq_lg[i]))) for i in range(4))
+        results["b4_vs_b1_max_logit_err"] = float(f"{parity_err:.3e}")
+
+        for B in batch_sizes:
+            cur_toks = []
+            positions = []
+            for s_idx in range(B):
+                model.k_caches = adapter.slot_k_caches[s_idx]
+                model.v_caches = adapter.slot_v_caches[s_idx]
+                lg = model.prefill(prompts[s_idx], last_only=True, use_batch=True)
+                cur_toks.append(int(np.argmax(lg)))
+                positions.append(len(prompts[s_idx]))
+
+            for _ in range(warmup):
+                items = [(i, cur_toks[i], positions[i]) for i in range(B)]
+                lg2d = model.decode_batch_step(
+                    items, adapter.slot_k_caches, adapter.slot_v_caches,
+                    use_batch=True, k_pools=adapter.k_pools, v_pools=adapter.v_pools,
+                )
+                for i in range(B):
+                    cur_toks[i] = int(np.argmax(lg2d[i]))
+                    positions[i] += 1
+
+            before_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+            step_times_ms: List[float] = []
+            t_all = time.perf_counter()
+            for _ in range(steps):
+                ts = time.perf_counter()
+                items = [(i, cur_toks[i], positions[i]) for i in range(B)]
+                lg2d = model.decode_batch_step(
+                    items, adapter.slot_k_caches, adapter.slot_v_caches,
+                    use_batch=True, k_pools=adapter.k_pools, v_pools=adapter.v_pools,
+                )
+                step_times_ms.append((time.perf_counter() - ts) * 1000.0)
+                for i in range(B):
+                    cur_toks[i] = int(np.argmax(lg2d[i]))
+                    positions[i] += 1
+            total_s = time.perf_counter() - t_all
+            after_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+
+            d_disp = after_info.get("dispatches", 0) - before_info.get("dispatches", 0)
+            d_commits = after_info.get("batch_commits", 0) - before_info.get("batch_commits", 0)
+            d_fb = after_info.get("cpu_fallbacks", 0) - before_info.get("cpu_fallbacks", 0)
+
+            agg_tok_s = (B * steps) / total_s
+            med_step_ms = float(np.median(step_times_ms))
+            p95_step_ms = float(np.percentile(step_times_ms, 95))
+            eff_gb_s = total_weight_gb / (med_step_ms / 1000.0)
+
+            results["batches"][f"B={B}"] = {
+                "agg_tok_s": round(agg_tok_s, 2),
+                "per_user_tok_s": round(agg_tok_s / B, 2),
+                "median_step_ms": round(med_step_ms, 2),
+                "p95_step_ms": round(p95_step_ms, 2),
+                "eff_weight_gb_s": round(eff_gb_s, 2),
+                "dispatches_per_step": round(d_disp / steps, 1),
+                "commits_per_step": round(d_commits / steps, 2),
+                "cpu_fallbacks": d_fb,
+            }
+
+        if run_profile:
+            model.k_caches = adapter.slot_k_caches[0]
+            model.v_caches = adapter.slot_v_caches[0]
+            results["phase_profiles"]["B=1"] = _profile_phases_b1(model, pos=16)
+            if 4 in batch_sizes:
+                results["phase_profiles"]["B=4"] = _profile_phases_batched(model, adapter, B=4, pos=16)
+            if 8 in batch_sizes:
+                results["phase_profiles"]["B=8"] = _profile_phases_batched(model, adapter, B=8, pos=16)
+
+    return results
+
+
+def benchmark_synthetic(
+    *,
+    n_layers: int = 4,
+    dim: int = 256,
+    hidden_dim: int = 512,
+    vocab_size: int = 1024,
+    batch_sizes: Sequence[int] = (1, 4, 8),
+    steps: int = 10,
+    warmup: int = 2,
+    run_profile: bool = False,
+    backend: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Live zero-download CI speed-regression benchmark on a real compiled `ml_llama3_verified` model."""
+    be = backend or ("metal" if sys.platform == "darwin" else "c")
+    with tempfile.TemporaryDirectory(prefix="pyrattle_live_ci_ruler_") as td:
+        mod, audit = _build_and_audit_module(Path(td), be)
+        cfg = LLaMA3Config(
+            vocab_size=vocab_size,
+            dim=dim,
+            hidden_dim=hidden_dim,
+            n_layers=n_layers,
+            n_heads=max(4, dim // 64),
+            n_kv_heads=2,
+            max_seq_len=128,
+        )
+        model = VerifiedLLaMA3Model(cfg, mod, mode="q4_0", seed=2026)
+        max_b = max(batch_sizes)
+        prompts = [[1 + ((i * 13 + j * 7) % (vocab_size - 4)) for j in range(8)] for i in range(max_b)]
+        return _run_loaded_model_benchmark(
+            f"synthetic-q4_0-L{n_layers}-D{dim}-V{vocab_size}",
+            model,
+            mod,
+            audit,
+            prompts,
+            batch_sizes=batch_sizes,
+            steps=steps,
+            warmup=warmup,
+            run_profile=run_profile,
+        )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="PyRattle Speed-Regression Harness & Per-Phase Metal GPU Profiler")
-    ap.add_argument("--gguf", action="append", required=True, help="Path(s) to GGUF checkpoint(s)")
+    ap.add_argument("--gguf", action="append", default=[], help="Path(s) to GGUF checkpoint(s)")
+    ap.add_argument("--live-ci", action="store_true", help="Run live zero-download CI speed & parity regression gate")
+    ap.add_argument("--backend", default="", help="Override backend ('metal' or 'c')")
     ap.add_argument("--steps", type=int, default=20)
     ap.add_argument("--no-profile", action="store_true")
     ap.add_argument("--save-baseline", default="", help="Write JSON baseline to this path")
@@ -499,7 +708,34 @@ def main() -> int:
     ap.add_argument("--max-regression-pct", type=float, default=5.0)
     args = ap.parse_args()
 
+    if not args.gguf and not args.live_ci:
+        ap.error("Provide at least one --gguf path or pass --live-ci")
+
     all_reps: Dict[str, Any] = {}
+    if args.live_ci:
+        rep = benchmark_synthetic(
+            steps=min(args.steps, 10),
+            run_profile=not args.no_profile,
+            backend=args.backend or None,
+        )
+        _print_report(rep)
+        all_reps[rep["model_file"]] = rep
+        # Live zero-theater invariants enforced on EVERY CI run!
+        assert rep["b4_vs_b1_max_logit_err"] < 1e-4, f"Live B=4 parity drift: {rep['b4_vs_b1_max_logit_err']}"
+        b1 = rep["batches"]["B=1"]
+        b8 = rep["batches"]["B=8"]
+        assert b1["agg_tok_s"] > 50.0, f"Live B=1 throughput unexpectedly slow: {b1['agg_tok_s']}"
+        scale = b8["agg_tok_s"] / b1["agg_tok_s"]
+        assert scale >= 1.25, f"Live B=8 batch scaling collapsed ({scale:.2f}x < 1.25x): B1={b1['agg_tok_s']}, B8={b8['agg_tok_s']}"
+        if rep["metal_available"]:
+            assert b1["cpu_fallbacks"] == 0 and b8["cpu_fallbacks"] == 0, "Metal GPU fallback detected!"
+            # Fused QKV + Gate+Up+SwiGLU for L=4 must stay <= 56 dispatches/step (vs 72 unfused)
+            assert b1["dispatches_per_step"] <= 56.0, f"Fused kernels not active: disp={b1['dispatches_per_step']}"
+        print(
+            f"\n[LIVE CI RULER PASS] device={rep['device']} | B1={b1['agg_tok_s']:.1f} tok/s | "
+            f"B8={b8['agg_tok_s']:.1f} tok/s ({scale:.2f}x scaling) | parity={rep['b4_vs_b1_max_logit_err']:.2e}"
+        )
+
     for g in args.gguf:
         rep = benchmark_model(g, steps=args.steps, run_profile=not args.no_profile)
         _print_report(rep)
