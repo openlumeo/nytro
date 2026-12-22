@@ -4955,7 +4955,9 @@ fn emit_cuda_c_runtime(
                  return 0;\n\
              }}\n\
              if (p_cuStreamCreate && p_cuStreamSynchronize) {{\n\
-                 if (p_cuStreamCreate(&g_cuda_stream, 1u) != 0) g_cuda_stream = NULL;\n\
+                 /* Use CU_STREAM_DEFAULT (0u) rather than CU_STREAM_NON_BLOCKING (1u) so default-stream cuMemcpyHtoD/DtoH\n\
+                    automatically serialize with kernel launches on g_cuda_stream while retaining full CUDA Graph capture support. */\n\
+                 if (p_cuStreamCreate(&g_cuda_stream, 0u) != 0) g_cuda_stream = NULL;\n\
              }}\n\
              g_cuda_graphs_supported = (g_cuda_stream && p_cuStreamBeginCapture && p_cuStreamEndCapture &&\n\
                  p_cuGraphInstantiateWithFlags && p_cuGraphLaunch && p_cuGraphDestroy && p_cuGraphExecDestroy) ? 1 : 0;\n\
