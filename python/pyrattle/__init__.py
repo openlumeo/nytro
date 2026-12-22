@@ -782,6 +782,7 @@ def verified(
     target: Optional[str] = None,
     infer: bool = False,
     autograd: bool = False,
+    strict_fp: bool = False,
 ) -> Any:
     """Compile, formally verify, proof-check, and load a Python function as a native `.abi3.so` kernel.
 
@@ -818,7 +819,8 @@ def verified(
             be_norm = "c"
 
         fn_name = target_fn.__name__
-        src_hash = compute_jit_cache_key(bundle_src, be_norm)
+        key_backend = f"{be_norm}_strictfp" if strict_fp else be_norm
+        src_hash = compute_jit_cache_key(bundle_src, key_backend)
         mod_key = f"pyr_{fn_name}_{src_hash}"
 
         cdir = cache_dir or _default_cache_dir()
@@ -881,6 +883,8 @@ def verified(
             }
             mcp_env = dict(os.environ)
             mcp_env["PYRATTLE_MCP_ALLOW_CUSTOM_TOOLCHAIN"] = "1"
+            if strict_fp:
+                mcp_env["PYRATTLE_STRICT_FP"] = "1"
             proc = subprocess.run(
                 [mcp_bin],
                 input=json.dumps(req) + "\n",
@@ -913,6 +917,8 @@ def verified(
                 f.write(bundle_src)
             cli = _bin_path("pyrattle")
             cmd = [cli, "build", py_tmp, "--out-dir", cdir, "--backend", be_norm]
+            if strict_fp:
+                cmd.append("--strict-fp")
             if rt_lib:
                 cmd.extend(["--runtime-lib", rt_lib])
             py_inc = _python_include_dir()

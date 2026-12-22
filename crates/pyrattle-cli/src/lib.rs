@@ -165,6 +165,31 @@ pub fn compile_python_file_with_backend(
     verify_only: bool,
     backend: CodegenBackend,
 ) -> Result<BuildReport, String> {
+    let strict_fp = env::var("PYRATTLE_STRICT_FP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    compile_python_file_with_options(
+        input_py,
+        out_dir,
+        runtime_staticlib,
+        python_include,
+        verify_only,
+        backend,
+        strict_fp,
+    )
+}
+
+/// Full end-to-end PyRattle pipeline with explicit backend and optional `--strict-fp`
+/// bit-exact cross-architecture replay mode (`-ffp-contract=off`, zero `FLOAT_REASSOC_HIGHAM`).
+pub fn compile_python_file_with_options(
+    input_py: &Path,
+    out_dir: &Path,
+    runtime_staticlib: &Path,
+    python_include: &Path,
+    verify_only: bool,
+    backend: CodegenBackend,
+    strict_fp: bool,
+) -> Result<BuildReport, String> {
     let src = fs::read_to_string(input_py)
         .map_err(|e| format!("failed to read `{}`: {e}", input_py.display()))?;
     let module_name = input_py
@@ -218,6 +243,13 @@ pub fn compile_python_file_with_backend(
                 Some(verified),
             )
         };
+
+    if strict_fp && pyrcert_text.contains("RULE FLOAT_REASSOC_HIGHAM") {
+        return Err(
+            "STRICT_FP_VIOLATION: `--strict-fp` prohibits non-associative `RULE FLOAT_REASSOC_HIGHAM` reductions (use deterministic sequential accumulation for bit-exact ARM64 <-> x86_64 replay)."
+                .to_string(),
+        );
+    }
 
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
@@ -276,13 +308,20 @@ pub fn compile_python_file_with_backend(
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    let empty_simd_loops = std::collections::HashSet::new();
+    let effective_simd_loops = if strict_fp {
+        &empty_simd_loops
+    } else {
+        &verified.simd_reducible_loops
+    };
+
     match backend {
         CodegenBackend::C11 => {
             // Single-TU zero-rustc build: verified C11 kernels + embedded C11 Borrow Registry + abi3 shim!
             let c_kernels = codegen_c_kernels::emit_c_kernels_module(
                 &module,
                 &verified.fn_var_types,
-                &verified.simd_reducible_loops,
+                effective_simd_loops,
             );
             let c_src = codegen_c_abi3::emit_c_abi3_shim_with_backend(
                 &module,
@@ -294,6 +333,9 @@ pub fn compile_python_file_with_backend(
 
             let mut cc_cmd = Command::new(&cc_bin);
             cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
+            if strict_fp {
+                cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+            }
             if !portable_mode {
                 if cfg!(target_arch = "aarch64") {
                     cc_cmd.arg("-mcpu=native");
@@ -443,6 +485,9 @@ pub fn compile_python_file_with_backend(
                 cc_cmd.args(["-x", "objective-c", "-fobjc-arc"]);
             }
             cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
+            if strict_fp {
+                cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+            }
             if !portable_mode {
                 if cfg!(target_arch = "aarch64") {
                     cc_cmd.arg("-mcpu=native");
@@ -508,6 +553,9 @@ pub fn compile_python_file_with_backend(
 
             let mut cc_cmd = Command::new(&cc_bin);
             cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
+            if strict_fp {
+                cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+            }
             if !portable_mode {
                 if cfg!(target_arch = "aarch64") {
                     cc_cmd.arg("-mcpu=native");

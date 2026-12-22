@@ -15,7 +15,7 @@ use std::time::Instant;
 use pyrattle_checker::sha256::sha256_hex;
 use pyrattle_checker::verify_certificate;
 use pyrattle_cli::{
-    CodegenBackend, compile_python_file_with_backend, detect_python_include, detect_runtime_lib,
+    CodegenBackend, compile_python_file_with_options, detect_python_include, detect_runtime_lib,
     frontend, vm,
 };
 
@@ -59,6 +59,9 @@ fn main() {
     let mut runtime_lib: Option<PathBuf> = None;
     let mut python_include: Option<PathBuf> = None;
     let mut backend = CodegenBackend::default_from_env();
+    let mut strict_fp = env::var("PYRATTLE_STRICT_FP")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
 
     let mut i = 2;
     while i < args.len() {
@@ -82,6 +85,9 @@ fn main() {
                     process::exit(2);
                 });
             }
+            "--strict-fp" => {
+                strict_fp = true;
+            }
             other => {
                 eprintln!("Unknown flag `{other}`");
                 process::exit(2);
@@ -101,13 +107,14 @@ fn main() {
     } else {
         python_include.unwrap_or_else(detect_python_include)
     };
-    match compile_python_file_with_backend(
+    match compile_python_file_with_options(
         &input_py,
         &out_dir,
         &rt_path,
         &py_inc,
         verify_only,
         backend,
+        strict_fp,
     ) {
         Ok(rep) => {
             let ms = t0.elapsed().as_millis();

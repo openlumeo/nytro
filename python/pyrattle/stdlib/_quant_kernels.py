@@ -1,18 +1,25 @@
-"""PyRattle v3.1.0 Formally Verified Quant, Risk, Options & Fixed-Point Ledger Suite.
+"""PyRattle v3.0.0 Formally Verified Quant, Risk, Options & Fixed-Point Ledger Suite.
 
-All 11 production financial kernels are formally proved on frozen `PyVIR` and independently
-audited by `pyrattle-check` + live Z3 `QF_NIA` SMT (`unsat`):
-  1. `ewma_volatility_f64`:       RiskMetrics EWMA volatility series (`FP_FINITE` + `SQRT_DOMAIN`).
-  2. `max_drawdown_f64`:          Single-pass peak-to-trough max drawdown (`FP_FINITE` + `POST_F64`).
-  3. `sortino_ratio_f64`:         Downside-deviation Sortino ratio (`FP_FINITE` + `SQRT_DOMAIN`).
-  4. `rolling_vwap_i64`:          O(N) sliding-window fixed-point VWAP (`OVERFLOW_INT` + `DIV_NONZERO_INT`).
-  5. `black_scholes_call_f64`:    European Call price, Delta, & Vega (`FP_FINITE` + bounded `exp` + `log`).
-  6. `black_scholes_chain_prange_f64`: Multi-core `prange` option-chain pricer (`PAR_RACE_FREE` + `FP_FINITE`).
-  7. `implied_vol_bisect_f64`:    60-step bisection IV solver (`WHILE_TERM` + `FP_FINITE`).
-  8. `check_pretrade_risk_i64`:   Sub-microsecond Pre-Trade Risk Firewall & Kill-Switch (`OVERFLOW_INT`).
-  9. `pro_rata_allocate_i64`:     Penny-exact fixed-point pro-rata ledger allocation (`OVERFLOW_INT`).
- 10. `apply_bps_fee_i64`:         Exact basis-point fee + net settlement (`OVERFLOW_INT`).
- 11. `order_book_imbalance_f64`:  Multi-level L2 order-book imbalance (`FP_FINITE` + `DIV_NONZERO_F64`).
+All 17 production financial kernels (+ 1 helper) are formally proved on frozen `PyVIR` and
+independently audited by `pyrattle-check` + live Z3 `QF_NIA` SMT (`unsat`) with zero
+`FLOAT_REASSOC_HIGHAM` reductions (100% `--strict-fp` compliant for ARM64 <-> x86_64 replay):
+  1. `ewma_volatility_f64`:           RiskMetrics EWMA volatility series (`FP_FINITE` + `SQRT_DOMAIN`).
+  2. `max_drawdown_f64`:              Single-pass peak-to-trough max drawdown (`FP_FINITE` + `POST_F64`).
+  3. `sortino_ratio_f64`:             Downside-deviation Sortino ratio (`FP_FINITE` + `SQRT_DOMAIN`).
+  4. `rolling_vwap_i64`:              O(N) sliding-window fixed-point VWAP (`OVERFLOW_INT` + `DIV_NONZERO_INT`).
+  5. `black_scholes_call_f64`:        European Call price, Delta, & Vega (`FP_FINITE` + bounded `exp` + `log`).
+  6. `black_scholes_put_f64`:         European Put price, Put Delta, & Vega (`FP_FINITE` + bounded `exp` + `log`).
+  7. `black_scholes_chain_prange_f64`: Multi-core `prange` option-chain pricer (`PAR_RACE_FREE` + `FP_FINITE`).
+  8. `implied_vol_bisect_f64`:        60-step bisection IV solver (`WHILE_TERM` + `FP_FINITE`).
+  9. `monte_carlo_gbm_losses_prange_f64`: Multi-core `prange` deterministic GBM Monte Carlo loss paths (`PAR_RACE_FREE` + `FP_FINITE`).
+ 10. `var_cvar_sorted_f64`:           Exact tail VaR & CVaR (Expected Shortfall) on sorted losses (`FP_FINITE`).
+ 11. `check_pretrade_risk_i64`:       Sub-microsecond Pre-Trade Risk Firewall & Kill-Switch (`OVERFLOW_INT`).
+ 12. `pro_rata_allocate_i64`:         Penny-exact fixed-point pro-rata ledger allocation (`OVERFLOW_INT`).
+ 13. `apply_bps_fee_i64`:             Exact basis-point fee + net settlement (`OVERFLOW_INT`).
+ 14. `mul_div_floor_i64`:             Exact overflow-free fixed-point `(a * b) // denom` (`OVERFLOW_INT`).
+ 15. `margin_requirement_i64`:        Exact ceiling initial & maintenance margin in cents (`OVERFLOW_INT`).
+ 16. `order_book_imbalance_f64`:      Multi-level L2 order-book imbalance (`FP_FINITE` + `DIV_NONZERO_F64`).
+ 17. `match_order_book_i64`:          Price-time order-book matching engine (`WHILE_TERM` + `OVERFLOW_INT`).
 """
 
 from pyrattle import (
@@ -484,3 +491,258 @@ def order_book_imbalance_f64(
     if denom > 0.0:
         return (sb - sa) / denom
     return 0.0
+
+
+@verified
+def black_scholes_put_f64(
+    s: f64,
+    k: f64,
+    r: f64,
+    t: f64,
+    sigma: f64,
+) -> Tuple[f64, f64, f64]:
+    """European Put `(price, put_delta, vega)` proved `NaN`/`Inf`-free via `RULE FP_FINITE`."""
+    requires(finite(s))
+    requires(finite(k))
+    requires(finite(r))
+    requires(finite(t))
+    requires(finite(sigma))
+    requires(s > 0.0)
+    requires(k > 0.0)
+    requires(r >= 0.0)
+    requires(t > 0.0)
+    requires(sigma > 0.0)
+
+    sqrt_t: f64 = sqrt(t)
+    vol_sqrt_t: f64 = sigma * sqrt_t
+    if vol_sqrt_t <= 0.0:
+        return 0.0, 0.0, 0.0
+    d1: f64 = (log(s / k) + (r + 0.5 * sigma * sigma) * t) / vol_sqrt_t
+    d2: f64 = d1 - vol_sqrt_t
+    nd1: f64 = _norm_cdf_approx_f64(d1)
+    nd1_neg: f64 = _norm_cdf_approx_f64(-d1)
+    nd2_neg: f64 = _norm_cdf_approx_f64(-d2)
+    df: f64 = exp(-(r * t))
+    price: f64 = k * df * nd2_neg - s * nd1_neg
+    if price < 0.0:
+        price = 0.0
+    put_delta: f64 = nd1 - 1.0
+    inv_sqrt2pi: f64 = 0.3989422804014327
+    pdf_d1: f64 = inv_sqrt2pi * exp(-(0.5 * d1 * d1))
+    vega: f64 = s * pdf_d1 * sqrt_t
+    return price, put_delta, vega
+
+
+@verified
+def monte_carlo_gbm_losses_prange_f64(
+    out_losses: MutSlice[f64],
+    s0: f64,
+    mu: f64,
+    sigma: f64,
+    horizon: f64,
+    seed: i64,
+) -> i64:
+    """Multi-core `prange` deterministic GBM Monte Carlo loss paths (`PAR_RACE_FREE` + `FP_FINITE`).
+
+    Uses a deterministic, overflow-proved counter-based integer hash + Abramowitz-Stegun 26.2.23
+    rational inverse-normal transform (`Phi^-1(u)`) so every thread independently computes
+    bit-exact scenario P&L losses `L_i = S_0 - S_0 * exp((mu - 0.5*sigma^2)*T + sigma*sqrt(T)*Z_i)`.
+    """
+    requires(len(out_losses) >= 1)
+    requires(len(out_losses) <= 10000000)
+    requires(finite(s0))
+    requires(finite(mu))
+    requires(finite(sigma))
+    requires(finite(horizon))
+    requires(s0 > 0.0)
+    requires(sigma >= 0.0)
+    requires(horizon > 0.0)
+    requires(seed >= 0)
+    requires(seed <= 10000000)
+    ensures(result >= 1)
+
+    n: i64 = len(out_losses)
+    sqrt_t: f64 = sqrt(horizon)
+    drift: f64 = (mu - 0.5 * sigma * sigma) * horizon
+    vol_t: f64 = sigma * sqrt_t
+    for i in prange(0, n):
+        # 3-round deterministic LCG counter-hash (strictly bounded within i64, 0 overflow!)
+        st1: i64 = ((i + seed + 1) * 1103515245 + 12345) & 2147483647
+        st2: i64 = (st1 * 1103515245 + 12345) & 2147483647
+        st3: i64 = (st2 * 1103515245 + 12345) & 2147483647
+        # Map to u in (1e-6, 1 - 1e-6)
+        u_raw: f64 = (f64(st3) + 0.5) / 2147483648.0
+        u: f64 = u_raw
+        if u < 1e-6:
+            u = 1e-6
+        if u > 0.999999:
+            u = 0.999999
+        # Abramowitz-Stegun 26.2.23 rational Phi^-1(u) (max error < 4.5e-4, zero trig!)
+        p: f64 = u
+        sign: f64 = -1.0
+        if u > 0.5:
+            p = 1.0 - u
+            sign = 1.0
+        if p < 1e-6:
+            p = 1e-6
+        lp_raw: f64 = log(p)
+        lp: f64 = 0.0 - 2.0 * lp_raw
+        if lp < 0.0:
+            lp = 0.0
+        tt: f64 = sqrt(lp)
+        num_a: f64 = 0.010328 * tt + 0.802853
+        num: f64 = num_a * tt + 2.515517
+        den_a: f64 = 0.001308 * tt + 0.189269
+        den_b: f64 = den_a * tt + 1.432788
+        den: f64 = den_b * tt + 1.0
+        z: f64 = 0.0
+        if den > 0.0:
+            z = sign * (tt - num / den)
+        expo: f64 = drift + vol_t * z
+        if expo > 20.0:
+            expo = 20.0
+        if expo < -20.0:
+            expo = -20.0
+        st_val: f64 = s0 * exp(expo)
+        out_losses[i] = s0 - st_val
+    return n
+
+
+@verified
+def var_cvar_sorted_f64(
+    sorted_losses: Slice[f64],
+    alpha: f64,
+) -> Tuple[f64, f64]:
+    """Exact `(VaR_alpha, CVaR_alpha)` (Expected Shortfall) on an ascending-sorted loss array."""
+    requires(len(sorted_losses) >= 2)
+    requires(len(sorted_losses) <= 10000000)
+    requires(finite(sorted_losses))
+    requires(finite(alpha))
+    requires(alpha > 0.0)
+    requires(alpha < 1.0)
+
+    n: i64 = len(sorted_losses)
+    # Tail start index in [0, n - 1]
+    idx: i64 = i64(alpha * f64(n))
+    if idx < 0:
+        idx = 0
+    if idx >= n:
+        idx = n - 1
+    var_val: f64 = sorted_losses[idx]
+    tail_sum: f64 = 0.0
+    tail_cnt: i64 = n - idx
+    for i in range(idx, n):
+        tail_sum += sorted_losses[i]
+    cvar_val: f64 = var_val
+    if tail_cnt > 0:
+        cvar_val = tail_sum / f64(tail_cnt)
+    return var_val, cvar_val
+
+
+@verified
+def mul_div_floor_i64(a: i64, b: i64, denom: i64) -> i64:
+    """Penny-exact fixed-point `(a * b) // denom` with zero `i64` overflow or div-by-zero."""
+    requires(a >= 0)
+    requires(a <= 1000000000)
+    requires(b >= 0)
+    requires(b <= 1000000000)
+    requires(denom >= 1)
+    requires(denom <= 1000000000000)
+    ensures(result >= 0)
+
+    return (a * b) // denom
+
+
+@verified
+def margin_requirement_i64(
+    abs_qty: i64,
+    mark_px_cents: i64,
+    init_margin_bps: i64,
+    maint_margin_bps: i64,
+) -> Tuple[i64, i64]:
+    """Exact ceiling `(initial_margin_cents, maintenance_margin_cents)` with zero `i64` overflow."""
+    requires(abs_qty >= 0)
+    requires(abs_qty <= 10000000)
+    requires(mark_px_cents >= 0)
+    requires(mark_px_cents <= 10000000)
+    requires(init_margin_bps >= 0)
+    requires(init_margin_bps <= 10000)
+    requires(maint_margin_bps >= 0)
+    requires(maint_margin_bps <= 10000)
+
+    notional: i64 = abs_qty * mark_px_cents
+    init_m: i64 = (notional * init_margin_bps + 9999) // 10000
+    maint_m: i64 = (notional * maint_margin_bps + 9999) // 10000
+    return init_m, maint_m
+
+
+@verified
+def match_order_book_i64(
+    bid_px: Slice[i64],
+    bid_qty: MutSlice[i64],
+    ask_px: Slice[i64],
+    ask_qty: MutSlice[i64],
+    out_qty: MutSlice[i64],
+    out_notional: MutSlice[i64],
+) -> i64:
+    """Price-time order-book matching engine (`WHILE_TERM` + `BOUNDS_INT` + `OVERFLOW_INT`)."""
+    requires(len(bid_px) >= 1)
+    requires(len(bid_px) <= 1000000)
+    requires(len(bid_qty) == len(bid_px))
+    requires(len(ask_px) >= 1)
+    requires(len(ask_px) <= 1000000)
+    requires(len(ask_qty) == len(ask_px))
+    requires(len(out_qty) >= 1)
+    requires(len(out_qty) <= 2000000)
+    requires(len(out_notional) == len(out_qty))
+    requires(all_in(bid_px, 1, 100000000))
+    requires(all_in(ask_px, 1, 100000000))
+    requires(all_in(bid_qty, 0, 10000000))
+    requires(all_in(ask_qty, 0, 10000000))
+    ensures(result >= 0)
+
+    n_bids: i64 = len(bid_px)
+    n_asks: i64 = len(ask_px)
+    max_fills: i64 = len(out_qty)
+    bid_i: i64 = 0
+    ask_j: i64 = 0
+    fill_i: i64 = 0
+    while bid_i < n_bids and ask_j < n_asks:
+        invariant(bid_i >= 0)
+        invariant(bid_i <= n_bids)
+        invariant(ask_j >= 0)
+        invariant(ask_j <= n_asks)
+        invariant(fill_i >= 0)
+        invariant(fill_i <= max_fills)
+        decreases((n_bids - bid_i) + (n_asks - ask_j))
+        if fill_i >= max_fills:
+            break
+        bp: i64 = bid_px[bid_i]
+        ap: i64 = ask_px[ask_j]
+        if bp < ap:
+            break
+        bq: i64 = bid_qty[bid_i]
+        aq: i64 = ask_qty[ask_j]
+        if bq <= 0:
+            bid_i += 1
+            continue
+        if aq <= 0:
+            ask_j += 1
+            continue
+        if bq <= aq:
+            notional: i64 = bq * ap
+            out_qty[fill_i] = bq
+            out_notional[fill_i] = notional
+            bid_qty[bid_i] = 0
+            ask_qty[ask_j] = aq - bq
+            fill_i += 1
+            bid_i += 1
+        else:
+            notional: i64 = aq * ap
+            out_qty[fill_i] = aq
+            out_notional[fill_i] = notional
+            ask_qty[ask_j] = 0
+            bid_qty[bid_i] = bq - aq
+            fill_i += 1
+            ask_j += 1
+    return fill_i

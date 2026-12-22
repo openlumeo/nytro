@@ -66,6 +66,7 @@ def generate_audit_report(
     target: str,
     *,
     require_smt: bool = False,
+    require_strict_fp: bool = False,
     smt_solver: str = "z3",
 ) -> Dict[str, Any]:
     """Audit a compiled bundle prefix (e.g. `build/finance_engine`), `.pyrcert`, or directory."""
@@ -135,6 +136,9 @@ def generate_audit_report(
         cert_txt = cert_p.read_text(encoding="utf-8")
         funcs = _parse_pyvir_contracts(pyvir_txt)
         rules = _parse_cert_rules(cert_txt)
+        strict_fp_compliant = rules.get("FLOAT_REASSOC_HIGHAM", 0) == 0
+        if require_strict_fp and not strict_fp_compliant:
+            tcb_ok = False
 
         if not tcb_ok:
             all_ok = False
@@ -142,6 +146,7 @@ def generate_audit_report(
         mod_entry: Dict[str, Any] = {
             "module": stem.name,
             "verified_ok": tcb_ok,
+            "strict_fp_compliant": strict_fp_compliant,
             "tcb_output": (r_chk.stdout or r_chk.stderr).strip(),
             "smt_checked": smt_checked,
             "bundle_verified": bundle_ok,
@@ -186,16 +191,17 @@ def render_markdown(report: Dict[str, Any]) -> str:
         "",
         "## Cryptographic Artifact Manifest",
         "",
-        "| Module | Verdict | Obligations | `PyVIR` SHA-256 | `.abi3.so` SHA-256 | Bundle Audit |",
-        "|---|---|---:|---|---|---|",
+        "| Module | Verdict | Obligations | Strict-FP | `PyVIR` SHA-256 | `.abi3.so` SHA-256 | Bundle Audit |",
+        "|---|---|---:|---|---|---|---|",
     ]
     for m in report["modules"]:
         art = m["artifacts"]
         pv = art["pyvir_sha256"][:16] + ".."
         so = (art["abi3_so_sha256"][:16] + "..") if art["abi3_so_sha256"] else "—"
         bun = "PASS" if m["bundle_verified"] is True else ("FAIL" if m["bundle_verified"] is False else "N/A")
+        sfp = "PASS (0 Higham reassoc)" if m.get("strict_fp_compliant", True) else "NON-STRICT (Higham reassoc)"
         verdict = "VERIFIED OK" if m["verified_ok"] else "REJECTED"
-        lines.append(f"| `{m['module']}` | **{verdict}** | {m['total_obligations']} | `{pv}` | `{so}` | {bun} |")
+        lines.append(f"| `{m['module']}` | **{verdict}** | {m['total_obligations']} | {sfp} | `{pv}` | `{so}` | {bun} |")
 
     for m in report["modules"]:
         lines.extend([
@@ -229,11 +235,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Generate a Model-Risk & Compliance Audit Dossier via pyrattle-check")
     ap.add_argument("target", help="Bundle prefix (e.g. build/finance_engine), .pyrcert file, or directory")
     ap.add_argument("--smt", action="store_true", help="Require live external Z3 SMT-LIB 2.6 unsat replay")
+    ap.add_argument("--strict-fp", action="store_true", help="Require zero FLOAT_REASSOC_HIGHAM rules for bit-exact ARM64 <-> x86_64 replay")
     ap.add_argument("--format", choices=["md", "json"], default="md", help="Output format (default: md)")
     ap.add_argument("--out", default="", help="Optional output file path (prints to stdout if omitted)")
     args = ap.parse_args(argv)
 
-    rep = generate_audit_report(args.target, require_smt=args.smt)
+    rep = generate_audit_report(args.target, require_smt=args.smt, require_strict_fp=args.strict_fp)
     rendered = json.dumps(rep, indent=2) + "\n" if args.format == "json" else render_markdown(rep)
     if args.out:
         Path(args.out).write_text(rendered, encoding="utf-8")

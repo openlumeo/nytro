@@ -2,10 +2,10 @@
 
 Zero-proof Level-1 drop-in verified kernels — compiled once, cached with `.abi3.so.sha256`,
 and independently audited by `pyrattle-check` (`witnesses_bound=true`) before `dlopen`:
-  - Execution & Microstructure: `vwap`, `rolling_vwap`, `weighted_mid_price`, `order_book_imbalance`
-  - Risk & Performance:         `sharpe_ratio`, `sortino_ratio`, `max_drawdown`, `ewma_volatility`
-  - Options & Solvers:          `black_scholes_call`, `black_scholes_chain` (multi-core `prange`), `implied_volatility` (`WHILE_TERM`)
-  - Pre-Trade Risk & Ledger:    `check_pretrade_risk`, `pro_rata_allocate`, `apply_bps_fee`
+  - Execution & Microstructure: `vwap`, `rolling_vwap`, `weighted_mid_price`, `order_book_imbalance`, `match_order_book`
+  - Risk & Performance:         `sharpe_ratio`, `sortino_ratio`, `max_drawdown`, `ewma_volatility`, `monte_carlo_var_cvar`
+  - Options & Solvers:          `black_scholes_call`, `black_scholes_put`, `black_scholes_chain` (multi-core `prange`), `implied_volatility` (`WHILE_TERM`)
+  - Pre-Trade Risk & Ledger:    `check_pretrade_risk`, `pro_rata_allocate`, `apply_bps_fee`, `mul_div_floor`, `margin_requirement`
 """
 
 from __future__ import annotations
@@ -65,7 +65,7 @@ def get_quant_module() -> Any:
         staged_py.write_bytes(src_path.read_bytes())
         cli = pyrattle._bin_path("pyrattle")
         rt = pyrattle._runtime_lib_path()
-        cmd = [cli, "build", str(staged_py), "--out-dir", str(out_dir), "--backend", "c", "--runtime-lib", rt]
+        cmd = [cli, "build", str(staged_py), "--out-dir", str(out_dir), "--backend", "c", "--strict-fp", "--runtime-lib", rt]
         py_inc = pyrattle._python_include_dir() or (sysconfig.get_path("include") or "")
         if py_inc and os.path.isfile(os.path.join(py_inc, "Python.h")):
             cmd.extend(["--python-include", py_inc])
@@ -273,3 +273,70 @@ def order_book_imbalance(bid_sizes: Any, ask_sizes: Any, eps: float = 1e-12) -> 
     b = np.ascontiguousarray(bid_sizes, dtype=np.float64)
     a = np.ascontiguousarray(ask_sizes, dtype=np.float64)
     return float(get_quant_module().order_book_imbalance_f64(b, a, float(eps)))
+
+
+def black_scholes_put(spot: float, strike: float, rate: float, maturity: float, sigma: float) -> Tuple[float, float, float]:
+    """Return verified European Put `(price, put_delta, vega)` proved `NaN`/`Inf`-free."""
+    px, delta, vega = get_quant_module().black_scholes_put_f64(
+        float(spot), float(strike), float(rate), float(maturity), float(sigma)
+    )
+    return float(px), float(delta), float(vega)
+
+
+def monte_carlo_var_cvar(
+    spot: float,
+    mu: float,
+    sigma: float,
+    horizon: float = 1.0 / 252.0,
+    *,
+    n_paths: int = 100_000,
+    alpha: float = 0.99,
+    seed: int = 42,
+) -> Tuple[float, float]:
+    """Multi-core `prange` deterministic GBM Monte Carlo `(VaR_alpha, CVaR_alpha)` (`PAR_RACE_FREE` + `FP_FINITE`)."""
+    losses = np.empty(int(n_paths), dtype=np.float64)
+    mod = get_quant_module()
+    mod.monte_carlo_gbm_losses_prange_f64(losses, float(spot), float(mu), float(sigma), float(horizon), int(seed))
+    losses.sort()
+    var_v, cvar_v = mod.var_cvar_sorted_f64(losses, float(alpha))
+    return float(var_v), float(cvar_v)
+
+
+def mul_div_floor(a: int, b: int, denom: int) -> int:
+    """Overflow-proved exact fixed-point integer `(a * b) // denom`."""
+    return int(get_quant_module().mul_div_floor_i64(int(a), int(b), int(denom)))
+
+
+def margin_requirement(
+    abs_qty: int,
+    mark_px_cents: int,
+    init_margin_bps: int = 1500,
+    maint_margin_bps: int = 1000,
+) -> Tuple[int, int]:
+    """Overflow-proved ceiling `(initial_margin_cents, maintenance_margin_cents)`."""
+    im, mm = get_quant_module().margin_requirement_i64(
+        int(abs_qty), int(mark_px_cents), int(init_margin_bps), int(maint_margin_bps)
+    )
+    return int(im), int(mm)
+
+
+def match_order_book(
+    bid_px: Any,
+    bid_qty: Any,
+    ask_px: Any,
+    ask_qty: Any,
+    max_fills: int = 0,
+) -> Tuple[int, Any, Any]:
+    """Termination-proved (`WHILE_TERM`) price-time order-book matcher returning `(n_fills, fill_qtys, fill_notionals)`.
+
+    Mutates copies of `bid_qty`/`ask_qty` cleanly so caller arrays are not unexpectedly modified.
+    """
+    bp = np.ascontiguousarray(bid_px, dtype=np.int64)
+    bq = np.array(bid_qty, dtype=np.int64, copy=True, order="C")
+    ap = np.ascontiguousarray(ask_px, dtype=np.int64)
+    aq = np.array(ask_qty, dtype=np.int64, copy=True, order="C")
+    cap = int(max_fills) if max_fills > 0 else int(len(bp) + len(ap))
+    out_q = np.empty(cap, dtype=np.int64)
+    out_n = np.empty(cap, dtype=np.int64)
+    n_fills = int(get_quant_module().match_order_book_i64(bp, bq, ap, aq, out_q, out_n))
+    return n_fills, out_q[:n_fills], out_n[:n_fills]

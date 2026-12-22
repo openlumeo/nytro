@@ -32,8 +32,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import pyrattle  # noqa: E402
+from pyrattle import Slice, ensures, f64, finite, requires  # noqa: E402
 from pyrattle.audit_report import generate_audit_report, render_markdown  # noqa: E402
 from pyrattle.stdlib import finance as fin  # noqa: E402
+from pyrattle.stdlib import risk as risk_lib  # noqa: E402
 
 
 def _norm_cdf_ref(x: float) -> float:
@@ -51,14 +53,14 @@ def _bs_call_ref(s: float, k: float, r: float, t: float, sig: float) -> tuple[fl
 
 
 def gate1_tcb_and_z3(tmp: Path) -> Path:
-    print("[Gate 1/4] Compile, `pyrattle-check` & live Z3 `unsat` on `verified_quant_suite.py`...")
+    print("[Gate 1/5] Compile (`--strict-fp`), `pyrattle-check` & live Z3 `unsat` on `verified_quant_suite.py`...")
     out_dir = tmp / "quant_build"
     out_dir.mkdir()
     cli = pyrattle._bin_path("pyrattle")
     chk = pyrattle._bin_path("pyrattle-check")
     rt = pyrattle._runtime_lib_path()
     subprocess.run(
-        [cli, "build", str(ROOT / "examples" / "verified_quant_suite.py"), "--out-dir", str(out_dir), "--backend", "c", "--runtime-lib", rt],
+        [cli, "build", str(ROOT / "examples" / "verified_quant_suite.py"), "--out-dir", str(out_dir), "--backend", "c", "--strict-fp", "--runtime-lib", rt],
         check=True,
         capture_output=True,
         text=True,
@@ -83,7 +85,7 @@ def gate1_tcb_and_z3(tmp: Path) -> Path:
 
 
 def gate2_stdlib_finance_accuracy() -> None:
-    print("[Gate 2/4] Verifying all 14 `pyrattle.stdlib.finance` Quant, Options, Risk & Ledger APIs...")
+    print("[Gate 2/5] Verifying all 19 `pyrattle.stdlib.finance` & `pyrattle.stdlib.risk` APIs...")
     rng = np.random.default_rng(2026)
 
     # 1. EWMA Volatility
@@ -149,11 +151,37 @@ def gate2_stdlib_finance_accuracy() -> None:
     # 9. L2 Order-Book Imbalance
     imb = fin.order_book_imbalance(np.array([10.0, 20.0]), np.array([5.0, 5.0]))
     assert abs(imb - 0.5) < 1e-10
-    print("  PASS: All 14 quant/risk/options/ledger APIs verified exact (incl. IV err < 1e-6 & penny conservation)")
+
+    # 10. Black-Scholes Put + Put-Call Parity (`C - P == S - K*exp(-rT)`)
+    put_px, put_delta, put_vega = fin.black_scholes_put(100.0, 105.0, 0.05, 0.5, 0.25)
+    parity_lhs = px - put_px
+    parity_rhs = 100.0 - 105.0 * math.exp(-0.05 * 0.5)
+    assert abs(parity_lhs - parity_rhs) < 2e-5, f"Put-Call parity mismatch: {parity_lhs} vs {parity_rhs}"
+    assert abs((delta - put_delta) - 1.0) < 1e-9 and abs(vega - put_vega) < 1e-9
+
+    # 11. Multi-Core `prange` Deterministic GBM Monte Carlo VaR & CVaR (via both `finance` & `risk`)
+    var99, cvar99 = risk_lib.monte_carlo_var_cvar(100.0, 0.05, 0.20, 1.0 / 252.0, n_paths=100_000, alpha=0.99, seed=42)
+    var99_b, cvar99_b = fin.monte_carlo_var_cvar(100.0, 0.05, 0.20, 1.0 / 252.0, n_paths=100_000, alpha=0.99, seed=42)
+    assert var99 == var99_b and cvar99 == cvar99_b, "MC VaR/CVaR must be bit-exact deterministic!"
+    # Analytic 1-day 99% normal loss for S0=100, sigma=0.20/sqrt(252) ~= 1.26%: VaR99 ~= 2.91, CVaR99 ~= 3.33
+    assert 2.5 < var99 < 3.4 and cvar99 > var99 and 2.9 < cvar99 < 3.9, f"Unexpected VaR/CVaR: {var99}, {cvar99}"
+
+    # 12. Fixed-Point Ledger (`mul_div_floor`, `margin_requirement`) & `match_order_book`
+    assert risk_lib.mul_div_floor(123456, 789, 1000) == (123456 * 789) // 1000
+    im, mm = risk_lib.margin_requirement(100, 10_005, init_margin_bps=1500, maint_margin_bps=1000)
+    assert im == (1_000_500 * 1500 + 9999) // 10000 and mm == (1_000_500 * 1000 + 9999) // 10000
+    n_fills, fq, fn_not = fin.match_order_book(
+        np.array([105, 103, 99], dtype=np.int64),
+        np.array([10, 20, 50], dtype=np.int64),
+        np.array([100, 102, 104], dtype=np.int64),
+        np.array([15, 10, 30], dtype=np.int64),
+    )
+    assert n_fills == 3 and list(fq) == [10, 5, 10] and list(fn_not) == [1000, 500, 1020]
+    print(f"  PASS: All 19 quant/risk/options/ledger APIs verified exact (MC VaR99={var99:.3f}, CVaR99={cvar99:.3f}, parity err < 2e-5)")
 
 
 def gate3_attested_readonly_fastpath(tmp: Path) -> None:
-    print("[Gate 3/4] Verifying O(1) `attest_bounds` / `attest_finite` safety & speedup...")
+    print("[Gate 3/5] Verifying O(1) `attest_bounds` / `attest_finite` safety & speedup...")
     out_dir = tmp / "fin_fast"
     out_dir.mkdir()
     cli = pyrattle._bin_path("pyrattle")
@@ -223,13 +251,14 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
 
 
 def gate4_compliance_audit_dossier(quant_dir: Path) -> None:
-    print("[Gate 4/4] Verifying `pyrattle audit-report` SR 11-7 Compliance Dossier & tamper detection...")
-    rep = generate_audit_report(str(quant_dir / "verified_quant_suite"), require_smt=True)
+    print("[Gate 4/5] Verifying `pyrattle audit-report --strict-fp` SR 11-7 Dossier & tamper detection...")
+    rep = generate_audit_report(str(quant_dir / "verified_quant_suite"), require_smt=True, require_strict_fp=True)
     assert rep["overall_status"] == "PASS" and len(rep["modules"]) == 1
     m0 = rep["modules"][0]
-    assert m0["verified_ok"] is True and m0["total_obligations"] >= 100 and len(m0["functions"]) == 12
+    assert m0["verified_ok"] is True and m0["strict_fp_compliant"] is True
+    assert m0["total_obligations"] >= 180 and len(m0["functions"]) == 18
     md = render_markdown(rep)
-    assert "PyRattle Model-Risk & Compliance Audit Dossier" in md and "VERIFIED OK" in md
+    assert "PyRattle Model-Risk & Compliance Audit Dossier" in md and "PASS (0 Higham reassoc)" in md
 
     # Tamper 1 byte in .pyvir -> audit-report MUST report FAIL!
     pv = quant_dir / "verified_quant_suite.pyvir"
@@ -240,18 +269,63 @@ def gate4_compliance_audit_dossier(quant_dir: Path) -> None:
         assert rep_bad["overall_status"] == "FAIL", f"Expected FAIL on tampered PyVIR, got {rep_bad}"
     finally:
         pv.write_bytes(orig)
-    print(f"  PASS: Audit dossier generated ({m0['total_obligations']} obs, 12 funcs, Z3 verified) & 1-byte tamper rejected")
+    print(f"  PASS: Audit dossier generated ({m0['total_obligations']} obs, 18 funcs, strict-fp=PASS, Z3 verified) & 1-byte tamper rejected")
+
+
+def gate5_strict_fp_replay_gate(tmp: Path) -> None:
+    print("[Gate 5/5] Verifying `--strict-fp` bit-exact replay gate (accepts deterministic, rejects FLOAT_REASSOC_HIGHAM)...")
+    cli = pyrattle._bin_path("pyrattle")
+    rt = pyrattle._runtime_lib_path()
+    # 1. Red-team: ml_kernels.py contains a Higham SIMD float-reassociated reduction -> MUST be rejected by --strict-fp!
+    bad_dir = tmp / "strict_fp_reject"
+    r_rej = subprocess.run(
+        [cli, "build", str(ROOT / "examples" / "ml_kernels.py"), "--out-dir", str(bad_dir), "--backend", "c", "--strict-fp", "--runtime-lib", rt],
+        capture_output=True,
+        text=True,
+    )
+    assert r_rej.returncode != 0 and "STRICT_FP_VIOLATION" in (r_rej.stdout + r_rej.stderr), (
+        f"Expected STRICT_FP_VIOLATION on ml_kernels.py, got rc={r_rej.returncode}: {r_rej.stdout} {r_rej.stderr}"
+    )
+
+    # 2. audit-report --strict-fp MUST also reject ml_kernels when compiled without --strict-fp!
+    ok_dir = tmp / "ml_non_strict"
+    subprocess.run(
+        [cli, "verify", str(ROOT / "examples" / "ml_kernels.py"), "--out-dir", str(ok_dir)],
+        check=True,
+        capture_output=True,
+    )
+    rep_ns = generate_audit_report(str(ok_dir / "ml_kernels"), require_strict_fp=True)
+    assert rep_ns["overall_status"] == "FAIL" and rep_ns["modules"][0]["strict_fp_compliant"] is False
+
+    # 3. @verified(strict_fp=True) works cleanly on deterministic f64 finance code
+    @pyrattle.verified(strict_fp=True, cache_dir=str(tmp / "sfp_cache"))
+    def strict_dot_f64(a: Slice[f64], b: Slice[f64]) -> f64:
+        requires(len(a) >= 1)
+        requires(len(a) <= 10000)
+        requires(len(b) == len(a))
+        requires(finite(a))
+        requires(finite(b))
+        ensures(finite(result))
+        acc: f64 = 0.0
+        for i in range(0, len(a)):
+            acc += a[i] * b[i]
+        return acc
+
+    out = strict_dot_f64(np.array([1.25, 2.5, 3.75]), np.array([2.0, 4.0, 6.0]))
+    assert abs(out - 35.0) < 1e-12
+    print("  PASS: `--strict-fp` rejected Higham reassoc (`STRICT_FP_VIOLATION`), `audit-report --strict-fp` caught it, and `@verified(strict_fp=True)` passed")
 
 
 def main() -> None:
-    print("=== PyRattle v57: Quant/FinTech Suite, O(1) Attested Guards & Compliance Audit Dossier ===")
+    print("=== PyRattle v57: Quant/FinTech Suite (19 APIs), O(1) Attested Guards, Strict-FP & Audit Dossier ===")
     with tempfile.TemporaryDirectory(prefix="pyr_v57_quant_") as td:
         tmp = Path(td)
         qdir = gate1_tcb_and_z3(tmp)
         gate2_stdlib_finance_accuracy()
         gate3_attested_readonly_fastpath(tmp)
         gate4_compliance_audit_dossier(qdir)
-    print("\nALL v57 QUANT / FINTECH & SPEED UPGRADE GATES PASSED!")
+        gate5_strict_fp_replay_gate(tmp)
+    print("\nALL 5/5 v57 QUANT / FINTECH, STRICT-FP & SPEED UPGRADE GATES PASSED!")
 
 
 if __name__ == "__main__":
