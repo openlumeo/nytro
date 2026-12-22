@@ -1,0 +1,158 @@
+{
+  "Llama-3.2-1B-Instruct-Q4_0.gguf": {
+    "model_file": "Llama-3.2-1B-Instruct-Q4_0.gguf",
+    "git_rev": "0a30584",
+    "pyrattle_version": "2.5.0",
+    "machine": "arm64",
+    "weight_gb": 0.777,
+    "lm_head_mode": "q6_k",
+    "audit": {
+      "pyvir_sha256": "a158b2438317465bf03e6db6942191a8b94fa3660dcf1b0b005d81009cf29e6e",
+      "backend": "metal",
+      "z3_checked": true,
+      "checker_summary": "EXTERNAL_SMT OK: solver=`z3` unsat_vcs=69/69 (34 ms)"
+    },
+    "batches": {
+      "B=1": {
+        "agg_tok_s": 124.43,
+        "per_user_tok_s": 124.43,
+        "median_step_ms": 7.88,
+        "p95_step_ms": 8.58,
+        "eff_weight_gb_s": 98.7,
+        "dispatches_per_step": 210.0,
+        "commits_per_step": 1.0,
+        "cpu_fallbacks": 0
+      },
+      "B=4": {
+        "agg_tok_s": 225.74,
+        "per_user_tok_s": 56.44,
+        "median_step_ms": 17.55,
+        "p95_step_ms": 17.74,
+        "eff_weight_gb_s": 44.3,
+        "dispatches_per_step": 706.0,
+        "commits_per_step": 1.0,
+        "cpu_fallbacks": 0
+      },
+      "B=8": {
+        "agg_tok_s": 306.97,
+        "per_user_tok_s": 38.37,
+        "median_step_ms": 25.72,
+        "p95_step_ms": 26.22,
+        "eff_weight_gb_s": 30.2,
+        "dispatches_per_step": 1282.0,
+        "commits_per_step": 1.0,
+        "cpu_fallbacks": 0
+      }
+    },
+    "phase_profiles": {
+      "B=1": {
+        "rmsnorm_ms": 0.333,
+        "qkv_proj_ms": 0.829,
+        "rope_kv_attn_ms": 0.904,
+        "o_proj_res_ms": 0.681,
+        "ffn_gate_up_swiglu_ms": 2.486,
+        "ffn_down_res_ms": 1.634,
+        "lm_head_ms": 1.93
+      },
+      "B=4": {
+        "rmsnorm_ms": 0.301,
+        "qkv_proj_ms": 1.373,
+        "rope_kv_attn_ms": 3.934,
+        "o_proj_res_ms": 1.131,
+        "ffn_gate_up_swiglu_ms": 4.68,
+        "ffn_down_res_ms": 3.975,
+        "lm_head_ms": 3.209
+      },
+      "B=8": {
+        "rmsnorm_ms": 0.281,
+        "qkv_proj_ms": 1.417,
+        "rope_kv_attn_ms": 7.244,
+        "o_proj_res_ms": 1.229,
+        "ffn_gate_up_swiglu_ms": 5.325,
+        "ffn_down_res_ms": 5.502,
+        "lm_head_ms": 6.437
+      }
+    },
+    "device": "Apple M3 Pro",
+    "pinned_count": 640,
+    "b4_vs_b1_max_logit_err": 3.076e-05
+  },
+  "Meta-Llama-3.1-8B-Instruct.Q4_0.gguf": {
+    "model_file": "Meta-Llama-3.1-8B-Instruct.Q4_0.gguf",
+    "git_rev": "0a30584",
+    "pyrattle_version": "2.5.0",
+    "machine": "arm64",
+    "weight_gb": 4.386,
+    "lm_head_mode": "q6_k",
+    "audit": {
+      "pyvir_sha256": "a158b2438317465bf03e6db6942191a8b94fa3660dcf1b0b005d81009cf29e6e",
+      "backend": "metal",
+      "z3_checked": true,
+      "checker_summary": "EXTERNAL_SMT OK: solver=`z3` unsat_vcs=69/69 (11 ms)"
+    },
+    "batches": {
+      "B=1": {
+        "agg_tok_s": 23.5,
+        "per_user_tok_s": 23.5,
+        "median_step_ms": 41.22,
+        "p95_step_ms": 46.65,
+        "eff_weight_gb_s": 106.4,
+        "dispatches_per_step": 418.0,
+        "commits_per_step": 1.0,
+        "cpu_fallbacks": 0
+      },
+      "B=4": {
+        "agg_tok_s": 50.07,
+        "per_user_tok_s": 12.52,
+        "median_step_ms": 79.6,
+        "p95_step_ms": 80.98,
+        "eff_weight_gb_s": 55.1,
+        "dispatches_per_step": 1410.0,
+        "commits_per_step": 1.0,
+        "cpu_fallbacks": 0
+      },
+      "B=8": {
+        "agg_tok_s": 73.91,
+        "per_user_tok_s": 9.24,
+        "median_step_ms": 107.98,
+        "p95_step_ms": 111.5,
+        "eff_weight_gb_s": 40.6,
+        "dispatches_per_step": 2562.0,
+        "commits_per_step": 1.0,
+        "cpu_fallbacks": 0
+      }
+    },
+    "phase_profiles": {
+      "B=1": {
+        "rmsnorm_ms": 0.614,
+        "qkv_proj_ms": 4.344,
+        "rope_kv_attn_ms": 3.074,
+        "o_proj_res_ms": 3.044,
+        "ffn_gate_up_swiglu_ms": 15.752,
+        "ffn_down_res_ms": 9.269,
+        "lm_head_ms": 3.647
+      },
+      "B=4": {
+        "rmsnorm_ms": 0.602,
+        "qkv_proj_ms": 8.068,
+        "rope_kv_attn_ms": 13.387,
+        "o_proj_res_ms": 5.852,
+        "ffn_gate_up_swiglu_ms": 28.016,
+        "ffn_down_res_ms": 20.418,
+        "lm_head_ms": 6.093
+      },
+      "B=8": {
+        "rmsnorm_ms": 0.615,
+        "qkv_proj_ms": 9.692,
+        "rope_kv_attn_ms": 27.14,
+        "o_proj_res_ms": 6.554,
+        "ffn_gate_up_swiglu_ms": 31.436,
+        "ffn_down_res_ms": 22.146,
+        "lm_head_ms": 11.966
+      }
+    },
+    "device": "Apple M3 Pro",
+    "pinned_count": 1152,
+    "b4_vs_b1_max_logit_err": 4.005e-05
+  }
+}

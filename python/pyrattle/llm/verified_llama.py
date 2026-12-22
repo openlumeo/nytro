@@ -553,17 +553,33 @@ class VerifiedLLaMA3Model:
 
         def _body() -> None:
             for l_idx, layer in enumerate(self.layers):
-                # 1. Attention RMSNorm
+                # 1. Attention RMSNorm + Q/K/V (fused 1-dispatch q4_0_qkv_gemv_f32 when pure q4_0)
                 m.rmsnorm_2d_f32(self._x_cur, layer["norm_att"], self._x_norm, self.eps)
-                if self.mode == "f16":
+                _q_dst = self._q_tmp_1d if "bq" in layer else self._q_1d
+                _k_dst = self._k_tmp_1d if "bk" in layer else self._k_1d
+                _v_dst = self._v_tmp_1d if "bv" in layer else self._v_1d
+                if (
+                    self.mode == "q4_0"
+                    and hasattr(m, "q4_0_qkv_gemv_f32")
+                    and "wq_m" not in layer and "wq_ql" not in layer
+                    and "wk_m" not in layer and "wk_ql" not in layer
+                    and "wv_m" not in layer and "wv_ql" not in layer
+                ):
+                    m.q4_0_qkv_gemv_f32(
+                        layer["wq_q4"], layer["wq_s"],
+                        layer["wk_q4"], layer["wk_s"],
+                        layer["wv_q4"], layer["wv_s"],
+                        self._x_norm_1d, _q_dst, _k_dst, _v_dst,
+                    )
+                elif self.mode == "f16":
                     m.f32_to_f16_vec(self._x_norm_1d, self._x_norm_f16.reshape(-1))
-                    self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wq", self._q_tmp_1d if "bq" in layer else self._q_1d, self._q_f16)
-                    self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wk", self._k_tmp_1d if "bk" in layer else self._k_1d, self._k_f16)
-                    self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wv", self._v_tmp_1d if "bv" in layer else self._v_1d, self._v_f16)
+                    self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wq", _q_dst, self._q_f16)
+                    self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wk", _k_dst, self._k_f16)
+                    self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wv", _v_dst, self._v_f16)
                 else:
-                    self._proj_decode(self._x_norm_1d, None, layer, "wq", self._q_tmp_1d if "bq" in layer else self._q_1d, None)
-                    self._proj_decode(self._x_norm_1d, None, layer, "wk", self._k_tmp_1d if "bk" in layer else self._k_1d, None)
-                    self._proj_decode(self._x_norm_1d, None, layer, "wv", self._v_tmp_1d if "bv" in layer else self._v_1d, None)
+                    self._proj_decode(self._x_norm_1d, None, layer, "wq", _q_dst, None)
+                    self._proj_decode(self._x_norm_1d, None, layer, "wk", _k_dst, None)
+                    self._proj_decode(self._x_norm_1d, None, layer, "wv", _v_dst, None)
                 if "bq" in layer:
                     m.vec_add_scaled_f32(self._q_tmp_1d, layer["bq"], self._q_1d, np.float32(1.0))
                 if "bk" in layer:
@@ -596,17 +612,28 @@ class VerifiedLLaMA3Model:
                     self._proj_decode(self._att_1d, None, layer, "wo", self._o_1d, None)
                 m.vec_add_scaled_f32(self._x_cur_1d, self._o_1d, self._x_mid_1d, np.float32(1.0))
 
-                # 5. FFN RMSNorm + SwiGLU MLP + Residual
+                # 5. FFN RMSNorm + SwiGLU MLP + Residual (fused 1-dispatch Gate+Up+SwiGLU when pure q4_0)
                 m.rmsnorm_2d_f32(self._x_mid, layer["norm_ffn"], self._x_norm, self.eps)
-                if self.mode == "f16":
+                if (
+                    self.mode == "q4_0"
+                    and hasattr(m, "q4_0_gate_up_swiglu_gemv_f32")
+                    and "wgate_m" not in layer and "wgate_ql" not in layer
+                    and "wup_m" not in layer and "wup_ql" not in layer
+                ):
+                    m.q4_0_gate_up_swiglu_gemv_f32(
+                        layer["wgate_q4"], layer["wgate_s"],
+                        layer["wup_q4"], layer["wup_s"],
+                        self._x_norm_1d, self._swiglu_1d,
+                    )
+                elif self.mode == "f16":
                     m.f32_to_f16_vec(self._x_norm_1d, self._x_norm_f16.reshape(-1))
                     self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wgate", self._gate_1d, self._gate_f16)
                     self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wup", self._up_1d, self._up_f16)
+                    m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
                 else:
                     self._proj_decode(self._x_norm_1d, None, layer, "wgate", self._gate_1d, None)
                     self._proj_decode(self._x_norm_1d, None, layer, "wup", self._up_1d, None)
-
-                m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
+                    m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
 
                 if self.mode == "f16":
                     m.f32_to_f16_vec(self._swiglu_1d, self._swiglu_f16.reshape(-1))
@@ -1114,11 +1141,29 @@ class VerifiedLLaMA3Model:
 
         def _body() -> None:
             for l_idx, layer in enumerate(self.layers):
-                # 1. Batched Attention RMSNorm + Shared Weight-Reusing Q/K/V GEMMs
+                # 1. Batched Attention RMSNorm + Fused Shared Weight-Reusing Q/K/V GEMM
                 m.rmsnorm_2d_f32(x_cur, layer["norm_att"], x_norm, self.eps)
-                _proj2d(x_norm, layer, "wq", q_pre if "bq" in layer else q_2d)
-                _proj2d(x_norm, layer, "wk", k_pre if "bk" in layer else k_2d)
-                _proj2d(x_norm, layer, "wv", v_pre if "bv" in layer else v_2d)
+                _qb = q_pre if "bq" in layer else q_2d
+                _kb = k_pre if "bk" in layer else k_2d
+                _vb = v_pre if "bv" in layer else v_2d
+                if (
+                    self.mode == "q4_0"
+                    and hasattr(m, "q4_0_qkv_gemm_f32")
+                    and "wq_m" not in layer and "wq_ql" not in layer
+                    and "wk_m" not in layer and "wk_ql" not in layer
+                    and "wv_m" not in layer and "wv_ql" not in layer
+                ):
+                    m.q4_0_qkv_gemm_f32(
+                        x_norm,
+                        layer["wq_q4"], layer["wq_s"],
+                        layer["wk_q4"], layer["wk_s"],
+                        layer["wv_q4"], layer["wv_s"],
+                        _qb, _kb, _vb,
+                    )
+                else:
+                    _proj2d(x_norm, layer, "wq", _qb)
+                    _proj2d(x_norm, layer, "wk", _kb)
+                    _proj2d(x_norm, layer, "wv", _vb)
                 if "bq" in layer:
                     m.add_bias_2d_f32(q_pre, layer["bq"], q_2d)
                 if "bk" in layer:
@@ -1152,11 +1197,24 @@ class VerifiedLLaMA3Model:
                 _proj2d(att_2d, layer, "wo", o_2d)
                 m.vec_add_scaled_f32(x_cur.reshape(-1), o_2d.reshape(-1), x_mid.reshape(-1), np.float32(1.0))
 
-                # 4. Shared Weight-Reusing FFN RMSNorm + Gate/Up + SwiGLU + Down + Residual
+                # 4. Shared Weight-Reusing FFN RMSNorm + Fused Gate+Up+SwiGLU + Down + Residual
                 m.rmsnorm_2d_f32(x_mid, layer["norm_ffn"], x_norm, self.eps)
-                _proj2d(x_norm, layer, "wgate", gate_2d)
-                _proj2d(x_norm, layer, "wup", up_2d)
-                m.swiglu_f32(gate_2d.reshape(-1), up_2d.reshape(-1), swiglu_2d.reshape(-1))
+                if (
+                    self.mode == "q4_0"
+                    and hasattr(m, "q4_0_gate_up_swiglu_gemm_f32")
+                    and "wgate_m" not in layer and "wgate_ql" not in layer
+                    and "wup_m" not in layer and "wup_ql" not in layer
+                ):
+                    m.q4_0_gate_up_swiglu_gemm_f32(
+                        x_norm,
+                        layer["wgate_q4"], layer["wgate_s"],
+                        layer["wup_q4"], layer["wup_s"],
+                        swiglu_2d,
+                    )
+                else:
+                    _proj2d(x_norm, layer, "wgate", gate_2d)
+                    _proj2d(x_norm, layer, "wup", up_2d)
+                    m.swiglu_f32(gate_2d.reshape(-1), up_2d.reshape(-1), swiglu_2d.reshape(-1))
                 _proj2d(swiglu_2d, layer, "wdown", ffn_2d)
                 m.vec_add_scaled_f32(x_mid.reshape(-1), ffn_2d.reshape(-1), x_cur.reshape(-1), np.float32(1.0))
 

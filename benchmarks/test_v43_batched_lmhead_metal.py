@@ -56,7 +56,7 @@ def main() -> int:
         if os.path.exists(Z3_BIN):
             cmd += ["--smt", str(smt2), "--smt-solver", Z3_BIN, "--require-external"]
         chk = subprocess.run(cmd, check=True, capture_output=True, text=True)
-        assert "funcs=24" in chk.stdout and "witnesses_bound=true" in chk.stdout, chk.stdout
+        assert any(f"funcs={n}" in chk.stdout for n in (24, 28)) and "witnesses_bound=true" in chk.stdout, chk.stdout
 
         if be == "metal":
             msl = (out_dir / "ml_llama3_verified.metal").read_text(encoding="utf-8")

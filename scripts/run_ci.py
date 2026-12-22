@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Local & CI Verification Gate for PyRattle (`v2.5.0`).
+"""Unified Local & CI Verification Gate for PyRattle (`v2.6.0`).
 
 Runs the complete end-to-end verification pipeline from a clean checkout:
   1. `cargo test --workspace` (Rust TCB, AEgraph, VM, Borrow Registry unit tests)
@@ -157,7 +157,8 @@ def main() -> None:
         ("45/47 v41 Satellite Packages (`pyrattle-vllm`, `langchain-pyrattle`, TCB)", "benchmarks/test_v41_satellite_packages.py"),
         ("46/49 v42 Repair Hooks, JSONL Proof Events & Conformance Kit", "benchmarks/test_v42_hooks_events_conformance.py"),
         ("47/49 v43 Zero-SRAM Small-T & Batched Q6_K/Q8_0 LM-Head Metal GEMM", "benchmarks/test_v43_batched_lmhead_metal.py"),
-        ("48/49 v44 Bounded `exp(x)` `FP_FINITE` & Certified `PyVIR->C11` TV", "benchmarks/test_v44_exp_finite_and_tv.py"),
+        ("48/50 v44 Bounded `exp(x)` `FP_FINITE` & Certified `PyVIR->C11` TV", "benchmarks/test_v44_exp_finite_and_tv.py"),
+        ("49/50 v45 Fused QKV/SwiGLU + 8x32 Small-T Metal & Speed Ruler", "benchmarks/test_v45_fused_qkv_swiglu_metal.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

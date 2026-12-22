@@ -3,11 +3,11 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `pyrattle` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v2.5.0` (Zero-SRAM Small-T & Batched Q6_K/Q8_0 Metal GEMM: 226 tok/s 1B & 45 tok/s 8B + Bounded `exp(x)` `FP_FINITE` Lemma + Certified `PyVIR→C11` Translation Validation) |
+| **Current Version** | `v2.6.0` (Fused QKV + Gate+Up+SwiGLU + `8×32` `simdgroup_float8x8` Small-T Metal GEMM + Hardware Speed-Regression Ruler: **307 tok/s 1B & 73.9 tok/s 8B** live on M3 Pro + Certified `PyVIR→C11` TV) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` |
 | **Target Platforms** | macOS (`arm64` Apple Silicon + `x86_64`), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Python `3.9`–`3.13+` (CPython Stable ABI `abi3`, Free-Threaded / No-GIL ready) |
 | **Package Footprint** | `1.95 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `355.4 KiB` PEP 625 sdist |
-| **Verification Status** | **55/55 CI stages passing**, **27/27 modules / 1,750 obligations / 1,057/1,057 live Z3 `QF_NIA` VCs `unsat`**, **21/21 rules in 6-layer lockstep**, **Certified `PyVIR→C11` TV**, **32+ adversarial TCB attacks blocked** |
+| **Verification Status** | **56/56 CI stages passing**, **27/27 modules / 1,838 obligations / 1,080/1,080 live Z3 `QF_NIA` VCs `unsat`**, **21/21 rules in 6-layer lockstep**, **Certified `PyVIR→C11` TV**, **32+ adversarial TCB attacks blocked** |
 | **Audience** | Engineering, Compiler, ML Systems, Quant/FinTech, Security, Data Platform, & DevEx/CI Teams |
 
 ---
@@ -28,7 +28,7 @@ Python is the universal language of ML/AI, quantitative finance, data engineerin
 
 ### 1.3 Competitive Positioning
 
-| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v2.5.0`)** |
+| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v2.6.0`)** |
 |---|---|---|---|---|---|
 | **Authoring Language** | Python | Python / Cython | Python DSL / C++ | `.rt` + AnTT | **Everyday Python (`@verified`)** |
 | **Mathematical Safety Proof** | None | None | None | Full ELF binary proof | **Proved on frozen `PyVIR` + `pyrattle-check` TCB + Live Z3 `QF_NIA` (lowering 4-way fuzzed)** |

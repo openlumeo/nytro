@@ -789,3 +789,222 @@ def q8_0_gemm_f32(
     return m_dim
 
 
+@verified
+def q4_0_gate_up_swiglu_gemv_f32(
+    w_gate: Slice2D[u8],
+    s_gate: Slice2D[f16],
+    w_up: Slice2D[u8],
+    s_up: Slice2D[f16],
+    x: Slice[f32],
+    out: MutSlice[f32],
+) -> i64:
+    """Fused 4-bit `q4_0` Gate + Up + SiLU*Up (`SwiGLU`) decode GEMV — 3 dispatches -> 1, 0 intermediate RAM!"""
+    requires(rows(w_gate) >= 1)
+    requires(cols(w_gate) >= 1)
+    requires(rows(s_gate) == rows(w_gate))
+    requires(cols(s_gate) >= 1)
+    requires(rows(w_up) == rows(w_gate))
+    requires(cols(w_up) == cols(w_gate))
+    requires(rows(s_up) == rows(w_gate))
+    requires(cols(s_up) == cols(s_gate))
+    requires(len(out) == rows(w_gate))
+    requires(len(x) == cols(w_gate) * 2)
+    requires(len(x) == cols(s_gate) * 32)
+
+    m: i64 = rows(w_gate)
+    n_k: i64 = len(x)
+    for r in prange(0, m):
+        acc_g: f32 = f32(0.0)
+        acc_u: f32 = f32(0.0)
+        for k in range(0, n_k):
+            byte_idx: i64 = k // 2
+            blk_idx: i64 = k // 32
+            shift: i64 = (k & 1) * 4
+            qg: i64 = ((i64(w_gate[r, byte_idx]) >> shift) & 15) - 8
+            qu: i64 = ((i64(w_up[r, byte_idx]) >> shift) & 15) - 8
+            xk: f32 = x[k]
+            acc_g = acc_g + f32(qg) * f32(s_gate[r, blk_idx]) * xk
+            acc_u = acc_u + f32(qu) * f32(s_up[r, blk_idx]) * xk
+        sig: f32 = f32(1.0) / (f32(1.0) + exp(-acc_g))
+        out[r] = (acc_g * sig) * acc_u
+    return m
+
+
+@verified
+def q4_0_gate_up_swiglu_gemm_f32(
+    x: Slice2D[f32],
+    w_gate: Slice2D[u8],
+    s_gate: Slice2D[f16],
+    w_up: Slice2D[u8],
+    s_up: Slice2D[f16],
+    out: MutSlice2D[f32],
+) -> i64:
+    """Fused multi-token 4-bit `q4_0` Gate + Up + SwiGLU batched GEMM — 3 dispatches -> 1, 0 intermediate RAM!"""
+    requires(rows(x) >= 1)
+    requires(cols(x) >= 32)
+    requires(rows(w_gate) >= 1)
+    requires(cols(w_gate) >= 1)
+    requires(rows(s_gate) == rows(w_gate))
+    requires(cols(s_gate) >= 1)
+    requires(rows(w_up) == rows(w_gate))
+    requires(cols(w_up) == cols(w_gate))
+    requires(rows(s_up) == rows(w_gate))
+    requires(cols(s_up) == cols(s_gate))
+    requires(cols(x) == cols(w_gate) * 2)
+    requires(cols(x) == cols(s_gate) * 32)
+    requires(rows(out) == rows(x))
+    requires(cols(out) == rows(w_gate))
+
+    t_len: i64 = rows(x)
+    m_dim: i64 = rows(w_gate)
+    k_dim: i64 = cols(x)
+    for r in prange(0, m_dim):
+        for t in range(0, t_len):
+            acc_g: f32 = f32(0.0)
+            acc_u: f32 = f32(0.0)
+            for k in range(0, k_dim):
+                byte_idx: i64 = k // 2
+                blk_idx: i64 = k // 32
+                shift: i64 = (k & 1) * 4
+                qg: i64 = ((i64(w_gate[r, byte_idx]) >> shift) & 15) - 8
+                qu: i64 = ((i64(w_up[r, byte_idx]) >> shift) & 15) - 8
+                xk: f32 = x[t, k]
+                acc_g = acc_g + f32(qg) * f32(s_gate[r, blk_idx]) * xk
+                acc_u = acc_u + f32(qu) * f32(s_up[r, blk_idx]) * xk
+            sig: f32 = f32(1.0) / (f32(1.0) + exp(-acc_g))
+            out[t, r] = (acc_g * sig) * acc_u
+    return m_dim
+
+
+@verified
+def q4_0_qkv_gemv_f32(
+    wq: Slice2D[u8],
+    sq: Slice2D[f16],
+    wk: Slice2D[u8],
+    sk: Slice2D[f16],
+    wv: Slice2D[u8],
+    sv: Slice2D[f16],
+    x: Slice[f32],
+    q_out: MutSlice[f32],
+    k_out: MutSlice[f32],
+    v_out: MutSlice[f32],
+) -> i64:
+    """Fused 4-bit `q4_0` Q + K + V decode GEMV — 3 dispatches -> 1, zero extra weight RAM!"""
+    requires(rows(wq) >= 1)
+    requires(cols(wq) >= 1)
+    requires(rows(sq) == rows(wq))
+    requires(cols(sq) >= 1)
+    requires(rows(wk) >= 1)
+    requires(rows(wk) <= rows(wq))
+    requires(cols(wk) == cols(wq))
+    requires(rows(sk) == rows(wk))
+    requires(cols(sk) == cols(sq))
+    requires(rows(wv) == rows(wk))
+    requires(cols(wv) == cols(wq))
+    requires(rows(sv) == rows(wk))
+    requires(cols(sv) == cols(sq))
+    requires(len(q_out) == rows(wq))
+    requires(len(k_out) == rows(wk))
+    requires(len(v_out) == rows(wv))
+    requires(len(x) == cols(wq) * 2)
+    requires(len(x) == cols(sq) * 32)
+
+    m_q: i64 = rows(wq)
+    m_kv: i64 = rows(wk)
+    n_k: i64 = len(x)
+    for r in prange(0, m_q):
+        acc_q: f32 = f32(0.0)
+        for k in range(0, n_k):
+            byte_idx: i64 = k // 2
+            blk_idx: i64 = k // 32
+            shift: i64 = (k & 1) * 4
+            qv: i64 = ((i64(wq[r, byte_idx]) >> shift) & 15) - 8
+            acc_q = acc_q + f32(qv) * f32(sq[r, blk_idx]) * x[k]
+        q_out[r] = acc_q
+        if r < m_kv:
+            acc_k: f32 = f32(0.0)
+            acc_v: f32 = f32(0.0)
+            for k in range(0, n_k):
+                byte_idx: i64 = k // 2
+                blk_idx: i64 = k // 32
+                shift: i64 = (k & 1) * 4
+                kv_q: i64 = ((i64(wk[r, byte_idx]) >> shift) & 15) - 8
+                vv_q: i64 = ((i64(wv[r, byte_idx]) >> shift) & 15) - 8
+                xk: f32 = x[k]
+                acc_k = acc_k + f32(kv_q) * f32(sk[r, blk_idx]) * xk
+                acc_v = acc_v + f32(vv_q) * f32(sv[r, blk_idx]) * xk
+            k_out[r] = acc_k
+            v_out[r] = acc_v
+    return m_q
+
+
+@verified
+def q4_0_qkv_gemm_f32(
+    x: Slice2D[f32],
+    wq: Slice2D[u8],
+    sq: Slice2D[f16],
+    wk: Slice2D[u8],
+    sk: Slice2D[f16],
+    wv: Slice2D[u8],
+    sv: Slice2D[f16],
+    q_out: MutSlice2D[f32],
+    k_out: MutSlice2D[f32],
+    v_out: MutSlice2D[f32],
+) -> i64:
+    """Fused multi-token 4-bit `q4_0` Q + K + V batched GEMM — 3 dispatches -> 1, zero extra weight RAM!"""
+    requires(rows(x) >= 1)
+    requires(cols(x) >= 32)
+    requires(rows(wq) >= 1)
+    requires(cols(wq) >= 1)
+    requires(rows(sq) == rows(wq))
+    requires(cols(sq) >= 1)
+    requires(rows(wk) >= 1)
+    requires(rows(wk) <= rows(wq))
+    requires(cols(wk) == cols(wq))
+    requires(rows(sk) == rows(wk))
+    requires(cols(sk) == cols(sq))
+    requires(rows(wv) == rows(wk))
+    requires(cols(wv) == cols(wq))
+    requires(rows(sv) == rows(wk))
+    requires(cols(sv) == cols(sq))
+    requires(cols(x) == cols(wq) * 2)
+    requires(cols(x) == cols(sq) * 32)
+    requires(rows(q_out) == rows(x))
+    requires(cols(q_out) == rows(wq))
+    requires(rows(k_out) == rows(x))
+    requires(cols(k_out) == rows(wk))
+    requires(rows(v_out) == rows(x))
+    requires(cols(v_out) == rows(wv))
+
+    t_len: i64 = rows(x)
+    m_q: i64 = rows(wq)
+    m_kv: i64 = rows(wk)
+    k_dim: i64 = cols(x)
+    for r in prange(0, m_q):
+        for t in range(0, t_len):
+            acc_q: f32 = f32(0.0)
+            for k in range(0, k_dim):
+                byte_idx: i64 = k // 2
+                blk_idx: i64 = k // 32
+                shift: i64 = (k & 1) * 4
+                qv: i64 = ((i64(wq[r, byte_idx]) >> shift) & 15) - 8
+                acc_q = acc_q + f32(qv) * f32(sq[r, blk_idx]) * x[t, k]
+            q_out[t, r] = acc_q
+            if r < m_kv:
+                acc_k: f32 = f32(0.0)
+                acc_v: f32 = f32(0.0)
+                for k in range(0, k_dim):
+                    byte_idx: i64 = k // 2
+                    blk_idx: i64 = k // 32
+                    shift: i64 = (k & 1) * 4
+                    kv_q: i64 = ((i64(wk[r, byte_idx]) >> shift) & 15) - 8
+                    vv_q: i64 = ((i64(wv[r, byte_idx]) >> shift) & 15) - 8
+                    xk: f32 = x[t, k]
+                    acc_k = acc_k + f32(kv_q) * f32(sk[r, blk_idx]) * xk
+                    acc_v = acc_v + f32(vv_q) * f32(sv[r, blk_idx]) * xk
+                k_out[t, r] = acc_k
+                v_out[t, r] = acc_v
+    return m_q
+
+
+

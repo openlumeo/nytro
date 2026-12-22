@@ -1,5 +1,15 @@
 # Changelog
 
+## `v2.6.0` (2026-12-22)
+- **Step 1 — Repeatable Speed-Regression Harness & Per-Phase Metal GPU Profiler (`scripts/bench_llm_regression.py`, `benchmarks/baselines/m3_pro_v250_baseline.json`, `benchmarks/baselines/m3_pro_v260_baseline.json`):**
+  - Added `--save-baseline` / `--check-baseline --max-regression-pct` hardware ruler auditing `ml_llama3_verified` via `pyrattle-check` + Z3, asserting `cpu_fallbacks == 0` and `B=4` vs `B=1` real-GGUF logit parity (`< 1e-4`), and profiling per-phase GPU milliseconds (`rmsnorm`, `qkv_proj`, `rope_kv_attn`, `o_proj_res`, `ffn_gate_up_swiglu`, `ffn_down_res`, `lm_head`).
+- **Step 2 — Formally Verified Fused QKV & Gate+Up+SwiGLU + `8×32` `simdgroup_float8x8` Small-T Metal Matrix-Core GEMM (`examples/ml_llama3_verified.py`, `crates/pyrattle-cli/src/codegen_metal.rs`, `python/pyrattle/llm/verified_llama.py`, `benchmarks/test_v45_fused_qkv_swiglu_metal.py`):**
+  - Added 4 formally verified fused kernels (**28 verified kernels** in `ml_llama3_verified.py`, `305` obligations, **`69/69` live Z3 `unsat`**): `q4_0_gate_up_swiglu_gemv_f32`, `q4_0_gate_up_swiglu_gemm_f32`, `q4_0_qkv_gemv_f32`, and `q4_0_qkv_gemm_f32` — cutting **4 Metal dispatches per layer** (`128` fewer on 8B, `64` fewer on 1B) and eliminating intermediate `gate`/`up` DRAM round-trips.
+  - Replaced scalar strided `pyr_mtl_{fname}_smallt` (`T <= 8`) with a **5 KiB `8×32` `simdgroup_float8x8`** hardware matrix-core shader (`Xs[8*32]` + `Ws[32*32]`), eliminating the `B=8` `ffn_down` L1 cache-thrash cliff identified by the Step 1 ruler (`59.54 → 22.15 ms`, **`2.69×` faster**).
+  - **Live Apple M3 Pro Speed-Regression Gate (`v2.5.0 → v2.6.0`, `cpu_fallbacks=0`, `1.00` commit/step):**
+    - Real Meta Llama-3.2 1B (`0.78 GB`, `B=4` parity `3.08e-05`): `B=1` **`117.12 → 124.43 tok/s (+6.2%, 98.7 GB/s, 274→210 disp)`**, `B=4` **`223.11 → 225.74 tok/s (+1.2%)`**, `B=8` **`232.96 → 306.97 tok/s (+31.8%)`**.
+    - Real Meta Llama-3.1 8B (`4.39 GB`, `B=4` parity `4.00e-05`): `B=1` **`41.71 → 41.22 ms` (`106.4 GB/s` = 70.9% of peak, `546→418` disp)**, `B=4` **`46.67 → 50.07 tok/s (+7.3%)`**, `B=8` **`42.39 → 73.91 tok/s (+74.4%)`**.
+
 ## `v2.5.0` (2026-12-22)
 - **Priority 2 — Zero-SRAM Small-T Metal `q4_0`/`q4_k` GEMM + Verified Batched `q6_k_gemm_f32`/`q8_0_gemm_f32` LM-Head (`codegen_metal.rs`, `examples/ml_llama3_verified.py`, `python/pyrattle/llm/verified_llama.py`, `test_v43_batched_lmhead_metal.py`):**
   - Split `Q4_0Gemm` into a dedicated zero-SRAM, zero-spill `pyr_mtl_{fname}_smallt` PSO for `T <= 8` (`4×` higher occupancy, explicit unrolled scalar register accumulators `a0..a7`) alongside the `32×32` `simdgroup_float8x8` prefill PSO.
