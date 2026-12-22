@@ -170,6 +170,7 @@ def main() -> None:
         ("58/61 v54 VS Code VSIX, manylinux_2_28 & Native Windows Platform", "benchmarks/test_v54_vsix_and_platform.py"),
         ("59/61 v55 Auto-Contract Inference & Formally Verified Reverse-Mode AD", "benchmarks/test_v55_auto_infer_and_verified_ad.py"),
         ("60/61 v56 RULE CONSTANT_TIME (22nd Rule) & Verified Crypto Stdlib", "benchmarks/test_v56_constant_time_crypto.py"),
+        ("61/62 v57 Quant/FinTech Suite, O(1) Attested Guards & Audit Dossier", "benchmarks/test_v57_quant_fintech_suite.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

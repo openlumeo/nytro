@@ -26,6 +26,10 @@ def main_cli() -> None:
         from pyrattle.fix import main as fix_main
 
         raise SystemExit(fix_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "audit-report":
+        from pyrattle.audit_report import main as audit_main
+
+        raise SystemExit(audit_main(sys.argv[2:]))
     _exec_bin("pyrattle")
 
 

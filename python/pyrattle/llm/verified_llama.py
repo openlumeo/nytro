@@ -545,9 +545,10 @@ class VerifiedLLaMA3Model:
             self._has_cuda_mod = v
         return v
 
-    def _cuda_upload(self, arr: np.ndarray) -> None:
+    def _cuda_upload(self, arr: np.ndarray) -> bool:
         if self._is_cuda_mod():
-            self.mod.__pyrattle_cuda_upload__(arr)
+            return bool(self.mod.__pyrattle_cuda_upload__(arr))
+        return False
 
     def _cuda_readback(self, arr: np.ndarray) -> None:
         if self._is_cuda_mod():
@@ -1514,6 +1515,17 @@ class VerifiedLLaMA3Model:
                 pyrattle.aligned_empty((B,), np.int32),
                 pyrattle.aligned_empty((B,), np.int32),
             )
+            # If CUDA GPU buffers are actively pinned, also pin newly allocated batch scratch in VRAM
+            # so batched decode runs with zero per-op cuMemAlloc/cuMemcpy/cuMemFree and supports CUDA Graphs!
+            if self._is_cuda_mod() and hasattr(self.mod, "__pyrattle_cuda_pin_device__"):
+                cinfo = self.mod.__pyrattle_cuda_info__()
+                if cinfo.get("available") and int(cinfo.get("pinned_buffers", 0)) > 0:
+                    for item in cache[B]:
+                        if isinstance(item, list):
+                            for sub in item:
+                                self.mod.__pyrattle_cuda_pin_device__(sub)
+                        else:
+                            self.mod.__pyrattle_cuda_pin_device__(item)
         return cache[B]
 
     def pinnable_batch_buffers(self, batch_sizes: Sequence[int] = (2, 4, 8)) -> List[np.ndarray]:
@@ -1582,9 +1594,19 @@ class VerifiedLLaMA3Model:
             slot_ids_arr[b_i] = int(slot_idx)
             pos_arr[b_i] = int(pos)
             x_cur[b_i, :] = self.tok_emb[int(tok)]
-        self._cuda_upload(x_cur)
-        self._cuda_upload(slot_ids_arr)
-        self._cuda_upload(pos_arr)
+        if self._is_cuda_mod():
+            if not self._cuda_upload(x_cur):
+                cinfo = m.__pyrattle_cuda_info__()
+                if cinfo.get("available") and int(cinfo.get("pinned_buffers", 0)) > 0 and hasattr(m, "__pyrattle_cuda_pin_device__"):
+                    for item in self._get_batch_decode_scratch(B):
+                        if isinstance(item, list):
+                            for sub in item:
+                                m.__pyrattle_cuda_pin_device__(sub)
+                        else:
+                            m.__pyrattle_cuda_pin_device__(item)
+                    self._cuda_upload(x_cur)
+            self._cuda_upload(slot_ids_arr)
+            self._cuda_upload(pos_arr)
 
         def _proj2d(inp: np.ndarray, layer: Dict[str, Any], name: str, out: np.ndarray) -> None:
             if f"{name}_m" in layer:
@@ -1752,8 +1774,18 @@ class VerifiedLLaMA3Model:
 
         if use_batch:
             if self._is_cuda_mod():
-                with pyrattle.cuda_batch(m):
-                    _body()
+                if (
+                    use_fused_batched_attn
+                    and self.mode != "f16"
+                    and hasattr(m, "__pyrattle_cuda_graph_replay__")
+                    and k_pools is not None
+                    and len(k_pools) > 0
+                ):
+                    graph_key = (int(B) << 20) ^ (int(max_slots) << 8) ^ (id(k_pools[0]) & 0xFFFF)
+                    pyrattle.cuda_graph_run(m, graph_key, _body)
+                else:
+                    with pyrattle.cuda_batch(m):
+                        _body()
             else:
                 with pyrattle.metal_batch(m):
                     _body()

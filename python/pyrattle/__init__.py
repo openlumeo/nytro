@@ -1188,11 +1188,13 @@ def cuda_graph_run(mod: Any, key: int, fn: Any) -> bool:
     begin = getattr(mod, "__pyrattle_cuda_graph_begin__", None)
     end = getattr(mod, "__pyrattle_cuda_graph_end__", None)
     if begin is not None and end is not None and begin(int(key)):
+        captured_ok = False
         try:
             fn()
         finally:
-            end(int(key))
-        return True
+            captured_ok = bool(end(int(key)))
+        if captured_ok:
+            return True
     with cuda_batch(mod):
         fn()
     return False
@@ -1273,3 +1275,35 @@ def verified_udf(
     if out_dtype is not None:
         kwargs["out_dtype"] = out_dtype
     return _verified_udf(fn, **kwargs)
+
+
+def _resolve_native_mod(target: Any) -> Any:
+    if hasattr(target, "__pyrattle_attest_bounds__"):
+        return target
+    if target in _REGISTRY and _REGISTRY[target].get("mod") is not None:
+        return _REGISTRY[target]["mod"]
+    raise TypeError("Expected a `@verified` function or compiled PyRattle native module")
+
+
+def attest_bounds(target: Any, arr: Any, lo: int, hi: int, *, make_readonly: bool = True) -> Any:
+    """Verify & attest a read-only 1D i64 buffer in `[lo, hi]` once so subsequent calls skip O(N) `all_in` scans."""
+    mod = _resolve_native_mod(target)
+    if make_readonly and hasattr(arr, "flags") and getattr(arr.flags, "writeable", False):
+        arr.flags.writeable = False
+    mod.__pyrattle_attest_bounds__(arr, int(lo), int(hi))
+    return arr
+
+
+def attest_finite(target: Any, arr: Any, *, make_readonly: bool = True) -> Any:
+    """Verify & attest a read-only 1D f64/f32 buffer has zero NaN/Inf once so subsequent calls skip O(N) scans."""
+    mod = _resolve_native_mod(target)
+    if make_readonly and hasattr(arr, "flags") and getattr(arr.flags, "writeable", False):
+        arr.flags.writeable = False
+    mod.__pyrattle_attest_finite__(arr)
+    return arr
+
+
+def attest_clear(target: Any) -> int:
+    """Release all read-only attested buffer pins registered on `target`."""
+    mod = _resolve_native_mod(target)
+    return int(mod.__pyrattle_attest_clear__())

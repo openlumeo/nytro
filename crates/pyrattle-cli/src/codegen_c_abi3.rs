@@ -229,6 +229,8 @@ fn emit_c_abi3_shim_all(
          \x20   if (expect_kind == 5) return fmt[0] == 'e';\n\
          \x20   return fmt[0] == 'b';\n\
          }}\n\n\
+         static inline int pyr_attest_match_bounds(const void *ptr, int64_t len, int64_t lo, int64_t hi);\n\
+         static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind);\n\n\
          static int pyrattle_acquire_slice(\n\
          \x20   PyObject *obj, int expect_kind, Py_ssize_t itemsize, uint8_t is_mut,\n\
          \x20   const char *fn_name, const char *arg_name, PyrSliceHandle *h\n\
@@ -246,10 +248,16 @@ fn emit_c_abi3_shim_all(
          \x20           PyErr_Format(PyExc_ValueError, \"%s: argument `%s` must be C-contiguous (strided non-contiguous view rejected)\", fn_name, arg_name);\n\
          \x20           return -1;\n\
          \x20       }}\n\
-         \x20       if (pyrattle_strided_guard((uintptr_t)h->view.buf, h->view.ndim, h->view.shape, h->view.strides, h->view.itemsize, is_mut, &h->blo, &h->blen) != 0) {{\n\
-         \x20           PyErr_Format(PyExc_ValueError, \"%s: self-aliasing or invalid stride on `%s`\", fn_name, arg_name);\n\
+         \x20       if (h->view.shape[0] < 0) {{\n\
+         \x20           PyErr_Format(PyExc_ValueError, \"%s: negative length on `%s`\", fn_name, arg_name);\n\
          \x20           return -1;\n\
          \x20       }}\n\
+         \x20       size_t _1d_bytes = 0;\n\
+         \x20       if (pyr_mul_overflow_size((size_t)h->view.shape[0], (size_t)itemsize, &_1d_bytes)) {{\n\
+         \x20           PyErr_Format(PyExc_ValueError, \"%s: byte length overflow on `%s`\", fn_name, arg_name);\n\
+         \x20           return -1;\n\
+         \x20       }}\n\
+         \x20       h->blo = (uintptr_t)h->view.buf; h->blen = _1d_bytes;\n\
          \x20       h->ptr = h->view.buf; h->len = (int64_t)h->view.shape[0];\n\
          \x20   }} else {{\n\
          \x20       PyObject *saved_err_type = NULL, *saved_err_val = NULL, *saved_err_tb = NULL;\n\
@@ -580,6 +588,105 @@ fn emit_c_abi3_shim_all(
          \x20   PyDict_SetItemString(d, \"functions\", v_fns); Py_DECREF(v_fns);\n\
          \x20   PyDict_SetItemString(d, \"backend\", v_be); Py_DECREF(v_be);\n\
          \x20   return d;\n\
+         }}\n\n\
+         /* O(1) Read-Only Buffer Attestation Cache (bounds `all_in` & IEEE-754 `finite` verified once at ingestion) */\n\
+         #define PYR_ATTEST_CAP 64\n\
+         typedef struct {{\n\
+         \x20   const void *ptr;\n\
+         \x20   int64_t len;\n\
+         \x20   int64_t lo;\n\
+         \x20   int64_t hi;\n\
+         \x20   uint8_t kind; /* 0=empty, 1=i64_bounds, 2=f64_finite, 3=f32_finite */\n\
+         \x20   Py_buffer view;\n\
+         }} PyrAttestEntry;\n\
+         static PyrAttestEntry g_pyr_attest[PYR_ATTEST_CAP];\n\
+         static int g_pyr_attest_count = 0;\n\n\
+         static inline int pyr_attest_match_bounds(const void *ptr, int64_t len, int64_t lo, int64_t hi) {{\n\
+         \x20   if (g_pyr_attest_count == 0) return 0;\n\
+         \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
+         \x20       if (g_pyr_attest[i].kind == 1 && g_pyr_attest[i].ptr == ptr && g_pyr_attest[i].len == len &&\n\
+         \x20           g_pyr_attest[i].lo >= lo && g_pyr_attest[i].hi <= hi) return 1;\n\
+         \x20   }}\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind) {{\n\
+         \x20   if (g_pyr_attest_count == 0) return 0;\n\
+         \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
+         \x20       if (g_pyr_attest[i].kind == kind && g_pyr_attest[i].ptr == ptr && g_pyr_attest[i].len == len) return 1;\n\
+         \x20   }}\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         static PyObject *pyrattle_attest_bounds_fn(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {{\n\
+         \x20   (void)self;\n\
+         \x20   if (nargs != 3) {{ PyErr_SetString(PyExc_TypeError, \"__pyrattle_attest_bounds__(buf, lo, hi) takes 3 args\"); return NULL; }}\n\
+         \x20   int64_t lo = (int64_t)PyLong_AsLongLong(args[1]);\n\
+         \x20   int64_t hi = (int64_t)PyLong_AsLongLong(args[2]);\n\
+         \x20   if (PyErr_Occurred()) return NULL;\n\
+         \x20   if (lo > hi) {{ PyErr_SetString(PyExc_ValueError, \"attest_bounds: lo must be <= hi\"); return NULL; }}\n\
+         \x20   Py_buffer view;\n\
+         \x20   if (PyObject_GetBuffer(args[0], &view, PyBUF_STRIDES | PyBUF_FORMAT) != 0) return NULL;\n\
+         \x20   if (!view.readonly) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_ValueError, \"attest_bounds requires a read-only buffer (set arr.flags.writeable = False)\"); return NULL; }}\n\
+         \x20   if (view.ndim != 1 || view.itemsize != 8 || !pyrattle_match_fmt(view.format, 1) || (view.shape[0] > 1 && view.strides[0] != 8)) {{\n\
+         \x20       PyBuffer_Release(&view); PyErr_SetString(PyExc_TypeError, \"attest_bounds requires contiguous 1D i64 buffer\"); return NULL;\n\
+         \x20   }}\n\
+         \x20   const int64_t *p = (const int64_t *)view.buf;\n\
+         \x20   int64_t n = (int64_t)view.shape[0];\n\
+         \x20   const uint64_t ulo = (uint64_t)lo;\n\
+         \x20   const uint64_t span = (uint64_t)hi - ulo;\n\
+         \x20   uint64_t bad = 0;\n\
+         \x20   for (int64_t i = 0; i < n; i++) bad |= (uint64_t)(((uint64_t)p[i] - ulo) > span);\n\
+         \x20   if (bad) {{ PyBuffer_Release(&view); PyErr_Format(PyExc_ValueError, \"attest_bounds failed: element outside [%lld, %lld]\", (long long)lo, (long long)hi); return NULL; }}\n\
+         \x20   int slot = -1;\n\
+         \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
+         \x20       if (g_pyr_attest[i].kind == 1 && g_pyr_attest[i].ptr == view.buf && g_pyr_attest[i].len == n) {{ slot = i; break; }}\n\
+         \x20       if (g_pyr_attest[i].kind == 0 && slot < 0) slot = i;\n\
+         \x20   }}\n\
+         \x20   if (slot < 0) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_RuntimeError, \"attestation table full (call __pyrattle_attest_clear__)\"); return NULL; }}\n\
+         \x20   if (g_pyr_attest[slot].kind != 0) {{ PyBuffer_Release(&g_pyr_attest[slot].view); }} else {{ g_pyr_attest_count++; }}\n\
+         \x20   g_pyr_attest[slot].ptr = view.buf; g_pyr_attest[slot].len = n; g_pyr_attest[slot].lo = lo; g_pyr_attest[slot].hi = hi; g_pyr_attest[slot].kind = 1; g_pyr_attest[slot].view = view;\n\
+         \x20   Py_RETURN_TRUE;\n\
+         }}\n\n\
+         static PyObject *pyrattle_attest_finite_fn(PyObject *self, PyObject *obj) {{\n\
+         \x20   (void)self;\n\
+         \x20   Py_buffer view;\n\
+         \x20   if (PyObject_GetBuffer(obj, &view, PyBUF_STRIDES | PyBUF_FORMAT) != 0) return NULL;\n\
+         \x20   if (!view.readonly) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_ValueError, \"attest_finite requires a read-only buffer (set arr.flags.writeable = False)\"); return NULL; }}\n\
+         \x20   int is_f64 = (view.ndim == 1 && view.itemsize == 8 && pyrattle_match_fmt(view.format, 0) && (view.shape[0] <= 1 || view.strides[0] == 8));\n\
+         \x20   int is_f32 = (view.ndim == 1 && view.itemsize == 4 && pyrattle_match_fmt(view.format, 3) && (view.shape[0] <= 1 || view.strides[0] == 4));\n\
+         \x20   if (!is_f64 && !is_f32) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_TypeError, \"attest_finite requires contiguous 1D f64 or f32 buffer\"); return NULL; }}\n\
+         \x20   int64_t n = (int64_t)view.shape[0];\n\
+         \x20   uint64_t bad = 0;\n\
+         \x20   if (is_f64) {{\n\
+         \x20       const uint64_t *p = (const uint64_t *)view.buf;\n\
+         \x20       for (int64_t i = 0; i < n; i++) bad |= (uint64_t)((p[i] & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL);\n\
+         \x20   }} else {{\n\
+         \x20       const uint32_t *p = (const uint32_t *)view.buf;\n\
+         \x20       for (int64_t i = 0; i < n; i++) bad |= (uint64_t)((p[i] & 0x7F800000U) == 0x7F800000U);\n\
+         \x20   }}\n\
+         \x20   if (bad) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_ValueError, \"attest_finite failed: NaN or Inf present in buffer\"); return NULL; }}\n\
+         \x20   uint8_t k = is_f64 ? 2 : 3;\n\
+         \x20   int slot = -1;\n\
+         \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
+         \x20       if (g_pyr_attest[i].kind == k && g_pyr_attest[i].ptr == view.buf && g_pyr_attest[i].len == n) {{ slot = i; break; }}\n\
+         \x20       if (g_pyr_attest[i].kind == 0 && slot < 0) slot = i;\n\
+         \x20   }}\n\
+         \x20   if (slot < 0) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_RuntimeError, \"attestation table full (call __pyrattle_attest_clear__)\"); return NULL; }}\n\
+         \x20   if (g_pyr_attest[slot].kind != 0) {{ PyBuffer_Release(&g_pyr_attest[slot].view); }} else {{ g_pyr_attest_count++; }}\n\
+         \x20   g_pyr_attest[slot].ptr = view.buf; g_pyr_attest[slot].len = n; g_pyr_attest[slot].lo = 0; g_pyr_attest[slot].hi = 0; g_pyr_attest[slot].kind = k; g_pyr_attest[slot].view = view;\n\
+         \x20   Py_RETURN_TRUE;\n\
+         }}\n\n\
+         static PyObject *pyrattle_attest_clear_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
+         \x20   (void)self;\n\
+         \x20   int freed = 0;\n\
+         \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
+         \x20       if (g_pyr_attest[i].kind != 0) {{\n\
+         \x20           PyBuffer_Release(&g_pyr_attest[i].view);\n\
+         \x20           g_pyr_attest[i].kind = 0; g_pyr_attest[i].ptr = NULL; g_pyr_attest[i].len = 0;\n\
+         \x20           freed++;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   g_pyr_attest_count = 0;\n\
+         \x20   return PyLong_FromLong(freed);\n\
          }}\n",
         module.name,
         pyvir_sha256,
@@ -600,6 +707,18 @@ fn emit_c_abi3_shim_all(
     let _ = writeln!(
         &mut out,
         "    {{\"__pyrattle_manifest__\", pyrattle_manifest, METH_NOARGS, \"Return verified PyVIR SHA-256 manifest\"}},"
+    );
+    let _ = writeln!(
+        &mut out,
+        "    {{\"__pyrattle_attest_bounds__\", (PyCFunction)pyrattle_attest_bounds_fn, METH_FASTCALL, \"Verify & attest read-only 1D i64 buffer bounds [lo, hi] once for O(1) calls\"}},"
+    );
+    let _ = writeln!(
+        &mut out,
+        "    {{\"__pyrattle_attest_finite__\", pyrattle_attest_finite_fn, METH_O, \"Verify & attest read-only 1D f64/f32 buffer finiteness once for O(1) calls\"}},"
+    );
+    let _ = writeln!(
+        &mut out,
+        "    {{\"__pyrattle_attest_clear__\", pyrattle_attest_clear_fn, METH_NOARGS, \"Release all attested read-only buffer pins\"}},"
     );
     if embedded_metal_objc.is_some() {
         let _ = writeln!(
@@ -1166,24 +1285,28 @@ fn emit_c_requires_check(
                     if ety == ElemTy::F64 {
                         let _ = writeln!(
                             out,
-                            "    {{ const double *_p = (const double *)h_{idx}.ptr;\n\
-                             \x20     int _bad = 0;\n\
-                             \x20     for (int64_t _i = 0; _i < h_{idx}.len; _i++) {{ if (!isfinite(_p[_i])) {{ _bad = 1; break; }} }}\n\
-                             \x20     if (_bad) {{\n\
-                             \x20         PyErr_SetString(PyExc_ValueError, \"PyRattle boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
-                             \x20         goto cleanup;\n\
-                             \x20     }} }}"
+                            "    if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 2))) {{\n\
+                             \x20       const uint64_t *_p = (const uint64_t *)h_{idx}.ptr;\n\
+                             \x20       uint64_t _bad = 0;\n\
+                             \x20       for (int64_t _i = 0; _i < h_{idx}.len; _i++) {{ _bad |= (uint64_t)((_p[_i] & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL); }}\n\
+                             \x20       if (_bad) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"PyRattle boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
+                             \x20   }}"
                         );
                     } else if ety == ElemTy::F32 {
                         let _ = writeln!(
                             out,
-                            "    {{ const float *_p = (const float *)h_{idx}.ptr;\n\
-                             \x20     int _bad = 0;\n\
-                             \x20     for (int64_t _i = 0; _i < h_{idx}.len; _i++) {{ if (!isfinite(_p[_i])) {{ _bad = 1; break; }} }}\n\
-                             \x20     if (_bad) {{\n\
-                             \x20         PyErr_SetString(PyExc_ValueError, \"PyRattle boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
-                             \x20         goto cleanup;\n\
-                             \x20     }} }}"
+                            "    if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 3))) {{\n\
+                             \x20       const uint32_t *_p = (const uint32_t *)h_{idx}.ptr;\n\
+                             \x20       uint64_t _bad = 0;\n\
+                             \x20       for (int64_t _i = 0; _i < h_{idx}.len; _i++) {{ _bad |= (uint64_t)((_p[_i] & 0x7F800000U) == 0x7F800000U); }}\n\
+                             \x20       if (_bad) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"PyRattle boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
+                             \x20   }}"
                         );
                     }
                 } else {
@@ -1205,24 +1328,29 @@ fn emit_c_requires_check(
                     if ety == ElemTy::I64 {
                         let _ = writeln!(
                             out,
-                            "    {{ const int64_t *_p = (const int64_t *)h_{idx}.ptr;\n\
-                             \x20     uint64_t _bad = 0;\n\
-                             \x20     for (int64_t _i = 0; _i < len_{buf}; _i++) {{\n\
-                             \x20         _bad |= (uint64_t)((_p[_i] < {lo}LL) | (_p[_i] > {hi}LL));\n\
-                             \x20     }}\n\
-                             \x20     if (_bad) {{\n\
-                             \x20         PyErr_SetString(PyExc_ValueError, \"PyRattle boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\
-                             \x20         goto cleanup;\n\
-                             \x20     }} }}"
+                            "    if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_bounds(h_{idx}.ptr, len_{buf}, {lo}LL, {hi}LL))) {{\n\
+                             \x20       const int64_t *_p = (const int64_t *)h_{idx}.ptr;\n\
+                             \x20       const uint64_t _ulo = (uint64_t)({lo}LL);\n\
+                             \x20       const uint64_t _span = (uint64_t)({hi}LL) - _ulo;\n\
+                             \x20       uint64_t _bad = 0;\n\
+                             \x20       for (int64_t _i = 0; _i < len_{buf}; _i++) {{\n\
+                             \x20           _bad |= (uint64_t)(((uint64_t)_p[_i] - _ulo) > _span);\n\
+                             \x20       }}\n\
+                             \x20       if (_bad) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"PyRattle boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
+                             \x20   }}"
                         );
                     } else if ety == ElemTy::I32 {
                         let _ = writeln!(
                             out,
                             "    {{ const int32_t *_p = (const int32_t *)h_{idx}.ptr;\n\
+                             \x20     const uint64_t _ulo = (uint64_t)({lo}LL);\n\
+                             \x20     const uint64_t _span = (uint64_t)({hi}LL) - _ulo;\n\
                              \x20     uint64_t _bad = 0;\n\
                              \x20     for (int64_t _i = 0; _i < len_{buf}; _i++) {{\n\
-                             \x20         int64_t _v = (int64_t)_p[_i];\n\
-                             \x20         _bad |= (uint64_t)((_v < {lo}LL) | (_v > {hi}LL));\n\
+                             \x20         _bad |= (uint64_t)(((uint64_t)(int64_t)_p[_i] - _ulo) > _span);\n\
                              \x20     }}\n\
                              \x20     if (_bad) {{\n\
                              \x20         PyErr_SetString(PyExc_ValueError, \"PyRattle boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\

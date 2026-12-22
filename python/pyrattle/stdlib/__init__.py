@@ -33,7 +33,22 @@ def catalog() -> Dict[str, list[str]]:
     """List all pre-verified standard library functions grouped by vertical."""
     return {
         "ml": ["rmsnorm", "softmax", "gelu"],
-        "finance": ["vwap", "sharpe_ratio", "weighted_mid_price"],
+        "finance": [
+            "vwap",
+            "rolling_vwap",
+            "sharpe_ratio",
+            "sortino_ratio",
+            "max_drawdown",
+            "ewma_volatility",
+            "weighted_mid_price",
+            "order_book_imbalance",
+            "black_scholes_call",
+            "black_scholes_chain",
+            "implied_volatility",
+            "check_pretrade_risk",
+            "pro_rata_allocate",
+            "apply_bps_fee",
+        ],
         "codecs": ["crc32", "validate_utf8", "tokenize_json", "deflate_decode_fixed", "scan_protobuf"],
         "data": ["nullable_sum_count", "nullable_zscore", "string_ascii_upper"],
     }

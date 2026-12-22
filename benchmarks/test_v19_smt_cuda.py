@@ -65,6 +65,7 @@ ALL_14_EXAMPLES = [
     "verified_bounded_exp_finance",
     "verified_llm_finite",
     "verified_crypto_ct",
+    "verified_quant_suite",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""
