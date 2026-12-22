@@ -1413,5 +1413,342 @@ def batched_flash_attn_gqa_decode_f32(
     return b_len
 
 
+@verified
+def q4_k_gate_up_swiglu_gemv_f32(
+    w_gate: Slice2D[u8],
+    s_gate: Slice2D[f16],
+    m_gate: Slice2D[f16],
+    w_up: Slice2D[u8],
+    s_up: Slice2D[f16],
+    m_up: Slice2D[f16],
+    x: Slice[f32],
+    out: MutSlice[f32],
+) -> i64:
+    """Fused asymmetric 4-bit `Q4_K` Gate + Up + SiLU*Up (`SwiGLU`) decode GEMV — 3 dispatches -> 1!"""
+    requires(rows(w_gate) >= 1)
+    requires(cols(w_gate) >= 1)
+    requires(rows(s_gate) == rows(w_gate))
+    requires(cols(s_gate) >= 1)
+    requires(rows(m_gate) == rows(w_gate))
+    requires(cols(m_gate) == cols(s_gate))
+    requires(rows(w_up) == rows(w_gate))
+    requires(cols(w_up) == cols(w_gate))
+    requires(rows(s_up) == rows(w_gate))
+    requires(cols(s_up) == cols(s_gate))
+    requires(rows(m_up) == rows(w_gate))
+    requires(cols(m_up) == cols(s_gate))
+    requires(len(out) == rows(w_gate))
+    requires(len(x) == cols(w_gate) * 2)
+    requires(len(x) == cols(s_gate) * 32)
+
+    m: i64 = rows(w_gate)
+    n_k: i64 = len(x)
+    for r in prange(0, m):
+        acc_g: f32 = f32(0.0)
+        acc_u: f32 = f32(0.0)
+        for k in range(0, n_k):
+            byte_idx: i64 = k // 2
+            blk_idx: i64 = k // 32
+            shift: i64 = (k & 1) * 4
+            qg: i64 = (i64(w_gate[r, byte_idx]) >> shift) & 15
+            qu: i64 = (i64(w_up[r, byte_idx]) >> shift) & 15
+            xk: f32 = x[k]
+            acc_g = acc_g + (f32(qg) * f32(s_gate[r, blk_idx]) - f32(m_gate[r, blk_idx])) * xk
+            acc_u = acc_u + (f32(qu) * f32(s_up[r, blk_idx]) - f32(m_up[r, blk_idx])) * xk
+        sig: f32 = f32(1.0) / (f32(1.0) + exp(-acc_g))
+        out[r] = (acc_g * sig) * acc_u
+    return m
+
+
+@verified
+def q4_k_gate_up_swiglu_gemm_f32(
+    x: Slice2D[f32],
+    w_gate: Slice2D[u8],
+    s_gate: Slice2D[f16],
+    m_gate: Slice2D[f16],
+    w_up: Slice2D[u8],
+    s_up: Slice2D[f16],
+    m_up: Slice2D[f16],
+    out: MutSlice2D[f32],
+) -> i64:
+    """Fused multi-token asymmetric 4-bit `Q4_K` Gate + Up + SwiGLU batched GEMM — 3 dispatches -> 1!"""
+    requires(rows(x) >= 1)
+    requires(cols(x) >= 32)
+    requires(rows(w_gate) >= 1)
+    requires(cols(w_gate) >= 1)
+    requires(rows(s_gate) == rows(w_gate))
+    requires(cols(s_gate) >= 1)
+    requires(rows(m_gate) == rows(w_gate))
+    requires(cols(m_gate) == cols(s_gate))
+    requires(rows(w_up) == rows(w_gate))
+    requires(cols(w_up) == cols(w_gate))
+    requires(rows(s_up) == rows(w_gate))
+    requires(cols(s_up) == cols(s_gate))
+    requires(rows(m_up) == rows(w_gate))
+    requires(cols(m_up) == cols(s_gate))
+    requires(cols(x) == cols(w_gate) * 2)
+    requires(cols(x) == cols(s_gate) * 32)
+    requires(rows(out) == rows(x))
+    requires(cols(out) == rows(w_gate))
+
+    t_len: i64 = rows(x)
+    m_dim: i64 = rows(w_gate)
+    k_dim: i64 = cols(x)
+    for r in prange(0, m_dim):
+        for t in range(0, t_len):
+            acc_g: f32 = f32(0.0)
+            acc_u: f32 = f32(0.0)
+            for k in range(0, k_dim):
+                byte_idx: i64 = k // 2
+                blk_idx: i64 = k // 32
+                shift: i64 = (k & 1) * 4
+                qg: i64 = (i64(w_gate[r, byte_idx]) >> shift) & 15
+                qu: i64 = (i64(w_up[r, byte_idx]) >> shift) & 15
+                xk: f32 = x[t, k]
+                acc_g = acc_g + (f32(qg) * f32(s_gate[r, blk_idx]) - f32(m_gate[r, blk_idx])) * xk
+                acc_u = acc_u + (f32(qu) * f32(s_up[r, blk_idx]) - f32(m_up[r, blk_idx])) * xk
+            sig: f32 = f32(1.0) / (f32(1.0) + exp(-acc_g))
+            out[t, r] = (acc_g * sig) * acc_u
+    return m_dim
+
+
+@verified
+def q4_k_qkv_gemv_f32(
+    wq: Slice2D[u8],
+    sq: Slice2D[f16],
+    mq: Slice2D[f16],
+    wk: Slice2D[u8],
+    sk: Slice2D[f16],
+    mk: Slice2D[f16],
+    wv: Slice2D[u8],
+    sv: Slice2D[f16],
+    mv: Slice2D[f16],
+    x: Slice[f32],
+    q_out: MutSlice[f32],
+    k_out: MutSlice[f32],
+    v_out: MutSlice[f32],
+) -> i64:
+    """Fused asymmetric 4-bit `Q4_K` Q + K + V decode GEMV — 3 dispatches -> 1!"""
+    requires(rows(wq) >= 1)
+    requires(cols(wq) >= 1)
+    requires(rows(sq) == rows(wq))
+    requires(cols(sq) >= 1)
+    requires(rows(mq) == rows(wq))
+    requires(cols(mq) == cols(sq))
+    requires(rows(wk) >= 1)
+    requires(rows(wk) <= rows(wq))
+    requires(cols(wk) == cols(wq))
+    requires(rows(sk) == rows(wk))
+    requires(cols(sk) == cols(sq))
+    requires(rows(mk) == rows(wk))
+    requires(cols(mk) == cols(sq))
+    requires(rows(wv) == rows(wk))
+    requires(cols(wv) == cols(wq))
+    requires(rows(sv) == rows(wk))
+    requires(cols(sv) == cols(sq))
+    requires(rows(mv) == rows(wk))
+    requires(cols(mv) == cols(sq))
+    requires(len(q_out) == rows(wq))
+    requires(len(k_out) == rows(wk))
+    requires(len(v_out) == rows(wv))
+    requires(len(x) == cols(wq) * 2)
+    requires(len(x) == cols(sq) * 32)
+
+    m_q: i64 = rows(wq)
+    m_kv: i64 = rows(wk)
+    n_k: i64 = len(x)
+    for r in prange(0, m_q):
+        acc_q: f32 = f32(0.0)
+        for k in range(0, n_k):
+            byte_idx: i64 = k // 2
+            blk_idx: i64 = k // 32
+            shift: i64 = (k & 1) * 4
+            qv: i64 = (i64(wq[r, byte_idx]) >> shift) & 15
+            acc_q = acc_q + (f32(qv) * f32(sq[r, blk_idx]) - f32(mq[r, blk_idx])) * x[k]
+        q_out[r] = acc_q
+        if r < m_kv:
+            acc_k: f32 = f32(0.0)
+            acc_v: f32 = f32(0.0)
+            for k in range(0, n_k):
+                byte_idx: i64 = k // 2
+                blk_idx: i64 = k // 32
+                shift: i64 = (k & 1) * 4
+                kv_q: i64 = (i64(wk[r, byte_idx]) >> shift) & 15
+                vv_q: i64 = (i64(wv[r, byte_idx]) >> shift) & 15
+                xk: f32 = x[k]
+                acc_k = acc_k + (f32(kv_q) * f32(sk[r, blk_idx]) - f32(mk[r, blk_idx])) * xk
+                acc_v = acc_v + (f32(vv_q) * f32(sv[r, blk_idx]) - f32(mv[r, blk_idx])) * xk
+            k_out[r] = acc_k
+            v_out[r] = acc_v
+    return m_q
+
+
+@verified
+def q4_k_qkv_gemm_f32(
+    x: Slice2D[f32],
+    wq: Slice2D[u8],
+    sq: Slice2D[f16],
+    mq: Slice2D[f16],
+    wk: Slice2D[u8],
+    sk: Slice2D[f16],
+    mk: Slice2D[f16],
+    wv: Slice2D[u8],
+    sv: Slice2D[f16],
+    mv: Slice2D[f16],
+    q_out: MutSlice2D[f32],
+    k_out: MutSlice2D[f32],
+    v_out: MutSlice2D[f32],
+) -> i64:
+    """Fused multi-token asymmetric 4-bit `Q4_K` Q + K + V batched GEMM — 3 dispatches -> 1!"""
+    requires(rows(x) >= 1)
+    requires(cols(x) >= 32)
+    requires(rows(wq) >= 1)
+    requires(cols(wq) >= 1)
+    requires(rows(sq) == rows(wq))
+    requires(cols(sq) >= 1)
+    requires(rows(mq) == rows(wq))
+    requires(cols(mq) == cols(sq))
+    requires(rows(wk) >= 1)
+    requires(rows(wk) <= rows(wq))
+    requires(cols(wk) == cols(wq))
+    requires(rows(sk) == rows(wk))
+    requires(cols(sk) == cols(sq))
+    requires(rows(mk) == rows(wk))
+    requires(cols(mk) == cols(sq))
+    requires(rows(wv) == rows(wk))
+    requires(cols(wv) == cols(wq))
+    requires(rows(sv) == rows(wk))
+    requires(cols(sv) == cols(sq))
+    requires(rows(mv) == rows(wk))
+    requires(cols(mv) == cols(sq))
+    requires(cols(x) == cols(wq) * 2)
+    requires(cols(x) == cols(sq) * 32)
+    requires(rows(q_out) == rows(x))
+    requires(cols(q_out) == rows(wq))
+    requires(rows(k_out) == rows(x))
+    requires(cols(k_out) == rows(wk))
+    requires(rows(v_out) == rows(x))
+    requires(cols(v_out) == rows(wv))
+
+    t_len: i64 = rows(x)
+    m_q: i64 = rows(wq)
+    m_kv: i64 = rows(wk)
+    k_dim: i64 = cols(x)
+    for r in prange(0, m_q):
+        for t in range(0, t_len):
+            acc_q: f32 = f32(0.0)
+            for k in range(0, k_dim):
+                byte_idx: i64 = k // 2
+                blk_idx: i64 = k // 32
+                shift: i64 = (k & 1) * 4
+                qv: i64 = (i64(wq[r, byte_idx]) >> shift) & 15
+                acc_q = acc_q + (f32(qv) * f32(sq[r, blk_idx]) - f32(mq[r, blk_idx])) * x[t, k]
+            q_out[t, r] = acc_q
+            if r < m_kv:
+                acc_k: f32 = f32(0.0)
+                acc_v: f32 = f32(0.0)
+                for k in range(0, k_dim):
+                    byte_idx: i64 = k // 2
+                    blk_idx: i64 = k // 32
+                    shift: i64 = (k & 1) * 4
+                    kv_q: i64 = (i64(wk[r, byte_idx]) >> shift) & 15
+                    vv_q: i64 = (i64(wv[r, byte_idx]) >> shift) & 15
+                    xk: f32 = x[t, k]
+                    acc_k = acc_k + (f32(kv_q) * f32(sk[r, blk_idx]) - f32(mk[r, blk_idx])) * xk
+                    acc_v = acc_v + (f32(vv_q) * f32(sv[r, blk_idx]) - f32(mv[r, blk_idx])) * xk
+                k_out[t, r] = acc_k
+                v_out[t, r] = acc_v
+    return m_q
+
+
+@verified
+def rmsnorm_per_head_3d_f32(
+    x: Slice3D[f32],
+    w: Slice[f32],
+    out: MutSlice3D[f32],
+    eps: f32,
+) -> i64:
+    """Verified Qwen3 per-head QK-RMSNorm on `[H, T, D]` with shared weight `[D]`."""
+    requires(dim0(x) >= 1)
+    requires(dim1(x) >= 1)
+    requires(dim2(x) >= 1)
+    requires(len(w) == dim2(x))
+    requires(dim0(out) == dim0(x))
+    requires(dim1(out) == dim1(x))
+    requires(dim2(out) == dim2(x))
+    requires(eps > f32(0.0))
+
+    h_dim: i64 = dim0(x)
+    t_dim: i64 = dim1(x)
+    d_dim: i64 = dim2(x)
+    for h in prange(0, h_dim):
+        for t in range(0, t_dim):
+            ss: f32 = f32(0.0)
+            for d in range(0, d_dim):
+                v: f32 = x[h, t, d]
+                ss = ss + v * v
+            inv: f32 = f32(1.0) / sqrt(ss / f32(d_dim) + eps)
+            for d in range(0, d_dim):
+                out[h, t, d] = x[h, t, d] * inv * w[d]
+    return h_dim
+
+
+@verified
+def geglu_f32(
+    gate: Slice[f32],
+    up: Slice[f32],
+    out: MutSlice[f32],
+) -> i64:
+    """Verified Gemma-2/Gemma-3 tanh-GELU gated FFN (`0.5 * g * (1 + tanh(k*(g + 0.044715*g^3))) * up`)."""
+    requires(len(gate) >= 1)
+    requires(len(up) == len(gate))
+    requires(len(out) == len(gate))
+
+    n: i64 = len(gate)
+    one: f32 = f32(1.0)
+    half: f32 = f32(0.5)
+    c_k: f32 = f32(0.7978845608)
+    c_a: f32 = f32(0.044715)
+    for i in prange(0, n):
+        g: f32 = gate[i]
+        u: f32 = c_k * (g + c_a * g * g * g)
+        t_val: f32 = f32(0.0)
+        if u >= f32(0.0):
+            e: f32 = exp(f32(-2.0) * u)
+            t_val = (one - e) / (one + e)
+        else:
+            e: f32 = exp(f32(2.0) * u)
+            t_val = (e - one) / (e + one)
+        out[i] = half * g * (one + t_val) * up[i]
+    return n
+
+
+@verified
+def softcap_tanh_1d_f32(
+    x: Slice[f32],
+    out: MutSlice[f32],
+    cap: f32,
+) -> i64:
+    """Verified Gemma-2/Gemma-3 logit softcapping (`cap * tanh(x / cap)`, overflow-free & div-by-0 proved)."""
+    requires(len(x) >= 1)
+    requires(len(out) == len(x))
+    requires(cap > f32(0.0))
+
+    n: i64 = len(x)
+    one: f32 = f32(1.0)
+    for i in prange(0, n):
+        u: f32 = x[i] / cap
+        t_val: f32 = f32(0.0)
+        if u >= f32(0.0):
+            e: f32 = exp(f32(-2.0) * u)
+            t_val = (one - e) / (one + e)
+        else:
+            e: f32 = exp(f32(2.0) * u)
+            t_val = (e - one) / (e + one)
+        out[i] = cap * t_val
+    return n
+
+
+
 
 

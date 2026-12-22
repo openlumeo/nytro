@@ -38,6 +38,9 @@ _COUNTERS: Dict[str, int] = {
     "gguf_tensor_table_checks": 0,
     "distinct_slot_checks": 0,
     "utf8_sse_checks": 0,
+    "bpe_merge_calls": 0,
+    "paged_kv_writes": 0,
+    "paged_attn_calls": 0,
 }
 
 
@@ -194,6 +197,56 @@ def verified_utf8_sse_split(pending_bytes: bytes) -> Tuple[str, bytes]:
     head = pending_bytes[:safe_len].decode("utf-8", errors="replace")
     tail = pending_bytes[safe_len:]
     return head, tail
+
+
+def verified_bpe_merge_step(
+    tokens_arr: np.ndarray,
+    tok_len: int,
+    merge_a: int,
+    merge_b: int,
+    merged_id: int,
+) -> int:
+    """Execute one formally proved (`WHILE_TERM` + `BOUNDS`) BPE merge pass via `bpe_merge_step_verified`."""
+    mod = _ensure_gguf_mod()
+    new_len = int(mod.bpe_merge_step_verified(tokens_arr, int(tok_len), int(merge_a), int(merge_b), int(merged_id)))
+    _COUNTERS["bpe_merge_calls"] += 1
+    return new_len
+
+
+def verified_paged_kv_write(
+    k_in: np.ndarray,
+    v_in: np.ndarray,
+    block_table: np.ndarray,
+    k_pool: np.ndarray,
+    v_pool: np.ndarray,
+    req_id: int,
+    pos: int,
+    block_size: int,
+) -> None:
+    """Write a `[H_kv, D]` K/V token into paged physical blocks via verified `paged_kv_write_f32`."""
+    mod = _ensure_serving_mod()
+    mod.paged_kv_write_f32(k_in, v_in, block_table, k_pool, v_pool, int(req_id), int(pos), int(block_size))
+    _COUNTERS["paged_kv_writes"] += 1
+
+
+def verified_paged_attention_decode(
+    q: np.ndarray,
+    k_pool: np.ndarray,
+    v_pool: np.ndarray,
+    block_table: np.ndarray,
+    out: np.ndarray,
+    req_id: int,
+    seq_len: int,
+    block_size: int,
+    kv_groups: int,
+    scale: float,
+) -> None:
+    """Run verified GQA paged FlashAttention decode over physical blocks via `paged_attention_decode_f32`."""
+    mod = _ensure_serving_mod()
+    mod.paged_attention_decode_f32(
+        q, k_pool, v_pool, block_table, out, int(req_id), int(seq_len), int(block_size), int(kv_groups), np.float32(scale)
+    )
+    _COUNTERS["paged_attn_calls"] += 1
 
 
 def runtime_guards_status() -> Dict[str, Any]:

@@ -42,6 +42,8 @@ def read_version() -> str:
 
 def detect_platform_tag(*, manylinux: bool = False) -> str:
     machine = platform.machine().lower()
+    if sys.platform == "win32":
+        return "win_amd64" if machine in ("amd64", "x86_64") else ("win_arm64" if machine in ("arm64", "aarch64") else "win32")
     if sys.platform == "darwin":
         if machine in ("arm64", "aarch64"):
             return "macosx_11_0_arm64"
@@ -116,10 +118,11 @@ def build_wheel(
         )
 
     release_dir = ROOT / "target" / "release"
+    ext = ".exe" if sys.platform == "win32" else ""
     exe_binaries = [
-        ("pyrattle", 0o100755),
-        ("pyrattle-check", 0o100755),
-        ("pyrattle-mcp", 0o100755),
+        (f"pyrattle{ext}", 0o100755),
+        (f"pyrattle-check{ext}", 0o100755),
+        (f"pyrattle-mcp{ext}", 0o100755),
     ]
     for name, _ in exe_binaries:
         path = release_dir / name

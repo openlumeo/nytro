@@ -14,6 +14,16 @@
  * linkage directly inside a single-TU `.abi3.so` extension (zero `.a` file needed!).
  */
 
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#else
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -21,10 +31,14 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <unistd.h>
+#endif
 
 #ifdef PYRATTLE_EMBEDDED_RUNTIME
 #define PYR_RT_API static
 typedef Py_ssize_t pyr_ssize_t;
+#elif defined(_WIN32)
+#define PYR_RT_API
+typedef ptrdiff_t pyr_ssize_t;
 #else
 #include <sys/types.h>
 #define PYR_RT_API
@@ -393,6 +407,81 @@ typedef struct {
     void *ctx;
 } PyrParJob;
 
+#ifdef _WIN32
+typedef struct {
+    SRWLOCK dispatch_mu;
+    SRWLOCK mu;
+    CONDITION_VARIABLE cv_start;
+    CONDITION_VARIABLE cv_done;
+    int n_threads;
+    uint64_t generation;
+    _Alignas(64) atomic_int_least64_t next_unit;
+    _Alignas(64) atomic_int remaining;
+    PyrParJob job;
+} PyrThreadPool;
+
+static PyrThreadPool pyr_pool;
+static INIT_ONCE pyr_pool_once = INIT_ONCE_STATIC_INIT;
+
+static inline void pyr_run_stealing_loop(const PyrParJob *job);
+
+static unsigned __stdcall pyr_worker_main(void *arg) {
+    (void)arg;
+    uint64_t seen_gen = 0;
+    for (;;) {
+        AcquireSRWLockExclusive(&pyr_pool.mu);
+        while (pyr_pool.generation == seen_gen) {
+            SleepConditionVariableSRW(&pyr_pool.cv_start, &pyr_pool.mu, INFINITE, 0);
+        }
+        seen_gen = pyr_pool.generation;
+        PyrParJob job = pyr_pool.job;
+        ReleaseSRWLockExclusive(&pyr_pool.mu);
+
+        pyr_run_stealing_loop(&job);
+
+        if (atomic_fetch_sub_explicit(&pyr_pool.remaining, 1, memory_order_acq_rel) == 1) {
+            AcquireSRWLockExclusive(&pyr_pool.mu);
+            WakeConditionVariable(&pyr_pool.cv_done);
+            ReleaseSRWLockExclusive(&pyr_pool.mu);
+        }
+    }
+    return 0;
+}
+
+static BOOL CALLBACK pyr_pool_init_win(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    InitializeSRWLock(&pyr_pool.dispatch_mu);
+    InitializeSRWLock(&pyr_pool.mu);
+    InitializeConditionVariable(&pyr_pool.cv_start);
+    InitializeConditionVariable(&pyr_pool.cv_done);
+    pyr_pool.generation = 0;
+    atomic_init(&pyr_pool.next_unit, 0);
+    atomic_init(&pyr_pool.remaining, 0);
+
+    long nt = 0;
+    const char *env_nt = getenv("PYRATTLE_NUM_THREADS");
+    if (env_nt && env_nt[0] != '\0') nt = strtol(env_nt, NULL, 10);
+    if (nt <= 0) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        nt = (long)si.dwNumberOfProcessors;
+    }
+    if (nt < 1) nt = 1;
+    if (nt > PYR_MAX_THREADS) nt = PYR_MAX_THREADS;
+    pyr_pool.n_threads = (int)nt;
+
+    for (int t = 1; t < pyr_pool.n_threads; t++) {
+        uintptr_t th = _beginthreadex(NULL, 0, pyr_worker_main, NULL, 0, NULL);
+        if (th != 0) {
+            CloseHandle((HANDLE)th);
+        } else {
+            pyr_pool.n_threads = t;
+            break;
+        }
+    }
+    return TRUE;
+}
+#else
 typedef struct {
     pthread_mutex_t dispatch_mu;
     pthread_mutex_t mu;
@@ -407,6 +496,7 @@ typedef struct {
 
 static PyrThreadPool pyr_pool;
 static pthread_once_t pyr_pool_once = PTHREAD_ONCE_INIT;
+#endif
 
 static inline void pyr_run_stealing_loop(const PyrParJob *job) {
     for (;;) {
@@ -429,6 +519,7 @@ static inline void pyr_run_stealing_loop(const PyrParJob *job) {
     }
 }
 
+#ifndef _WIN32
 static void *pyr_worker_main(void *arg) {
     (void)arg;
     uint64_t seen_gen = 0;
@@ -483,6 +574,7 @@ static void pyr_pool_init(void) {
         }
     }
 }
+#endif
 
 PYR_RT_API void pyrattle_parallel_for(
     int64_t start,
@@ -500,7 +592,11 @@ PYR_RT_API void pyrattle_parallel_for(
         return;
     }
 
+#ifdef _WIN32
+    InitOnceExecuteOnce(&pyr_pool_once, pyr_pool_init_win, NULL, NULL);
+#else
     pthread_once(&pyr_pool_once, pyr_pool_init);
+#endif
     int nt = pyr_pool.n_threads;
     int64_t total_units = (total_iters + align - 1) / align;
     if (nt <= 1 || total_units <= 1) {
@@ -509,10 +605,17 @@ PYR_RT_API void pyrattle_parallel_for(
     }
 
     /* Non-blocking dispatch lock: if another Python thread owns the pool, run inline deadlock-free! */
+#ifdef _WIN32
+    if (!TryAcquireSRWLockExclusive(&pyr_pool.dispatch_mu)) {
+        fn(start, end, ctx);
+        return;
+    }
+#else
     if (pthread_mutex_trylock(&pyr_pool.dispatch_mu) != 0) {
         fn(start, end, ctx);
         return;
     }
+#endif
 
     /* Dynamic work-stealing granularity (~4-6 tiles per thread balances Apple Silicon P+E cores!) */
     int64_t tile_units = total_units / ((int64_t)nt * 5);
@@ -529,6 +632,15 @@ PYR_RT_API void pyrattle_parallel_for(
     job.fn = fn;
     job.ctx = ctx;
 
+#ifdef _WIN32
+    AcquireSRWLockExclusive(&pyr_pool.mu);
+    pyr_pool.job = job;
+    atomic_store_explicit(&pyr_pool.next_unit, 0, memory_order_release);
+    atomic_store_explicit(&pyr_pool.remaining, nt - 1, memory_order_release);
+    pyr_pool.generation++;
+    WakeAllConditionVariable(&pyr_pool.cv_start);
+    ReleaseSRWLockExclusive(&pyr_pool.mu);
+#else
     pthread_mutex_lock(&pyr_pool.mu);
     pyr_pool.job = job;
     atomic_store_explicit(&pyr_pool.next_unit, 0, memory_order_release);
@@ -536,6 +648,7 @@ PYR_RT_API void pyrattle_parallel_for(
     pyr_pool.generation++;
     pthread_cond_broadcast(&pyr_pool.cv_start);
     pthread_mutex_unlock(&pyr_pool.mu);
+#endif
 
     /* Calling thread participates directly as a worker! */
     pyr_run_stealing_loop(&job);
@@ -546,12 +659,24 @@ PYR_RT_API void pyrattle_parallel_for(
         pyr_cpu_relax();
     }
     if (atomic_load_explicit(&pyr_pool.remaining, memory_order_acquire) > 0) {
+#ifdef _WIN32
+        AcquireSRWLockExclusive(&pyr_pool.mu);
+        while (atomic_load_explicit(&pyr_pool.remaining, memory_order_acquire) > 0) {
+            SleepConditionVariableSRW(&pyr_pool.cv_done, &pyr_pool.mu, INFINITE, 0);
+        }
+        ReleaseSRWLockExclusive(&pyr_pool.mu);
+#else
         pthread_mutex_lock(&pyr_pool.mu);
         while (atomic_load_explicit(&pyr_pool.remaining, memory_order_acquire) > 0) {
             pthread_cond_wait(&pyr_pool.cv_done, &pyr_pool.mu);
         }
         pthread_mutex_unlock(&pyr_pool.mu);
+#endif
     }
 
+#ifdef _WIN32
+    ReleaseSRWLockExclusive(&pyr_pool.dispatch_mu);
+#else
     pthread_mutex_unlock(&pyr_pool.dispatch_mu);
+#endif
 }

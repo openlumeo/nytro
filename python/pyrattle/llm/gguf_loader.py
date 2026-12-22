@@ -651,6 +651,35 @@ class GGUFTokenizer:
         syms = list(word_unicode)
         if len(syms) < 2 or not self.merge_ranks:
             return syms
+
+        # Fast formally verified BPE merge loop (`bpe_merge_step_verified`, `WHILE_TERM` + `BOUNDS` proved!)
+        sym_ids = [self.token_to_id.get(s) for s in syms]
+        if all(tid is not None for tid in sym_ids):
+            from pyrattle.llm.runtime_guards import verified_bpe_merge_step
+
+            arr = np.asarray(sym_ids, dtype=np.int32)
+            cur_len = len(sym_ids)
+            while cur_len >= 2:
+                best_rank = 10**18
+                best_a = -1
+                best_b = -1
+                best_merged = -1
+                for i in range(cur_len - 1):
+                    ta = self.tokens[int(arr[i])]
+                    tb = self.tokens[int(arr[i + 1])]
+                    r = self.merge_ranks.get((ta, tb))
+                    if r is not None and r < best_rank:
+                        mid = self.token_to_id.get(ta + tb)
+                        if mid is not None:
+                            best_rank = r
+                            best_a = int(arr[i])
+                            best_b = int(arr[i + 1])
+                            best_merged = int(mid)
+                if best_merged < 0:
+                    break
+                cur_len = verified_bpe_merge_step(arr, cur_len, best_a, best_b, best_merged)
+            return [self.tokens[int(arr[i])] for i in range(cur_len)]
+
         while len(syms) >= 2:
             best_rank = 10**18
             best_pair: Optional[Tuple[str, str]] = None
@@ -927,11 +956,24 @@ def load_verified_llama3_from_gguf(
                     bvec = bvec_u
                 layer[bshort] = bvec
 
+        # Qwen3 / Gemma-3 optional per-head QK-RMSNorm (`blk.{l}.attn_{q,k}_norm.weight`)
+        for nshort, ngname in [("q_norm", f"blk.{l}.attn_q_norm.weight"), ("k_norm", f"blk.{l}.attn_k_norm.weight")]:
+            if ngname in reader.tensors:
+                layer[nshort] = reader.read_f32_1d(ngname)
+
         model.layers.append(layer)
         model.k_caches.append(pyrattle.aligned_empty((cfg.n_kv_heads, max_seq_len, cfg.head_dim), np.float32))
         model.v_caches.append(pyrattle.aligned_empty((cfg.n_kv_heads, max_seq_len, cfg.head_dim), np.float32))
 
+    from pyrattle.llm.arch import resolve_arch_spec
+
+    model.arch_spec = resolve_arch_spec(arch)
     model.norm_out = reader.read_f32_1d("output_norm.weight")
+    if model.arch_spec.rmsnorm_add_one:
+        model.norm_out = (model.norm_out + np.float32(1.0)).astype(np.float32)
+        for ly in model.layers:
+            ly["norm_att"] = (ly["norm_att"] + np.float32(1.0)).astype(np.float32)
+            ly["norm_ffn"] = (ly["norm_ffn"] + np.float32(1.0)).astype(np.float32)
 
     # LM Head (`output.weight`, or tied `token_embd.weight` in Llama-3.2-1B!)
     lm_name = "output.weight" if "output.weight" in reader.tensors else "token_embd.weight"

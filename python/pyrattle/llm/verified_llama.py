@@ -346,6 +346,9 @@ class VerifiedLLaMA3Model:
         self.cfg = cfg
         self.mod = mod
         self.mode = mode
+        from pyrattle.llm.arch import resolve_arch_spec
+
+        self.arch_spec = resolve_arch_spec("llama")
         self.scale = np.float32(1.0 / math.sqrt(cfg.head_dim))
         self.eps = np.float32(cfg.rms_eps)
 
@@ -442,11 +445,13 @@ class VerifiedLLaMA3Model:
         self._q_1d = pyrattle.aligned_empty((c.dim,), np.float32)
         self._q_tmp_1d = pyrattle.aligned_empty((c.dim,), np.float32)
         self._q_3d = self._q_1d.reshape(c.n_heads, 1, c.head_dim)
+        self._q_norm_3d = pyrattle.aligned_empty((c.n_heads, 1, c.head_dim), np.float32)
         self._q_rot = pyrattle.aligned_empty((c.n_heads, 1, c.head_dim), np.float32)
 
         self._k_1d = pyrattle.aligned_empty((c.kv_dim,), np.float32)
         self._k_tmp_1d = pyrattle.aligned_empty((c.kv_dim,), np.float32)
         self._k_3d = self._k_1d.reshape(c.n_kv_heads, 1, c.head_dim)
+        self._k_norm_3d = pyrattle.aligned_empty((c.n_kv_heads, 1, c.head_dim), np.float32)
         self._k_rot = pyrattle.aligned_empty((c.n_kv_heads, 1, c.head_dim), np.float32)
 
         self._v_1d = pyrattle.aligned_empty((c.kv_dim,), np.float32)
@@ -462,6 +467,7 @@ class VerifiedLLaMA3Model:
         self._swiglu_1d = pyrattle.aligned_empty((c.hidden_dim,), np.float32)
         self._ffn_1d = pyrattle.aligned_empty((c.dim,), np.float32)
         self._logits_1d = pyrattle.aligned_empty((c.vocab_size,), np.float32)
+        self._logits_cap_1d = pyrattle.aligned_empty((c.vocab_size,), np.float32)
 
         if self.mode == "f16":
             self._x_norm_f16 = pyrattle.aligned_empty((1, c.dim), np.float16)
@@ -632,6 +638,16 @@ class VerifiedLLaMA3Model:
                 _k_dst = self._k_tmp_1d if "bk" in layer else self._k_1d
                 _v_dst = self._v_tmp_1d if "bv" in layer else self._v_1d
                 if (
+                    "wq_m" in layer and "wk_m" in layer and "wv_m" in layer
+                    and hasattr(m, "q4_k_qkv_gemv_f32")
+                ):
+                    m.q4_k_qkv_gemv_f32(
+                        layer["wq_q4"], layer["wq_s"], layer["wq_m"],
+                        layer["wk_q4"], layer["wk_s"], layer["wk_m"],
+                        layer["wv_q4"], layer["wv_s"], layer["wv_m"],
+                        self._x_norm_1d, _q_dst, _k_dst, _v_dst,
+                    )
+                elif (
                     self.mode == "q4_0"
                     and hasattr(m, "q4_0_qkv_gemv_f32")
                     and "wq_m" not in layer and "wq_ql" not in layer
@@ -660,9 +676,17 @@ class VerifiedLLaMA3Model:
                 if "bv" in layer:
                     m.vec_add_scaled_f32(self._v_tmp_1d, layer["bv"], self._v_1d, np.float32(1.0))
 
-                # 2. Position-offset RoPE + zero-copy KV-Cache Append (`f32` or 4x-compressed `q8_0`)
-                m.rope_3d_pos_f32(self._q_3d, self.cos_t, self.sin_t, self._q_rot, pos)
-                m.rope_3d_pos_f32(self._k_3d, self.cos_t, self.sin_t, self._k_rot, pos)
+                # 2. Optional Qwen3/Gemma-3 per-head QK-RMSNorm + Position-offset RoPE + KV-Cache Append
+                _q_for_rope = self._q_3d
+                _k_for_rope = self._k_3d
+                if "q_norm" in layer and hasattr(m, "rmsnorm_per_head_3d_f32"):
+                    m.rmsnorm_per_head_3d_f32(self._q_3d, layer["q_norm"], self._q_norm_3d, self.eps)
+                    _q_for_rope = self._q_norm_3d
+                if "k_norm" in layer and hasattr(m, "rmsnorm_per_head_3d_f32"):
+                    m.rmsnorm_per_head_3d_f32(self._k_3d, layer["k_norm"], self._k_norm_3d, self.eps)
+                    _k_for_rope = self._k_norm_3d
+                m.rope_3d_pos_f32(_q_for_rope, self.cos_t, self.sin_t, self._q_rot, pos)
+                m.rope_3d_pos_f32(_k_for_rope, self.cos_t, self.sin_t, self._k_rot, pos)
                 if getattr(self, "kv_quant", "f32") == "q8_0":
                     m.kv_cache_append_q8_0_3d(self._k_rot, self.k_caches_q8[l_idx], self.k_caches_s[l_idx], pos)
                     m.kv_cache_append_q8_0_3d(self._v_3d, self.v_caches_q8[l_idx], self.v_caches_s[l_idx], pos)
@@ -697,10 +721,59 @@ class VerifiedLLaMA3Model:
                     self._proj_decode(self._att_1d, None, layer, "wo", self._o_1d, None)
                 m.vec_add_scaled_f32(self._x_cur_1d, self._o_1d, self._x_mid_1d, np.float32(1.0))
 
-                # 5. FFN RMSNorm + SwiGLU MLP + Residual (fused 1-dispatch Gate+Up+SwiGLU when pure q4_0)
+                # 5. FFN RMSNorm + SwiGLU / GeGLU / Sparse Top-K MoE MLP + Residual
                 m.rmsnorm_2d_f32(self._x_mid, layer["norm_ffn"], self._x_norm, self.eps)
+                act_kind = getattr(getattr(self, "arch_spec", None), "activation", "swiglu")
+                if "experts" in layer:
+                    # Sparse Top-K Mixture-of-Experts FFN (Mixtral / Qwen-MoE / DeepSeek-MoE)
+                    router_logits = np.asarray(layer["router_w"], dtype=np.float32) @ self._x_norm_1d
+                    top_k = int(layer.get("top_k", getattr(self.arch_spec, "default_top_k", 2)))
+                    top_idx = np.argsort(-router_logits)[:top_k]
+                    top_v = router_logits[top_idx]
+                    top_v = np.exp(top_v - float(np.max(top_v)))
+                    top_w = top_v / float(np.sum(top_v))
+                    self._ffn_1d.fill(0.0)
+                    exp_tmp = pyrattle.aligned_empty((c.dim,), np.float32)
+                    acc_buf = pyrattle.aligned_empty((c.dim,), np.float32)
+                    acc_buf.fill(0.0)
+                    cur_acc, nxt_acc = self._ffn_1d, acc_buf
+                    for e_idx, e_wt in zip(top_idx, top_w):
+                        ex = layer["experts"][int(e_idx)]
+                        if "wgate_m" in ex and "wup_m" in ex and hasattr(m, "q4_k_gate_up_swiglu_gemv_f32"):
+                            m.q4_k_gate_up_swiglu_gemv_f32(
+                                ex["wgate_q4"], ex["wgate_s"], ex["wgate_m"],
+                                ex["wup_q4"], ex["wup_s"], ex["wup_m"],
+                                self._x_norm_1d, self._swiglu_1d,
+                            )
+                        elif "wgate_q4" in ex and "wgate_m" not in ex and hasattr(m, "q4_0_gate_up_swiglu_gemv_f32"):
+                            m.q4_0_gate_up_swiglu_gemv_f32(
+                                ex["wgate_q4"], ex["wgate_s"],
+                                ex["wup_q4"], ex["wup_s"],
+                                self._x_norm_1d, self._swiglu_1d,
+                            )
+                        else:
+                            self._proj_decode(self._x_norm_1d, None, ex, "wgate", self._gate_1d, None)
+                            self._proj_decode(self._x_norm_1d, None, ex, "wup", self._up_1d, None)
+                            m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
+                        self._proj_decode(self._swiglu_1d, None, ex, "wdown", exp_tmp, None)
+                        m.vec_add_scaled_f32(cur_acc, exp_tmp, nxt_acc, np.float32(float(e_wt)))
+                        cur_acc, nxt_acc = nxt_acc, cur_acc
+                    m.vec_add_scaled_f32(self._x_mid_1d, cur_acc, self._x_cur_1d, np.float32(1.0))
+                    continue
+
                 if (
-                    self.mode == "q4_0"
+                    act_kind == "swiglu"
+                    and "wgate_m" in layer and "wup_m" in layer
+                    and hasattr(m, "q4_k_gate_up_swiglu_gemv_f32")
+                ):
+                    m.q4_k_gate_up_swiglu_gemv_f32(
+                        layer["wgate_q4"], layer["wgate_s"], layer["wgate_m"],
+                        layer["wup_q4"], layer["wup_s"], layer["wup_m"],
+                        self._x_norm_1d, self._swiglu_1d,
+                    )
+                elif (
+                    act_kind == "swiglu"
+                    and self.mode == "q4_0"
                     and hasattr(m, "q4_0_gate_up_swiglu_gemv_f32")
                     and "wgate_m" not in layer and "wgate_ql" not in layer
                     and "wup_m" not in layer and "wup_ql" not in layer
@@ -714,11 +787,17 @@ class VerifiedLLaMA3Model:
                     m.f32_to_f16_vec(self._x_norm_1d, self._x_norm_f16.reshape(-1))
                     self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wgate", self._gate_1d, self._gate_f16)
                     self._proj_decode(self._x_norm_1d, self._x_norm_f16, layer, "wup", self._up_1d, self._up_f16)
-                    m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
+                    if act_kind == "geglu" and hasattr(m, "geglu_f32"):
+                        m.geglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
+                    else:
+                        m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
                 else:
                     self._proj_decode(self._x_norm_1d, None, layer, "wgate", self._gate_1d, None)
                     self._proj_decode(self._x_norm_1d, None, layer, "wup", self._up_1d, None)
-                    m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
+                    if act_kind == "geglu" and hasattr(m, "geglu_f32"):
+                        m.geglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
+                    else:
+                        m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
 
                 if self.mode == "f16":
                     m.f32_to_f16_vec(self._swiglu_1d, self._swiglu_f16.reshape(-1))
@@ -727,7 +806,7 @@ class VerifiedLLaMA3Model:
                     self._proj_decode(self._swiglu_1d, None, layer, "wdown", self._ffn_1d, None)
                 m.vec_add_scaled_f32(self._x_mid_1d, self._ffn_1d, self._x_cur_1d, np.float32(1.0))
 
-            # 6. Final RMSNorm + LM-Head
+            # 6. Final RMSNorm + LM-Head (+ optional Gemma-2/3 verified logit softcap)
             m.rmsnorm_2d_f32(self._x_cur, self.norm_out, self._x_norm, self.eps)
             if compute_logits:
                 lm_mode = getattr(self, "lm_head_mode", self.mode)
@@ -741,6 +820,9 @@ class VerifiedLLaMA3Model:
                     m.f32_to_f16_vec(self._x_norm_1d, self._x_norm_f16.reshape(-1))
                     m.matmul_f16_f32acc_f16(self._x_norm_f16, self.lm_head_f16, self._logits_f16)
                     m.f16_to_f32_vec(self._logits_f16.reshape(-1), self._logits_1d)
+                cap = float(getattr(getattr(self, "arch_spec", None), "final_logit_softcap", 0.0))
+                if cap > 0.0 and hasattr(m, "softcap_tanh_1d_f32"):
+                    m.softcap_tanh_1d_f32(self._logits_1d, self._logits_cap_1d, np.float32(cap))
 
         if use_batch:
             if self._is_cuda_mod():
@@ -753,6 +835,10 @@ class VerifiedLLaMA3Model:
             _body()
 
         if compute_logits:
+            cap = float(getattr(getattr(self, "arch_spec", None), "final_logit_softcap", 0.0))
+            if cap > 0.0 and hasattr(m, "softcap_tanh_1d_f32"):
+                self._cuda_readback(self._logits_cap_1d)
+                return self._logits_cap_1d.copy()
             self._cuda_readback(self._logits_1d)
             return self._logits_1d.copy()
         self._cuda_readback(self._x_norm_1d)
@@ -1083,6 +1169,17 @@ class VerifiedLLaMA3Model:
                 _kv = k_pre if "bk" in layer else k_2d
                 _vv = v_pre if "bv" in layer else v_2d
                 if (
+                    "wq_m" in layer and "wk_m" in layer and "wv_m" in layer
+                    and hasattr(m, "q4_k_qkv_gemm_f32")
+                ):
+                    m.q4_k_qkv_gemm_f32(
+                        x_norm,
+                        layer["wq_q4"], layer["wq_s"], layer["wq_m"],
+                        layer["wk_q4"], layer["wk_s"], layer["wk_m"],
+                        layer["wv_q4"], layer["wv_s"], layer["wv_m"],
+                        _qb, _kb, _vb,
+                    )
+                elif (
                     self.mode == "q4_0"
                     and hasattr(m, "q4_0_qkv_gemm_f32")
                     and "wq_m" not in layer and "wq_ql" not in layer
@@ -1131,6 +1228,17 @@ class VerifiedLLaMA3Model:
 
                 m.rmsnorm_2d_f32(x_mid, layer["norm_ffn"], x_norm, self.eps)
                 if (
+                    "wgate_m" in layer and "wup_m" in layer
+                    and hasattr(m, "q4_k_gate_up_swiglu_gemm_f32")
+                    and getattr(getattr(self, "arch_spec", None), "activation", "swiglu") == "swiglu"
+                ):
+                    m.q4_k_gate_up_swiglu_gemm_f32(
+                        x_norm,
+                        layer["wgate_q4"], layer["wgate_s"], layer["wgate_m"],
+                        layer["wup_q4"], layer["wup_s"], layer["wup_m"],
+                        swiglu_2d,
+                    )
+                elif (
                     self.mode == "q4_0"
                     and hasattr(m, "q4_0_gate_up_swiglu_gemm_f32")
                     and "wgate_m" not in layer and "wgate_ql" not in layer
@@ -1508,6 +1616,17 @@ class VerifiedLLaMA3Model:
                 _kb = k_pre if "bk" in layer else k_2d
                 _vb = v_pre if "bv" in layer else v_2d
                 if (
+                    "wq_m" in layer and "wk_m" in layer and "wv_m" in layer
+                    and hasattr(m, "q4_k_qkv_gemm_f32")
+                ):
+                    m.q4_k_qkv_gemm_f32(
+                        x_norm,
+                        layer["wq_q4"], layer["wq_s"], layer["wq_m"],
+                        layer["wk_q4"], layer["wk_s"], layer["wk_m"],
+                        layer["wv_q4"], layer["wv_s"], layer["wv_m"],
+                        _qb, _kb, _vb,
+                    )
+                elif (
                     self.mode == "q4_0"
                     and hasattr(m, "q4_0_qkv_gemm_f32")
                     and "wq_m" not in layer and "wq_ql" not in layer
@@ -1574,6 +1693,17 @@ class VerifiedLLaMA3Model:
                 # 4. Shared Weight-Reusing FFN RMSNorm + Fused Gate+Up+SwiGLU + Down + Residual
                 m.rmsnorm_2d_f32(x_mid, layer["norm_ffn"], x_norm, self.eps)
                 if (
+                    "wgate_m" in layer and "wup_m" in layer
+                    and hasattr(m, "q4_k_gate_up_swiglu_gemm_f32")
+                    and getattr(getattr(self, "arch_spec", None), "activation", "swiglu") == "swiglu"
+                ):
+                    m.q4_k_gate_up_swiglu_gemm_f32(
+                        x_norm,
+                        layer["wgate_q4"], layer["wgate_s"], layer["wgate_m"],
+                        layer["wup_q4"], layer["wup_s"], layer["wup_m"],
+                        swiglu_2d,
+                    )
+                elif (
                     self.mode == "q4_0"
                     and hasattr(m, "q4_0_gate_up_swiglu_gemm_f32")
                     and "wgate_m" not in layer and "wgate_ql" not in layer

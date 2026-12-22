@@ -58,35 +58,67 @@ jobs:
         # Supply-chain defense: pin Rust toolchain version via dtolnay action
         # to prevent unpinned rustup bootstrap attack (HIGH-2).
         # Uses pinned GitHub Actions, not inline shell curl piped to sh.
-      - name: Build portable manylinux_2_28 wheel & smoke-test
+      - name: Build portable manylinux_2_28 wheel, standalone TCB tarball & ldd audit
         run: |
           PY=/opt/python/cp311-cp311/bin/python
           PYRATTLE_PORTABLE=1 "$PY" scripts/build_wheel.py --manylinux --portable
+          "$PY" scripts/build_checker_dist.py
+          ldd target/release/pyrattle-check
           "$PY" -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
           /opt/python/cp311-cp311/bin/pyrattle doctor --json
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-linux-${{ matrix.arch }}
+          path: |
+            dist/pyrattle-*.whl
+            dist/pyrattle-check-*.tar.gz
+
+  build-windows-wheel:
+    name: Build Wheel (win_amd64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Build portable Windows x86_64 wheel & smoke-test
+        shell: bash
+        run: |
+          PYRATTLE_PORTABLE=1 python scripts/build_wheel.py --portable
+          python -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
+          pyrattle doctor --json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-windows-amd64
           path: dist/pyrattle-*.whl
 
   build-sdist:
-    name: Build Source Distribution (sdist)
+    name: Build Source Distribution, Satellite Wheels & VS Code VSIX
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Build deterministic PEP 625 sdist
-        run: python scripts/build_sdist.py
+      - name: Build deterministic PEP 625 sdist, satellite wheels & VS Code VSIX
+        run: |
+          python scripts/build_sdist.py
+          python scripts/build_satellites.py
+          python scripts/build_vsix.py
       - uses: actions/upload-artifact@v4
         with:
-          name: sdist
-          path: dist/pyrattle-*.tar.gz
+          name: sdist-and-satellites
+          path: |
+            dist/pyrattle-*.tar.gz
+            dist/pyrattle_vllm-*
+            dist/langchain_pyrattle-*
+            dist/pyrattle-vscode-*.vsix
 
   publish-github-release:
     name: Create GitHub Release & Checksums & SBOM & Provenance
-    needs: [build-macos-wheel, build-linux-wheels, build-sdist]
+    needs: [build-macos-wheel, build-linux-wheels, build-windows-wheel, build-sdist]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -174,6 +206,9 @@ jobs:
             release-dist/pyrattle-*.whl
             release-dist/pyrattle-*.tar.gz
             release-dist/pyrattle-check-*.tar.gz
+            release-dist/pyrattle_vllm-*
+            release-dist/langchain_pyrattle-*
+            release-dist/pyrattle-vscode-*.vsix
             release-dist/SHA256SUMS.txt
             release-dist/PROVENANCE.txt
             release-dist/sbom.json

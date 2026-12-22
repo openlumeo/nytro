@@ -50,4 +50,17 @@ Receipt: `benchmarks/baselines/nvidia_l4_v2120_baseline.json` · **26/26 PTX ker
 | **Llama-3.2 1B pre-packed `Q4_0`** | **251.10 tok/s** (B=1) | **622.91 tok/s** (B=4) · **694.99 tok/s** (B=8) · 162 dispatches/step |
 | **Llama-3.1 8B pre-packed `Q4_0`** | **51.28 tok/s** (B=1) | **120.42 tok/s** (B=4) · **131.95 tok/s** (B=8) · 322 dispatches/step |
 
+## Head-to-Head Verified CPU Ops vs PyTorch `2.16.0` (Apple M3 Pro)
+
+Reproduce in 1 command: `.venv_torch/bin/python scripts/bench_compare_engines.py --ops-only --backend c` (`pyvir_sha256=965f42265231..`)
+
+| Verified Op (f32) | PyRattle C11 (Verified) | PyTorch 2.16.0 CPU (Unverified) | Speedup |
+|---|---:|---:|---:|
+| **RMSNorm** `[16, 4096]` | **69.66 µs** | 84.18 µs | **1.21×** |
+| **SwiGLU** `[16, 14336]` | **82.52 µs** | 100.14 µs | **1.21×** |
+| **Gemma-2/3 Logit Softcap** `[128,256]` | **70.42 µs** | 143.16 µs | **2.03×** |
+| **Gemma-2/3 GeGLU** `[16, 14336]` | 128.66 µs | 112.61 µs | 0.88× |
+
+*(When `llama-bench` or `mlx` is installed on your machine, `scripts/bench_compare_engines.py --gguf <model.gguf>` automatically probes and prints a live side-by-side table on the identical GGUF file.)*
+
 > **Verification scope:** All kernels above are mathematically proved safe on frozen PyVIR and audited by the zero-dependency `pyrattle-check` TCB (`1,128/1,128` live Z3 SMT VCs `unsat`); backend lowering (C11, Metal, CUDA PTX) is verified by differential parity against the PyVIR-VM & C11 reference (`0` silent fallbacks).

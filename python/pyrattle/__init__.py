@@ -29,7 +29,7 @@ import sysconfig
 import textwrap
 from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "2.12.0"
+__version__ = "2.13.0"
 
 # Explicit API stability tiers (`stable` | `experimental` | `internal`)
 STABILITY_TIERS: Dict[str, str] = {

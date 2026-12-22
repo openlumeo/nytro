@@ -110,7 +110,7 @@ def test_gate1_multi_backend_and_parity(tmp: str, require_gpu: bool) -> Any:
         check=True,
     )
     assert "VERIFIED OK" in chk.stdout and "witnesses_bound=true" in chk.stdout, chk.stdout
-    assert any(f"funcs={n}" in chk.stdout for n in (15, 16, 19, 20, 22, 24, 28, 33)), chk.stdout
+    assert any(f"funcs={n}" in chk.stdout for n in (15, 16, 19, 20, 22, 24, 28, 33, 40)), chk.stdout
 
     msl = open(os.path.join(d_mtl, "ml_llama3_verified.metal"), "r", encoding="utf-8").read()
     for needle in [

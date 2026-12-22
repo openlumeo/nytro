@@ -212,6 +212,76 @@ def _probe_llama_cpp(gguf_path: Path, steps: int) -> Optional[Dict[str, Any]]:
         return {"engine": "llama.cpp (llama-bench)", "error": str(exc)}
 
 
+def _probe_mlx_lm() -> Optional[Dict[str, Any]]:
+    try:
+        import mlx.core as mx  # type: ignore
+        return {"engine": f"MLX ({mx.default_device()})", "available": True}
+    except Exception:
+        return None
+
+
+def _benchmark_ops_head_to_head(backend: str = "c") -> Dict[str, Any]:
+    """Run live apples-to-apples op latency comparison: PyRattle verified vs PyTorch (if installed)."""
+    from pyrattle.llm import build_verified_llm_kernels
+
+    built = build_verified_llm_kernels(backend=backend)
+    mod = built[0]
+    mf = mod.__pyrattle_manifest__()
+    meta = {"backend": backend, "pyvir_sha256": mf.get("pyvir_sha256", "")}
+    rng = np.random.default_rng(42)
+    x2 = np.ascontiguousarray(rng.standard_normal((16, 4096)), dtype=np.float32)
+    w1 = np.ascontiguousarray(np.ones(4096, dtype=np.float32))
+    o2 = np.zeros_like(x2)
+    g1 = np.ascontiguousarray(rng.standard_normal(16 * 14336), dtype=np.float32)
+    u1 = np.ascontiguousarray(rng.standard_normal(16 * 14336), dtype=np.float32)
+    s1 = np.zeros_like(g1)
+    lg = np.ascontiguousarray(rng.standard_normal(128256), dtype=np.float32)
+    lg_o = np.zeros_like(lg)
+
+    def _bench(fn, iters: int = 40) -> float:
+        for _ in range(5):
+            fn()
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            fn()
+        return round((time.perf_counter() - t0) * 1e6 / iters, 2)
+
+    pyr_ops = {
+        "rmsnorm_16x4096_us": _bench(lambda: mod.rmsnorm_2d_f32(x2, w1, o2, np.float32(1e-5))),
+        "swiglu_16x14336_us": _bench(lambda: mod.swiglu_f32(g1, u1, s1)),
+        "geglu_16x14336_us": _bench(lambda: mod.geglu_f32(g1, u1, s1)),
+        "softcap_128256_us": _bench(lambda: mod.softcap_tanh_1d_f32(lg, lg_o, np.float32(30.0))),
+    }
+    res: Dict[str, Any] = {
+        "pyrattle_backend": meta["backend"],
+        "pyvir_sha256": meta["pyvir_sha256"],
+        "pyrattle": pyr_ops,
+    }
+    try:
+        import torch  # type: ignore
+        import torch.nn.functional as F  # type: ignore
+
+        tx = torch.from_numpy(x2)
+        tw = torch.from_numpy(w1)
+        tg = torch.from_numpy(g1)
+        tu = torch.from_numpy(u1)
+        tlg = torch.from_numpy(lg)
+        pt_ops = {
+            "rmsnorm_16x4096_us": _bench(lambda: tx * torch.rsqrt(tx.pow(2).mean(-1, keepdim=True) + 1e-5) * tw),
+            "swiglu_16x14336_us": _bench(lambda: F.silu(tg) * tu),
+            "geglu_16x14336_us": _bench(lambda: F.gelu(tg, approximate="tanh") * tu),
+            "softcap_128256_us": _bench(lambda: 30.0 * torch.tanh(tlg / 30.0)),
+        }
+        res["pytorch_version"] = torch.__version__
+        res["pytorch_cpu"] = pt_ops
+        res["speedup_vs_pytorch"] = {
+            k: round(pt_ops[k] / max(pyr_ops[k], 1e-6), 2) for k in pyr_ops
+        }
+    except Exception:
+        res["pytorch_cpu"] = {"status": "not installed in current venv"}
+    return res
+
+
 def _probe_pytorch_ops() -> Optional[Dict[str, Any]]:
     try:
         import torch  # type: ignore
@@ -277,7 +347,8 @@ def format_markdown(report: Dict[str, Any]) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Reproducible PyRattle vs local engine benchmark harness")
-    ap.add_argument("--gguf", required=True, help="Path to real .gguf checkpoint")
+    ap.add_argument("--gguf", default="", help="Path to real .gguf checkpoint (omit when using --ops-only)")
+    ap.add_argument("--ops-only", action="store_true", help="Run head-to-head verified op benchmark vs PyTorch")
     ap.add_argument("--backend", default="auto", choices=["auto", "metal", "cuda", "c"], help="PyRattle backend")
     ap.add_argument("--steps", type=int, default=16, help="Measured decode steps per batch size")
     ap.add_argument("--batch-sizes", default="1,4,8", help="Comma-separated batch sizes (e.g. 1,4,8)")
@@ -285,6 +356,20 @@ def main() -> int:
     ap.add_argument("--skip-external", action="store_true", help="Skip external llama-bench/PyTorch probes")
     ap.add_argument("--json-out", default="", help="Optional path to write full JSON receipt")
     args = ap.parse_args()
+
+    if args.ops_only:
+        be = "c" if args.backend == "auto" else args.backend
+        rep = {"schema": "pyrattle.op_comparison.v1", "hardware": _hardware_info(), "ops": _benchmark_ops_head_to_head(be)}
+        print(json.dumps(rep, indent=2))
+        if args.json_out:
+            out_p = Path(args.json_out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+        return 0
+
+    if not args.gguf:
+        print("ERROR: provide --gguf <path> or --ops-only", file=sys.stderr)
+        return 2
 
     gguf_path = Path(args.gguf).expanduser().resolve()
     if not gguf_path.is_file():
@@ -301,15 +386,11 @@ def main() -> int:
 
     if not args.skip_external:
         lc = _probe_llama_cpp(gguf_path, args.steps)
-        if lc is not None:
-            report["external_engines"]["llama.cpp"] = lc
-        else:
-            report["external_engines"]["llama.cpp"] = {"status": "not installed on PATH"}
+        report["external_engines"]["llama.cpp"] = lc if lc is not None else {"status": "not installed on PATH"}
+        mlx = _probe_mlx_lm()
+        report["external_engines"]["mlx"] = mlx if mlx is not None else {"status": "not installed in current venv"}
         pt = _probe_pytorch_ops()
-        if pt is not None:
-            report["external_engines"]["pytorch"] = pt
-        else:
-            report["external_engines"]["pytorch"] = {"status": "not installed in current venv"}
+        report["external_engines"]["pytorch"] = pt if pt is not None else {"status": "not installed in current venv"}
 
     print(format_markdown(report))
     if args.json_out:

@@ -95,8 +95,10 @@ struct FusedGateUpSwigluPattern {
     x_buf: String,
     w_gate: String,
     s_gate: String,
+    m_gate: Option<String>,
     w_up: String,
     s_up: String,
+    m_up: Option<String>,
     out_buf: String,
     t_expr: String,
     m_expr: String,
@@ -108,10 +110,13 @@ struct FusedQkvPattern {
     x_buf: String,
     wq: String,
     sq: String,
+    mq: Option<String>,
     wk: String,
     sk: String,
+    mk: Option<String>,
     wv: String,
     sv: String,
+    mv: Option<String>,
     q_out: String,
     k_out: String,
     v_out: String,
@@ -978,7 +983,7 @@ fn detect_verified_quant_gemm(
     None
 }
 
-/// Detects verified fused `q4_0` Gate + Up + SwiGLU (`q4_0_gate_up_swiglu_gemv_f32` / `_gemm_f32`).
+/// Detects verified fused `q4_0` or `q4_k` Gate + Up + SwiGLU (`*_gate_up_swiglu_gemv_f32` / `_gemm_f32`).
 fn detect_verified_fused_gate_up_swiglu(
     func: &Function,
     r_var: &str,
@@ -987,11 +992,12 @@ fn detect_verified_fused_gate_up_swiglu(
     body: &[Stmt],
     vt: &HashMap<String, Ty>,
 ) -> Option<FusedGateUpSwigluPattern> {
-    if !matches!(r_start, Expr::Int(0, _)) || func.params.len() != 6 {
+    if !matches!(r_start, Expr::Int(0, _)) {
         return None;
     }
     let _ = r_var;
-    if func.name == "q4_0_gate_up_swiglu_gemv_f32"
+    if func.params.len() == 6
+        && func.name == "q4_0_gate_up_swiglu_gemv_f32"
         && matches!(func.params[0].ty, Ty::Slice2D(ElemTy::U8))
         && matches!(func.params[1].ty, Ty::Slice2D(ElemTy::F16))
         && matches!(func.params[2].ty, Ty::Slice2D(ElemTy::U8))
@@ -1005,8 +1011,10 @@ fn detect_verified_fused_gate_up_swiglu(
                 is_gemm: false,
                 w_gate: func.params[0].name.clone(),
                 s_gate: func.params[1].name.clone(),
+                m_gate: None,
                 w_up: func.params[2].name.clone(),
                 s_up: func.params[3].name.clone(),
+                m_up: None,
                 x_buf: func.params[4].name.clone(),
                 out_buf: func.params[5].name.clone(),
                 t_expr: "1".to_string(),
@@ -1015,7 +1023,37 @@ fn detect_verified_fused_gate_up_swiglu(
             });
         }
     }
-    if func.name == "q4_0_gate_up_swiglu_gemm_f32"
+    if func.params.len() == 8
+        && func.name == "q4_k_gate_up_swiglu_gemv_f32"
+        && matches!(func.params[0].ty, Ty::Slice2D(ElemTy::U8))
+        && matches!(func.params[1].ty, Ty::Slice2D(ElemTy::F16))
+        && matches!(func.params[2].ty, Ty::Slice2D(ElemTy::F16))
+        && matches!(func.params[3].ty, Ty::Slice2D(ElemTy::U8))
+        && matches!(func.params[4].ty, Ty::Slice2D(ElemTy::F16))
+        && matches!(func.params[5].ty, Ty::Slice2D(ElemTy::F16))
+        && matches!(func.params[6].ty, Ty::Slice(ElemTy::F32))
+        && matches!(func.params[7].ty, Ty::MutSlice(ElemTy::F32))
+        && body.len() == 5
+    {
+        if let Stmt::ForRange { end: k_e, .. } = &body[2] {
+            return Some(FusedGateUpSwigluPattern {
+                is_gemm: false,
+                w_gate: func.params[0].name.clone(),
+                s_gate: func.params[1].name.clone(),
+                m_gate: Some(func.params[2].name.clone()),
+                w_up: func.params[3].name.clone(),
+                s_up: func.params[4].name.clone(),
+                m_up: Some(func.params[5].name.clone()),
+                x_buf: func.params[6].name.clone(),
+                out_buf: func.params[7].name.clone(),
+                t_expr: "1".to_string(),
+                m_expr: emit_c_expr(r_end, vt),
+                k_expr: emit_c_expr(k_e, vt),
+            });
+        }
+    }
+    if func.params.len() == 6
+        && func.name == "q4_0_gate_up_swiglu_gemm_f32"
         && matches!(func.params[0].ty, Ty::Slice2D(ElemTy::F32))
         && matches!(func.params[1].ty, Ty::Slice2D(ElemTy::U8))
         && matches!(func.params[2].ty, Ty::Slice2D(ElemTy::F16))
@@ -1032,9 +1070,44 @@ fn detect_verified_fused_gate_up_swiglu(
                         x_buf: func.params[0].name.clone(),
                         w_gate: func.params[1].name.clone(),
                         s_gate: func.params[2].name.clone(),
+                        m_gate: None,
                         w_up: func.params[3].name.clone(),
                         s_up: func.params[4].name.clone(),
+                        m_up: None,
                         out_buf: func.params[5].name.clone(),
+                        t_expr: emit_c_expr(t_e, vt),
+                        m_expr: emit_c_expr(r_end, vt),
+                        k_expr: emit_c_expr(k_e, vt),
+                    });
+                }
+            }
+        }
+    }
+    if func.params.len() == 8
+        && func.name == "q4_k_gate_up_swiglu_gemm_f32"
+        && matches!(func.params[0].ty, Ty::Slice2D(ElemTy::F32))
+        && matches!(func.params[1].ty, Ty::Slice2D(ElemTy::U8))
+        && matches!(func.params[2].ty, Ty::Slice2D(ElemTy::F16))
+        && matches!(func.params[3].ty, Ty::Slice2D(ElemTy::F16))
+        && matches!(func.params[4].ty, Ty::Slice2D(ElemTy::U8))
+        && matches!(func.params[5].ty, Ty::Slice2D(ElemTy::F16))
+        && matches!(func.params[6].ty, Ty::Slice2D(ElemTy::F16))
+        && matches!(func.params[7].ty, Ty::MutSlice2D(ElemTy::F32))
+        && body.len() == 1
+    {
+        if let Stmt::ForRange { end: t_e, body: t_body, .. } = &body[0] {
+            if t_body.len() == 5 {
+                if let Stmt::ForRange { end: k_e, .. } = &t_body[2] {
+                    return Some(FusedGateUpSwigluPattern {
+                        is_gemm: true,
+                        x_buf: func.params[0].name.clone(),
+                        w_gate: func.params[1].name.clone(),
+                        s_gate: func.params[2].name.clone(),
+                        m_gate: Some(func.params[3].name.clone()),
+                        w_up: func.params[4].name.clone(),
+                        s_up: func.params[5].name.clone(),
+                        m_up: Some(func.params[6].name.clone()),
+                        out_buf: func.params[7].name.clone(),
                         t_expr: emit_c_expr(t_e, vt),
                         m_expr: emit_c_expr(r_end, vt),
                         k_expr: emit_c_expr(k_e, vt),
@@ -1046,7 +1119,7 @@ fn detect_verified_fused_gate_up_swiglu(
     None
 }
 
-/// Detects verified fused `q4_0` Q + K + V (`q4_0_qkv_gemv_f32` / `_gemm_f32`).
+/// Detects verified fused `q4_0` or `q4_k` Q + K + V (`*_qkv_gemv_f32` / `_gemm_f32`).
 fn detect_verified_fused_qkv(
     func: &Function,
     r_var: &str,
@@ -1055,11 +1128,12 @@ fn detect_verified_fused_qkv(
     body: &[Stmt],
     vt: &HashMap<String, Ty>,
 ) -> Option<FusedQkvPattern> {
-    if !matches!(r_start, Expr::Int(0, _)) || func.params.len() != 10 {
+    if !matches!(r_start, Expr::Int(0, _)) {
         return None;
     }
     let _ = r_var;
-    if func.name == "q4_0_qkv_gemv_f32"
+    if func.params.len() == 10
+        && func.name == "q4_0_qkv_gemv_f32"
         && matches!(func.params[0].ty, Ty::Slice2D(ElemTy::U8))
         && matches!(func.params[6].ty, Ty::Slice(ElemTy::F32))
         && matches!(func.params[7].ty, Ty::MutSlice(ElemTy::F32))
@@ -1073,10 +1147,13 @@ fn detect_verified_fused_qkv(
             is_gemm: false,
             wq: func.params[0].name.clone(),
             sq: func.params[1].name.clone(),
+            mq: None,
             wk: wk.clone(),
             sk: func.params[3].name.clone(),
+            mk: None,
             wv: func.params[4].name.clone(),
             sv: func.params[5].name.clone(),
+            mv: None,
             x_buf: x.clone(),
             q_out: func.params[7].name.clone(),
             k_out: func.params[8].name.clone(),
@@ -1087,7 +1164,40 @@ fn detect_verified_fused_qkv(
             k_expr: format!("(int64_t)_pyr_len_{}", c_ident(x)),
         });
     }
-    if func.name == "q4_0_qkv_gemm_f32"
+    if func.params.len() == 13
+        && func.name == "q4_k_qkv_gemv_f32"
+        && matches!(func.params[0].ty, Ty::Slice2D(ElemTy::U8))
+        && matches!(func.params[9].ty, Ty::Slice(ElemTy::F32))
+        && matches!(func.params[10].ty, Ty::MutSlice(ElemTy::F32))
+        && matches!(func.params[11].ty, Ty::MutSlice(ElemTy::F32))
+        && matches!(func.params[12].ty, Ty::MutSlice(ElemTy::F32))
+        && body.len() == 4
+    {
+        let wk = &func.params[3].name;
+        let x = &func.params[9].name;
+        return Some(FusedQkvPattern {
+            is_gemm: false,
+            wq: func.params[0].name.clone(),
+            sq: func.params[1].name.clone(),
+            mq: Some(func.params[2].name.clone()),
+            wk: wk.clone(),
+            sk: func.params[4].name.clone(),
+            mk: Some(func.params[5].name.clone()),
+            wv: func.params[6].name.clone(),
+            sv: func.params[7].name.clone(),
+            mv: Some(func.params[8].name.clone()),
+            x_buf: x.clone(),
+            q_out: func.params[10].name.clone(),
+            k_out: func.params[11].name.clone(),
+            v_out: func.params[12].name.clone(),
+            t_expr: "1".to_string(),
+            m_q_expr: emit_c_expr(r_end, vt),
+            m_kv_expr: format!("(int64_t)_pyr_rows_{}", c_ident(wk)),
+            k_expr: format!("(int64_t)_pyr_len_{}", c_ident(x)),
+        });
+    }
+    if func.params.len() == 10
+        && func.name == "q4_0_qkv_gemm_f32"
         && matches!(func.params[0].ty, Ty::Slice2D(ElemTy::F32))
         && matches!(func.params[1].ty, Ty::Slice2D(ElemTy::U8))
         && matches!(func.params[7].ty, Ty::MutSlice2D(ElemTy::F32))
@@ -1102,13 +1212,48 @@ fn detect_verified_fused_qkv(
             x_buf: x.clone(),
             wq: func.params[1].name.clone(),
             sq: func.params[2].name.clone(),
+            mq: None,
             wk: wk.clone(),
             sk: func.params[4].name.clone(),
+            mk: None,
             wv: func.params[5].name.clone(),
             sv: func.params[6].name.clone(),
+            mv: None,
             q_out: func.params[7].name.clone(),
             k_out: func.params[8].name.clone(),
             v_out: func.params[9].name.clone(),
+            t_expr: format!("(int64_t)_pyr_rows_{}", c_ident(x)),
+            m_q_expr: emit_c_expr(r_end, vt),
+            m_kv_expr: format!("(int64_t)_pyr_rows_{}", c_ident(wk)),
+            k_expr: format!("(int64_t)_pyr_cols_{}", c_ident(x)),
+        });
+    }
+    if func.params.len() == 13
+        && func.name == "q4_k_qkv_gemm_f32"
+        && matches!(func.params[0].ty, Ty::Slice2D(ElemTy::F32))
+        && matches!(func.params[1].ty, Ty::Slice2D(ElemTy::U8))
+        && matches!(func.params[10].ty, Ty::MutSlice2D(ElemTy::F32))
+        && matches!(func.params[11].ty, Ty::MutSlice2D(ElemTy::F32))
+        && matches!(func.params[12].ty, Ty::MutSlice2D(ElemTy::F32))
+        && body.len() == 1
+    {
+        let x = &func.params[0].name;
+        let wk = &func.params[4].name;
+        return Some(FusedQkvPattern {
+            is_gemm: true,
+            x_buf: x.clone(),
+            wq: func.params[1].name.clone(),
+            sq: func.params[2].name.clone(),
+            mq: Some(func.params[3].name.clone()),
+            wk: wk.clone(),
+            sk: func.params[5].name.clone(),
+            mk: Some(func.params[6].name.clone()),
+            wv: func.params[7].name.clone(),
+            sv: func.params[8].name.clone(),
+            mv: Some(func.params[9].name.clone()),
+            q_out: func.params[10].name.clone(),
+            k_out: func.params[11].name.clone(),
+            v_out: func.params[12].name.clone(),
             t_expr: format!("(int64_t)_pyr_rows_{}", c_ident(x)),
             m_q_expr: emit_c_expr(r_end, vt),
             m_kv_expr: format!("(int64_t)_pyr_rows_{}", c_ident(wk)),
@@ -1422,7 +1567,7 @@ pub fn emit_metal_bundle(
     let mut msl = String::new();
     let _ = writeln!(
         &mut msl,
-        "// Auto-generated by PyRattle v2.12.0 — Formally Verified Apple Silicon Metal Shaders"
+        "// Auto-generated by PyRattle v2.13.0 — Formally Verified Apple Silicon Metal Shaders"
     );
     let _ = writeln!(&mut msl, "// Module: {} | PyVIR SHA-256: {}", module.name, pyvir_sha256);
     let _ = writeln!(&mut msl, "#include <metal_stdlib>");
@@ -2359,7 +2504,63 @@ fn emit_msl_q4_0_gemm(out: &mut String, func: &Function, qgm: &Q4_0GemmPattern) 
 /// Emits fused `q4_0` Gate + Up + SwiGLU Metal shader (GEMV for B=1, `8x32` `simdgroup_float8x8` for B>=2).
 fn emit_msl_fused_gate_up_swiglu(out: &mut String, func: &Function, fg: &FusedGateUpSwigluPattern) {
     let fname = &func.name;
+    let is_q4k = fg.m_gate.is_some();
     if !fg.is_gemm {
+        if is_q4k {
+            let _ = writeln!(
+                out,
+                "struct PyrFusedSwiGluParams_{fname} {{\n\
+                 \x20   ulong M, K, w_cols, s_cols;\n\
+                 }};\n\
+                 kernel void pyr_mtl_{fname}(\n\
+                 \x20   device const uchar *WG [[buffer(0)]],\n\
+                 \x20   device const half *SG [[buffer(1)]],\n\
+                 \x20   device const half *MG [[buffer(2)]],\n\
+                 \x20   device const uchar *WU [[buffer(3)]],\n\
+                 \x20   device const half *SU [[buffer(4)]],\n\
+                 \x20   device const half *MU [[buffer(5)]],\n\
+                 \x20   device const float *X [[buffer(6)]],\n\
+                 \x20   device float *Y [[buffer(7)]],\n\
+                 \x20   constant PyrFusedSwiGluParams_{fname} &_p [[buffer(8)]],\n\
+                 \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+                 \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+                 \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+                 ) {{\n\
+                 \x20   const ulong r = (ulong)_tg * 4 + (ulong)_sg;\n\
+                 \x20   if (r >= _p.M) return;\n\
+                 \x20   device const uchar4 *WG4 = (device const uchar4 *)(WG + r * _p.w_cols);\n\
+                 \x20   device const uchar4 *WU4 = (device const uchar4 *)(WU + r * _p.w_cols);\n\
+                 \x20   device const half *SGr = SG + r * _p.s_cols;\n\
+                 \x20   device const half *MGr = MG + r * _p.s_cols;\n\
+                 \x20   device const half *SUr = SU + r * _p.s_cols;\n\
+                 \x20   device const half *MUr = MU + r * _p.s_cols;\n\
+                 \x20   device const float4 *X4 = (device const float4 *)X;\n\
+                 \x20   const ulong n4 = (_p.K >> 1) >> 2;\n\
+                 \x20   float ag = 0.0f, au = 0.0f;\n\
+                 \x20   for (ulong j4 = (ulong)_lane; j4 < n4; j4 += 32) {{\n\
+                 \x20       float4 xa = X4[j4 * 2];\n\
+                 \x20       float4 xb = X4[j4 * 2 + 1];\n\
+                 \x20       uchar4 bg = WG4[j4];\n\
+                 \x20       float scg = float(SGr[j4 >> 2]), mng = float(MGr[j4 >> 2]);\n\
+                 \x20       float4 ga = float4(float(bg.x & 15u), float(bg.x >> 4), float(bg.y & 15u), float(bg.y >> 4)) * scg - mng;\n\
+                 \x20       float4 gb = float4(float(bg.z & 15u), float(bg.z >> 4), float(bg.w & 15u), float(bg.w >> 4)) * scg - mng;\n\
+                 \x20       ag += dot(ga, xa) + dot(gb, xb);\n\
+                 \x20       uchar4 bu = WU4[j4];\n\
+                 \x20       float scu = float(SUr[j4 >> 2]), mnu = float(MUr[j4 >> 2]);\n\
+                 \x20       float4 ua = float4(float(bu.x & 15u), float(bu.x >> 4), float(bu.y & 15u), float(bu.y >> 4)) * scu - mnu;\n\
+                 \x20       float4 ub = float4(float(bu.z & 15u), float(bu.z >> 4), float(bu.w & 15u), float(bu.w >> 4)) * scu - mnu;\n\
+                 \x20       au += dot(ua, xa) + dot(ub, xb);\n\
+                 \x20   }}\n\
+                 \x20   ag = simd_sum(ag);\n\
+                 \x20   au = simd_sum(au);\n\
+                 \x20   if (_lane == 0) {{\n\
+                 \x20       float sig = 1.0f / (1.0f + exp(-ag));\n\
+                 \x20       Y[r] = (ag * sig) * au;\n\
+                 \x20   }}\n\
+                 }}\n"
+            );
+            return;
+        }
         let _ = writeln!(
             out,
             "struct PyrFusedSwiGluParams_{fname} {{\n\
@@ -2405,6 +2606,98 @@ fn emit_msl_fused_gate_up_swiglu(out: &mut String, func: &Function, fg: &FusedGa
              \x20   if (_lane == 0) {{\n\
              \x20       float sig = 1.0f / (1.0f + exp(-ag));\n\
              \x20       Y[r] = (ag * sig) * au;\n\
+             \x20   }}\n\
+             }}\n"
+        );
+    } else if is_q4k {
+        let _ = writeln!(
+            out,
+            "struct PyrFusedSwiGluGemmParams_{fname} {{\n\
+             \x20   ulong T, M, K, x_cols, w_cols, s_cols, o_cols;\n\
+             }};\n\
+             kernel void pyr_mtl_{fname}(\n\
+             \x20   device const float *X [[buffer(0)]],\n\
+             \x20   device const uchar *WG [[buffer(1)]],\n\
+             \x20   device const half *SG [[buffer(2)]],\n\
+             \x20   device const half *MG [[buffer(3)]],\n\
+             \x20   device const uchar *WU [[buffer(4)]],\n\
+             \x20   device const half *SU [[buffer(5)]],\n\
+             \x20   device const half *MU [[buffer(6)]],\n\
+             \x20   device float *O [[buffer(7)]],\n\
+             \x20   constant PyrFusedSwiGluGemmParams_{fname} &_p [[buffer(8)]],\n\
+             \x20   uint2 _tg [[threadgroup_position_in_grid]],\n\
+             \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+             \x20   uint _sg [[simdgroup_index_in_threadgroup]]\n\
+             ) {{\n\
+             \x20   threadgroup float Xs[8 * 32];\n\
+             \x20   threadgroup float Ws[32 * 32];\n\
+             \x20   const ulong bm = (ulong)_tg.x * 32, bt = (ulong)_tg.y * 8;\n\
+             \x20   simdgroup_float8x8 cg(0.0f), cu(0.0f);\n\
+             \x20   const uint wn = _lid >> 2, wq = _lid & 3;\n\
+             \x20   const ulong g_row = bm + (ulong)wn;\n\
+             \x20   const bool w_row_ok = (g_row < _p.M);\n\
+             \x20   const ulong n_blks = _p.K >> 5;\n\
+             \x20   const uint xr0 = _lid >> 5, xc0 = _lid & 31, xr1 = (_lid + 128) >> 5, xc1 = (_lid + 128) & 31;\n\
+             \x20   const ulong gt0 = bt + (ulong)xr0, gt1 = bt + (ulong)xr1;\n\
+             \x20   const bool x0_ok = (gt0 < _p.T), x1_ok = (gt1 < _p.T);\n\
+             \x20   const uint k0 = wq * 8;\n\
+             \x20   for (ulong blk = 0; blk < n_blks; blk++) {{\n\
+             \x20       const ulong kb = blk << 5;\n\
+             \x20       Xs[_lid] = x0_ok ? X[gt0 * _p.x_cols + (kb + (ulong)xc0)] : 0.0f;\n\
+             \x20       Xs[_lid + 128] = x1_ok ? X[gt1 * _p.x_cols + (kb + (ulong)xc1)] : 0.0f;\n\
+             \x20       if (w_row_ok) {{\n\
+             \x20           float scg = float(SG[g_row * _p.s_cols + blk]), mng = float(MG[g_row * _p.s_cols + blk]);\n\
+             \x20           device const uchar *wp = WG + g_row * _p.w_cols + (blk * 16 + (ulong)wq * 4);\n\
+             \x20           uchar b0 = wp[0], b1 = wp[1], b2 = wp[2], b3 = wp[3];\n\
+             \x20           Ws[(k0 + 0) * 32 + wn] = float(b0 & 15u) * scg - mng;\n\
+             \x20           Ws[(k0 + 1) * 32 + wn] = float(b0 >> 4) * scg - mng;\n\
+             \x20           Ws[(k0 + 2) * 32 + wn] = float(b1 & 15u) * scg - mng;\n\
+             \x20           Ws[(k0 + 3) * 32 + wn] = float(b1 >> 4) * scg - mng;\n\
+             \x20           Ws[(k0 + 4) * 32 + wn] = float(b2 & 15u) * scg - mng;\n\
+             \x20           Ws[(k0 + 5) * 32 + wn] = float(b2 >> 4) * scg - mng;\n\
+             \x20           Ws[(k0 + 6) * 32 + wn] = float(b3 & 15u) * scg - mng;\n\
+             \x20           Ws[(k0 + 7) * 32 + wn] = float(b3 >> 4) * scg - mng;\n\
+             \x20       }} else {{ for (uint q = 0; q < 8; q++) Ws[(k0 + q) * 32 + wn] = 0.0f; }}\n\
+             \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20       for (uint kk = 0; kk < 32; kk += 8) {{\n\
+             \x20           simdgroup_float8x8 a, b;\n\
+             \x20           simdgroup_load(a, Xs + kk, 32);\n\
+             \x20           simdgroup_load(b, Ws + kk * 32 + _sg * 8, 32);\n\
+             \x20           simdgroup_multiply_accumulate(cg, a, b, cg);\n\
+             \x20       }}\n\
+             \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20       if (w_row_ok) {{\n\
+             \x20           float scu = float(SU[g_row * _p.s_cols + blk]), mnu = float(MU[g_row * _p.s_cols + blk]);\n\
+             \x20           device const uchar *wp = WU + g_row * _p.w_cols + (blk * 16 + (ulong)wq * 4);\n\
+             \x20           uchar b0 = wp[0], b1 = wp[1], b2 = wp[2], b3 = wp[3];\n\
+             \x20           Ws[(k0 + 0) * 32 + wn] = float(b0 & 15u) * scu - mnu;\n\
+             \x20           Ws[(k0 + 1) * 32 + wn] = float(b0 >> 4) * scu - mnu;\n\
+             \x20           Ws[(k0 + 2) * 32 + wn] = float(b1 & 15u) * scu - mnu;\n\
+             \x20           Ws[(k0 + 3) * 32 + wn] = float(b1 >> 4) * scu - mnu;\n\
+             \x20           Ws[(k0 + 4) * 32 + wn] = float(b2 & 15u) * scu - mnu;\n\
+             \x20           Ws[(k0 + 5) * 32 + wn] = float(b2 >> 4) * scu - mnu;\n\
+             \x20           Ws[(k0 + 6) * 32 + wn] = float(b3 & 15u) * scu - mnu;\n\
+             \x20           Ws[(k0 + 7) * 32 + wn] = float(b3 >> 4) * scu - mnu;\n\
+             \x20       }} else {{ for (uint q = 0; q < 8; q++) Ws[(k0 + q) * 32 + wn] = 0.0f; }}\n\
+             \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20       for (uint kk = 0; kk < 32; kk += 8) {{\n\
+             \x20           simdgroup_float8x8 a, b;\n\
+             \x20           simdgroup_load(a, Xs + kk, 32);\n\
+             \x20           simdgroup_load(b, Ws + kk * 32 + _sg * 8, 32);\n\
+             \x20           simdgroup_multiply_accumulate(cu, a, b, cu);\n\
+             \x20       }}\n\
+             \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20   }}\n\
+             \x20   simdgroup_store(cg, Xs + _sg * 8, 32);\n\
+             \x20   simdgroup_store(cu, Ws + _sg * 8, 32);\n\
+             \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20   if (x0_ok && bm + (ulong)xc0 < _p.M) {{\n\
+             \x20       float g = Xs[_lid], u = Ws[_lid];\n\
+             \x20       O[gt0 * _p.o_cols + bm + (ulong)xc0] = (g / (1.0f + exp(-g))) * u;\n\
+             \x20   }}\n\
+             \x20   if (x1_ok && bm + (ulong)xc1 < _p.M) {{\n\
+             \x20       float g = Xs[_lid + 128], u = Ws[_lid + 128];\n\
+             \x20       O[gt1 * _p.o_cols + bm + (ulong)xc1] = (g / (1.0f + exp(-g))) * u;\n\
              \x20   }}\n\
              }}\n"
         );
@@ -2508,10 +2801,61 @@ fn emit_msl_fused_gate_up_swiglu(out: &mut String, func: &Function, fg: &FusedGa
     }
 }
 
-/// Emits fused `q4_0` Q + K + V Metal shader (1 dispatch instead of 3, zero extra weight RAM!).
+/// Emits fused `q4_0` or `q4_k` Q + K + V Metal shader (1 dispatch instead of 3, zero extra weight RAM!).
 fn emit_msl_fused_qkv(out: &mut String, func: &Function, fq: &FusedQkvPattern) {
     let fname = &func.name;
+    let is_q4k = fq.mq.is_some();
     if !fq.is_gemm {
+        if is_q4k {
+            let _ = writeln!(
+                out,
+                "struct PyrFusedQkvParams_{fname} {{\n\
+                 \x20   ulong M_q, M_kv, K, w_cols, s_cols;\n\
+                 }};\n\
+                 kernel void pyr_mtl_{fname}(\n\
+                 \x20   device const uchar *WQ [[buffer(0)]],\n\
+                 \x20   device const half *SQ [[buffer(1)]],\n\
+                 \x20   device const half *MQ [[buffer(2)]],\n\
+                 \x20   device const uchar *WK [[buffer(3)]],\n\
+                 \x20   device const half *SK [[buffer(4)]],\n\
+                 \x20   device const half *MK [[buffer(5)]],\n\
+                 \x20   device const uchar *WV [[buffer(6)]],\n\
+                 \x20   device const half *SV [[buffer(7)]],\n\
+                 \x20   device const half *MV [[buffer(8)]],\n\
+                 \x20   device const float *X [[buffer(9)]],\n\
+                 \x20   device float *QO [[buffer(10)]],\n\
+                 \x20   device float *KO [[buffer(11)]],\n\
+                 \x20   device float *VO [[buffer(12)]],\n\
+                 \x20   constant PyrFusedQkvParams_{fname} &_p [[buffer(13)]],\n\
+                 \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+                 \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+                 \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+                 ) {{\n\
+                 \x20   const ulong gr = (ulong)_tg * 4 + (ulong)_sg;\n\
+                 \x20   device const uchar *W; device const half *S; device const half *M; device float *Y; ulong r;\n\
+                 \x20   if (gr < _p.M_q) {{ W = WQ; S = SQ; M = MQ; Y = QO; r = gr; }}\n\
+                 \x20   else if (gr < _p.M_q + _p.M_kv) {{ W = WK; S = SK; M = MK; Y = KO; r = gr - _p.M_q; }}\n\
+                 \x20   else if (gr < _p.M_q + 2 * _p.M_kv) {{ W = WV; S = SV; M = MV; Y = VO; r = gr - _p.M_q - _p.M_kv; }}\n\
+                 \x20   else {{ return; }}\n\
+                 \x20   device const uchar4 *W4 = (device const uchar4 *)(W + r * _p.w_cols);\n\
+                 \x20   device const half *Sr = S + r * _p.s_cols;\n\
+                 \x20   device const half *Mr = M + r * _p.s_cols;\n\
+                 \x20   device const float4 *X4 = (device const float4 *)X;\n\
+                 \x20   const ulong n4 = (_p.K >> 1) >> 2;\n\
+                 \x20   float acc = 0.0f;\n\
+                 \x20   for (ulong j4 = (ulong)_lane; j4 < n4; j4 += 32) {{\n\
+                 \x20       uchar4 b4 = W4[j4];\n\
+                 \x20       float sc = float(Sr[j4 >> 2]), mn = float(Mr[j4 >> 2]);\n\
+                 \x20       float4 wa = float4(float(b4.x & 15u), float(b4.x >> 4), float(b4.y & 15u), float(b4.y >> 4)) * sc - mn;\n\
+                 \x20       float4 wb = float4(float(b4.z & 15u), float(b4.z >> 4), float(b4.w & 15u), float(b4.w >> 4)) * sc - mn;\n\
+                 \x20       acc += dot(wa, X4[j4 * 2]) + dot(wb, X4[j4 * 2 + 1]);\n\
+                 \x20   }}\n\
+                 \x20   acc = simd_sum(acc);\n\
+                 \x20   if (_lane == 0) Y[r] = acc;\n\
+                 }}\n"
+            );
+            return;
+        }
         let _ = writeln!(
             out,
             "struct PyrFusedQkvParams_{fname} {{\n\
@@ -2561,6 +2905,84 @@ fn emit_msl_fused_qkv(out: &mut String, func: &Function, fq: &FusedQkvPattern) {
              \x20   }}\n\
              \x20   acc = simd_sum(acc);\n\
              \x20   if (_lane == 0) Y[r] = acc;\n\
+             }}\n"
+        );
+    } else if is_q4k {
+        let _ = writeln!(
+            out,
+            "struct PyrFusedQkvGemmParams_{fname} {{\n\
+             \x20   ulong T, M_q, M_kv, K, x_cols, w_cols, s_cols, q_cols, k_cols, v_cols, tg_q, tg_kv;\n\
+             }};\n\
+             kernel void pyr_mtl_{fname}(\n\
+             \x20   device const float *X [[buffer(0)]],\n\
+             \x20   device const uchar *WQ [[buffer(1)]],\n\
+             \x20   device const half *SQ [[buffer(2)]],\n\
+             \x20   device const half *MQ [[buffer(3)]],\n\
+             \x20   device const uchar *WK [[buffer(4)]],\n\
+             \x20   device const half *SK [[buffer(5)]],\n\
+             \x20   device const half *MK [[buffer(6)]],\n\
+             \x20   device const uchar *WV [[buffer(7)]],\n\
+             \x20   device const half *SV [[buffer(8)]],\n\
+             \x20   device const half *MV [[buffer(9)]],\n\
+             \x20   device float *QO [[buffer(10)]],\n\
+             \x20   device float *KO [[buffer(11)]],\n\
+             \x20   device float *VO [[buffer(12)]],\n\
+             \x20   constant PyrFusedQkvGemmParams_{fname} &_p [[buffer(13)]],\n\
+             \x20   uint2 _tg [[threadgroup_position_in_grid]],\n\
+             \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+             \x20   uint _sg [[simdgroup_index_in_threadgroup]]\n\
+             ) {{\n\
+             \x20   threadgroup float Xs[8 * 32];\n\
+             \x20   threadgroup float Ws[32 * 32];\n\
+             \x20   device const uchar *W; device const half *S; device const half *M; device float *O;\n\
+             \x20   ulong bm, M_lim, o_cols;\n\
+             \x20   if ((ulong)_tg.x < _p.tg_q) {{\n\
+             \x20       W = WQ; S = SQ; M = MQ; O = QO; bm = (ulong)_tg.x * 32; M_lim = _p.M_q; o_cols = _p.q_cols;\n\
+             \x20   }} else if ((ulong)_tg.x < _p.tg_q + _p.tg_kv) {{\n\
+             \x20       W = WK; S = SK; M = MK; O = KO; bm = ((ulong)_tg.x - _p.tg_q) * 32; M_lim = _p.M_kv; o_cols = _p.k_cols;\n\
+             \x20   }} else {{\n\
+             \x20       W = WV; S = SV; M = MV; O = VO; bm = ((ulong)_tg.x - _p.tg_q - _p.tg_kv) * 32; M_lim = _p.M_kv; o_cols = _p.v_cols;\n\
+             \x20   }}\n\
+             \x20   const ulong bt = (ulong)_tg.y * 8;\n\
+             \x20   simdgroup_float8x8 c0(0.0f);\n\
+             \x20   const uint wn = _lid >> 2, wq = _lid & 3;\n\
+             \x20   const ulong g_row = bm + (ulong)wn;\n\
+             \x20   const bool w_row_ok = (g_row < M_lim);\n\
+             \x20   const ulong n_blks = _p.K >> 5;\n\
+             \x20   const uint xr0 = _lid >> 5, xc0 = _lid & 31, xr1 = (_lid + 128) >> 5, xc1 = (_lid + 128) & 31;\n\
+             \x20   const ulong gt0 = bt + (ulong)xr0, gt1 = bt + (ulong)xr1;\n\
+             \x20   const bool x0_ok = (gt0 < _p.T), x1_ok = (gt1 < _p.T);\n\
+             \x20   const uint k0 = wq * 8;\n\
+             \x20   for (ulong blk = 0; blk < n_blks; blk++) {{\n\
+             \x20       const ulong kb = blk << 5;\n\
+             \x20       Xs[_lid] = x0_ok ? X[gt0 * _p.x_cols + (kb + (ulong)xc0)] : 0.0f;\n\
+             \x20       Xs[_lid + 128] = x1_ok ? X[gt1 * _p.x_cols + (kb + (ulong)xc1)] : 0.0f;\n\
+             \x20       if (w_row_ok) {{\n\
+             \x20           float sc = float(S[g_row * _p.s_cols + blk]), mn = float(M[g_row * _p.s_cols + blk]);\n\
+             \x20           device const uchar *wp = W + g_row * _p.w_cols + (blk * 16 + (ulong)wq * 4);\n\
+             \x20           uchar b0 = wp[0], b1 = wp[1], b2 = wp[2], b3 = wp[3];\n\
+             \x20           Ws[(k0 + 0) * 32 + wn] = float(b0 & 15u) * sc - mn;\n\
+             \x20           Ws[(k0 + 1) * 32 + wn] = float(b0 >> 4) * sc - mn;\n\
+             \x20           Ws[(k0 + 2) * 32 + wn] = float(b1 & 15u) * sc - mn;\n\
+             \x20           Ws[(k0 + 3) * 32 + wn] = float(b1 >> 4) * sc - mn;\n\
+             \x20           Ws[(k0 + 4) * 32 + wn] = float(b2 & 15u) * sc - mn;\n\
+             \x20           Ws[(k0 + 5) * 32 + wn] = float(b2 >> 4) * sc - mn;\n\
+             \x20           Ws[(k0 + 6) * 32 + wn] = float(b3 & 15u) * sc - mn;\n\
+             \x20           Ws[(k0 + 7) * 32 + wn] = float(b3 >> 4) * sc - mn;\n\
+             \x20       }} else {{ for (uint q = 0; q < 8; q++) Ws[(k0 + q) * 32 + wn] = 0.0f; }}\n\
+             \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20       for (uint kk = 0; kk < 32; kk += 8) {{\n\
+             \x20           simdgroup_float8x8 a, b;\n\
+             \x20           simdgroup_load(a, Xs + kk, 32);\n\
+             \x20           simdgroup_load(b, Ws + kk * 32 + _sg * 8, 32);\n\
+             \x20           simdgroup_multiply_accumulate(c0, a, b, c0);\n\
+             \x20       }}\n\
+             \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20   }}\n\
+             \x20   simdgroup_store(c0, Xs + _sg * 8, 32);\n\
+             \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+             \x20   if (x0_ok && bm + (ulong)xc0 < M_lim) O[gt0 * o_cols + bm + (ulong)xc0] = Xs[_lid];\n\
+             \x20   if (x1_ok && bm + (ulong)xc1 < M_lim) O[gt1 * o_cols + bm + (ulong)xc1] = Xs[_lid + 128];\n\
              }}\n"
         );
     } else {
@@ -3954,7 +4376,7 @@ fn emit_objc_metal_runtime_and_dispatch(
     let _ = writeln!(
         &mut out,
         "/* ==========================================================================\n\
-         \x20* PyRattle v2.12.0 — Live Apple Silicon Metal.framework Zero-Copy + Batched Runtime\n\
+         \x20* PyRattle v2.13.0 — Live Apple Silicon Metal.framework Zero-Copy + Batched Runtime\n\
          \x20* ========================================================================== */\n\
          static _Atomic uint64_t pyr_mtl_dispatches = 0;\n\
          static _Atomic uint64_t pyr_mtl_batch_commits = 0;\n\
@@ -5017,6 +5439,78 @@ fn emit_objc_dispatch_fused_gate_up_swiglu(
     let su = c_ident(&fg.s_up);
     let x = c_ident(&fg.x_buf);
     let o = c_ident(&fg.out_buf);
+    if let (Some(mg_n), Some(mu_n)) = (&fg.m_gate, &fg.m_up) {
+        let mg = c_ident(mg_n);
+        let mu = c_ident(mu_n);
+        if !fg.is_gemm {
+            let _ = writeln!(
+                out,
+                "        struct {{ uint64_t M, K, w_cols, s_cols; }} _fp = {{\n\
+                 \x20           (uint64_t)({}), (uint64_t)({}), (uint64_t)_pyr_cols_{wg}, (uint64_t)_pyr_cols_{sg}\n\
+                 \x20       }};\n\
+                 \x20       PyrMtlBufSpec _bs[8] = {{\n\
+                 \x20           {{ (void *)_pyr_ptr_{wg}, _pyr_rows_{wg} * _pyr_cols_{wg}, 0, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{sg}, _pyr_rows_{sg} * _pyr_cols_{sg} * sizeof(pyr_f16_t), 1, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mg}, _pyr_rows_{mg} * _pyr_cols_{mg} * sizeof(pyr_f16_t), 2, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{wu}, _pyr_rows_{wu} * _pyr_cols_{wu}, 3, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{su}, _pyr_rows_{su} * _pyr_cols_{su} * sizeof(pyr_f16_t), 4, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mu}, _pyr_rows_{mu} * _pyr_cols_{mu} * sizeof(pyr_f16_t), 5, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{x}, _pyr_len_{x} * sizeof(float), 6, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{o}, _pyr_len_{o} * sizeof(float), 7, 1, 0 }}\n\
+                 \x20       }};\n\
+                 \x20       @autoreleasepool {{\n\
+                 \x20           int _need_mu = 0, _batched = 0;\n\
+                 \x20           id<MTLBuffer> _mb[8];\n\
+                 \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 8, &_need_mu, &_batched);\n\
+                 \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+                 \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+                 \x20           for (int _k = 0; _k < 8; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+                 \x20           [_enc setBytes:&_fp length:sizeof(_fp) atIndex:8];\n\
+                 \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)((_fp.M + 3) / 4), 1, 1);\n\
+                 \x20           MTLSize _tp = MTLSizeMake(128, 1, 1);\n\
+                 \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+                 \x20           [_enc endEncoding];\n\
+                 \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 8, _need_mu, _batched);\n\
+                 \x20       }}",
+                fg.m_expr, fg.k_expr
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "        struct {{ uint64_t T, M, K, x_cols, w_cols, s_cols, o_cols; }} _fp = {{\n\
+                 \x20           (uint64_t)({}), (uint64_t)({}), (uint64_t)({}),\n\
+                 \x20           (uint64_t)_pyr_cols_{x}, (uint64_t)_pyr_cols_{wg}, (uint64_t)_pyr_cols_{sg}, (uint64_t)_pyr_cols_{o}\n\
+                 \x20       }};\n\
+                 \x20       PyrMtlBufSpec _bs[8] = {{\n\
+                 \x20           {{ (void *)_pyr_ptr_{x}, _pyr_rows_{x} * _pyr_cols_{x} * sizeof(float), 0, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{wg}, _pyr_rows_{wg} * _pyr_cols_{wg}, 1, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{sg}, _pyr_rows_{sg} * _pyr_cols_{sg} * sizeof(pyr_f16_t), 2, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mg}, _pyr_rows_{mg} * _pyr_cols_{mg} * sizeof(pyr_f16_t), 3, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{wu}, _pyr_rows_{wu} * _pyr_cols_{wu}, 4, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{su}, _pyr_rows_{su} * _pyr_cols_{su} * sizeof(pyr_f16_t), 5, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mu}, _pyr_rows_{mu} * _pyr_cols_{mu} * sizeof(pyr_f16_t), 6, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{o}, _pyr_rows_{o} * _pyr_cols_{o} * sizeof(float), 7, 1, 0 }}\n\
+                 \x20       }};\n\
+                 \x20       @autoreleasepool {{\n\
+                 \x20           int _need_mu = 0, _batched = 0;\n\
+                 \x20           id<MTLBuffer> _mb[8];\n\
+                 \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 8, &_need_mu, &_batched);\n\
+                 \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+                 \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+                 \x20           for (int _k = 0; _k < 8; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+                 \x20           [_enc setBytes:&_fp length:sizeof(_fp) atIndex:8];\n\
+                 \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)((_fp.M + 31) / 32), (NSUInteger)((_fp.T + 7) / 8), 1);\n\
+                 \x20           MTLSize _tp = MTLSizeMake(128, 1, 1);\n\
+                 \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+                 \x20           [_enc endEncoding];\n\
+                 \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 8, _need_mu, _batched);\n\
+                 \x20       }}",
+                fg.t_expr, fg.m_expr, fg.k_expr
+            );
+        }
+        let _ = func;
+        return;
+    }
     if !fg.is_gemm {
         let _ = writeln!(
             out,
@@ -5098,6 +5592,93 @@ fn emit_objc_dispatch_fused_qkv(
     let qo = c_ident(&fq.q_out);
     let ko = c_ident(&fq.k_out);
     let vo = c_ident(&fq.v_out);
+    if let (Some(mq_n), Some(mk_n), Some(mv_n)) = (&fq.mq, &fq.mk, &fq.mv) {
+        let mq = c_ident(mq_n);
+        let mk = c_ident(mk_n);
+        let mv = c_ident(mv_n);
+        if !fq.is_gemm {
+            let _ = writeln!(
+                out,
+                "        struct {{ uint64_t M_q, M_kv, K, w_cols, s_cols; }} _qp = {{\n\
+                 \x20           (uint64_t)({}), (uint64_t)({}), (uint64_t)({}),\n\
+                 \x20           (uint64_t)_pyr_cols_{wq}, (uint64_t)_pyr_cols_{sq}\n\
+                 \x20       }};\n\
+                 \x20       PyrMtlBufSpec _bs[13] = {{\n\
+                 \x20           {{ (void *)_pyr_ptr_{wq}, _pyr_rows_{wq} * _pyr_cols_{wq}, 0, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{sq}, _pyr_rows_{sq} * _pyr_cols_{sq} * sizeof(pyr_f16_t), 1, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mq}, _pyr_rows_{mq} * _pyr_cols_{mq} * sizeof(pyr_f16_t), 2, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{wk}, _pyr_rows_{wk} * _pyr_cols_{wk}, 3, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{sk}, _pyr_rows_{sk} * _pyr_cols_{sk} * sizeof(pyr_f16_t), 4, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mk}, _pyr_rows_{mk} * _pyr_cols_{mk} * sizeof(pyr_f16_t), 5, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{wv}, _pyr_rows_{wv} * _pyr_cols_{wv}, 6, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{sv}, _pyr_rows_{sv} * _pyr_cols_{sv} * sizeof(pyr_f16_t), 7, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mv}, _pyr_rows_{mv} * _pyr_cols_{mv} * sizeof(pyr_f16_t), 8, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{x}, _pyr_len_{x} * sizeof(float), 9, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{qo}, _pyr_len_{qo} * sizeof(float), 10, 1, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{ko}, _pyr_len_{ko} * sizeof(float), 11, 1, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{vo}, _pyr_len_{vo} * sizeof(float), 12, 1, 0 }}\n\
+                 \x20       }};\n\
+                 \x20       @autoreleasepool {{\n\
+                 \x20           int _need_mu = 0, _batched = 0;\n\
+                 \x20           id<MTLBuffer> _mb[13];\n\
+                 \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 13, &_need_mu, &_batched);\n\
+                 \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+                 \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+                 \x20           for (int _k = 0; _k < 13; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+                 \x20           [_enc setBytes:&_qp length:sizeof(_qp) atIndex:13];\n\
+                 \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)((_qp.M_q + 2 * _qp.M_kv + 3) / 4), 1, 1);\n\
+                 \x20           MTLSize _tp = MTLSizeMake(128, 1, 1);\n\
+                 \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+                 \x20           [_enc endEncoding];\n\
+                 \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 13, _need_mu, _batched);\n\
+                 \x20       }}",
+                fq.m_q_expr, fq.m_kv_expr, fq.k_expr
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "        uint64_t _mq = (uint64_t)({}), _mkv = (uint64_t)({});\n\
+                 \x20       uint64_t _tg_q = (_mq + 31) / 32, _tg_kv = (_mkv + 31) / 32;\n\
+                 \x20       struct {{ uint64_t T, M_q, M_kv, K, x_cols, w_cols, s_cols, q_cols, k_cols, v_cols, tg_q, tg_kv; }} _qp = {{\n\
+                 \x20           (uint64_t)({}), _mq, _mkv, (uint64_t)({}),\n\
+                 \x20           (uint64_t)_pyr_cols_{x}, (uint64_t)_pyr_cols_{wq}, (uint64_t)_pyr_cols_{sq},\n\
+                 \x20           (uint64_t)_pyr_cols_{qo}, (uint64_t)_pyr_cols_{ko}, (uint64_t)_pyr_cols_{vo}, _tg_q, _tg_kv\n\
+                 \x20       }};\n\
+                 \x20       PyrMtlBufSpec _bs[13] = {{\n\
+                 \x20           {{ (void *)_pyr_ptr_{x}, _pyr_rows_{x} * _pyr_cols_{x} * sizeof(float), 0, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{wq}, _pyr_rows_{wq} * _pyr_cols_{wq}, 1, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{sq}, _pyr_rows_{sq} * _pyr_cols_{sq} * sizeof(pyr_f16_t), 2, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mq}, _pyr_rows_{mq} * _pyr_cols_{mq} * sizeof(pyr_f16_t), 3, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{wk}, _pyr_rows_{wk} * _pyr_cols_{wk}, 4, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{sk}, _pyr_rows_{sk} * _pyr_cols_{sk} * sizeof(pyr_f16_t), 5, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mk}, _pyr_rows_{mk} * _pyr_cols_{mk} * sizeof(pyr_f16_t), 6, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{wv}, _pyr_rows_{wv} * _pyr_cols_{wv}, 7, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{sv}, _pyr_rows_{sv} * _pyr_cols_{sv} * sizeof(pyr_f16_t), 8, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{mv}, _pyr_rows_{mv} * _pyr_cols_{mv} * sizeof(pyr_f16_t), 9, 0, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{qo}, _pyr_rows_{qo} * _pyr_cols_{qo} * sizeof(float), 10, 1, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{ko}, _pyr_rows_{ko} * _pyr_cols_{ko} * sizeof(float), 11, 1, 0 }},\n\
+                 \x20           {{ (void *)_pyr_ptr_{vo}, _pyr_rows_{vo} * _pyr_cols_{vo} * sizeof(float), 12, 1, 0 }}\n\
+                 \x20       }};\n\
+                 \x20       @autoreleasepool {{\n\
+                 \x20           int _need_mu = 0, _batched = 0;\n\
+                 \x20           id<MTLBuffer> _mb[13];\n\
+                 \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 13, &_need_mu, &_batched);\n\
+                 \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+                 \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+                 \x20           for (int _k = 0; _k < 13; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+                 \x20           [_enc setBytes:&_qp length:sizeof(_qp) atIndex:13];\n\
+                 \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)(_tg_q + 2 * _tg_kv), (NSUInteger)((_qp.T + 7) / 8), 1);\n\
+                 \x20           MTLSize _tp = MTLSizeMake(128, 1, 1);\n\
+                 \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+                 \x20           [_enc endEncoding];\n\
+                 \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 13, _need_mu, _batched);\n\
+                 \x20       }}",
+                fq.m_q_expr, fq.m_kv_expr, fq.t_expr, fq.k_expr
+            );
+        }
+        let _ = func;
+        return;
+    }
     if !fq.is_gemm {
         let _ = writeln!(
             out,

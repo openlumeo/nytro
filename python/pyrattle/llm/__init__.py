@@ -25,6 +25,9 @@ from typing import Any, Dict, Optional, Tuple
 import pyrattle
 
 _LAZY_EXPORTS: Dict[str, str] = {
+    "ARCH_REGISTRY": "pyrattle.llm.arch",
+    "ArchSpec": "pyrattle.llm.arch",
+    "resolve_arch_spec": "pyrattle.llm.arch",
     "GGML_TYPE_F16": "pyrattle.llm.gguf_loader",
     "GGML_TYPE_F32": "pyrattle.llm.gguf_loader",
     "GGML_TYPE_Q4_0": "pyrattle.llm.gguf_loader",

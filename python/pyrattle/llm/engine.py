@@ -625,3 +625,78 @@ class VerifiedModelBatchAdapter:
 
         return out_tokens
 
+
+class VerifiedPagedKVPool:
+    """Live Paged-KV physical block pool executing reads & writes through TCB-verified kernels.
+
+    Combines `PagedKVAllocator` (ref-counted physical pages) with `verified_paged_kv_write`
+    (`paged_kv_write_f32`) and `verified_paged_attention_decode` (`paged_attention_decode_f32`).
+    """
+
+    def __init__(
+        self,
+        num_blocks: int,
+        block_size: int,
+        n_kv_heads: int,
+        head_dim: int,
+        max_reqs: int = 16,
+        max_blocks_per_req: int = 64,
+    ) -> None:
+        self.num_blocks = int(num_blocks)
+        self.block_size = int(block_size)
+        self.n_kv_heads = int(n_kv_heads)
+        self.head_dim = int(head_dim)
+        self.allocator = PagedKVAllocator(self.num_blocks)
+        self.k_pool = np.zeros((self.num_blocks, self.n_kv_heads * self.block_size, self.head_dim), dtype=np.float32)
+        self.v_pool = np.zeros((self.num_blocks, self.n_kv_heads * self.block_size, self.head_dim), dtype=np.float32)
+        self.block_table = np.zeros((max_reqs, max_blocks_per_req), dtype=np.int32)
+        self._req_pages: Dict[int, List[int]] = {}
+
+    def ensure_capacity(self, req_slot: int, pos: int) -> None:
+        need_blocks = (int(pos) // self.block_size) + 1
+        pages = self._req_pages.setdefault(int(req_slot), [])
+        while len(pages) < need_blocks:
+            blk = self.allocator.alloc_pages(1)[0]
+            self.block_table[int(req_slot), len(pages)] = int(blk)
+            pages.append(int(blk))
+
+    def write_token(self, req_slot: int, pos: int, k_in: np.ndarray, v_in: np.ndarray) -> None:
+        from pyrattle.llm.runtime_guards import verified_paged_kv_write
+
+        self.ensure_capacity(req_slot, pos)
+        verified_paged_kv_write(
+            np.ascontiguousarray(k_in, dtype=np.float32),
+            np.ascontiguousarray(v_in, dtype=np.float32),
+            self.block_table,
+            self.k_pool,
+            self.v_pool,
+            int(req_slot),
+            int(pos),
+            self.block_size,
+        )
+
+    def attention_decode(self, req_slot: int, seq_len: int, q: np.ndarray, kv_groups: int, scale: float) -> np.ndarray:
+        from pyrattle.llm.runtime_guards import verified_paged_attention_decode
+
+        q_c = np.ascontiguousarray(q, dtype=np.float32)
+        out = np.zeros_like(q_c)
+        verified_paged_attention_decode(
+            q_c,
+            self.k_pool,
+            self.v_pool,
+            self.block_table,
+            out,
+            int(req_slot),
+            int(seq_len),
+            self.block_size,
+            int(kv_groups),
+            float(scale),
+        )
+        return out
+
+    def release_req(self, req_slot: int) -> None:
+        pages = self._req_pages.pop(int(req_slot), [])
+        for p in pages:
+            self.allocator.release_page(p)
+
+

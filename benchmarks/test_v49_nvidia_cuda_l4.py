@@ -35,7 +35,7 @@ sys.path.insert(0, str(ROOT / "python"))
 import pyrattle  # noqa: E402
 
 PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-EXPECTED_26_LLM_PTX = [
+EXPECTED_30_LLM_PTX = [
     "rmsnorm_2d_f32",
     "q4_0_gemv_f32",
     "q8_0_gemv_f32",
@@ -62,6 +62,10 @@ EXPECTED_26_LLM_PTX = [
     "flash_attn_gqa_tree_kvcache_f32",
     "kv_cache_append_q8_0_3d",
     "flash_attn_gqa_decode_q8_0_f32",
+    "q4_k_gate_up_swiglu_gemv_f32",
+    "q4_k_gate_up_swiglu_gemm_f32",
+    "q4_k_qkv_gemv_f32",
+    "q4_k_qkv_gemm_f32",
 ]
 
 MOCK_CUDA_PIN_C = r"""
@@ -202,13 +206,13 @@ def gate_1_ptx_ascii_and_13_llm_kernels(tmp: Path) -> Path:
     )
     ptx_llm = (out_llm / "ml_llama3_verified.ptx").read_text(encoding="utf-8")
     assert ptx_llm.isascii(), "ml_llama3_verified.ptx contains non-ASCII characters (ptxas fatal)!"
-    for k in EXPECTED_26_LLM_PTX:
+    for k in EXPECTED_30_LLM_PTX:
         assert f".visible .entry {k}(" in ptx_llm, f"Missing PTX entry point: {k}"
     # Regression checks for vectorized q4/q8/shared-mem/pre-loop float lets
     for instr in ("ld.global.u32", "bfe.u32", "bfe.s32", "ld.global.v4.f32", "bar.sync 0", "0f3F800000"):
         assert instr in ptx_llm, f"Missing expected PTX instruction/literal `{instr}`"
 
-    print(f"  PASS: 26/26 LLM PTX kernels emitted ({len(ptx_llm)} B, strict ASCII, Metal<->CUDA full parity verified)")
+    print(f"  PASS: 30/30 LLM PTX kernels emitted ({len(ptx_llm)} B, strict ASCII, fused Q4_K + Metal<->CUDA parity verified)")
     return out_llm / "ml_llama3_verified.abi3.so"
 
 
@@ -237,7 +241,7 @@ for fn in ("mock_get_alloc_calls", "mock_get_h2d_calls", "mock_get_d2h_calls", "
 lib.mock_primary_retained.restype = ctypes.c_int
 
 info0 = mod.__pyrattle_cuda_info__()
-assert info0["available"] is True and len(info0["gpu_kernels"]) == 26
+assert info0["available"] is True and len(info0["gpu_kernels"]) == 30
 assert lib.mock_primary_retained() == 1, "Expected Primary CUDA Context retain!"
 
 # Also verify sub-slice VRAM aliasing & superset promotion (slot view pinned before parent pool!)

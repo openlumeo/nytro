@@ -66,9 +66,9 @@ def test_1_build_audit_and_msl() -> None:
         if os.path.exists(Z3_BIN):
             cmd += ["--smt", str(out / "ml_llama3_verified.smt2"), "--smt-solver", Z3_BIN, "--require-external"]
         chk = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        assert any(f"funcs={n}" in chk.stdout for n in (28, 33)) and "witnesses_bound=true" in chk.stdout, chk.stdout
+        assert any(f"funcs={n}" in chk.stdout for n in (28, 33, 40)) and "witnesses_bound=true" in chk.stdout, chk.stdout
         if os.path.exists(Z3_BIN):
-            assert "EXTERNAL_SMT OK" in chk.stdout and ("69/69" in chk.stdout or "108/108" in chk.stdout), chk.stdout
+            assert "EXTERNAL_SMT OK" in chk.stdout and any(x in chk.stdout for x in ("69/69", "108/108", "127/127")), chk.stdout
 
         if backend == "metal":
             msl = (out / "ml_llama3_verified.metal").read_text(encoding="utf-8")
