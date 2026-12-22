@@ -16,7 +16,7 @@ use crate::audit::{attempt_cegis_repair, json_esc};
 use crate::frontend::parse_python_module;
 use crate::verifier::{VerifyError, verify_module};
 
-const LSP_VERSION: &str = "2.9.0";
+const LSP_VERSION: &str = "2.10.0";
 
 #[derive(Clone, Debug)]
 struct FnRange {

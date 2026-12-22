@@ -85,6 +85,28 @@ def locate_llm_kernels_source() -> Path:
     )
 
 
+def _has_cuda_driver() -> bool:
+    """Probe `libcuda.so.1` via ctypes (`cuInit` + `cuDeviceGet`) with zero external deps."""
+    import ctypes
+
+    cands = []
+    env_lib = os.environ.get("PYRATTLE_CUDA_LIB", "").strip()
+    if env_lib:
+        cands.append(env_lib)
+    cands.extend(["libcuda.so.1", "libcuda.so", "/usr/lib/x86_64-linux-gnu/libcuda.so.1"])
+    for cand in cands:
+        try:
+            lib = ctypes.CDLL(cand)
+            if lib.cuInit(0) != 0:
+                continue
+            dev = ctypes.c_int(0)
+            if lib.cuDeviceGet(ctypes.byref(dev), 0) == 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def build_verified_llm_kernels(
     backend: Optional[str] = None,
     *,
@@ -94,7 +116,15 @@ def build_verified_llm_kernels(
 
     Returns `(mod, cert_path, pyvir_path, proof_meta)`.
     """
-    be = backend or ("metal" if (platform.system() == "Darwin" and platform.machine() == "arm64") else "c")
+    if backend is None or backend == "auto":
+        if platform.system() == "Darwin" and platform.machine() == "arm64":
+            be = "metal"
+        elif _has_cuda_driver():
+            be = "cuda"
+        else:
+            be = "c"
+    else:
+        be = backend
     src_path = locate_llm_kernels_source()
     src_hash = hashlib.sha256(src_path.read_bytes()).hexdigest()[:16]
 

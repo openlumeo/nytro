@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Local & CI Verification Gate for PyRattle (`v2.9.0`).
+"""Unified Local & CI Verification Gate for PyRattle (`v2.10.0`).
 
 Runs the complete end-to-end verification pipeline from a clean checkout:
   1. `cargo test --workspace` (Rust TCB, AEgraph, VM, Borrow Registry unit tests)

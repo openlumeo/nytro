@@ -3,11 +3,11 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `pyrattle` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v2.9.0` (Live NVIDIA L4 `sm_89` 13-Kernel PTX `171.55` / `40.81 tok/s` + `250.2 GB/s` Fused SwiGLU `3.26×` PyTorch + Ubuntu `x86_64` 28/28 Z3 Closure + Apple M3 Pro `419` / `97.2 tok/s`) |
+| **Current Version** | `v2.10.0` (Live NVIDIA L4 `pyrattle-serve --backend cuda` 15-Kernel PTX `247.00` / `50.20 tok/s` [70.6% L4 peak] + `250.2 GB/s` Fused SwiGLU `3.26×` PyTorch + Ubuntu `x86_64` 28/28 Z3 Closure + Apple M3 Pro `419` / `97.2 tok/s`) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` |
 | **Target Platforms** | macOS (`arm64` Apple Silicon + `x86_64`), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Python `3.9`–`3.13+` (CPython Stable ABI `abi3`, Free-Threaded / No-GIL ready) |
 | **Package Footprint** | `1.95 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `355.4 KiB` PEP 625 sdist |
-| **Verification Status** | **60/60 CI stages passing**, **28/28 modules / 2,033 obligations / 1,128/1,128 live Z3 `QF_NIA` VCs `unsat` on macOS + Ubuntu 24.04 `x86_64`**, **13/13 LLM PTX kernels live-verified on NVIDIA L4 (`sm_89`)**, **21/21 rules in 6-layer lockstep**, **TCB-Bound `PyVIR→C11` TV**, **SHA-256 Receipt-Locked Docs & AST Boundaries** |
+| **Verification Status** | **60/60 CI stages passing**, **28/28 modules / 2,033 obligations / 1,128/1,128 live Z3 `QF_NIA` VCs `unsat` on macOS + Ubuntu 24.04 `x86_64`**, **15/15 LLM PTX kernels + multithreaded `pyrattle-serve --backend cuda` live-verified on NVIDIA L4 (`sm_89`)**, **21/21 rules in 6-layer lockstep**, **TCB-Bound `PyVIR→C11` TV**, **SHA-256 Receipt-Locked Docs & AST Boundaries** |
 | **Audience** | Engineering, Compiler, ML Systems, Quant/FinTech, Security, Data Platform, & DevEx/CI Teams |
 
 ---
@@ -28,7 +28,7 @@ Python is the universal language of ML/AI, quantitative finance, data engineerin
 
 ### 1.3 Competitive Positioning
 
-| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v2.9.0`)** |
+| Capability | Pure Python / NumPy | Numba / Cython | Triton / CUDA C++ | Anthropic Rattle | **`pyrattle` (`v2.10.0`)** |
 |---|---|---|---|---|---|
 | **Authoring Language** | Python | Python / Cython | Python DSL / C++ | `.rt` + AnTT | **Everyday Python (`@verified`)** |
 | **Mathematical Safety Proof** | None | None | None | Full ELF binary proof | **Proved on frozen `PyVIR` + `pyrattle-check` TCB + Live Z3 `QF_NIA` (lowering 4-way fuzzed)** |

@@ -492,30 +492,32 @@ class VerifiedLLaMA3Model:
             e.fill(np.float16(1.0))
         self._cached_tokens: List[int] = []
 
-    def gpu_pinnable_buffers(self) -> List[np.ndarray]:
-        """Collect all static weight, RoPE, KV-cache, and zero-copy decode buffers for `metal_pin`."""
-        bufs: List[np.ndarray] = [self.cos_t, self.sin_t, self.norm_out]
+    def gpu_pinnable_buffers_split(self) -> Tuple[List[np.ndarray], List[np.ndarray]]:
+        """Split pinnable buffers into `(read_only_weights, device_resident_rw)` for CUDA/Metal pinning."""
+        ro: List[np.ndarray] = [self.cos_t, self.sin_t, self.norm_out]
         for layer in self.layers:
             for v in layer.values():
                 if isinstance(v, np.ndarray):
-                    bufs.append(v)
+                    ro.append(v)
         lm_mode = getattr(self, "lm_head_mode", self.mode)
         if lm_mode == "q6_k":
-            bufs.extend([self.lm_head_ql, self.lm_head_qh, self.lm_head_s])
+            ro.extend([self.lm_head_ql, self.lm_head_qh, self.lm_head_s])
         elif lm_mode == "q8_0":
-            bufs.extend([self.lm_head_q8, self.lm_head_s])
+            ro.extend([self.lm_head_q8, self.lm_head_s])
         elif lm_mode == "q4_0":
-            bufs.extend([self.lm_head_q4, self.lm_head_s])
+            ro.extend([self.lm_head_q4, self.lm_head_s])
         else:
-            bufs.append(self.lm_head_f16)
-        bufs.extend(self.k_caches)
-        bufs.extend(self.v_caches)
+            ro.append(self.lm_head_f16)
+
+        rw: List[np.ndarray] = []
+        rw.extend(self.k_caches)
+        rw.extend(self.v_caches)
         if getattr(self, "kv_quant", "f32") == "q8_0":
-            bufs.extend(self.k_caches_q8)
-            bufs.extend(self.k_caches_s)
-            bufs.extend(self.v_caches_q8)
-            bufs.extend(self.v_caches_s)
-        bufs.extend([
+            rw.extend(self.k_caches_q8)
+            rw.extend(self.k_caches_s)
+            rw.extend(self.v_caches_q8)
+            rw.extend(self.v_caches_s)
+        rw.extend([
             self._x_cur, self._x_norm, self._x_mid,
             self._q_1d, self._q_tmp_1d, self._q_rot,
             self._k_1d, self._k_tmp_1d, self._k_rot,
@@ -523,11 +525,39 @@ class VerifiedLLaMA3Model:
             self._att_3d, self._o_1d, self._gate_1d, self._up_1d,
             self._swiglu_1d, self._ffn_1d, self._logits_1d,
         ])
-        return bufs
+        return ro, rw
+
+    def gpu_pinnable_buffers(self) -> List[np.ndarray]:
+        """Collect all static weight, RoPE, KV-cache, and zero-copy decode buffers for GPU pinning."""
+        ro, rw = self.gpu_pinnable_buffers_split()
+        return ro + rw
+
+    def _is_cuda_mod(self) -> bool:
+        v = getattr(self, "_has_cuda_mod", None)
+        if v is None:
+            v = hasattr(self.mod, "__pyrattle_cuda_pin__")
+            self._has_cuda_mod = v
+        return v
+
+    def _cuda_upload(self, arr: np.ndarray) -> None:
+        if self._is_cuda_mod():
+            self.mod.__pyrattle_cuda_upload__(arr)
+
+    def _cuda_readback(self, arr: np.ndarray) -> None:
+        if self._is_cuda_mod():
+            self.mod.__pyrattle_cuda_readback__(arr)
 
     def pinned_gpu(self) -> Any:
-        """Context manager pinning all weights, KV-caches & aligned scratch buffers to Metal GPU."""
-        return pyrattle.metal_pin(self.mod, *self.gpu_pinnable_buffers())
+        """Context manager pinning all weights, KV-caches & scratch buffers on Metal OR NVIDIA CUDA."""
+        import contextlib
+
+        ro, rw = self.gpu_pinnable_buffers_split()
+        stack = contextlib.ExitStack()
+        if hasattr(self.mod, "__pyrattle_metal_pin__"):
+            stack.enter_context(pyrattle.metal_pin(self.mod, *(ro + rw)))
+        if hasattr(self.mod, "__pyrattle_cuda_pin__"):
+            stack.enter_context(pyrattle.cuda_pin(self.mod, *ro, device_only=rw))
+        return stack
 
     def weight_bytes(self) -> Tuple[int, int]:
         """Returns `(actual_bytes, equivalent_f32_bytes)` for all Transformer layer projections."""
@@ -590,6 +620,7 @@ class VerifiedLLaMA3Model:
         m = self.mod
         assert 0 <= pos < c.max_seq_len
         self._x_cur[0, :] = self.tok_emb[token_id]
+        self._cuda_upload(self._x_cur)
 
         def _body() -> None:
             for l_idx, layer in enumerate(self.layers):
@@ -710,12 +741,20 @@ class VerifiedLLaMA3Model:
                     m.f16_to_f32_vec(self._logits_f16.reshape(-1), self._logits_1d)
 
         if use_batch:
-            with pyrattle.metal_batch(m):
-                _body()
+            if self._is_cuda_mod():
+                with pyrattle.cuda_batch(m):
+                    _body()
+            else:
+                with pyrattle.metal_batch(m):
+                    _body()
         else:
             _body()
 
-        return self._logits_1d.copy() if compute_logits else self._x_norm_1d.copy()
+        if compute_logits:
+            self._cuda_readback(self._logits_1d)
+            return self._logits_1d.copy()
+        self._cuda_readback(self._x_norm_1d)
+        return self._x_norm_1d.copy()
 
     def prefill(
         self,
@@ -887,8 +926,12 @@ class VerifiedLLaMA3Model:
                     m.f16_to_f32_vec(logits_f16.reshape(-1), logits_2d.reshape(-1))
 
         if use_batch:
-            with pyrattle.metal_batch(m):
-                _body()
+            if self._is_cuda_mod():
+                with pyrattle.cuda_batch(m):
+                    _body()
+            else:
+                with pyrattle.metal_batch(m):
+                    _body()
         else:
             _body()
 
@@ -897,6 +940,7 @@ class VerifiedLLaMA3Model:
             return x_norm.copy()
         if last_only:
             self._x_norm_1d[:] = x_norm[T - 1]
+            self._cuda_upload(self._x_norm_1d)
             lm_mode = getattr(self, "lm_head_mode", self.mode)
             if lm_mode == "q6_k":
                 m.q6_k_gemv_f32(self.lm_head_ql, self.lm_head_qh, self.lm_head_s, self._x_norm_1d, self._logits_1d)
@@ -908,6 +952,7 @@ class VerifiedLLaMA3Model:
                 m.f32_to_f16_vec(self._x_norm_1d, self._x_norm_f16.reshape(-1))
                 m.matmul_f16_f32acc_f16(self._x_norm_f16, self.lm_head_f16, self._logits_f16)
                 m.f16_to_f32_vec(self._logits_f16.reshape(-1), self._logits_1d)
+            self._cuda_readback(self._logits_1d)
             return self._logits_1d.copy()
         assert logits_2d is not None
         return logits_2d.copy()
@@ -1093,8 +1138,12 @@ class VerifiedLLaMA3Model:
                 m.q8_0_gemm_f32(x_norm, self.lm_head_q8, self.lm_head_s, logits_2d)
 
         if use_batch:
-            with pyrattle.metal_batch(m):
-                _body()
+            if self._is_cuda_mod():
+                with pyrattle.cuda_batch(m):
+                    _body()
+            else:
+                with pyrattle.metal_batch(m):
+                    _body()
         else:
             _body()
 

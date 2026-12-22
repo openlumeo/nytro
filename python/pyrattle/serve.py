@@ -521,6 +521,8 @@ class VerifiedLLMServer:
                     }
                     if hasattr(srv.model.mod, "__pyrattle_metal_info__"):
                         info["metal"] = srv.model.mod.__pyrattle_metal_info__()
+                    if hasattr(srv.model.mod, "__pyrattle_cuda_info__"):
+                        info["cuda"] = srv.model.mod.__pyrattle_cuda_info__()
                     self._send_json(200, info)
                 elif route == "/ready":
                     self._send_json(
@@ -780,7 +782,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--max-seq-len", type=int, default=512)
     parser.add_argument("--lm-head-quant", default="auto", choices=["auto", "q6_k", "q8_0", "q4_0"])
-    parser.add_argument("--backend", default=None, choices=["c", "metal"])
+    parser.add_argument("--backend", default=None, choices=["c", "metal", "cuda"])
     parser.add_argument("--slots", type=int, default=4, help="Number of isolated KV-cache slots (default: 4)")
     parser.add_argument("--speculative-draft", default=None, help="Optional draft GGUF for verified speculative decode")
     parser.add_argument("--gamma", type=int, default=3, help="Speculative draft lookahead gamma (default: 3)")
@@ -823,10 +825,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             max_tokens_limit=args.max_tokens_limit,
             api_key=args.api_key,
         )
-        pin_bufs = list(model.gpu_pinnable_buffers()) + srv.pinnable_kv_buffers()
+        ro_bufs, rw_bufs = model.gpu_pinnable_buffers_split()
+        rw_bufs = list(rw_bufs) + srv.pinnable_kv_buffers()
         if draft_model is not None:
-            pin_bufs.extend(draft_model.gpu_pinnable_buffers())
-        with pyrattle.metal_pin(model.mod, *pin_bufs):
+            d_ro, d_rw = draft_model.gpu_pinnable_buffers_split()
+            ro_bufs = list(ro_bufs) + list(d_ro)
+            rw_bufs = rw_bufs + list(d_rw)
+        pin_bufs = list(ro_bufs) + list(rw_bufs)
+        with pyrattle.metal_pin(model.mod, *pin_bufs), pyrattle.cuda_pin(model.mod, *ro_bufs, device_only=rw_bufs):
             srv.serve_forever()
     finally:
         reader.close()

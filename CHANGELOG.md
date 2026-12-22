@@ -1,5 +1,15 @@
 # Changelog
 
+## `v2.10.0` (2026-12-22)
+- **Out-of-the-Box `pyrattle-serve --backend cuda`, 15-Kernel Full Prefill+Decode PTX 8.0 & Multithreaded CUDA Context Binding (`codegen_cuda.rs`, `python/pyrattle/llm/{__init__,verified_llama}.py`, `python/pyrattle/serve.py`):**
+  - Added 2 verified prefill PTX kernels (`transpose_01_3d_f32` and causal `flash_attn_gqa_kvcache_f32` -> **15/15** verified LLM PTX kernels assembled cleanly by `ptxas -arch=sm_89` at `49,122 B` PTX) so **both prefill and decode** execute 100% on NVIDIA GPU with `0` CPU fallbacks.
+  - Caught & fixed live multithreaded CUDA server bug #6: `pyr_cuda_init()` now checks `cuCtxGetCurrent` and binds `g_cuda_ctx` via `cuCtxSetCurrent` on every `ThreadingHTTPServer` / No-GIL worker thread, eliminating `CUDA_ERROR_INVALID_CONTEXT` across worker threads (`1,625` GPU dispatches, `0` fallbacks).
+  - Wired `gpu_pinnable_buffers_split()`, unified `pinned_gpu()` (Metal + CUDA `ro` weights + `device_only` KV/scratch), `cuda_batch`, `_cuda_upload`/`_cuda_readback`, zero-dep `libcuda.so.1` auto-detection (`backend="auto"`), `--backend cuda` CLI in `pyrattle-serve`, and live `/health` `"cuda"` telemetry.
+- **Live NVIDIA L4 (`sm_89`, Ubuntu 24.04) Hardware Receipt (`benchmarks/baselines/nvidia_l4_v2100_baseline.json`, `benchmarks/test_v49_nvidia_cuda_l4.py`):**
+  - Real `VerifiedLLaMA3Model` CUDA vs CPU C11 parity: `prefill_err = 4.053e-06`, `decode_err = 5.841e-06`, `13/13` bit-exact greedy tokens, `prefix_reused = 8`, `0` fallbacks.
+  - **Llama-3.2 1B (`Q4_0`, `V=128K`):** **`247.00 tok/s` (`4.05 ms/tok`, `171.7 GB/s` = 57.2% peak)** + `204.6 tok/s` prefill (`210` PTX kernels/tok, `1.0` commit/tok, `0` fallbacks).
+  - **Llama-3.1 8B (`Q4_0`, `V=128K`):** **`50.20 tok/s` (`19.92 ms/tok`, `211.9 GB/s` = 70.6% of L4 300 GB/s peak)** + `35.2 tok/s` prefill (`418` PTX kernels/tok, `1.0` commit/tok, `0` fallbacks); fused SwiGLU `250.2 GB/s`.
+
 ## `v2.9.0` (2026-12-22)
 - **Live NVIDIA L4 (`sm_89`, 24 GB) Hardware Validation & 5 Real-Hardware/Linux Bugs Fixed (`crates/pyrattle-cli/src/codegen_cuda.rs`, `codegen_c_abi3.rs`, `verifier.rs`, `pyrattle-checker/src/{main,pyvir_audit}.rs`):**
   - Caught and fixed 5 real bugs directly on live NVIDIA L4 + Ubuntu 24.04 `x86_64` hardware:

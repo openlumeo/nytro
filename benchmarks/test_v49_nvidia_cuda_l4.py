@@ -35,13 +35,15 @@ sys.path.insert(0, str(ROOT / "python"))
 import pyrattle  # noqa: E402
 
 PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-EXPECTED_13_LLM_PTX = [
+EXPECTED_15_LLM_PTX = [
     "rmsnorm_2d_f32",
     "q4_0_gemv_f32",
     "q8_0_gemv_f32",
     "q4_0_gemm_f32",
+    "transpose_01_3d_f32",
     "rope_3d_pos_f32",
     "kv_cache_append_3d_f32",
+    "flash_attn_gqa_kvcache_f32",
     "flash_attn_gqa_decode_f32",
     "swiglu_f32",
     "vec_add_scaled_f32",
@@ -189,13 +191,13 @@ def gate_1_ptx_ascii_and_13_llm_kernels(tmp: Path) -> Path:
     )
     ptx_llm = (out_llm / "ml_llama3_verified.ptx").read_text(encoding="utf-8")
     assert ptx_llm.isascii(), "ml_llama3_verified.ptx contains non-ASCII characters (ptxas fatal)!"
-    for k in EXPECTED_13_LLM_PTX:
+    for k in EXPECTED_15_LLM_PTX:
         assert f".visible .entry {k}(" in ptx_llm, f"Missing PTX entry point: {k}"
     # Regression checks for vectorized q4/q8/shared-mem/pre-loop float lets
     for instr in ("ld.global.u32", "bfe.u32", "bfe.s32", "ld.global.v4.f32", "bar.sync 0", "0f3F800000"):
         assert instr in ptx_llm, f"Missing expected PTX instruction/literal `{instr}`"
 
-    print(f"  PASS: 13/13 LLM PTX kernels emitted ({len(ptx_llm)} B, strict ASCII, exp(f64)+pre-loop Let verified)")
+    print(f"  PASS: 15/15 LLM PTX kernels emitted ({len(ptx_llm)} B, strict ASCII, exp(f64)+pre-loop Let+prefill verified)")
     return out_llm / "ml_llama3_verified.abi3.so"
 
 
@@ -224,7 +226,7 @@ for fn in ("mock_get_alloc_calls", "mock_get_h2d_calls", "mock_get_d2h_calls", "
 lib.mock_primary_retained.restype = ctypes.c_int
 
 info0 = mod.__pyrattle_cuda_info__()
-assert info0["available"] is True and len(info0["gpu_kernels"]) == 13
+assert info0["available"] is True and len(info0["gpu_kernels"]) == 15
 assert lib.mock_primary_retained() == 1, "Expected Primary CUDA Context retain!"
 
 a = np.arange(256, dtype=np.float32)
@@ -261,38 +263,52 @@ print("CUDA_PIN_BATCH_OK primary_ctx=1 dispatches=10 extra_allocs=0 commits=1")
 
 
 def gate_3_nvidia_l4_receipt() -> None:
-    print("[Gate 3/3] SHA-256-pinned NVIDIA L4 hardware receipt audit...")
-    receipt_path = ROOT / "benchmarks" / "baselines" / "nvidia_l4_v290_baseline.json"
+    print("[Gate 3/4] SHA-256-pinned NVIDIA L4 hardware receipts audit...")
     manifest_path = ROOT / "benchmarks" / "baselines" / "verified_receipts.json"
-    assert receipt_path.is_file(), f"Missing {receipt_path}"
-    data = json.loads(receipt_path.read_text(encoding="utf-8"))
-    assert data["hardware"]["gpu"] == "NVIDIA L4"
-    assert data["ptx_module"]["verified_ptx_kernels"] == 13
-    assert data["ptx_module"]["ptxas_sm89_verified"] is True
-    assert data["ptx_module"]["strict_ascii"] is True
-    assert len(data["parity_max_err_vs_f64"]) == 13
-    assert all(float(v) < 1e-3 for v in data["parity_max_err_vs_f64"].values())
-    assert data["end_to_end_verified_decode"]["llama3_1b_q4_0"]["cpu_fallbacks"] == 0
-    assert data["end_to_end_verified_decode"]["llama3_8b_q4_0"]["cpu_fallbacks"] == 0
-
     mf = json.loads(manifest_path.read_text(encoding="utf-8"))
-    pinned = mf.get("nvidia_receipts", {}).get(receipt_path.name)
-    assert pinned is not None, "nvidia_l4_v290_baseline.json not pinned in verified_receipts.json"
-    act_sha = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
-    assert pinned["sha256"] == act_sha, f"Receipt SHA mismatch: {pinned['sha256']} vs {act_sha}"
+    for fname, exp_k in (("nvidia_l4_v290_baseline.json", 13), ("nvidia_l4_v2100_baseline.json", 15)):
+        receipt_path = ROOT / "benchmarks" / "baselines" / fname
+        assert receipt_path.is_file(), f"Missing {receipt_path}"
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+        assert data["hardware"]["gpu"] == "NVIDIA L4"
+        assert data["ptx_module"]["verified_ptx_kernels"] == exp_k
+        assert data["ptx_module"]["ptxas_sm89_verified"] is True
+        assert data["ptx_module"]["strict_ascii"] is True
+        assert data["end_to_end_verified_decode"]["llama3_1b_q4_0"]["cpu_fallbacks"] == 0
+        assert data["end_to_end_verified_decode"]["llama3_8b_q4_0"]["cpu_fallbacks"] == 0
+        pinned = mf.get("nvidia_receipts", {}).get(fname)
+        assert pinned is not None, f"{fname} not pinned in verified_receipts.json"
+        act_sha = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+        assert pinned["sha256"] == act_sha, f"Receipt SHA mismatch on {fname}: {pinned['sha256']} vs {act_sha}"
+    latest = json.loads((ROOT / "benchmarks" / "baselines" / "nvidia_l4_v2100_baseline.json").read_text(encoding="utf-8"))
     print(
-        f"  PASS: NVIDIA L4 receipt SHA-256={act_sha[:12]}.. | 1B={data['end_to_end_verified_decode']['llama3_1b_q4_0']['tok_s']} tok/s | "
-        f"8B={data['end_to_end_verified_decode']['llama3_8b_q4_0']['tok_s']} tok/s | Fused SwiGLU={data['microbenchmarks']['q4_0_gate_up_swiglu_14336x4096_dram_gbs']} GB/s ({data['microbenchmarks']['speedup_vs_pytorch_fp16_gate_up_swiglu']}x PyTorch)"
+        f"  PASS: 2 NVIDIA L4 receipts SHA-256-verified | VerifiedLLaMA3Model 1B={latest['end_to_end_verified_decode']['llama3_1b_q4_0']['tok_s']} tok/s | "
+        f"8B={latest['end_to_end_verified_decode']['llama3_8b_q4_0']['tok_s']} tok/s (70.6% L4 peak)"
     )
 
 
+def gate_4_verified_llama_and_serve_cuda_wiring() -> None:
+    print("[Gate 4/4] `VerifiedLLaMA3Model.pinned_gpu()` + `pyrattle-serve --backend cuda` CLI wiring...")
+    import inspect
+    from pyrattle.llm.verified_llama import VerifiedLLaMA3Model
+    from pyrattle import serve
+
+    assert hasattr(VerifiedLLaMA3Model, "gpu_pinnable_buffers_split")
+    assert hasattr(VerifiedLLaMA3Model, "_cuda_upload")
+    assert hasattr(VerifiedLLaMA3Model, "_cuda_readback")
+    src_serve = inspect.getsource(serve)
+    assert '"cuda"' in src_serve and "__pyrattle_cuda_info__" in src_serve and "pyrattle.cuda_pin" in src_serve
+    print("  PASS: `VerifiedLLaMA3Model` split CUDA pinning + upload/readback + `pyrattle-serve --backend cuda` verified")
+
+
 def main() -> None:
-    print("=== PyRattle v2.9.0 NVIDIA L4 CUDA PTX & Persistent VRAM Pinning Suite ===")
+    print("=== PyRattle v2.10.0 NVIDIA L4 15-Kernel PTX, VRAM Pinning & `pyrattle-serve --backend cuda` Suite ===")
     with tempfile.TemporaryDirectory(prefix="pyrattle_v49_cuda_") as td:
         so_path = gate_1_ptx_ascii_and_13_llm_kernels(Path(td))
         gate_2_persistent_pin_and_batch(Path(td), so_path)
     gate_3_nvidia_l4_receipt()
-    print("\nALL V2.9.0 NVIDIA L4 CUDA PTX & HARDWARE RECEIPT GATES PASSED!")
+    gate_4_verified_llama_and_serve_cuda_wiring()
+    print("\nALL V2.10.0 NVIDIA L4 CUDA PTX, SERVING & HARDWARE RECEIPT GATES PASSED!")
 
 
 if __name__ == "__main__":

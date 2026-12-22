@@ -181,7 +181,7 @@ def check_all() -> List[str]:
     # 4. Verify latest NVIDIA L4 hardware receipt headline numbers in README.md & CHANGELOG.md!
     nv_map = manifest.get("nvidia_receipts", {})
     if nv_map:
-        nv_latest = sorted(nv_map.keys())[-1]
+        nv_latest = sorted(nv_map.keys(), key=lambda fn: [int(x) for x in re.findall(r"\d+", fn)])[-1]
         nv_e = nv_map[nv_latest]
         nv_checks = [
             ("NVIDIA L4 Llama-3.2 1B tok/s", f"{nv_e['llama3_1b_tok_s']:.2f}"),

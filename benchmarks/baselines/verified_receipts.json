@@ -178,6 +178,16 @@
     }
   },
   "nvidia_receipts": {
+    "nvidia_l4_v2100_baseline.json": {
+      "sha256": "4b9e16c9e7a49f524b3f10f3645a453775e4123ac4d517476c5e33e7d7f52450",
+      "size_bytes": 2510,
+      "gpu": "NVIDIA L4",
+      "version": "2.10.0",
+      "verified_ptx_kernels": 15,
+      "fused_swiglu_gbs": 250.2,
+      "llama3_1b_tok_s": 247.0,
+      "llama3_8b_tok_s": 50.2
+    },
     "nvidia_l4_v290_baseline.json": {
       "sha256": "be669d5f6bfaa40faa48dc98fab8fc829d8396355d0f37a4032cabbc3609e106",
       "size_bytes": 2736,
