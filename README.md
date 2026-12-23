@@ -1,7 +1,24 @@
 <h1 align="center"><a href="https://openlumeo.com/"><img src="assets/nytro/nytro.svg" width="100%" alt="Nytro by OpenLumeo · Verified native kernels for Python"></a></h1>
 
 <p align="center">
-  <a href="https://openlumeo.com/">OpenLumeo</a> ·
+  <b>Contact:</b> <a href="mailto:info@openlumeo.com">info@openlumeo.com</a> &nbsp;·&nbsp; <b>Community:</b> <a href="https://discord.gg/tBz9fPC3V">Join our Discord</a>
+</p>
+
+<p align="center">
+  <a href="https://discord.gg/tBz9fPC3V"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white" alt="Join the Discord server"></a>
+  <a href="mailto:info@openlumeo.com"><img src="https://img.shields.io/badge/Email-info%40openlumeo.com-EA4335?logo=gmail&logoColor=white" alt="Email info@openlumeo.com"></a>
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/nytro/"><img src="https://img.shields.io/pypi/v/nytro?label=pypi" alt="PyPI version"></a>
+  <a href="https://pypi.org/project/nytro/"><img src="https://img.shields.io/pypi/pyversions/nytro" alt="Supported Python versions"></a>
+  <a href="https://github.com/openlumeo/nytro/actions/workflows/integrations.yml"><img src="https://img.shields.io/github/actions/workflow/status/openlumeo/nytro/integrations.yml?branch=main&label=integrations" alt="Integration tests"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="License: Apache-2.0 OR MIT"></a>
+  <a href="https://github.com/openlumeo/nytro/tree/main/docs"><img src="https://img.shields.io/badge/docs-read-0b7285?logo=readthedocs&logoColor=white" alt="Documentation"></a>
+  <a href="https://openlumeo.com/"><img src="https://img.shields.io/badge/website-openlumeo.com-118d4f?logo=googlechrome&logoColor=white" alt="OpenLumeo website"></a>
+</p>
+
+<p align="center">
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -9,9 +26,11 @@
   <a href="https://github.com/openlumeo/nytro/releases">Releases</a>
 </p>
 
-<p align="center"><code>v3.0.0</code> &nbsp; CPython 3.9+ &nbsp; · &nbsp; C11 · Rust · Metal · Experimental CUDA &nbsp; · &nbsp; <a href="https://github.com/openlumeo/nytro/blob/main/LICENSE">Apache-2.0 OR MIT</a></p>
+**Nytro compiles typed Python functions to native code.** Put `@verified` on a function, declare what its inputs must satisfy, and keep the rest of your application in ordinary Python. It targets C11, Rust, Metal and experimental CUDA.
 
-**Nytro compiles typed Python functions to native code.** Put `@verified` on a function, declare what its inputs must satisfy, and keep the rest of your application in ordinary Python. The compiler produces a native extension and a certificate that a separate tool, `nytro-check`, can audit.
+- **Bad inputs stop early.** A failed length check raises before the loop writes anything.
+- **The proof can be audited.** The compiler emits a certificate that a separate tool, `nytro-check`, checks.
+- **Start small.** The core example needs only Python’s standard library, Nytro and a C compiler.
 
 ## See it in action
 
