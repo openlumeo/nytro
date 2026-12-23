@@ -392,21 +392,27 @@ pub fn compile_python_file_with_options(
             fs::write(&rs_path, &rust_src).map_err(|e| e.to_string())?;
             fs::write(&c_path, &c_src).map_err(|e| e.to_string())?;
 
-            let rustc_out = Command::new("rustc")
-                .args([
-                    "--edition",
-                    "2024",
-                    "--crate-type=staticlib",
-                    "-C",
-                    "opt-level=3",
-                    "-C",
-                    "target-cpu=native",
-                    "-C",
-                    "relocation-model=pic",
-                    "-C",
-                    "panic=abort",
-                    "-o",
-                ])
+            let mut rustc_cmd = Command::new("rustc");
+            rustc_cmd.args([
+                "--edition",
+                "2024",
+                "--crate-type=staticlib",
+                "-C",
+                "opt-level=3",
+                "-C",
+                "relocation-model=pic",
+                "-C",
+                "panic=abort",
+            ]);
+            if !portable_mode {
+                rustc_cmd.args(["-C", "target-cpu=native"]);
+                // Work around upstream LLVM 20.1 VPScalarPHIRecipe SIGSEGV on x86_64 AVX-512 CPUs.
+                if cfg!(target_arch = "x86_64") {
+                    rustc_cmd.args(["-C", "target-feature=-avx512f"]);
+                }
+            }
+            let rustc_out = rustc_cmd
+                .arg("-o")
                 .arg(&lib_path)
                 .arg(&rs_path)
                 .output()
