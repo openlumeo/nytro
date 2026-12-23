@@ -7,7 +7,7 @@ name = "langchain-nytro"
 version = "0.1.0"
 description = "Formally verified Nytro kernels as LangChain tools (No-Proof-No-Tool)"
 readme = "README.md"
-license = { text = "Apache-2.0 OR MIT" }
+license = { text = "Nytro Non-Commercial Research License (Free for research; commercial use requires permission from info@openlumeo.com)" }
 requires-python = ">=3.9"
 dependencies = ["nytro>=2.3.0"]
 

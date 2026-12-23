@@ -19,7 +19,7 @@
   <a href="https://pypi.org/project/nytro/" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/pypi/pyversions/nytro" alt="Supported Python versions"></a>
   <a href="https://github.com/openlumeo/nytro/actions/workflows/ci.yml" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/github/actions/workflow/status/openlumeo/nytro/ci.yml?branch=main&label=CI" alt="CI status"></a>
   <a href="https://github.com/openlumeo/nytro/actions/workflows/integrations.yml" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/github/actions/workflow/status/openlumeo/nytro/integrations.yml?branch=main&label=integrations" alt="Integration tests"></a>
-  <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="License: Apache-2.0 OR MIT"></a>
+  <a href="#license"><img src="https://img.shields.io/badge/license-Free%20for%20Research%20%7C%20Commercial%20License-6e4fa6" alt="License: Free for Research, Commercial License Required"></a>
 </p>
 
 <p align="center">
@@ -324,7 +324,10 @@ We warmly welcome bug reports, new verified stdlib kernels, benchmark reproducti
 
 ## License
 
-Dual-licensed under your choice of the **[Apache License 2.0](LICENSE-APACHE)** or the **[MIT License](LICENSE-MIT)** ([`LICENSE`](LICENSE)).
+Nytro is licensed under the **[Nytro Non-Commercial Research License (v1.0)](LICENSE)**:
+
+- **Research & Non-Commercial Use (Free):** Free to use, study, modify, benchmark, and reproduce for non-commercial academic, educational, personal, and research purposes.
+- **Commercial Use (Permission / License Required):** Any commercial activity (including production or business deployment, trading/fintech production use, SaaS/hosted offerings, commercial product integration, or commercial redistribution) requires prior written permission and a commercial license from OpenLumeo. Please contact <a href="mailto:info@openlumeo.com" target="_blank" rel="noopener noreferrer"><strong>`info@openlumeo.com`</strong></a> for commercial licensing.
 
 ---
 

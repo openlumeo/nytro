@@ -221,7 +221,7 @@ jobs:
                       "type": "library",
                       "name": "nytro",
                       "version": os.environ.get("GH_REF_NAME", "dev").lstrip("v"),
-                      "licenses": [{"expression": "Apache-2.0 OR MIT"}],
+                      "licenses": [{"license": {"name": "Nytro Non-Commercial Research License (Free for research; commercial use requires permission from info@openlumeo.com)"}}],
                   },
               },
               "components": components,

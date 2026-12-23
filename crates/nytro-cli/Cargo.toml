@@ -2,7 +2,7 @@
 name = "nytro-cli"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 description = "Nytro v0 compiler: Python @verified subset -> Frozen PyVIR -> Tier-0 Flux Verifier (.pyrcert + .smt2) -> Bounds-Elided Rust + CPython abi3 .so"
 
 [lib]

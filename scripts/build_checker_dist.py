@@ -56,8 +56,8 @@ def build_checker_tarball(out_dir: Path | None = None) -> Path:
         ti.mtime = 1700000000
         tf.addfile(ti, io.BytesIO(bin_bytes))
 
-        # 2. Dual-license files (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`)
-        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+        # 2. License file (`LICENSE`)
+        for lic_name in ("LICENSE",):
             lic_path = ROOT / lic_name
             if lic_path.is_file():
                 lic_bytes = lic_path.read_bytes()

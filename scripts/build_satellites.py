@@ -62,7 +62,7 @@ def _render_metadata(meta: Dict[str, str], readme: str) -> bytes:
         f"Name: {meta['name']}",
         f"Version: {meta['version']}",
         f"Summary: {meta['description']}",
-        "License: Apache-2.0 OR MIT",
+        "License: Nytro Non-Commercial Research License (Free for research; commercial use requires permission from info@openlumeo.com)",
         f"Requires-Python: {meta['requires_python']}",
     ]
     if meta["dependencies"]:
@@ -111,7 +111,7 @@ def build_satellite(spec: Dict[str, object], out_dir: Path) -> Tuple[Path, Path]
         ).encode("utf-8")
         records.append(_zip_write(zf, f"{dist_info}/WHEEL", wheel_meta))
         records.append(_zip_write(zf, f"{dist_info}/top_level.txt", f"{pkg}\n".encode("utf-8")))
-        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+        for lic_name in ("LICENSE",):
             lic_p = ROOT / lic_name
             if lic_p.is_file():
                 lic_b = lic_p.read_bytes()
@@ -140,7 +140,7 @@ def build_satellite(spec: Dict[str, object], out_dir: Path) -> Tuple[Path, Path]
             fp = sdir / fname
             if fp.is_file():
                 add_bytes(f"{stem}/{fname}", fp.read_bytes())
-        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+        for lic_name in ("LICENSE",):
             lic_p = ROOT / lic_name
             if lic_p.is_file():
                 add_bytes(f"{stem}/{lic_name}", lic_p.read_bytes())
