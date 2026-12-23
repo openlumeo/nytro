@@ -15,7 +15,12 @@
 </p>
 
 <p align="center">
+  <a href="https://nytro.openlumeo.com/research/nytro-001"><img src="https://img.shields.io/badge/Read%20the%20research%20paper-Nytro%20001-0e6a47?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Read the Nytro research paper"></a>
+</p>
+
+<p align="center">
   <a href="https://nytro.openlumeo.com/">Website</a> ·
+  <a href="https://nytro.openlumeo.com/research/nytro-001">Research paper</a> ·
   <a href="#download">Download</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
@@ -34,6 +39,20 @@ pip install nytro
 - **Bad inputs stop early.** A failed length check raises before the loop writes anything.
 - **The proof can be audited.** The compiler emits a certificate that a separate tool, `nytro-check`, checks.
 - **Start small.** The core example needs only Python’s standard library, Nytro and a C compiler.
+
+## Research paper
+
+<a href="https://nytro.openlumeo.com/research/nytro-001"><img src="assets/nytro/research-paper.svg" width="100%" alt="Research paper Nytro 001: No Proof, No Binary. By Arpan Mondal, OpenLumeo."></a>
+
+The research behind Nytro is available at **[nytro.openlumeo.com/research/nytro-001](https://nytro.openlumeo.com/research/nytro-001)**.
+
+**[Nytro: A Proof-Carrying, Zero-Dependency Native Python Compiler with Minimal Trusted Verification Across CPU, Metal, and Zero-SDK CUDA PTX](https://nytro.openlumeo.com/research/nytro-001)**, by Arpan Mondal (OpenLumeo).
+
+It covers:
+
+- **The proof rules.** 22 safety rules for memory bounds, integer overflow, floating point, termination, races and constant-time code.
+- **The trusted checker.** `nytro-check` audits each certificate independently of the compiler, before the binary is loaded.
+- **The measurements.** Live results on Apple M3 Pro and NVIDIA A100, with the paper's stated limitations.
 
 ## Download
 
