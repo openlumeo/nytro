@@ -132,7 +132,10 @@ fn emit_c_abi3_shim_all(
     );
     let _ = writeln!(
         &mut out,
-        "static inline int pyr_mul_overflow_size(size_t a, size_t b, size_t *out) {{\n\
+        "#if defined(_MSC_VER) && !defined(__clang__)\n\
+         /* Pure-C overflow helpers (portable across MSVC, GCC & Clang; avoids __muloti4 on Linux aarch64). */\n\
+         #endif\n\
+         static inline int pyr_mul_overflow_size(size_t a, size_t b, size_t *out) {{\n\
              if (a != 0 && b > ((size_t)-1) / a) return 1;\n\
              *out = a * b; return 0;\n\
          }}\n\

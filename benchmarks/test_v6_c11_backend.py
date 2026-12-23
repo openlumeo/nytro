@@ -52,7 +52,9 @@ def build_pair(example_rel: str, c_dir: Path, r_dir: Path):
     c_cmd = [str(CLI), "build", str(py_file), "--out-dir", str(c_dir), "--backend", "c"]
     if py_inc:
         c_cmd.extend(["--python-include", py_inc])
-    subprocess.run(c_cmd, check=True, capture_output=True, text=True)
+    c_res = subprocess.run(c_cmd, capture_output=True, text=True)
+    if c_res.returncode != 0:
+        raise RuntimeError(f"C11 build failed ({c_cmd}):\nSTDOUT:\n{c_res.stdout}\nSTDERR:\n{c_res.stderr}")
     t_c = (time.perf_counter() - t0) * 1000.0
 
     t0 = time.perf_counter()
@@ -69,7 +71,9 @@ def build_pair(example_rel: str, c_dir: Path, r_dir: Path):
     ]
     if py_inc:
         r_cmd.extend(["--python-include", py_inc])
-    subprocess.run(r_cmd, check=True, capture_output=True, text=True)
+    r_res = subprocess.run(r_cmd, capture_output=True, text=True)
+    if r_res.returncode != 0:
+        raise RuntimeError(f"Rust build failed ({r_cmd}):\nSTDOUT:\n{r_res.stdout}\nSTDERR:\n{r_res.stderr}")
     t_r = (time.perf_counter() - t0) * 1000.0
 
     c_so = c_dir / f"{mod_name}.abi3.so"
