@@ -132,14 +132,15 @@ fn emit_c_abi3_shim_all(
     );
     let _ = writeln!(
         &mut out,
-        "#if defined(_MSC_VER) && !defined(__clang__)\n\
-         static inline int pyr_mul_overflow_size(size_t a, size_t b, size_t *out) {{\n\
+        "static inline int pyr_mul_overflow_size(size_t a, size_t b, size_t *out) {{\n\
              if (a != 0 && b > ((size_t)-1) / a) return 1;\n\
              *out = a * b; return 0;\n\
          }}\n\
-         #else\n\
-         #define pyr_mul_overflow_size(a, b, out) __builtin_mul_overflow((a), (b), (out))\n\
-         #endif"
+         static inline int pyr_mul_overflow_i64_nonneg(int64_t a, int64_t b, int64_t *out) {{\n\
+             if (a < 0 || b < 0) return 1;\n\
+             if (a > 0 && b > INT64_MAX / a) return 1;\n\
+             *out = a * b; return 0;\n\
+         }}"
     );
     let _ = writeln!(
         &mut out,
@@ -324,7 +325,7 @@ fn emit_c_abi3_shim_all(
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           size_t dl_blen = 0;\n\
-         \x20           if (__builtin_mul_overflow((size_t)n, (size_t)itemsize, &dl_blen)) {{\n\
+         \x20           if (pyr_mul_overflow_size((size_t)n, (size_t)itemsize, &dl_blen)) {{\n\
          \x20               PyErr_Format(PyExc_OverflowError, \"%s: DLPack `%s` byte size overflow\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
@@ -372,7 +373,7 @@ fn emit_c_abi3_shim_all(
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           size_t ar_off_bytes = 0, ar_blen = 0;\n\
-         \x20           if (__builtin_mul_overflow((size_t)ar->offset, (size_t)itemsize, &ar_off_bytes) || __builtin_mul_overflow((size_t)ar->length, (size_t)itemsize, &ar_blen)) {{\n\
+         \x20           if (pyr_mul_overflow_size((size_t)ar->offset, (size_t)itemsize, &ar_off_bytes) || pyr_mul_overflow_size((size_t)ar->length, (size_t)itemsize, &ar_blen)) {{\n\
          \x20               PyErr_Format(PyExc_OverflowError, \"%s: Arrow `%s` byte size overflow\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
@@ -461,7 +462,7 @@ fn emit_c_abi3_shim_all(
          \x20           int64_t c = mt->dl_tensor.shape[1];\n\
          \x20           int64_t total2 = 0;\n\
          \x20           size_t dl2_blen = 0;\n\
-         \x20           if (r < 0 || c < 0 || __builtin_mul_overflow(r, c, &total2) || __builtin_mul_overflow((size_t)total2, (size_t)itemsize, &dl2_blen) || (total2 > 0 && !mt->dl_tensor.data)) {{\n\
+         \x20           if (r < 0 || c < 0 || pyr_mul_overflow_i64_nonneg(r, c, &total2) || pyr_mul_overflow_size((size_t)total2, (size_t)itemsize, &dl2_blen) || (total2 > 0 && !mt->dl_tensor.data)) {{\n\
          \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack 2D `%s` has invalid shape, overflow, or NULL data\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
@@ -553,7 +554,7 @@ fn emit_c_abi3_shim_all(
          \x20           int64_t d2 = mt->dl_tensor.shape[2];\n\
          \x20           int64_t d12 = 0, total3 = 0;\n\
          \x20           size_t dl3_blen = 0;\n\
-         \x20           if (d0 < 0 || d1 < 0 || d2 < 0 || __builtin_mul_overflow(d1, d2, &d12) || __builtin_mul_overflow(d0, d12, &total3) || __builtin_mul_overflow((size_t)total3, (size_t)itemsize, &dl3_blen) || (total3 > 0 && !mt->dl_tensor.data)) {{\n\
+         \x20           if (d0 < 0 || d1 < 0 || d2 < 0 || pyr_mul_overflow_i64_nonneg(d1, d2, &d12) || pyr_mul_overflow_i64_nonneg(d0, d12, &total3) || pyr_mul_overflow_size((size_t)total3, (size_t)itemsize, &dl3_blen) || (total3 > 0 && !mt->dl_tensor.data)) {{\n\
          \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack 3D `%s` has invalid shape, overflow, or NULL data\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\

@@ -338,8 +338,9 @@ PYR_RT_API int32_t nytro_strided_guard(
         __int128 extent = (__int128)(shape[i] - 1);
         __int128 st = (__int128)strides[i];
         if (extent > 0) {
-            __int128 span = 0;
-            if (__builtin_mul_overflow(extent, st, &span)) return -1;
+            /* Both extent (<= INT64_MAX - 1) and st (int64_t) are 64-bit, so their __int128 product
+             * is strictly < 2^126 < INT128_MAX and cannot overflow (avoids Clang __muloti4 on Linux aarch64). */
+            __int128 span = extent * st;
             if (span < 0) {
                 if (__builtin_add_overflow(min_off, span, &min_off)) return -1;
             } else {
@@ -371,8 +372,8 @@ PYR_RT_API int32_t nytro_strided_guard(
                 /* Self-aliasing detected (broadcast stride=0 or overlapping sub-element stride)! */
                 return -1;
             }
-            __int128 add = 0;
-            if (__builtin_mul_overflow(ax_stride[i], ax_extent[i], &add)) return -1;
+            /* ax_stride[i] <= 2^63 and ax_extent[i] <= 2^63 - 2 -> exact in __int128 without __muloti4. */
+            __int128 add = ax_stride[i] * ax_extent[i];
             if (__builtin_add_overflow(max_lower_span, add, &max_lower_span)) return -1;
         }
     }
