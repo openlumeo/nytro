@@ -257,7 +257,24 @@ def main() -> int:
         os.symlink(str(victim), str(sym_root / ".cursor" / "mcp.json"))
         assert mcp_setup.run_install("cursor", project_root=sym_root) == 1
         assert victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
-        print("  [PASS] Gate 6/6: `nytro mcp status`, safe-merge install & symlink refusal verified")
+        print("  [PASS] Gate 6/7: `nytro mcp status`, safe-merge install & symlink refusal verified")
+
+        # 7. Repo MCP discovery manifests (`server.json`, `.well-known/mcp/server.json`, `.mcp.json`) lockstep
+        srv_root = ROOT / "server.json"
+        srv_wk = ROOT / ".well-known" / "mcp" / "server.json"
+        dot_mcp = ROOT / ".mcp.json"
+        assert srv_root.is_file() and srv_wk.is_file() and dot_mcp.is_file(), "Missing MCP discovery manifests"
+        assert srv_root.read_text(encoding="utf-8") == srv_wk.read_text(encoding="utf-8"), (
+            "server.json and .well-known/mcp/server.json drifted!"
+        )
+        manifest = json.loads(srv_root.read_text(encoding="utf-8"))
+        assert manifest["version"] == res_init["serverInfo"]["version"]
+        assert manifest["tools"] == tools, "server.json tools drifted from live nytro-mcp!"
+        assert manifest["resources"] == resources, "server.json resources drifted from live nytro-mcp!"
+        assert manifest["prompts"] == prompts, "server.json prompts drifted from live nytro-mcp!"
+        dot_cfg = json.loads(dot_mcp.read_text(encoding="utf-8"))
+        assert dot_cfg["mcpServers"]["nytro"]["command"] == "nytro-mcp"
+        print("  [PASS] Gate 7/7: server.json, .well-known/mcp/server.json & .mcp.json match live nytro-mcp 1:1")
 
     print("\nALL v58 FULL MCP SERVER TESTS PASSED!")
     return 0

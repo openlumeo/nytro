@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "nytro": {
+      "type": "stdio",
+      "command": "nytro-mcp",
+      "args": []
+    }
+  }
+}

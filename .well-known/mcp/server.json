@@ -1,0 +1,394 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.openlumeo/nytro",
+  "title": "Nytro MCP Server",
+  "description": "Zero-dependency MCP server for formally verified, C++/GPU-speed Python (@verified): 22 safety rules, <20 ms Z3 counterexamples, CEGIS repair, Safe VM oracle fuzzing, and No-Proof-No-Binary native builds.",
+  "version": "3.0.0",
+  "protocolVersion": "2025-03-26",
+  "websiteUrl": "https://nytro.openlumeo.com/docs/mcp",
+  "repository": {
+    "url": "https://github.com/openlumeo/nytro",
+    "source": "github"
+  },
+  "transport": "stdio",
+  "server": {
+    "name": "nytro-mcp",
+    "version": "3.0.0",
+    "command": "nytro-mcp",
+    "args": []
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "nytro",
+      "version": "3.0.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "nytro-mcp",
+          "description": "Run the bundled zero-dependency nytro-mcp stdio server"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "NYTRO_STRICT_FP",
+          "description": "Set to 1 to enforce bit-exact cross-architecture floating-point replay (-ffp-contract=off)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "NYTRO_BACKEND",
+          "description": "Default codegen backend for nytro_build (c, metal, cuda, or rust)",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "NYTRO_MCP_ALLOW_CUSTOM_TOOLCHAIN",
+          "description": "Set to 1 to opt in to custom runtime_lib or python_include overrides (locked off by default)",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    }
+  ],
+  "capabilities": {
+    "tools": {
+      "listChanged": false
+    },
+    "resources": {
+      "subscribe": false,
+      "listChanged": false
+    },
+    "prompts": {
+      "listChanged": false
+    }
+  },
+  "instructions": "Nytro compiles @verified Python functions to native C11, Apple Metal, or NVIDIA PTX with mathematical proofs before execution (No Proof, No Binary). Workflow: (1) call nytro_doctor to inspect available backends and Z3; (2) read nytro://guide/quickstart or call nytro_list_stdlib before writing new kernels; (3) call nytro_verify or nytro_explain on your @verified Python code (via `source` or `file_path`); (4) if verification fails, inspect the exact Z3 counterexample or call nytro_repair; (5) call nytro_audit_spec to ensure non-vacuous specs; (6) call nytro_build to emit a verified .abi3.so + .pyrcert + .pyvir + .smt2 bundle, and verify artifacts with nytro_check_cert.",
+  "tools": [
+    {
+      "name": "nytro_verify",
+      "description": "Verify a @verified Python module via Tier-0 Flux + independent nytro-checker, returning structured JSON counterexamples on failure. Accepts either inline `source` or a local `file_path`.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "module_name": {
+            "type": "string",
+            "description": "Valid Python/C module identifier (optional if file_path is provided)"
+          },
+          "source": {
+            "type": "string",
+            "description": "Inline @verified Python source code"
+          },
+          "file_path": {
+            "type": "string",
+            "description": "Safe path to a local .py file containing @verified functions"
+          }
+        }
+      }
+    },
+    {
+      "name": "nytro_audit_spec",
+      "description": "Run anti-gaming spec audit (non-vacuity, constant-stub rejection, unwritten MutSlice detection, bounds/SIMD coverage). Accepts `source` or `file_path`.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "module_name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "name": "nytro_repair",
+      "description": "Multi-step Counterexample-Guided (CEGIS) repair: diagnose failing @verified Python code with Z3 concrete models, synthesize a sound patch, and re-verify + audit. Accepts `source` or `file_path`.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "module_name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "name": "nytro_explain",
+      "description": "Explain a @verified Python failure with Rust-style caret diagnostics, Z3 concrete counterexample models, 1-line fix-it suggestions, and an optional verified candidate patch. Accepts `source` or `file_path`.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "module_name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
+      "name": "nytro_check_cert",
+      "description": "Run the standalone zero-compiler-trust nytro-checker TCB on a .pyrcert + .pyvir pair (and optional .abi3.so SHA-256 digest).",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "cert_path": {
+            "type": "string"
+          },
+          "pyvir_path": {
+            "type": "string"
+          },
+          "so_path": {
+            "type": "string",
+            "description": "Optional compiled .abi3.so path to compute SHA-256 digest"
+          }
+        },
+        "required": [
+          "cert_path",
+          "pyvir_path"
+        ]
+      }
+    },
+    {
+      "name": "nytro_build",
+      "description": "No-Proof-No-Binary builder: verify, anti-gaming audit, check cert, and compile a CPython abi3 .abi3.so native extension (C11, Apple Metal, NVIDIA CUDA PTX, or Rust). Accepts `source` or `file_path`.",
+      "annotations": {
+        "readOnlyHint": false,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "module_name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "out_dir": {
+            "type": "string"
+          },
+          "backend": {
+            "type": "string",
+            "enum": [
+              "c",
+              "c11",
+              "metal",
+              "cuda",
+              "rust"
+            ]
+          },
+          "strict_fp": {
+            "type": "boolean",
+            "description": "Enable bit-exact cross-arch FP replay (-ffp-contract=off, zero FP reassociation)"
+          },
+          "runtime_lib": {
+            "type": "string"
+          },
+          "python_include": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "out_dir"
+        ]
+      }
+    },
+    {
+      "name": "nytro_doctor",
+      "description": "Inspect local environment: OS, CPU architecture, C compiler, Z3/CVC5 SMT solver, Python headers, Apple Metal / NVIDIA CUDA availability, and supported Nytro backends.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    },
+    {
+      "name": "nytro_fuzz_oracle",
+      "description": "Run Nytro's zero-unsafe PyVIR Reference VM Oracle on random contract-satisfying inputs to check runtime behavior and generate differential test vectors.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "module_name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "file_path": {
+            "type": "string"
+          },
+          "fn_name": {
+            "type": "string",
+            "description": "Name of the @verified function to fuzz"
+          },
+          "cases": {
+            "type": "integer",
+            "description": "Number of oracle vectors to generate (1..2000, default 25)"
+          }
+        },
+        "required": [
+          "fn_name"
+        ]
+      }
+    },
+    {
+      "name": "nytro_list_stdlib",
+      "description": "List Nytro's built-in pre-verified drop-in modules and kernels (Quant/FinTech, Risk, Ledger, ML/PyTorch, Security/Codecs, Arrow/Polars UDFs) so agents can reuse proved primitives directly.",
+      "annotations": {
+        "readOnlyHint": true,
+        "idempotentHint": true
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "category": {
+            "type": "string",
+            "enum": [
+              "all",
+              "finance",
+              "risk",
+              "ledger",
+              "ml",
+              "security",
+              "data"
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "resources": [
+    {
+      "uri": "nytro://guide/quickstart",
+      "name": "Nytro @verified Quickstart & Syntax",
+      "description": "Core @verified Python types, contracts (requires/ensures/decreases), loops, and workflow.",
+      "mimeType": "text/markdown"
+    },
+    {
+      "uri": "nytro://guide/rules",
+      "name": "Nytro 22 Formal Safety Rules & Diagnostics",
+      "description": "All 22 proof obligations, common rejection codes, and how to discharge each rule.",
+      "mimeType": "text/markdown"
+    },
+    {
+      "uri": "nytro://cookbook/quant",
+      "name": "Quant & FinTech Cookbook",
+      "description": "Verified fixed-point VWAP, Black-Scholes FP_FINITE, order-book matching, --strict-fp replay, and SR 11-7 audit-report.",
+      "mimeType": "text/markdown"
+    },
+    {
+      "uri": "nytro://cookbook/ml",
+      "name": "ML, PyTorch & GPU (Metal/CUDA) Cookbook",
+      "description": "Verified SwiGLU, FlashAttention-2, zero-SDK NVIDIA PTX, Apple Metal, and nytro.torch_nn / patch_huggingface.",
+      "mimeType": "text/markdown"
+    },
+    {
+      "uri": "nytro://cookbook/security",
+      "name": "Backend & Security Cookbook",
+      "description": "Bounds-proved LZ4, RFC 1951 DEFLATE, UTF-8 validation, RULE CONSTANT_TIME crypto, and pre-dlopen tamper checks.",
+      "mimeType": "text/markdown"
+    },
+    {
+      "uri": "nytro://cookbook/data",
+      "name": "Data & Analytics (Arrow/Polars/DuckDB) Cookbook",
+      "description": "Zero-copy @verified_udf over Apache Arrow C Data Interface with null bitmaps and non-zero slice offsets.",
+      "mimeType": "text/markdown"
+    }
+  ],
+  "prompts": [
+    {
+      "name": "verify_and_optimize",
+      "description": "Convert a slow Python function or file to @verified Nytro, verify with Z3, repair any counterexamples, and build a native .abi3.so.",
+      "arguments": [
+        {
+          "name": "target",
+          "description": "File path or function description to verify and optimize",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "quant_kernel",
+      "description": "Design and prove an overflow-free, NaN-free Quant/FinTech kernel with --strict-fp cross-arch determinism.",
+      "arguments": [
+        {
+          "name": "task",
+          "description": "Quant or FinTech calculation (e.g. rolling VWAP, Black-Scholes Greeks, pre-trade risk check)",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "security_parser",
+      "description": "Write a bounds-proved, termination-proved zero-alloc byte parser or constant-time crypto primitive.",
+      "arguments": [
+        {
+          "name": "format",
+          "description": "Protocol, codec, or cryptographic primitive to implement",
+          "required": true
+        }
+      ]
+    },
+    {
+      "name": "audit_proof_bundle",
+      "description": "Audit an existing Nytro build bundle (.pyrcert, .pyvir, .abi3.so) using standalone nytro_check_cert and summarize all proved safety properties.",
+      "arguments": [
+        {
+          "name": "bundle_dir",
+          "description": "Directory containing the Nytro artifacts",
+          "required": true
+        }
+      ]
+    }
+  ]
+}
