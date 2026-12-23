@@ -1,5 +1,7 @@
 # Nytro Verification & TCB Architecture
 
+[Nytro website](https://nytro.openlumeo.com/)
+
 ## Trusted Computing Base (TCB)
 
 Nytro separates **proof synthesis** (untrusted compiler) from **proof checking** (minimal zero-dependency TCB):

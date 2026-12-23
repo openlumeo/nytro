@@ -1,5 +1,7 @@
 # Quant & FinTech Cookbook
 
+[Nytro website](https://nytro.openlumeo.com/)
+
 **Who this guide is for:** Quantitative researchers, execution/risk engineers, FinTech ledger architects, and model-risk validation teams (SR 11-7 / MiFID II).
 
 **What Nytro solves for you:**

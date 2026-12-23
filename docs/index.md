@@ -1,5 +1,7 @@
 # Nytro (`v3.0.0`) — Formally Verified Everyday Python
 
+[Nytro website](https://nytro.openlumeo.com/)
+
 **Speed without compromise. Security without trust.**
 
 Nytro compiles everyday `@verified` Python functions and `@verified_struct` records through a frozen canonical IR (`PyVIR`) into **bounds-elided, data-race-free native C11, Apple Metal GPU, Rust, and zero-CUDA-SDK NVIDIA PTX 8.0** extensions — **only after** mathematically proving safety and binding every binary to a cryptographic `.pyrcert` certificate audited by the standalone, zero-dependency **`nytro-check`** TCB and live **Z3 SMT-LIB 2.6** (`unsat`).

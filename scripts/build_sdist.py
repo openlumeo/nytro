@@ -94,7 +94,7 @@ def render_pkg_info(version: str) -> bytes:
         f"Home-page: https://github.com/openlumeo/nytro\n"
         f"Author: Nytro Contributors\n"
         f"License: Apache-2.0 OR MIT\n"
-        f"Project-URL: Homepage, https://github.com/openlumeo/nytro\n"
+        f"Project-URL: Homepage, https://nytro.openlumeo.com/\n"
         f"Project-URL: Repository, https://github.com/openlumeo/nytro\n"
         f"Project-URL: Issues, https://github.com/openlumeo/nytro/issues\n"
         f"Requires-Python: >=3.9\n"

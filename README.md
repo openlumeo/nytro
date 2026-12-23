@@ -1,4 +1,4 @@
-<h1 align="center"><a href="https://openlumeo.com/"><img src="assets/nytro/nytro-banner.svg" width="100%" alt="Nytro by OpenLumeo · Verified native kernels for Python"></a></h1>
+<h1 align="center"><a href="https://nytro.openlumeo.com/"><img src="assets/nytro/nytro-banner.svg" width="100%" alt="Nytro by OpenLumeo · Verified native kernels for Python"></a></h1>
 
 <p align="center">
   <a href="https://discord.gg/tBz9fPC3V"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white" alt="Join the Discord server"></a>
@@ -11,10 +11,11 @@
   <a href="https://github.com/openlumeo/nytro/actions/workflows/integrations.yml"><img src="https://img.shields.io/github/actions/workflow/status/openlumeo/nytro/integrations.yml?branch=main&label=integrations" alt="Integration tests"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="License: Apache-2.0 OR MIT"></a>
   <a href="https://github.com/openlumeo/nytro/tree/main/docs"><img src="https://img.shields.io/badge/docs-read-0b7285?logo=readthedocs&logoColor=white" alt="Documentation"></a>
-  <a href="https://openlumeo.com/"><img src="https://img.shields.io/badge/website-openlumeo.com-118d4f?logo=googlechrome&logoColor=white" alt="OpenLumeo website"></a>
+  <a href="https://nytro.openlumeo.com/"><img src="https://img.shields.io/badge/website-nytro.openlumeo.com-118d4f?logo=googlechrome&logoColor=white" alt="Nytro website"></a>
 </p>
 
 <p align="center">
+  <a href="https://nytro.openlumeo.com/">Website</a> ·
   <a href="#download">Download</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
@@ -24,13 +25,8 @@
 
 ## Install with pip
 
-macOS, Linux and WSL:
-
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --only-binary=:all: "nytro==3.0.0"
-nytro doctor
+pip install nytro
 ```
 
 **Nytro compiles typed Python functions to native code.** Put `@verified` on a function, declare what its inputs must satisfy, and keep the rest of your application in ordinary Python. It targets C11, Rust, Metal and experimental CUDA.

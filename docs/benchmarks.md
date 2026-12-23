@@ -1,5 +1,7 @@
 # Reproducible Benchmarks & Hardware Receipts (`v3.0.0`)
 
+[Nytro website](https://nytro.openlumeo.com/)
+
 Every benchmark on this page was **live-measured** on real hardware — never extrapolated — and clearly tagged with its exact machine, driver/compiler versions, and verification boundary. Local Apple Silicon LLM numbers are backed by **SHA-256-pinned hardware receipts** in `benchmarks/baselines/` checked on every commit by `python3 scripts/sync_docs_numbers.py --check`.
 
 > **Honest Proof Boundary:** All Nytro kernels below are mathematically proved safe on frozen `PyVIR` and independently audited by `nytro-check` + live Z3 SMT (**30/30 modules, 2,504 obligations, 1,397/1,397 VCs `unsat`**). Backend lowering (`PyVIR → C11 / Rust / Metal / CUDA PTX`) is validated via 4-way differential parity + optional TCB-bound `PyVIR → C11` translation validation (`nytro-check --tv`).

@@ -1,5 +1,7 @@
 # Installation & Quickstart (`v3.0.0`)
 
+[Nytro website](https://nytro.openlumeo.com/)
+
 Nytro ships as a self-contained **`~2.32 MiB` wheel** with **zero external Python or Rust runtime dependencies**. Only a standard system C compiler (`clang` or `gcc`) is needed when compiling new `@verified` kernels on the fly.
 
 ---

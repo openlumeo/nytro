@@ -56,7 +56,7 @@ torch = ["numpy>=1.24", "torch>=2.2"]
 dev = ["numpy>=1.24"]
 
 [project.urls]
-Homepage = "https://github.com/openlumeo/nytro"
+Homepage = "https://nytro.openlumeo.com/"
 Repository = "https://github.com/openlumeo/nytro"
 Issues = "https://github.com/openlumeo/nytro/issues"
 Documentation = "https://github.com/openlumeo/nytro/tree/main/docs"

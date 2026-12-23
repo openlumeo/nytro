@@ -1,5 +1,7 @@
 # IDE (`nytro lsp`), AI Agents (MCP v2) & GitHub CI Guide
 
+[Nytro website](https://nytro.openlumeo.com/)
+
 **Who this guide is for:** Platform/DevEx teams, AI coding-agent users (Claude Code, Cursor, Antigravity, LangChain), and CI/CD owners enforcing mathematical safety on every pull request.
 
 **What Nytro solves for you:**
