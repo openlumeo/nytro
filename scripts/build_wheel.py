@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Zero-dependency PEP 427 self-contained platform wheel builder for PyRattle.
+"""Zero-dependency PEP 427 self-contained platform wheel builder for Nytro.
 
-Builds release Rust binaries (`pyrattle`, `pyrattle-check`, `pyrattle-mcp`, and
-`libpyrattle_runtime.a`) and packages them alongside the pure-Python `pyrattle`
+Builds release Rust binaries (`nytro`, `nytro-check`, `nytro-mcp`, and
+`libnytro_runtime.a`) and packages them alongside the pure-Python `nytro`
 package into a single self-contained platform wheel:
 
-    dist/pyrattle-<version>-py3-none-<platform_tag>.whl
+    dist/nytro-<version>-py3-none-<platform_tag>.whl
 
 and writes `dist/SHA256SUMS.txt`. Uses only the Python standard library so it works
 fully offline with zero external build dependencies.
@@ -81,14 +81,14 @@ def add_bytes(
 
 def build_tiny_c11_runtime_archive(work_dir: Path, *, portable: bool = False) -> Path:
     """Compile pure-C11 Active Borrow Registry (~8 KB) instead of 18 MB Rust-libstd staticlib."""
-    csrc = ROOT / "crates" / "pyrattle-runtime" / "csrc" / "pyrattle_runtime.c"
+    csrc = ROOT / "crates" / "nytro-runtime" / "csrc" / "nytro_runtime.c"
     if not csrc.is_file():
         raise FileNotFoundError(f"Missing C11 runtime source: {csrc}")
     cc = os.environ.get("CC") or ("clang" if shutil.which("clang") else "cc")
-    obj = work_dir / "pyrattle_runtime.o"
-    arc = work_dir / "libpyrattle_runtime.a"
+    obj = work_dir / "nytro_runtime.o"
+    arc = work_dir / "libnytro_runtime.a"
     cflags = [cc, "-std=gnu11", "-O3", "-fPIC"]
-    if not portable and os.environ.get("PYRATTLE_PORTABLE", "0") != "1":
+    if not portable and os.environ.get("NYTRO_PORTABLE", "0") != "1":
         pass  # Keep runtime archive maximally portable across CPUs by default
     cflags.extend(["-c", str(csrc), "-o", str(obj)])
     subprocess.run(cflags, check=True)
@@ -110,7 +110,7 @@ def build_wheel(
         print("[build-wheel] Running `cargo build --release`...")
         env = os.environ.copy()
         if portable:
-            env["PYRATTLE_PORTABLE"] = "1"
+            env["NYTRO_PORTABLE"] = "1"
         subprocess.run(
             ["cargo", "build", "--release", "--manifest-path", str(ROOT / "Cargo.toml")],
             env=env,
@@ -120,9 +120,9 @@ def build_wheel(
     release_dir = ROOT / "target" / "release"
     ext = ".exe" if sys.platform == "win32" else ""
     exe_binaries = [
-        (f"pyrattle{ext}", 0o100755),
-        (f"pyrattle-check{ext}", 0o100755),
-        (f"pyrattle-mcp{ext}", 0o100755),
+        (f"nytro{ext}", 0o100755),
+        (f"nytro-check{ext}", 0o100755),
+        (f"nytro-mcp{ext}", 0o100755),
     ]
     for name, _ in exe_binaries:
         path = release_dir / name
@@ -131,7 +131,7 @@ def build_wheel(
                 f"Missing release artifact: {path}. Run without --skip-cargo or run `cargo build --release`."
             )
 
-    py_dir = ROOT / "python" / "pyrattle"
+    py_dir = ROOT / "python" / "nytro"
     py_files = sorted(
         p for p in py_dir.rglob("*.py") if p.is_file() and "__pycache__" not in p.parts
     )
@@ -139,25 +139,25 @@ def build_wheel(
         raise FileNotFoundError(f"No Python files found in {py_dir}")
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    wheel_name = f"pyrattle-{version}-py3-none-{tag}.whl"
+    wheel_name = f"nytro-{version}-py3-none-{tag}.whl"
     wheel_path = out_dir / wheel_name
-    dist_info = f"pyrattle-{version}.dist-info"
+    dist_info = f"nytro-{version}.dist-info"
 
     readme_text = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
     metadata = (
         f"Metadata-Version: 2.1\n"
-        f"Name: pyrattle\n"
+        f"Name: nytro\n"
         f"Version: {version}\n"
         f"Summary: Formally verified, proof-carrying, bounds-elided native Python kernels with "
         f"zero-rustc C11/LLVM & Apple Metal backends, CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry\n"
-        f"Home-page: https://github.com/pyrattle/pyrattle\n"
-        f"Author: PyRattle Contributors\n"
+        f"Home-page: https://github.com/nytro-lang/nytro\n"
+        f"Author: Nytro Contributors\n"
         f"License: Apache-2.0 OR MIT\n"
-        f"Project-URL: Homepage, https://github.com/pyrattle/pyrattle\n"
-        f"Project-URL: Repository, https://github.com/pyrattle/pyrattle\n"
-        f"Project-URL: Issues, https://github.com/pyrattle/pyrattle/issues\n"
-        f"Project-URL: Documentation, https://github.com/pyrattle/pyrattle/tree/main/docs\n"
-        f"Project-URL: Changelog, https://github.com/pyrattle/pyrattle/blob/main/CHANGELOG.md\n"
+        f"Project-URL: Homepage, https://github.com/nytro-lang/nytro\n"
+        f"Project-URL: Repository, https://github.com/nytro-lang/nytro\n"
+        f"Project-URL: Issues, https://github.com/nytro-lang/nytro/issues\n"
+        f"Project-URL: Documentation, https://github.com/nytro-lang/nytro/tree/main/docs\n"
+        f"Project-URL: Changelog, https://github.com/nytro-lang/nytro/blob/main/CHANGELOG.md\n"
         f"Keywords: formal-verification,compiler,python,smt,z3,abi3,metal,gpu,pytorch,llm,simd,memory-safety\n"
         f"Classifier: Development Status :: 4 - Beta\n"
         f"Classifier: Intended Audience :: Developers\n"
@@ -194,20 +194,20 @@ def build_wheel(
 
     wheel_meta = (
         f"Wheel-Version: 1.0\n"
-        f"Generator: pyrattle-build-wheel ({version})\n"
+        f"Generator: nytro-build-wheel ({version})\n"
         f"Root-Is-Purelib: false\n"
         f"Tag: py3-none-{tag}\n"
     ).encode("utf-8")
 
     entry_points = (
         "[console_scripts]\n"
-        "pyrattle = pyrattle._cli:main_cli\n"
-        "pyrattle-check = pyrattle._cli:main_check\n"
-        "pyrattle-mcp = pyrattle._cli:main_mcp\n"
-        "pyrattle-serve = pyrattle.serve:main\n"
+        "nytro = nytro._cli:main_cli\n"
+        "nytro-check = nytro._cli:main_check\n"
+        "nytro-mcp = nytro._cli:main_mcp\n"
+        "nytro-serve = nytro.serve:main\n"
     ).encode("utf-8")
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_rt_build_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_rt_build_") as td:
         rt_arc = build_tiny_c11_runtime_archive(Path(td), portable=portable)
         rt_bytes = rt_arc.read_bytes()
 
@@ -215,18 +215,18 @@ def build_wheel(
     with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for py_file in py_files:
             rel = py_file.relative_to(py_dir).as_posix()
-            add_bytes(zf, records, f"pyrattle/{rel}", py_file.read_bytes(), mode=0o100644)
+            add_bytes(zf, records, f"nytro/{rel}", py_file.read_bytes(), mode=0o100644)
 
         for kname in ("ml_llama3_verified.py", "verified_gguf_bpe.py", "verified_serving_kernels.py"):
             ksrc = ROOT / "examples" / kname
             if ksrc.is_file():
-                add_bytes(zf, records, f"pyrattle/llm/{kname}", ksrc.read_bytes(), mode=0o100644)
+                add_bytes(zf, records, f"nytro/llm/{kname}", ksrc.read_bytes(), mode=0o100644)
 
         for bin_name, mode in exe_binaries:
             data = (release_dir / bin_name).read_bytes()
-            add_bytes(zf, records, f"pyrattle/_bin/{bin_name}", data, mode=mode)
+            add_bytes(zf, records, f"nytro/_bin/{bin_name}", data, mode=mode)
 
-        add_bytes(zf, records, "pyrattle/_bin/libpyrattle_runtime.a", rt_bytes, mode=0o100644)
+        add_bytes(zf, records, "nytro/_bin/libnytro_runtime.a", rt_bytes, mode=0o100644)
 
         add_bytes(zf, records, f"{dist_info}/METADATA", metadata, mode=0o100644)
         add_bytes(zf, records, f"{dist_info}/WHEEL", wheel_meta, mode=0o100644)
@@ -264,12 +264,12 @@ def build_wheel(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build self-contained PEP 427 wheel for PyRattle")
+    parser = argparse.ArgumentParser(description="Build self-contained PEP 427 wheel for Nytro")
     parser.add_argument("--skip-cargo", action="store_true", help="Skip `cargo build --release`")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist", help="Output directory (default: dist/)")
     parser.add_argument("--plat-tag", type=str, default=None, help="Override PEP 427 platform tag")
     parser.add_argument("--manylinux", action="store_true", help="Use manylinux_2_28_* tag on Linux hosts")
-    parser.add_argument("--portable", action="store_true", help="Enable PYRATTLE_PORTABLE=1 during Cargo/runtime build")
+    parser.add_argument("--portable", action="store_true", help="Enable NYTRO_PORTABLE=1 during Cargo/runtime build")
     args = parser.parse_args()
     build_wheel(
         out_dir=args.out_dir,

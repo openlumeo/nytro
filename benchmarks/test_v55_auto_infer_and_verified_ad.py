@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""PyRattle v3.0.0 Symbolic Auto-Contract Inference (`infer=True`) & Verified Reverse-Mode AD (`autograd=True`).
+"""Nytro v3.0.0 Symbolic Auto-Contract Inference (`infer=True`) & Verified Reverse-Mode AD (`autograd=True`).
 
 Gates:
   1. Zero-annotation `@verified(infer=True)` kernels (1D AXPY, 2D scaled copy, sqrt-div norm)
-     automatically synthesize minimal sufficient `requires(...)` contracts, pass `pyrattle-check`
+     automatically synthesize minimal sufficient `requires(...)` contracts, pass `nytro-check`
      + live Z3 `unsat`, and execute natively with bit-exact results.
   2. Zero-TCB-weakening red-team: an inherently buggy OOB kernel (`x[i + 1]` on `range(len(x))`)
-     decorated with `@verified(infer=True)` is STILL rejected by `pyrattle-check`!
+     decorated with `@verified(infer=True)` is STILL rejected by `nytro-check`!
   3. Formally verified reverse-mode AD (`@verified(autograd=True)`):
      synthesizes `prange`-parallel `<fn>_backward` kernels for SwiGLU, Exp-Product, and Sqrt-Scale,
-     proves every synthesized backward kernel via `pyrattle-check` + live Z3 `unsat`, AND passes
+     proves every synthesized backward kernel via `nytro-check` + live Z3 `unsat`, AND passes
      central finite-difference `gradcheck` (`max_err < 1e-4`)!
 """
 
@@ -25,10 +25,10 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle import MutSlice, MutSlice2D, Slice, Slice2D, VerificationError, cols, exp, f32, f64, i64, prange, rows, sqrt, verified  # noqa: E402
+import nytro  # noqa: E402
+from nytro import MutSlice, MutSlice2D, Slice, Slice2D, VerificationError, cols, exp, f32, f64, i64, prange, rows, sqrt, verified  # noqa: E402
 
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 
 
 def gate_1_zero_contract_auto_inference(td: Path) -> None:
@@ -51,7 +51,7 @@ def gate_1_zero_contract_auto_inference(td: Path) -> None:
                 out[r, c] = x[r, c] / denom
         return r_dim
 
-    mf1 = pyrattle.manifest(auto_axpy_f32)
+    mf1 = nytro.manifest(auto_axpy_f32)
     assert len(mf1.get("inferred_contracts", [])) >= 3
     chk1 = subprocess.run(
         [str(CHECK_BIN), mf1["cert_path"], "--pyvir", mf1["pyvir_path"], "--smt", mf1["smt2_path"], "--require-external"],
@@ -123,7 +123,7 @@ def gate_3_verified_reverse_mode_ad(td: Path) -> None:
         return n
 
     for fn in (ad_swiglu, ad_inv_sqrt_scale):
-        mf = pyrattle.manifest(fn)
+        mf = nytro.manifest(fn)
         chk = subprocess.run(
             [str(CHECK_BIN), mf["cert_path"], "--pyvir", mf["pyvir_path"], "--smt", mf["smt2_path"], "--require-external"],
             capture_output=True, text=True, check=True,
@@ -141,7 +141,7 @@ def gate_3_verified_reverse_mode_ad(td: Path) -> None:
     dy = rng.standard_normal(N).astype(np.float64)
     dg = np.zeros(N, dtype=np.float64)
     du = np.zeros(N, dtype=np.float64)
-    bwd_swiglu = pyrattle.backward(ad_swiglu)
+    bwd_swiglu = nytro.backward(ad_swiglu)
     bwd_swiglu(dy, g, u, dg, du)
 
     fd_dg = np.zeros(N, dtype=np.float64)
@@ -169,7 +169,7 @@ def gate_3_verified_reverse_mode_ad(td: Path) -> None:
     dx = np.zeros(N, dtype=np.float64)
     dy_in = np.zeros(N, dtype=np.float64)
     eps = 0.25
-    bwd_isq = pyrattle.backward(ad_inv_sqrt_scale)
+    bwd_isq = nytro.backward(ad_inv_sqrt_scale)
     bwd_isq(dy, x, y, eps, dx, dy_in)
 
     fd_dx = np.zeros(N, dtype=np.float64)
@@ -197,8 +197,8 @@ def gate_3_verified_reverse_mode_ad(td: Path) -> None:
 
 
 def main() -> None:
-    print("=== PyRattle v3.0.0 Symbolic Contract Inference & Formally Verified Reverse-Mode AD ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v55_ad_") as td:
+    print("=== Nytro v3.0.0 Symbolic Contract Inference & Formally Verified Reverse-Mode AD ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v55_ad_") as td:
         gate_1_zero_contract_auto_inference(Path(td))
         gate_2_zero_tcb_weakening_redteam(Path(td))
         gate_3_verified_reverse_mode_ad(Path(td))

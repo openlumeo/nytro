@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v38 (Phase 2 — High-Throughput Local LLM Serving Engine on Mac):
+"""Nytro v38 (Phase 2 — High-Throughput Local LLM Serving Engine on Mac):
   Gate 1 (#6): Verified Paged-KV kernels (`paged_kv_write_f32`, `paged_kv_write_q8_0`,
                `paged_attention_decode_f32`, `sliding_window_kv_write_f32`, `verify_distinct_slots_i32`)
                exact parity vs dense attention + `4x` q8_0 KV compression + distinct-slot guard.
@@ -33,7 +33,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-from pyrattle.llm.engine import (  # noqa: E402
+from nytro.llm.engine import (  # noqa: E402
     ContinuousBatchEngine,
     HashPrefixCache,
     PagedKVAllocator,
@@ -46,12 +46,12 @@ from pyrattle.llm.engine import (  # noqa: E402
 
 
 def main() -> None:
-    print("=== PyRattle v38 (Phase 2): Verified Paged-KV, Continuous Batching, Prefix Cache & N-Gram Spec ===")
-    cli = str(ROOT / "target" / "release" / "pyrattle")
-    checker = str(ROOT / "target" / "release" / "pyrattle-check")
+    print("=== Nytro v38 (Phase 2): Verified Paged-KV, Continuous Batching, Prefix Cache & N-Gram Spec ===")
+    cli = str(ROOT / "target" / "release" / "nytro")
+    checker = str(ROOT / "target" / "release" / "nytro-check")
     z3 = shutil.which("z3")
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v38_serve_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v38_serve_") as td:
         out_dir = Path(td)
         # ---------------------------------------------------------------------
         # Gate 1: Verified Paged-KV, q8_0 KV, Sliding Window & Distinct Slots
@@ -226,7 +226,7 @@ def main() -> None:
         assert lspec and lspec.loader
         lmod = importlib.util.module_from_spec(lspec)
         lspec.loader.exec_module(lmod)
-        sha_llm = lmod.__pyrattle_manifest__()["pyvir_sha256"]
+        sha_llm = lmod.__nytro_manifest__()["pyvir_sha256"]
 
         # Simulate a pinned 4-layer 2048x2048 Q4_0 projection block shared across batch rows `B`!
         D_m = 2048
@@ -284,7 +284,7 @@ def main() -> None:
         tok_4, ttft_4, hr_4 = run_concurrency_sweep(4)
         tok_8, ttft_8, hr_8 = run_concurrency_sweep(8)
         metal_live = bool(
-            hasattr(lmod, "__pyrattle_metal_info__") and lmod.__pyrattle_metal_info__().get("available", False)
+            hasattr(lmod, "__nytro_metal_info__") and lmod.__nytro_metal_info__().get("available", False)
         )
         min_4 = 1.15 if metal_live else 1.02
         min_8 = 1.25 if metal_live else 1.05

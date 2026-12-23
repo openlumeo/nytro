@@ -3,16 +3,16 @@
 version = 4
 
 [[package]]
-name = "pyrattle-checker"
+name = "nytro-checker"
 version = "3.0.0"
 
 [[package]]
-name = "pyrattle-cli"
+name = "nytro-cli"
 version = "3.0.0"
 dependencies = [
- "pyrattle-checker",
+ "nytro-checker",
 ]
 
 [[package]]
-name = "pyrattle-runtime"
+name = "nytro-runtime"
 version = "3.0.0"

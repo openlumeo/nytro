@@ -2,7 +2,7 @@
 
 Uses compile-time-bounded stack `LocalArray[T, N]`, unsigned bit-ops (`^`, `u32`, `ushr`,
 `popcount`, `ctz`, `bitrev`), `while` + `decreases(...)` termination proofs, and multi-value
-`Tuple` returns — verified end-to-end by `pyrattle-check` + Z3 `unsat`:
+`Tuple` returns — verified end-to-end by `nytro-check` + Z3 `unsat`:
   1. `crc32_ieee_verified`: Bit-exact IEEE 802.3 CRC-32 (`zlib.crc32`) via `LocalArray[i64, 256]`.
   2. `tokenize_json_rfc8259`: RFC 8259 JSON structural tokenizer via `LocalArray[u8, 256]` lookup.
   3. `deflate_decode_fixed_block`: RFC 1951 Fixed-Huffman (`BTYPE=01`) + Stored (`BTYPE=00`)
@@ -10,7 +10,7 @@ Uses compile-time-bounded stack `LocalArray[T, N]`, unsigned bit-ops (`^`, `u32`
   4. `scan_protobuf_wire`: Zero-copy Protobuf wire-format scanner resilient to truncated inputs.
 """
 
-from pyrattle import (
+from nytro import (
     LocalArray,
     MutSlice,
     Slice,

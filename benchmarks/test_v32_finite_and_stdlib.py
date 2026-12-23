@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""PyRattle v32 (Step 3 / Quant & All-Persona Level-1): `finite(x)` (`RULE FP_FINITE`) & `pyrattle.stdlib`.
+"""Nytro v32 (Step 3 / Quant & All-Persona Level-1): `finite(x)` (`RULE FP_FINITE`) & `nytro.stdlib`.
 
 Verifies:
   Gate 1: `examples/verified_finite_finance.py` emits `RULE FP_FINITE`, passes independent
-          `pyrattle-check` (`witnesses_bound=true`) + live Z3 `unsat`, AND rejects missing
+          `nytro-check` (`witnesses_bound=true`) + live Z3 `unsat`, AND rejects missing
           `requires(finite(...))` (`FP_NON_FINITE`) AND forged/omitted `RULE FP_FINITE` in TCB!
   Gate 2: CPython `abi3` runtime boundary guard traps `float("nan")` and `float("inf")`
           (both scalar & inside NumPy arrays!) with `ValueError("...finite...")`!
-  Gate 3: All 4 verticals of `pyrattle.stdlib` (`ml`, `finance`, `codecs`, `data`) execute
+  Gate 3: All 4 verticals of `nytro.stdlib` (`ml`, `finance`, `codecs`, `data`) execute
           1-line drop-ins accurately and pass `verify_stdlib()` cryptographic audit!
 """
 
@@ -26,9 +26,9 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle import VerificationError, ensures, exp, f64, finite, requires, verified  # noqa: E402
-from pyrattle import stdlib  # noqa: E402
+import nytro  # noqa: E402
+from nytro import VerificationError, ensures, exp, f64, finite, requires, verified  # noqa: E402
+from nytro import stdlib  # noqa: E402
 
 
 def _find_z3() -> str | None:
@@ -41,8 +41,8 @@ def _find_z3() -> str | None:
 
 def test_gate1_fp_finite_and_tcb(tmp: Path) -> None:
     print("[Gate 1/3] `finite(x)` (`RULE FP_FINITE`) compile, TCB red-team & Z3 audit...")
-    cli = pyrattle._bin_path("pyrattle")
-    checker = pyrattle._bin_path("pyrattle-check")
+    cli = nytro._bin_path("nytro")
+    checker = nytro._bin_path("nytro-check")
     src = ROOT / "examples" / "verified_finite_finance.py"
     out_dir = tmp / "fin_build"
     out_dir.mkdir()
@@ -84,7 +84,7 @@ def test_gate1_fp_finite_and_tcb(tmp: Path) -> None:
     except VerificationError as e:
         assert e.code == "FP_NON_FINITE", f"Expected FP_NON_FINITE, got {e.code}"
 
-    # Red-team 1c: Omitting RULE FP_FINITE from `.pyrcert` rejected by `pyrattle-check`!
+    # Red-team 1c: Omitting RULE FP_FINITE from `.pyrcert` rejected by `nytro-check`!
     bad_cert = tmp / "omitted_fp_finite.pyrcert"
     bad_lines = [ln for ln in cert_txt.splitlines() if "RULE FP_FINITE" not in ln]
     bad_cert.write_text("\n".join(bad_lines) + "\n", encoding="utf-8")
@@ -120,7 +120,7 @@ def test_gate2_runtime_nan_inf_guards() -> None:
 
 
 def test_gate3_stdlib_all_4_verticals() -> None:
-    print("[Gate 3/3] Pre-verified `pyrattle.stdlib` across all 4 verticals (ML, Finance, Codecs, Data)...")
+    print("[Gate 3/3] Pre-verified `nytro.stdlib` across all 4 verticals (ML, Finance, Codecs, Data)...")
     # 1. ML
     x = np.array([1.0, -2.0, 3.0, 0.5], dtype=np.float64)
     w = np.ones(4, dtype=np.float64)
@@ -137,8 +137,8 @@ def test_gate3_stdlib_all_4_verticals() -> None:
     # 3. Codecs
     msg = b'{"ok": true, "n": 42}'
     assert stdlib.codecs.crc32(msg) == (zlib.crc32(msg) & 0xFFFFFFFF)
-    cps, nbytes = stdlib.codecs.validate_utf8("PyRattle 🚀".encode("utf-8"))
-    assert cps == 10 and nbytes == len("PyRattle 🚀".encode("utf-8"))
+    cps, nbytes = stdlib.codecs.validate_utf8("Nytro 🚀".encode("utf-8"))
+    assert cps == 7 and nbytes == len("Nytro 🚀".encode("utf-8"))
     toks = stdlib.codecs.tokenize_json(msg)
     assert toks == ["{", '"ok"', ":", "true", ",", '"n"', ":", "42", "}"]
 
@@ -151,16 +151,16 @@ def test_gate3_stdlib_all_4_verticals() -> None:
 
     hashes = stdlib.verify_stdlib()
     assert len(hashes) == 4 and all(len(h) == 64 for h in hashes.values())
-    print(f"  PASS: All 4 `pyrattle.stdlib` verticals verified & attested ({len(hashes)} SHA-256 bindings)")
+    print(f"  PASS: All 4 `nytro.stdlib` verticals verified & attested ({len(hashes)} SHA-256 bindings)")
 
 
 def main() -> None:
-    print("=== PyRattle v32 (Step 3 / Quant & All-Persona): `finite(x)` & `pyrattle.stdlib` ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v32_stdlib_") as td:
+    print("=== Nytro v32 (Step 3 / Quant & All-Persona): `finite(x)` & `nytro.stdlib` ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v32_stdlib_") as td:
         test_gate1_fp_finite_and_tcb(Path(td))
         test_gate2_runtime_nan_inf_guards()
         test_gate3_stdlib_all_4_verticals()
-    print("\nALL v32 `finite(x)` & `pyrattle.stdlib` GATES PASSED!")
+    print("\nALL v32 `finite(x)` & `nytro.stdlib` GATES PASSED!")
 
 
 if __name__ == "__main__":

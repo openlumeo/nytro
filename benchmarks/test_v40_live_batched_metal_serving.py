@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""PyRattle v2.4.0 CI Gate (v40 — Priority 1):
+"""Nytro v2.4.0 CI Gate (v40 — Priority 1):
   Gate 1: `ml_llama3_verified` (22 kernels incl. `extract_row_2d_f32` & `insert_row_2d_f32`)
-          compiles on Metal/C11 & passes `pyrattle-check` + live Z3 `unsat`.
+          compiles on Metal/C11 & passes `nytro-check` + live Z3 `unsat`.
   Gate 2: Exact numerical & greedy-token parity between `VerifiedLLaMA3Model.decode_batch_step(B=4)`
           (1 single Metal commit) and sequential `decode_step` across 4 distinct sequences/positions.
   Gate 3: Live `VerifiedLLMServer(..., continuous_batching=True)` + `VerifiedModelBatchAdapter`
-          serving 4 concurrent HTTP `/v1/chat/completions` clients with `X-PyRattle-Proof-SHA256`.
+          serving 4 concurrent HTTP `/v1/chat/completions` clients with `X-Nytro-Proof-SHA256`.
   Gate 4: Optional `--gguf <path>` real-model live `B=1 / B=4 / B=8` concurrency benchmark!
 """
 
@@ -29,17 +29,17 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
-import pyrattle  # noqa: E402
-from pyrattle.llm.engine import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm.engine import (  # noqa: E402
     ContinuousBatchEngine,
     SchedulerBudgets,
     VerifiedModelBatchAdapter,
 )
-from pyrattle.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
-from pyrattle.serve import VerifiedLLMServer, audit_proof_certificate  # noqa: E402
+from nytro.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
+from nytro.serve import VerifiedLLMServer, audit_proof_certificate  # noqa: E402
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 Z3_BIN = shutil.which("z3") or "/opt/homebrew/bin/z3"
 
 
@@ -62,7 +62,7 @@ def _build_llama_mod(out_dir: Path):
     be = "metal" if sys.platform == "darwin" else "c"
     src = ROOT / "examples" / "ml_llama3_verified.py"
     subprocess.run(
-        [str(PYRATTLE_BIN), "build", str(src), "--out-dir", str(out_dir), "--backend", be],
+        [str(NYTRO_BIN), "build", str(src), "--out-dir", str(out_dir), "--backend", be],
         capture_output=True,
         text=True,
         check=True,
@@ -159,7 +159,7 @@ def gate3_live_continuous_batch_server(mod, cert: str, pyvir: str, model: Verifi
         def _req(cid: int):
             bar.wait()
             payload = json.dumps({
-                "model": "pyrattle-verified-llm",
+                "model": "nytro-verified-llm",
                 "messages": [{"role": "user", "content": f"hello prompt {cid}"}],
                 "max_tokens": 6,
                 "temperature": 0.0,
@@ -170,7 +170,7 @@ def gate3_live_continuous_batch_server(mod, cert: str, pyvir: str, model: Verifi
                 headers={"Content-Type": "application/json"},
             )
             with urllib.request.urlopen(rq, timeout=30) as resp:
-                hdr_sha = resp.headers.get("X-PyRattle-Proof-SHA256")
+                hdr_sha = resp.headers.get("X-Nytro-Proof-SHA256")
                 body = json.loads(resp.read().decode("utf-8"))
                 return resp.status, hdr_sha, body
 
@@ -210,10 +210,10 @@ def gate3_live_continuous_batch_server(mod, cert: str, pyvir: str, model: Verifi
 
 def benchmark_real_gguf(gguf_path: str, max_gen: int = 24, batch_sizes=(1, 4, 8)) -> None:
     """Measure live real-GGUF Metal continuous-batching decode tok/s for B=1, 4, 8."""
-    from pyrattle.llm.gguf_loader import load_verified_llama3_from_gguf
+    from nytro.llm.gguf_loader import load_verified_llama3_from_gguf
 
     print(f"\n=== Live Real-GGUF Concurrency Benchmark: {Path(gguf_path).name} ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v40_gguf_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v40_gguf_") as td:
         mod, cert, pyvir, be, _ = _build_llama_mod(Path(td))
         model, tok, meta = load_verified_llama3_from_gguf(gguf_path, mod, max_seq_len=256)
         max_b = max(batch_sizes)
@@ -225,9 +225,9 @@ def benchmark_real_gguf(gguf_path: str, max_gen: int = 24, batch_sizes=(1, 4, 8)
             for i in range(max_b)
         ]
 
-        with pyrattle.metal_pin(mod, *pin_bufs):
-            if hasattr(mod, "__pyrattle_metal_info__"):
-                print(f"  [Metal Telemetry] {mod.__pyrattle_metal_info__()}")
+        with nytro.metal_pin(mod, *pin_bufs):
+            if hasattr(mod, "__nytro_metal_info__"):
+                print(f"  [Metal Telemetry] {mod.__nytro_metal_info__()}")
             for B in batch_sizes:
                 # Prefill B slots cleanly
                 cur_toks = []
@@ -269,7 +269,7 @@ def main() -> int:
     ap.add_argument("--max-gen", type=int, default=24)
     args = ap.parse_args()
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v40_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v40_") as td:
         tmp = Path(td)
         mod, cert, pyvir, be, model, _ = gate1_and_2_batched_parity(tmp)
         gate3_live_continuous_batch_server(mod, cert, pyvir, model)

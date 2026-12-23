@@ -27,12 +27,12 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "target" / "release" / "pyrattle"
-RT_RUST = ROOT / "target" / "release" / "libpyrattle_runtime.a"
+CLI = ROOT / "target" / "release" / "nytro"
+RT_RUST = ROOT / "target" / "release" / "libnytro_runtime.a"
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle
-from pyrattle import MutSlice, Slice, f64, i64, requires, verified
+import nytro
+from nytro import MutSlice, Slice, f64, i64, requires, verified
 
 
 def load_mod(mod_name: str, so_path: Path):
@@ -46,7 +46,7 @@ def load_mod(mod_name: str, so_path: Path):
 def build_pair(example_rel: str, c_dir: Path, r_dir: Path):
     py_file = ROOT / example_rel
     mod_name = py_file.stem
-    py_inc = pyrattle._python_include_dir()
+    py_inc = nytro._python_include_dir()
 
     t0 = time.perf_counter()
     c_cmd = [str(CLI), "build", str(py_file), "--out-dir", str(c_dir), "--backend", "c"]
@@ -77,8 +77,8 @@ def build_pair(example_rel: str, c_dir: Path, r_dir: Path):
     mc = load_mod(mod_name, c_so)
     mr = load_mod(mod_name, r_so)
 
-    mfc = mc.__pyrattle_manifest__()
-    mfr = mr.__pyrattle_manifest__()
+    mfc = mc.__nytro_manifest__()
+    mfr = mr.__nytro_manifest__()
     assert mfc["backend"] == "c11", f"expected c11 backend, got {mfc}"
     assert mfr["backend"] == "rust", f"expected rust backend, got {mfr}"
     assert mfc["pyvir_sha256"] == mfr["pyvir_sha256"], "C11 and Rust PyVIR SHA-256 diverged!"
@@ -246,7 +246,7 @@ def test_c11_borrow_registry_torture_and_keywords(tmp: Path):
     dst = np.zeros(4, dtype=np.float64)
     res = c11_keyword_stress(inp, dst, 2.0, 3)
     assert np.allclose(dst, [5.0, 7.0, 9.0, 11.0]) and abs(res - 32.0) < 1e-12
-    assert pyrattle.manifest(c11_keyword_stress)["backend"] == "c11"
+    assert nytro.manifest(c11_keyword_stress)["backend"] == "c11"
     print("  [PASS] C11 keyword escaping (`default`, `register`, `double`, `switch`, `restrict`, `static`) compiled & ran!")
 
     # 2c. Dual-backend `@verified(backend="c")` vs `@verified(backend="rust")` coexistence
@@ -266,8 +266,8 @@ def test_c11_borrow_registry_torture_and_keywords(tmp: Path):
             s += a[i]
         return s
 
-    assert pyrattle.manifest(dual_sum)["backend"] == "c11"
-    assert pyrattle.manifest(dual_sum_rs)["backend"] == "rust"
+    assert nytro.manifest(dual_sum)["backend"] == "c11"
+    assert nytro.manifest(dual_sum_rs)["backend"] == "rust"
     assert abs(dual_sum(inp) - dual_sum_rs(inp)) < 1e-12
     print("  [PASS] Dual `@verified(backend='c')` and `@verified(backend='rust')` coexist cleanly in shared Proof-CAS!")
 
@@ -315,7 +315,7 @@ def benchmark_c11_vs_rust_gemm(mc2d, mr2d):
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v6_c11_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v6_c11_") as td:
         tmp = Path(td)
         mc2d, mr2d = test_cross_backend_equivalence(tmp)
         test_c11_borrow_registry_torture_and_keywords(tmp)

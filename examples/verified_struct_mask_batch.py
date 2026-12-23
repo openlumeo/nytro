@@ -8,7 +8,7 @@ Implements lessons #16 and #17 from the SGLang + vLLM analysis:
      whether a request runs at batch size 1 or batch size 32!
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     MutSlice2D,
     Slice,

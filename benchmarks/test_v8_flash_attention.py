@@ -4,7 +4,7 @@
 Proves:
 1. All 4 Transformer primitives (`examples/ml_flash_attention.py`) compile on BOTH `--backend c`
    (zero-`rustc` C11/LLVM + POSIX `pthread` pool) AND `--backend rust` (`std::thread::scope`),
-   pass independent foundational `pyrattle-check` (`witnesses_bound=true`), and emit
+   pass independent foundational `nytro-check` (`witnesses_bound=true`), and emit
    `RULE BOUNDS_3D`, `RULE LOG_DOMAIN_F64`, `RULE PAR_RACE_FREE out AXIS d0 VAR h`,
    `RULE POST_F64`, plus Lean 4 3D bounds / 3D Axis-0 disjointness / log-domain theorems!
 2. Live numerical exactness vs NumPy `f64` reference + IEEE-754 `NaN` resilience (`relu_safe_f32`)
@@ -38,14 +38,14 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build"
-CLI = ROOT / "target" / "release" / "pyrattle"
-CHECKER = ROOT / "target" / "release" / "pyrattle-check"
-RT_RUST = ROOT / "target" / "release" / "libpyrattle_runtime.a"
+CLI = ROOT / "target" / "release" / "nytro"
+CHECKER = ROOT / "target" / "release" / "nytro-check"
+RT_RUST = ROOT / "target" / "release" / "libnytro_runtime.a"
 sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(BUILD_DIR))
 
-import pyrattle
-from pyrattle import (
+import nytro
+from nytro import (
     MutSlice3D,
     Slice3D,
     dim0,
@@ -160,7 +160,7 @@ class FakeDLPack3D:
 
 def test_build_tcb_and_lean4(tmp: Path):
     print("=== 1. Build `examples/ml_flash_attention.py` (C11 & Rust) + Foundational TCB + Lean 4 ===")
-    py_inc = pyrattle._python_include_dir()
+    py_inc = nytro._python_include_dir()
     c_cmd = [
         str(CLI),
         "build",
@@ -220,9 +220,9 @@ def test_build_tcb_and_lean4(tmp: Path):
 
     mc = load_mod("ml_flash_attention", BUILD_DIR / "ml_flash_attention.abi3.so")
     mr = load_mod("ml_flash_attention", r_dir / "ml_flash_attention.abi3.so")
-    assert mc.__pyrattle_manifest__()["backend"] == "c11"
-    assert mr.__pyrattle_manifest__()["backend"] == "rust"
-    assert mc.__pyrattle_manifest__()["pyvir_sha256"] == mr.__pyrattle_manifest__()["pyvir_sha256"]
+    assert mc.__nytro_manifest__()["backend"] == "c11"
+    assert mr.__nytro_manifest__()["backend"] == "rust"
+    assert mc.__nytro_manifest__()["pyvir_sha256"] == mr.__nytro_manifest__()["pyvir_sha256"]
     print(
         f"  [PASS] Cross-backend build: C11={(BUILD_DIR / 'ml_flash_attention.abi3.so').stat().st_size/1024:.1f} KiB "
         f"vs Rust={(r_dir / 'ml_flash_attention.abi3.so').stat().st_size/1024:.1f} KiB"
@@ -405,7 +405,7 @@ def test_adversarial_red_team(tmp: Path):
             "log_domain_nonneg_not_strict_pos",
             "LOG_DOMAIN",
             """
-from pyrattle import verified, requires, f64, log
+from nytro import verified, requires, f64, log
 @verified
 def bad_log(x: f64) -> f64:
     requires(x >= 0.0)
@@ -416,7 +416,7 @@ def bad_log(x: f64) -> f64:
             "nan_unsound_relu_else_narrowing",
             "POSTCONDITION",
             """
-from pyrattle import verified, ensures, f32
+from nytro import verified, ensures, f32
 @verified
 def unsound_relu(x: f32) -> f32:
     ensures(result >= 0.0)
@@ -429,7 +429,7 @@ def unsound_relu(x: f32) -> f32:
             "bounds_3d_oob_read",
             "OUT_OF_BOUNDS",
             """
-from pyrattle import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
+from nytro import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
 @verified
 def oob_3d(q: Slice3D[f32]) -> f32:
     requires(dim0(q) >= 1)
@@ -446,7 +446,7 @@ def oob_3d(q: Slice3D[f32]) -> f32:
             "causal_off_by_one_j_i_plus_2",
             "OUT_OF_BOUNDS",
             """
-from pyrattle import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
+from nytro import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
 @verified
 def bad_causal(q: Slice3D[f32], k: Slice3D[f32]) -> f32:
     requires(dim0(q) >= 1)
@@ -467,7 +467,7 @@ def bad_causal(q: Slice3D[f32], k: Slice3D[f32]) -> f32:
             "par_3d_write_race_constant_head",
             "PAR_WRITE_RACE",
             """
-from pyrattle import verified, requires, Slice3D, MutSlice3D, f32, i64, dim0, dim1, dim2, prange
+from nytro import verified, requires, Slice3D, MutSlice3D, f32, i64, dim0, dim1, dim2, prange
 @verified
 def racy_3d(q: Slice3D[f32], out: MutSlice3D[f32]) -> i64:
     requires(dim0(q) >= 1)
@@ -577,7 +577,7 @@ def test_decorator_and_benchmarks(mc):
         score_mib = (H * T * T * 4) / (1024 * 1024)
         print(
             f"  FlashAttention Causal [{H}x{T}x{D}] f32: "
-            f"PyRattle={t_pyr:.2f} ms ({gflops:.1f} GFLOP/s, 0.0 MiB O(T^2) buf) "
+            f"Nytro={t_pyr:.2f} ms ({gflops:.1f} GFLOP/s, 0.0 MiB O(T^2) buf) "
             f"vs NumPy={t_np:.2f} ms ({score_mib:.1f} MiB O(T^2) score buf) -> {t_np / t_pyr:.2f}x"
         )
 
@@ -591,7 +591,7 @@ def test_decorator_and_benchmarks(mc):
         lambda: np.float32(0.5) * xg * (np.float32(1.0) + np.tanh(c0 * (xg + c1 * xg * xg * xg))),
         15,
     )
-    print(f"  GELU tanh (4M f32):        PyRattle={t_pyr_g:.2f} ms vs NumPy={t_np_g:.2f} ms -> {t_np_g / t_pyr_g:.2f}x")
+    print(f"  GELU tanh (4M f32):        Nytro={t_pyr_g:.2f} ms vs NumPy={t_np_g:.2f} ms -> {t_np_g / t_pyr_g:.2f}x")
 
     # Benchmark 3: Multi-Core 2D Log-Softmax (1024 x 1024 f32)
     xls = rng.standard_normal((1024, 1024)).astype(np.float32)
@@ -603,11 +603,11 @@ def test_decorator_and_benchmarks(mc):
 
     t_pyr_ls = bench_ms(lambda: mc.log_softmax_2d_f32(xls, ols), 15)
     t_np_ls = bench_ms(np_ls, 15)
-    print(f"  Log-Softmax (1024x1024 f32): PyRattle={t_pyr_ls:.2f} ms vs NumPy={t_np_ls:.2f} ms -> {t_np_ls / t_pyr_ls:.2f}x")
+    print(f"  Log-Softmax (1024x1024 f32): Nytro={t_pyr_ls:.2f} ms vs NumPy={t_np_ls:.2f} ms -> {t_np_ls / t_pyr_ls:.2f}x")
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v8_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v8_") as td:
         tmp = Path(td)
         mc, mr = test_build_tcb_and_lean4(tmp)
         test_exactness_nan_safety_and_parity(mc, mr)

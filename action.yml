@@ -1,5 +1,5 @@
-name: "PyRattle Verify & Proof-Diff"
-description: "Verify @verified Python modules with PyRattle + independent pyrattle-check TCB and optional Z3 SMT closure."
+name: "Nytro Verify & Proof-Diff"
+description: "Verify @verified Python modules with Nytro + independent nytro-check TCB and optional Z3 SMT closure."
 branding:
   icon: "shield"
   color: "green"
@@ -17,8 +17,8 @@ inputs:
     description: "Install Z3 and require live SMT-LIB 2.6 `unsat` closure on all verification conditions"
     required: false
     default: "true"
-  pyrattle-version:
-    description: "PyRattle version to install from PyPI (leave empty to use local checkout if present)"
+  nytro-version:
+    description: "Nytro version to install from PyPI (leave empty to use local checkout if present)"
     required: false
     default: ""
 
@@ -37,22 +37,22 @@ runs:
           fi
         fi
 
-    - name: Install PyRattle (when not already installed)
+    - name: Install Nytro (when not already installed)
       shell: bash
       env:
-        PYRATTLE_VERSION: ${{ inputs.pyrattle-version }}
+        NYTRO_VERSION: ${{ inputs.nytro-version }}
       run: |
-        if ! command -v pyrattle >/dev/null 2>&1; then
-          if [ -n "$PYRATTLE_VERSION" ]; then
-            python3 -m pip install -- "pyrattle==$PYRATTLE_VERSION"
-          elif [ -f pyproject.toml ] && [ -d crates/pyrattle-cli ]; then
+        if ! command -v nytro >/dev/null 2>&1; then
+          if [ -n "$NYTRO_VERSION" ]; then
+            python3 -m pip install -- "nytro==$NYTRO_VERSION"
+          elif [ -f pyproject.toml ] && [ -d crates/nytro-cli ]; then
             python3 -m pip install --no-build-isolation .
           else
-            python3 -m pip install pyrattle
+            python3 -m pip install nytro
           fi
         fi
 
-    - name: Run `pyrattle diff-proofs` & write GitHub Step Summary
+    - name: Run `nytro diff-proofs` & write GitHub Step Summary
       shell: bash
       env:
         INPUT_GIT_BASE: ${{ inputs.git-base }}
@@ -73,7 +73,7 @@ runs:
         fi
         if [ -n "$INPUT_PATHS" ]; then
           read -r -a PATH_ARGS <<< "$INPUT_PATHS"
-          pyrattle diff-proofs "${ARGS[@]}" "${PATH_ARGS[@]}"
+          nytro diff-proofs "${ARGS[@]}" "${PATH_ARGS[@]}"
         else
-          pyrattle diff-proofs "${ARGS[@]}"
+          nytro diff-proofs "${ARGS[@]}"
         fi

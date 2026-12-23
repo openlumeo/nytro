@@ -20,14 +20,14 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "python"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 
 
 def _build_example_cert(tmp):
     """Build a real verified module and return (cert_path, pyvir_path) from the
-    shipping `pyrattle` CLI — exercises the Rust `constant_time_compare` path via
-    the real `pyrattle-check` binary rather than a nonexistent Python FFI."""
-    cli = pyrattle._bin_path("pyrattle")
+    shipping `nytro` CLI — exercises the Rust `constant_time_compare` path via
+    the real `nytro-check` binary rather than a nonexistent Python FFI."""
+    cli = nytro._bin_path("nytro")
     src = os.path.join(ROOT, "examples", "ml_kernels.py")
     subprocess.run(
         [cli, "build", src, "--out-dir", tmp, "--backend", "c11"],
@@ -41,13 +41,13 @@ def _build_example_cert(tmp):
 
 
 def test_constant_time_compare_no_early_exit():
-    """The shipped `pyrattle-check` TCB binds the PyVIR SHA-256 via constant-time
+    """The shipped `nytro-check` TCB binds the PyVIR SHA-256 via constant-time
     comparison: a valid pair verifies, and any 1-byte digest tamper is rejected,
     regardless of the tamper position (no early-exit timing leak)."""
-    print("Test 1: pyrattle-check binds PyVIR SHA-256 (constant-time, 1-bit tamper detected)")
+    print("Test 1: nytro-check binds PyVIR SHA-256 (constant-time, 1-bit tamper detected)")
     import tempfile
 
-    checker = pyrattle._bin_path("pyrattle-check")
+    checker = nytro._bin_path("nytro-check")
     with tempfile.TemporaryDirectory(prefix="pyr_timing_") as tmp:
         cert_path, pyvir_path = _build_example_cert(tmp)
 
@@ -159,7 +159,7 @@ def test_no_timing_leak_on_certificate_lines():
     expected_line = f"PYVIR_SHA256 {pyvir_digest}"
 
     # Certificate with the matching line at different positions
-    cert_early = f"""PYRATTLE_CERT v1
+    cert_early = f"""NYTRO_CERT v1
 {expected_line}
 MODULE test
 FUNC f OBLIGATIONS 1
@@ -167,7 +167,7 @@ RULE NON_VACUOUS WITNESS EMPTY CHECKS NONE
 END_FUNC
 """
 
-    cert_late = f"""PYRATTLE_CERT v1
+    cert_late = f"""NYTRO_CERT v1
 MODULE test
 FUNC f OBLIGATIONS 1
 RULE NON_VACUOUS WITNESS EMPTY CHECKS NONE

@@ -1,4 +1,4 @@
-name: PyRattle Integrations & Free-Threaded 3.13t Matrix
+name: Nytro Integrations & Free-Threaded 3.13t Matrix
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pyrattle-integrations-${{ github.ref }}
+  group: nytro-integrations-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -26,7 +26,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
-      - name: Build pyrattle CLI & TCB checker
+      - name: Build nytro CLI & TCB checker
         run: cargo build --release --locked --workspace
       - name: Install NumPy & CPU PyTorch 2.x
         run: |
@@ -50,7 +50,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
-      - name: Build pyrattle CLI & TCB checker
+      - name: Build nytro CLI & TCB checker
         run: cargo build --release --locked --workspace
       - name: Install NumPy, PyArrow, Polars & DuckDB
         run: python -m pip install --upgrade pip numpy pyarrow polars duckdb
@@ -60,7 +60,7 @@ jobs:
           python benchmarks/test_v34_structs_and_live_data.py
 
   satellite-packages:
-    name: Satellite Wheels (pyrattle-vllm & langchain-pyrattle)
+    name: Satellite Wheels (nytro-vllm & langchain-nytro)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -71,7 +71,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
-      - name: Build pyrattle CLI, core wheel & satellite wheels
+      - name: Build nytro CLI, core wheel & satellite wheels
         run: |
           python -m pip install --upgrade pip numpy
           cargo build --release --locked --workspace
@@ -79,7 +79,7 @@ jobs:
           python scripts/build_satellites.py
       - name: Install core + satellites offline & verify installed wheels
         run: |
-          python -m pip install --no-deps --no-index dist/pyrattle-*.whl dist/pyrattle_vllm-*.whl dist/langchain_pyrattle-*.whl
+          python -m pip install --no-deps --no-index dist/nytro-*.whl dist/nytro_vllm-*.whl dist/langchain_nytro-*.whl
           python benchmarks/test_v41_satellite_packages.py --installed
 
   free-threaded-313t:
@@ -98,7 +98,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.13t"
-      - name: Build pyrattle CLI & TCB checker
+      - name: Build nytro CLI & TCB checker
         run: cargo build --release --locked --workspace
       - name: Install NumPy on 3.13t
         run: python -m pip install --upgrade pip numpy

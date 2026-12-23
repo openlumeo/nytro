@@ -1,0 +1,21 @@
+[package]
+name = "nytro-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Nytro v0 compiler: Python @verified subset -> Frozen PyVIR -> Tier-0 Flux Verifier (.pyrcert + .smt2) -> Bounds-Elided Rust + CPython abi3 .so"
+
+[lib]
+name = "nytro_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "nytro"
+path = "src/main.rs"
+
+[[bin]]
+name = "nytro-mcp"
+path = "src/bin/nytro_mcp.rs"
+
+[dependencies]
+nytro-checker = { path = "../nytro-checker" }

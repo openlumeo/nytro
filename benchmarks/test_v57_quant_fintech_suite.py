@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
-"""PyRattle v3.0+ Quant/FinTech & Speed Upgrade Suite (`test_v57`).
+"""Nytro v3.0+ Quant/FinTech & Speed Upgrade Suite (`test_v57`).
 
 Verifies:
-  Gate 1: All 12 functions in `examples/verified_quant_suite.py` compile, pass `pyrattle-check`
+  Gate 1: All 12 functions in `examples/verified_quant_suite.py` compile, pass `nytro-check`
           (`witnesses_bound=true`), and close `unsat` in live external Z3 SMT.
-  Gate 2: All 14 `pyrattle.stdlib.finance` APIs match mathematical reference values:
+  Gate 2: All 14 `nytro.stdlib.finance` APIs match mathematical reference values:
           EWMA volatility, max drawdown, Sortino, rolling VWAP, Black-Scholes Call/Delta/Vega,
           multi-core `prange` option chain, `WHILE_TERM` implied vol bisection, Pre-Trade Risk
           Firewall (all 6 decision codes), penny-exact pro-rata allocation (conservation of money),
           basis-point fee, and L2 order-book imbalance.
-  Gate 3: `pyrattle.attest_bounds` & `pyrattle.attest_finite` O(1) read-only buffer fast-path:
+  Gate 3: `nytro.attest_bounds` & `nytro.attest_finite` O(1) read-only buffer fast-path:
           rejects writable buffers, rejects out-of-range / NaN buffers, rejects narrower bounds,
           and delivers verified speedup on repeated 100K-tick VWAP & finite scans.
-  Gate 4: `pyrattle audit-report` SR 11-7 compliance dossier (Markdown & JSON) + tamper rejection.
+  Gate 4: `nytro audit-report` SR 11-7 compliance dossier (Markdown & JSON) + tamper rejection.
 """
 
 from __future__ import annotations
@@ -31,11 +31,11 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle import Slice, ensures, f64, finite, requires  # noqa: E402
-from pyrattle.audit_report import generate_audit_report, render_markdown  # noqa: E402
-from pyrattle.stdlib import finance as fin  # noqa: E402
-from pyrattle.stdlib import risk as risk_lib  # noqa: E402
+import nytro  # noqa: E402
+from nytro import Slice, ensures, f64, finite, requires  # noqa: E402
+from nytro.audit_report import generate_audit_report, render_markdown  # noqa: E402
+from nytro.stdlib import finance as fin  # noqa: E402
+from nytro.stdlib import risk as risk_lib  # noqa: E402
 
 
 def _norm_cdf_ref(x: float) -> float:
@@ -53,12 +53,12 @@ def _bs_call_ref(s: float, k: float, r: float, t: float, sig: float) -> tuple[fl
 
 
 def gate1_tcb_and_z3(tmp: Path) -> Path:
-    print("[Gate 1/5] Compile (`--strict-fp`), `pyrattle-check` & live Z3 `unsat` on `verified_quant_suite.py`...")
+    print("[Gate 1/5] Compile (`--strict-fp`), `nytro-check` & live Z3 `unsat` on `verified_quant_suite.py`...")
     out_dir = tmp / "quant_build"
     out_dir.mkdir()
-    cli = pyrattle._bin_path("pyrattle")
-    chk = pyrattle._bin_path("pyrattle-check")
-    rt = pyrattle._runtime_lib_path()
+    cli = nytro._bin_path("nytro")
+    chk = nytro._bin_path("nytro-check")
+    rt = nytro._runtime_lib_path()
     subprocess.run(
         [cli, "build", str(ROOT / "examples" / "verified_quant_suite.py"), "--out-dir", str(out_dir), "--backend", "c", "--strict-fp", "--runtime-lib", rt],
         check=True,
@@ -85,7 +85,7 @@ def gate1_tcb_and_z3(tmp: Path) -> Path:
 
 
 def gate2_stdlib_finance_accuracy() -> None:
-    print("[Gate 2/5] Verifying all 19 `pyrattle.stdlib.finance` & `pyrattle.stdlib.risk` APIs...")
+    print("[Gate 2/5] Verifying all 19 `nytro.stdlib.finance` & `nytro.stdlib.risk` APIs...")
     rng = np.random.default_rng(2026)
 
     # 1. EWMA Volatility
@@ -184,8 +184,8 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
     print("[Gate 3/5] Verifying O(1) `attest_bounds` / `attest_finite` safety & speedup...")
     out_dir = tmp / "fin_fast"
     out_dir.mkdir()
-    cli = pyrattle._bin_path("pyrattle")
-    rt = pyrattle._runtime_lib_path()
+    cli = nytro._bin_path("nytro")
+    rt = nytro._runtime_lib_path()
     subprocess.run(
         [cli, "build", str(ROOT / "examples" / "finance_engine.py"), "--out-dir", str(out_dir), "--backend", "c", "--runtime-lib", rt],
         check=True,
@@ -204,7 +204,7 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
     # Red-team 1: Writable array MUST fail when make_readonly=False
     rejected_writable = False
     try:
-        pyrattle.attest_bounds(mod, pr, 0, 10_000_000, make_readonly=False)
+        nytro.attest_bounds(mod, pr, 0, 10_000_000, make_readonly=False)
     except ValueError:
         rejected_writable = True
     assert rejected_writable, "attest_bounds must reject writable buffers!"
@@ -214,7 +214,7 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
     bad[N // 2] = 99_999_999
     rejected_oob = False
     try:
-        pyrattle.attest_bounds(mod, bad, 0, 10_000_000)
+        nytro.attest_bounds(mod, bad, 0, 10_000_000)
     except ValueError:
         rejected_oob = True
     assert rejected_oob, "attest_bounds must reject out-of-range elements!"
@@ -225,7 +225,7 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
     ro_view.flags.writeable = False
     rejected_alias = False
     try:
-        pyrattle.attest_bounds(mod, ro_view, 0, 10_000_000)
+        nytro.attest_bounds(mod, ro_view, 0, 10_000_000)
     except ValueError:
         rejected_alias = True
     assert rejected_alias, "attest_bounds must reject read-only views backed by a writable base!"
@@ -238,8 +238,8 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
         v_unatt = mod.fixed_point_vwap(pr, qt)
     us_unatt = (time.perf_counter() - t0) / 200 * 1e6
 
-    pyrattle.attest_bounds(mod, pr, 0, 10_000_000)
-    pyrattle.attest_bounds(mod, qt, 0, 100_000)
+    nytro.attest_bounds(mod, pr, 0, 10_000_000)
+    nytro.attest_bounds(mod, qt, 0, 100_000)
     for _ in range(10):
         mod.fixed_point_vwap(pr, qt)
     t0 = time.perf_counter()
@@ -247,14 +247,14 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
         v_att = mod.fixed_point_vwap(pr, qt)
     us_att = (time.perf_counter() - t0) / 200 * 1e6
     assert v_unatt == v_att
-    assert pyrattle.attest_clear(mod) == 2
+    assert nytro.attest_clear(mod) == 2
 
     # Verify NaN rejection in attest_finite on quant module
     qmod = fin.get_quant_module()
     bad_f = np.array([1.0, float("nan"), 3.0], dtype=np.float64)
     rejected_nan = False
     try:
-        pyrattle.attest_finite(qmod, bad_f)
+        nytro.attest_finite(qmod, bad_f)
     except ValueError:
         rejected_nan = True
     assert rejected_nan, "attest_finite must reject NaN!"
@@ -262,14 +262,14 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
 
 
 def gate4_compliance_audit_dossier(quant_dir: Path) -> None:
-    print("[Gate 4/5] Verifying `pyrattle audit-report --strict-fp` SR 11-7 Dossier & tamper detection...")
+    print("[Gate 4/5] Verifying `nytro audit-report --strict-fp` SR 11-7 Dossier & tamper detection...")
     rep = generate_audit_report(str(quant_dir / "verified_quant_suite"), require_smt=True, require_strict_fp=True)
     assert rep["overall_status"] == "PASS" and len(rep["modules"]) == 1
     m0 = rep["modules"][0]
     assert m0["verified_ok"] is True and m0["strict_fp_compliant"] is True
     assert m0["total_obligations"] >= 180 and len(m0["functions"]) == 18
     md = render_markdown(rep)
-    assert "PyRattle Model-Risk & Compliance Audit Dossier" in md and "PASS (0 Higham reassoc)" in md
+    assert "Nytro Model-Risk & Compliance Audit Dossier" in md and "PASS (0 Higham reassoc)" in md
 
     # Tamper 1 byte in .pyvir -> audit-report MUST report FAIL!
     pv = quant_dir / "verified_quant_suite.pyvir"
@@ -299,8 +299,8 @@ def gate4_compliance_audit_dossier(quant_dir: Path) -> None:
 
 def gate5_strict_fp_replay_gate(tmp: Path) -> None:
     print("[Gate 5/5] Verifying `--strict-fp` bit-exact replay gate (accepts deterministic, rejects FLOAT_REASSOC_HIGHAM)...")
-    cli = pyrattle._bin_path("pyrattle")
-    rt = pyrattle._runtime_lib_path()
+    cli = nytro._bin_path("nytro")
+    rt = nytro._runtime_lib_path()
     # 1. Red-team: ml_kernels.py contains a Higham SIMD float-reassociated reduction -> MUST be rejected by --strict-fp!
     bad_dir = tmp / "strict_fp_reject"
     r_rej = subprocess.run(
@@ -323,7 +323,7 @@ def gate5_strict_fp_replay_gate(tmp: Path) -> None:
     assert rep_ns["overall_status"] == "FAIL" and rep_ns["modules"][0]["strict_fp_compliant"] is False
 
     # 3. @verified(strict_fp=True) works cleanly on deterministic f64 finance code
-    @pyrattle.verified(strict_fp=True, cache_dir=str(tmp / "sfp_cache"))
+    @nytro.verified(strict_fp=True, cache_dir=str(tmp / "sfp_cache"))
     def strict_dot_f64(a: Slice[f64], b: Slice[f64]) -> f64:
         requires(len(a) >= 1)
         requires(len(a) <= 10000)
@@ -342,7 +342,7 @@ def gate5_strict_fp_replay_gate(tmp: Path) -> None:
 
 
 def main() -> None:
-    print("=== PyRattle v57: Quant/FinTech Suite (19 APIs), O(1) Attested Guards, Strict-FP & Audit Dossier ===")
+    print("=== Nytro v57: Quant/FinTech Suite (19 APIs), O(1) Attested Guards, Strict-FP & Audit Dossier ===")
     with tempfile.TemporaryDirectory(prefix="pyr_v57_quant_") as td:
         tmp = Path(td)
         qdir = gate1_tcb_and_z3(tmp)

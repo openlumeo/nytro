@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""PyRattle v34 (Priority #3 — Expressiveness & Live Data Ecosystem):
+"""Nytro v34 (Priority #3 — Expressiveness & Live Data Ecosystem):
 `@verified_struct` Value Structs + Chunked/Sliced Arrow / Polars / DuckDB Integration Suite.
 
 Verifies:
   Gate 1: `examples/verified_structs.py` compiles cleanly on C11 & Rust, passes independent
-          `pyrattle-check` (`witnesses_bound=true`), AND passes live external Z3 `unsat`!
+          `nytro-check` (`witnesses_bound=true`), AND passes live external Z3 `unsat`!
   Gate 2: Live Python `@verified_struct` decorator UX — passing/returning real `Quote`, `Fill`,
           `ScanSummary`, and `AggStats` Python instances, keyword constructors, struct copy,
           type-error rejection, and runtime `NaN`/`Inf` trapping (`RULE FP_FINITE`).
@@ -29,8 +29,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro import (  # noqa: E402
     MutSlice,
     Slice,
     VerificationError,
@@ -47,7 +47,7 @@ from pyrattle import (  # noqa: E402
     verified_struct,
     verified_udf,
 )
-from pyrattle.arrow_udf import (  # noqa: E402
+from nytro.arrow_udf import (  # noqa: E402
     ArrowChunkedColumn,
     ArrowColumn,
     apply_chunked_udf,
@@ -57,17 +57,17 @@ from pyrattle.arrow_udf import (  # noqa: E402
 
 
 def main() -> None:
-    print("=== PyRattle v34 (Priority #3): `@verified_struct` & Chunked/Live Data Integration ===")
-    cli = str(ROOT / "target" / "release" / "pyrattle")
-    checker = str(ROOT / "target" / "release" / "pyrattle-check")
+    print("=== Nytro v34 (Priority #3): `@verified_struct` & Chunked/Live Data Integration ===")
+    cli = str(ROOT / "target" / "release" / "nytro")
+    checker = str(ROOT / "target" / "release" / "nytro-check")
     z3 = shutil.which("z3")
 
     # -------------------------------------------------------------------------
-    # Gate 1: CLI build + independent `pyrattle-check` + live external Z3 `unsat`
+    # Gate 1: CLI build + independent `nytro-check` + live external Z3 `unsat`
     # -------------------------------------------------------------------------
-    print("[Gate 1/4] Compile, `pyrattle-check` & live Z3 `unsat` on `examples/verified_structs.py`...")
+    print("[Gate 1/4] Compile, `nytro-check` & live Z3 `unsat` on `examples/verified_structs.py`...")
     src = ROOT / "examples" / "verified_structs.py"
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v34_structs_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v34_structs_") as td:
         c_dir = Path(td) / "c11"
         c_dir.mkdir()
         subprocess.run([cli, "build", str(src), "--out-dir", str(c_dir), "--backend", "c"], check=True, capture_output=True, text=True)
@@ -146,21 +146,21 @@ def main() -> None:
         "@verified_struct\nclass Pt:\n    x: i64\n    y: i64\n\n"
         "@verified\ndef bad_f(p: Pt) -> i64:\n    return p.z\n"
     )
-    exp1 = pyrattle.explain_source(bad_field_src, "bad_field")
+    exp1 = nytro.explain_source(bad_field_src, "bad_field")
     assert exp1["status"] == "PARSE_FAIL" and "unknown field `z`" in exp1["message"], exp1
 
     bad_arity_src = (
         "@verified_struct\nclass Pt:\n    x: i64\n    y: i64\n\n"
         "@verified\ndef bad_a() -> i64:\n    p: Pt = Pt(1)\n    return p.x\n"
     )
-    exp2 = pyrattle.explain_source(bad_arity_src, "bad_arity")
+    exp2 = nytro.explain_source(bad_arity_src, "bad_arity")
     assert exp2["status"] == "PARSE_FAIL" and "expects 2 field(s)" in exp2["message"], exp2
 
     bad_slice_field_src = (
         "@verified_struct\nclass Bad:\n    arr: Slice[f64]\n\n"
         "@verified\ndef bad_s(x: i64) -> i64:\n    return x\n"
     )
-    exp3 = pyrattle.explain_source(bad_slice_field_src, "bad_slice")
+    exp3 = nytro.explain_source(bad_slice_field_src, "bad_slice")
     assert exp3["status"] == "PARSE_FAIL" and "must be a scalar type" in exp3["message"], exp3
 
     oob_struct_src = (
@@ -171,7 +171,7 @@ def main() -> None:
         "    c.pos = len(a)\n"
         "    return a[c.pos]\n"
     )
-    exp4 = pyrattle.explain_source(oob_struct_src, "bad_oob_struct")
+    exp4 = nytro.explain_source(oob_struct_src, "bad_oob_struct")
     assert exp4["status"] == "FAIL" and exp4["error"]["code"] == "OUT_OF_BOUNDS", exp4
     print("  PASS: 4/4 `@verified_struct` red-team attacks rejected cleanly (incl. struct-field OOB)")
 

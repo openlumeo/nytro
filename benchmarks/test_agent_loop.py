@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Live end-to-end Autonomous AI-Agent Loop test over real stdio MCP (`pyrattle-mcp`).
+"""Live end-to-end Autonomous AI-Agent Loop test over real stdio MCP (`nytro-mcp`).
 
 Proves:
 1. Standard MCP JSON-RPC 2.0 handshake (`initialize`, `tools/list`, `tools/call`).
@@ -18,8 +18,8 @@ import sys
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MCP_BIN = os.path.join(ROOT, "target", "release", "pyrattle-mcp")
-RUNTIME_LIB = os.path.join(ROOT, "target", "release", "libpyrattle_runtime.a")
+MCP_BIN = os.path.join(ROOT, "target", "release", "nytro-mcp")
+RUNTIME_LIB = os.path.join(ROOT, "target", "release", "libnytro_runtime.a")
 OUT_DIR = os.path.join(ROOT, "build", "agent_repaired")
 
 
@@ -64,14 +64,14 @@ def main():
     os.makedirs(OUT_DIR, exist_ok=True)
     mcp = McpClient()
 
-    print("=== 1. MCP JSON-RPC 2.0 Handshake (`pyrattle-mcp`) ===")
-    init = mcp.request("initialize", {"clientInfo": {"name": "pyrattle-agent-test", "version": "0.2"}})
-    assert init["result"]["serverInfo"]["name"] == "pyrattle-mcp"
+    print("=== 1. MCP JSON-RPC 2.0 Handshake (`nytro-mcp`) ===")
+    init = mcp.request("initialize", {"clientInfo": {"name": "nytro-agent-test", "version": "0.2"}})
+    assert init["result"]["serverInfo"]["name"] == "nytro-mcp"
     mcp.notify("notifications/initialized")
     tools = mcp.request("tools/list")["result"]["tools"]
     tool_names = [t["name"] for t in tools]
-    print(f"  [PASS] Connected to pyrattle-mcp v{init['result']['serverInfo']['version']} | tools={tool_names}")
-    assert len(tool_names) >= 6 and "pyrattle_explain" in tool_names
+    print(f"  [PASS] Connected to nytro-mcp v{init['result']['serverInfo']['version']} | tools={tool_names}")
+    assert len(tool_names) >= 6 and "nytro_explain" in tool_names
 
     print("\n=== 2. Autonomous CEGIS Repair -> Build -> Independent Cert Check -> Live NumPy Execution ===")
     repair_cases = [
@@ -107,17 +107,17 @@ def buggy_rmsnorm(x: Slice[f64], out: MutSlice[f64], eps: f64) -> f64:
             src = open(os.path.join(ROOT, rel_path)).read()
 
         # Step A: Verify buggy source -> must fail with expected code
-        is_err, v_res = mcp.call_tool("pyrattle_verify", {"module_name": mod_name, "source": src})
+        is_err, v_res = mcp.call_tool("nytro_verify", {"module_name": mod_name, "source": src})
         assert is_err and v_res["code"] == expected_err, f"Unexpected verify result: {v_res}"
 
         # Step B: Autonomous CEGIS repair
-        is_err, r_res = mcp.call_tool("pyrattle_repair", {"module_name": mod_name, "source": src})
+        is_err, r_res = mcp.call_tool("nytro_repair", {"module_name": mod_name, "source": src})
         assert not is_err and r_res["repaired"], f"Repair failed for {mod_name}: {r_res}"
         patched = r_res["patched_source"]
 
         # Step C: Build real .abi3.so via MCP ("No Proof, No Binary")
         is_err, b_res = mcp.call_tool(
-            "pyrattle_build",
+            "nytro_build",
             {
                 "module_name": mod_name,
                 "source": patched,
@@ -128,7 +128,7 @@ def buggy_rmsnorm(x: Slice[f64], out: MutSlice[f64], eps: f64) -> f64:
 
         # Step D: Independent zero-compiler-trust TCB cert check via MCP
         is_err, c_res = mcp.call_tool(
-            "pyrattle_check_cert",
+            "nytro_check_cert",
             {"cert_path": b_res["cert_path"], "pyvir_path": b_res["pyvir_path"]},
         )
         assert not is_err and c_res["status"] == "VERIFIED_OK" and c_res["pyvir_bound"]
@@ -196,14 +196,14 @@ def fake_rmsnorm(x: Slice[f64], out: MutSlice[f64], eps: f64) -> f64:
     ]
 
     for mod_name, src, expected_finding in cheats:
-        is_err, a_res = mcp.call_tool("pyrattle_audit_spec", {"module_name": mod_name, "source": src})
+        is_err, a_res = mcp.call_tool("nytro_audit_spec", {"module_name": mod_name, "source": src})
         assert is_err and a_res["status"] == "REJECT_GAMING", f"Cheat escaped audit: {a_res}"
         codes = [f["code"] for f in a_res["findings"]]
         assert expected_finding in codes, f"Expected {expected_finding}, got {codes}"
 
-        # Confirm `pyrattle_build` ALSO refuses to emit any .abi3.so!
+        # Confirm `nytro_build` ALSO refuses to emit any .abi3.so!
         is_err_b, b_res = mcp.call_tool(
-            "pyrattle_build",
+            "nytro_build",
             {
                 "module_name": mod_name,
                 "source": src,

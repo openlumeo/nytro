@@ -21,8 +21,8 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD_DIR = os.path.join(ROOT, "build")
-PYRATTLE_BIN = os.path.join(ROOT, "target", "release", "pyrattle")
-CHECKER_BIN = os.path.join(ROOT, "target", "release", "pyrattle-check")
+NYTRO_BIN = os.path.join(ROOT, "target", "release", "nytro")
+CHECKER_BIN = os.path.join(ROOT, "target", "release", "nytro-check")
 sys.path.insert(0, BUILD_DIR)
 
 
@@ -46,7 +46,7 @@ def run_differential_fuzzing():
         native_fn = getattr(mod, fn_name)
 
         res = subprocess.run(
-            [PYRATTLE_BIN, "fuzz-oracle", os.path.join(ROOT, py_rel), "--fn", fn_name, "--cases", str(n_cases)],
+            [NYTRO_BIN, "fuzz-oracle", os.path.join(ROOT, py_rel), "--fn", fn_name, "--cases", str(n_cases)],
             capture_output=True,
             text=True,
             check=True,
@@ -269,8 +269,8 @@ def run_pep740_bundle_tests():
     print("=== 3. PEP 740 / OCI-ORAS Proof-Carrying Bundle & 1-Byte Tamper Detection ===")
     for m in ("ml_kernels", "data_pipelines", "finance_engine", "parser_codecs"):
         prefix = os.path.join(BUILD_DIR, m)
-        b_res = subprocess.run([PYRATTLE_BIN, "bundle", prefix], capture_output=True, text=True, check=True)
-        bundle_json = os.path.join(BUILD_DIR, f"{m}.pyrattle-bundle.json")
+        b_res = subprocess.run([NYTRO_BIN, "bundle", prefix], capture_output=True, text=True, check=True)
+        bundle_json = os.path.join(BUILD_DIR, f"{m}.nytro-bundle.json")
         v_res = subprocess.run(
             [CHECKER_BIN, "--bundle", bundle_json], capture_output=True, text=True, check=True
         )
@@ -278,7 +278,7 @@ def run_pep740_bundle_tests():
 
     # Adversarial test: flip 1 single byte in compiled `.abi3.so` and verify offline bundle rejection!
     with tempfile.TemporaryDirectory() as tmp:
-        for ext in (".abi3.so", ".pyrcert", ".pyvir", ".smt2", ".pyrattle-bundle.json"):
+        for ext in (".abi3.so", ".pyrcert", ".pyvir", ".smt2", ".nytro-bundle.json"):
             shutil.copy2(os.path.join(BUILD_DIR, f"finance_engine{ext}"), os.path.join(tmp, f"finance_engine{ext}"))
         tampered_so = os.path.join(tmp, "finance_engine.abi3.so")
         data = bytearray(open(tampered_so, "rb").read())
@@ -286,12 +286,12 @@ def run_pep740_bundle_tests():
         open(tampered_so, "wb").write(data)
 
         bad = subprocess.run(
-            [CHECKER_BIN, "--bundle", os.path.join(tmp, "finance_engine.pyrattle-bundle.json")],
+            [CHECKER_BIN, "--bundle", os.path.join(tmp, "finance_engine.nytro-bundle.json")],
             capture_output=True,
             text=True,
         )
         assert bad.returncode != 0 and "BINARY TAMPERING DETECTED" in bad.stderr
-        print(f"  [PASS] 1-bit binary tamper caught by `pyrattle-check --bundle`: {bad.stderr.strip()}")
+        print(f"  [PASS] 1-bit binary tamper caught by `nytro-check --bundle`: {bad.stderr.strip()}")
 
 
 if __name__ == "__main__":

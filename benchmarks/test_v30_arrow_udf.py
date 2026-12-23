@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""PyRattle v30 (Step 1 / Data Persona): Zero-Copy Arrow / Polars / DuckDB `@verified_udf` Suite.
+"""Nytro v30 (Step 1 / Data Persona): Zero-Copy Arrow / Polars / DuckDB `@verified_udf` Suite.
 
 Verifies:
-  Gate 1: `examples/verified_arrow_udfs.py` compiles cleanly on C11 + passes `pyrattle-check`
+  Gate 1: `examples/verified_arrow_udfs.py` compiles cleanly on C11 + passes `nytro-check`
           (`witnesses_bound=true`) + live Z3 `unsat` on all VCs (including `WHILE_TERM`).
   Gate 2: Nullable Arrow C Data Interface (`null_count > 0` AND non-zero `offset > 0`!)
           with `@verified_udf(mode="aggregate")` and `@verified_udf(mode="map")` matching
@@ -27,8 +27,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle.arrow_udf import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro.arrow_udf import (  # noqa: E402
     ArrowColumn,
     extract_arrow_primitive,
     verified_udf,
@@ -45,8 +45,8 @@ def _find_z3() -> str | None:
 
 def test_gate1_module_verify_and_z3(tmp: Path) -> None:
     print("[Gate 1/4] Compile & Z3-verify `examples/verified_arrow_udfs.py`...")
-    cli = pyrattle._bin_path("pyrattle")
-    checker = pyrattle._bin_path("pyrattle-check")
+    cli = nytro._bin_path("nytro")
+    checker = nytro._bin_path("nytro-check")
     src = ROOT / "examples" / "verified_arrow_udfs.py"
     out_dir = tmp / "arrow_build"
     out_dir.mkdir()
@@ -73,7 +73,7 @@ def test_gate2_nullable_arrow_and_offset(tmp: Path) -> None:
 
     sum_cnt_udf = verified_udf(mod_src.arrow_nullable_sum_count, mode="aggregate", cache_dir=cdir)
     zscore_udf = verified_udf(mod_src.arrow_nullable_zscore, mode="map", out_dtype=np.float64, cache_dir=cdir)
-    assert sum_cnt_udf.__pyrattle_proof__["pyvir_sha256"]
+    assert sum_cnt_udf.__nytro_proof__["pyvir_sha256"]
 
     # Build a nullable Arrow column WITH non-zero offset=2 (slices [2:7] out of 8 elements)!
     raw_vals = np.array([999.0, 999.0, 10.0, 20.0, -500.0, 30.0, 40.0, 999.0], dtype=np.float64)
@@ -101,14 +101,14 @@ def test_gate3_arrow_string_views(tmp: Path) -> None:
     import verified_arrow_udfs as mod_src
 
     upper_udf = verified_udf(mod_src.arrow_string_ascii_upper, mode="string", cache_dir=cdir)
-    s_col = ArrowColumn.from_strings(["hello", None, "PyRattle 1.4!", "", "arrow_udf"])
+    s_col = ArrowColumn.from_strings(["hello", None, "Nytro 1.4!", "", "arrow_udf"])
     lens_col, up_col = upper_udf(s_col)
 
     ext_lens = extract_arrow_primitive(lens_col)
     assert list(ext_lens.valid) == [1, 0, 1, 1, 1]
-    assert list(ext_lens.values) == [5, 0, 13, 0, 9], f"Unexpected lengths: {list(ext_lens.values)}"
+    assert list(ext_lens.values) == [5, 0, 10, 0, 9], f"Unexpected lengths: {list(ext_lens.values)}"
     got_strs = up_col.to_python_strings()
-    assert got_strs == ["HELLO", None, "PYRATTLE 1.4!", "", "ARROW_UDF"], f"Unexpected strings: {got_strs}"
+    assert got_strs == ["HELLO", None, "NYTRO 1.4!", "", "ARROW_UDF"], f"Unexpected strings: {got_strs}"
     print(f"  PASS: Zero-copy Arrow UTF-8 string view verified: {got_strs}")
 
 
@@ -160,12 +160,12 @@ def test_gate4_benchmark_and_running_vwap(tmp: Path) -> None:
     _ = [(x - mu) * inv if m else 0.0 for x, m in zip(vals_list, valid_list)]
     py_ms = (time.perf_counter() - t1) * 1000.0
     speedup = py_ms / max(pyr_ms, 1e-6)
-    print(f"  PASS: 100K-row Nullable Arrow Z-Score: PyRattle={pyr_ms:.3f} ms vs Python={py_ms:.2f} ms ({speedup:.1f}x faster!)")
+    print(f"  PASS: 100K-row Nullable Arrow Z-Score: Nytro={pyr_ms:.3f} ms vs Python={py_ms:.2f} ms ({speedup:.1f}x faster!)")
 
 
 def main() -> None:
-    print("=== PyRattle v30 (Step 1 / Data Persona): Zero-Copy Arrow / Polars / DuckDB `@verified_udf` ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v30_arrow_") as td:
+    print("=== Nytro v30 (Step 1 / Data Persona): Zero-Copy Arrow / Polars / DuckDB `@verified_udf` ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v30_arrow_") as td:
         tmp = Path(td)
         test_gate1_module_verify_and_z3(tmp)
         test_gate2_nullable_arrow_and_offset(tmp)

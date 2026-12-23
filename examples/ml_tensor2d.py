@@ -2,7 +2,7 @@
 Bit-Exact L1/Register-Tiled GEMM Auto-Scheduling + User-Written Tiled Loops!
 
 Zero `.ravel()`, zero manual `(m, k, n)` args, zero bounds checks, 100% proved via `BOUNDS_2D`
-and independently witness-bound by `pyrattle-checker`:
+and independently witness-bound by `nytro-checker`:
 1. `matmul_2d_f64`: Auto-scheduled into bit-exact L1 (`32x64x64`) + 4-row register-blocked GEMM!
 2. `matmul_2d_f32`: Auto-scheduled into bit-exact `f32` L1 + 4-row NEON FMA GEMM!
 3. `transpose_tiled_f64`: User-written cache-tiled `range(0, m, 32)` + `min(ii + 32, m)` 2D transpose!

@@ -1,7 +1,7 @@
 """
-PyRattle v0.11.0 — Formally-Verified Multi-Core FlashAttention & Transformer Primitives.
+Nytro v0.11.0 — Formally-Verified Multi-Core FlashAttention & Transformer Primitives.
 
-Every kernel below is statically proved by Tier-0 Flux + independent `pyrattle-check`
+Every kernel below is statically proved by Tier-0 Flux + independent `nytro-check`
 with foundational lockstep witness binding (`witnesses_bound=true`):
   1. `flash_attn_causal_f32`: Multi-core single-pass online causal FlashAttention over
      3D tensors `[H, T, D]` (`Slice3D[f32]` / `MutSlice3D[f32]`), zero O(T^2) matrix
@@ -15,7 +15,7 @@ with foundational lockstep witness binding (`witnesses_bound=true`):
      `ensures(result >= 0.0)` (`RULE POST_F64 PROP NON_NEG`).
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     MutSlice2D,
     MutSlice3D,

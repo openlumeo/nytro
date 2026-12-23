@@ -1,4 +1,4 @@
-name: Release PyRattle (GitHub Releases + TestPyPI / PyPI)
+name: Release Nytro (GitHub Releases + TestPyPI / PyPI)
 
 on:
   push:
@@ -57,18 +57,18 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.11"
-      - name: Build portable macOS arm64 wheel & standalone pyrattle-check
+      - name: Build portable macOS arm64 wheel & standalone nytro-check
         run: |
-          PYRATTLE_PORTABLE=1 python scripts/build_wheel.py --portable
+          NYTRO_PORTABLE=1 python scripts/build_wheel.py --portable
           python scripts/build_checker_dist.py
-          python -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
-          pyrattle doctor --json
+          python -m pip install --no-deps --no-index --force-reinstall dist/nytro-*.whl
+          nytro doctor --json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-macos-arm64
           path: |
-            dist/pyrattle-*.whl
-            dist/pyrattle-check-*.tar.gz
+            dist/nytro-*.whl
+            dist/nytro-check-*.tar.gz
 
   build-linux-wheels:
     name: Build Wheel (${{ matrix.arch }})
@@ -95,21 +95,21 @@ jobs:
       - name: Build portable manylinux_2_28 wheel, standalone TCB tarball & glibc/ldd audit
         run: |
           PY=/opt/python/cp311-cp311/bin/python
-          PYRATTLE_PORTABLE=1 "$PY" scripts/build_wheel.py --manylinux --portable
+          NYTRO_PORTABLE=1 "$PY" scripts/build_wheel.py --manylinux --portable
           "$PY" scripts/build_checker_dist.py
-          ldd target/release/pyrattle-check
-          if readelf -V target/release/pyrattle-check | grep -E 'GLIBC_2\.(29|[3-9][0-9])'; then
-            echo "ERROR: pyrattle-check requires glibc > 2.28!" >&2
+          ldd target/release/nytro-check
+          if readelf -V target/release/nytro-check | grep -E 'GLIBC_2\.(29|[3-9][0-9])'; then
+            echo "ERROR: nytro-check requires glibc > 2.28!" >&2
             exit 1
           fi
-          "$PY" -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
-          /opt/python/cp311-cp311/bin/pyrattle doctor --json
+          "$PY" -m pip install --no-deps --no-index --force-reinstall dist/nytro-*.whl
+          /opt/python/cp311-cp311/bin/nytro doctor --json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-linux-${{ matrix.arch }}
           path: |
-            dist/pyrattle-*.whl
-            dist/pyrattle-check-*.tar.gz
+            dist/nytro-*.whl
+            dist/nytro-check-*.tar.gz
 
   build-windows-wheel:
     # Deferred until native MSVC `.pyd`/`.exe` runtime & wheel packaging are validated on live Windows CI.
@@ -129,13 +129,13 @@ jobs:
       - name: Build portable Windows x86_64 wheel & smoke-test
         shell: bash
         run: |
-          PYRATTLE_PORTABLE=1 python scripts/build_wheel.py --portable
-          python -m pip install --no-deps --no-index --force-reinstall dist/pyrattle-*.whl
-          pyrattle doctor --json
+          NYTRO_PORTABLE=1 python scripts/build_wheel.py --portable
+          python -m pip install --no-deps --no-index --force-reinstall dist/nytro-*.whl
+          nytro doctor --json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-windows-amd64
-          path: dist/pyrattle-*.whl
+          path: dist/nytro-*.whl
 
   build-sdist:
     name: Build Source Distribution, Satellite Wheels & VS Code VSIX
@@ -155,10 +155,10 @@ jobs:
         with:
           name: sdist-and-satellites
           path: |
-            dist/pyrattle-*.tar.gz
-            dist/pyrattle_vllm-*
-            dist/langchain_pyrattle-*
-            dist/pyrattle-vscode-*.vsix
+            dist/nytro-*.tar.gz
+            dist/nytro_vllm-*
+            dist/langchain_nytro-*
+            dist/nytro-vscode-*.vsix
 
   publish-github-release:
     name: Assemble Release, Checksums, Deterministic SBOM & Provenance
@@ -220,7 +220,7 @@ jobs:
                   "timestamp": now,
                   "component": {
                       "type": "library",
-                      "name": "pyrattle",
+                      "name": "nytro",
                       "version": os.environ.get("GH_REF_NAME", "dev").lstrip("v"),
                       "licenses": [{"expression": "Apache-2.0 OR MIT"}],
                   },
@@ -232,7 +232,7 @@ jobs:
           commit_subject = subprocess.check_output(["git", "log", "-1", "--format=%s"], text=True).strip()
           commit_date = subprocess.check_output(["git", "log", "-1", "--format=%aI"], text=True).strip()
           prov = "\n".join([
-              "PyRattle Release Provenance",
+              "Nytro Release Provenance",
               "===========================",
               f"Repository: https://github.com/{os.environ.get('GH_REPO', '')}",
               f"Commit: {os.environ.get('GH_SHA', '')}",
@@ -259,12 +259,12 @@ jobs:
         with:
           generate_release_notes: true
           files: |
-            release-dist/pyrattle-*.whl
-            release-dist/pyrattle-*.tar.gz
-            release-dist/pyrattle-check-*.tar.gz
-            release-dist/pyrattle_vllm-*
-            release-dist/langchain_pyrattle-*
-            release-dist/pyrattle-vscode-*.vsix
+            release-dist/nytro-*.whl
+            release-dist/nytro-*.tar.gz
+            release-dist/nytro-check-*.tar.gz
+            release-dist/nytro_vllm-*
+            release-dist/langchain_nytro-*
+            release-dist/nytro-vscode-*.vsix
             release-dist/SHA256SUMS.txt
             release-dist/PROVENANCE.txt
             release-dist/sbom.json
@@ -276,7 +276,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: testpypi
-      url: https://test.pypi.org/p/pyrattle
+      url: https://test.pypi.org/p/nytro
     permissions:
       id-token: write
       attestations: write
@@ -286,10 +286,10 @@ jobs:
         with:
           path: release-dist
           merge-multiple: true
-      - name: Stage ONLY core PyRattle wheels & sdist for PyPI
+      - name: Stage ONLY core Nytro wheels & sdist for PyPI
         run: |
           mkdir -p pypi-dist
-          cp release-dist/pyrattle-[0-9]*.whl release-dist/pyrattle-[0-9]*.tar.gz pypi-dist/
+          cp release-dist/nytro-[0-9]*.whl release-dist/nytro-[0-9]*.tar.gz pypi-dist/
           ls -la pypi-dist/
       - name: Publish core package to TestPyPI via OIDC
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
@@ -305,7 +305,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/pyrattle
+      url: https://pypi.org/p/nytro
     permissions:
       id-token: write
       attestations: write
@@ -315,10 +315,10 @@ jobs:
         with:
           path: release-dist
           merge-multiple: true
-      - name: Stage ONLY core PyRattle wheels & sdist for PyPI
+      - name: Stage ONLY core Nytro wheels & sdist for PyPI
         run: |
           mkdir -p pypi-dist
-          cp release-dist/pyrattle-[0-9]*.whl release-dist/pyrattle-[0-9]*.tar.gz pypi-dist/
+          cp release-dist/nytro-[0-9]*.whl release-dist/nytro-[0-9]*.tar.gz pypi-dist/
           ls -la pypi-dist/
       - name: Publish core wheels & sdist to PyPI with PEP 740 attestations
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

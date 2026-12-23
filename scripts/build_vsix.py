@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Zero-dependency OPC-compliant VS Code `.vsix` extension packager (`scripts/build_vsix.py`).
 
-Packages `editors/vscode/` (`pyrattle-vscode`) into a publishable `dist/pyrattle-vscode-<ver>.vsix`
+Packages `editors/vscode/` (`nytro-vscode`) into a publishable `dist/nytro-vscode-<ver>.vsix`
 ready for `code --install-extension` or VS Code Marketplace upload without requiring `npm`/`vsce`.
 """
 

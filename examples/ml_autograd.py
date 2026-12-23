@@ -1,8 +1,8 @@
 """
-PyRattle v0.14.0 — Formally-Verified Forward & Backward (Autograd) Transformer Kernels.
+Nytro v0.14.0 — Formally-Verified Forward & Backward (Autograd) Transformer Kernels.
 
 Every training forward and backward kernel below is statically verified on frozen `PyVIR`
-by Tier-0 Flux + independent foundational `pyrattle-check` (`witnesses_bound=true`) and
+by Tier-0 Flux + independent foundational `nytro-check` (`witnesses_bound=true`) and
 compiles across C11 multi-core CPU, Rust, AND Apple Silicon Metal GPU:
   1. `rmsnorm_2d_fwd_f32`: 2D batch RMSNorm forward saving `rstd[R]` (`SQRT_DOMAIN`, `DIV_NONZERO_F64`).
   2. `rmsnorm_2d_bwd_dx_f32`: Exact analytical `dX` backward (`DIV_NONZERO_F64`, `PAR_RACE_FREE`).
@@ -15,7 +15,7 @@ compiles across C11 multi-core CPU, Rust, AND Apple Silicon Metal GPU:
      `dQ, dK, dV` from `(Q, K, V, O, LSE, dO)` (`BOUNDS_3D`, `PAR_RACE_FREE dq/dk/dv AXIS d0`).
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     MutSlice2D,
     MutSlice3D,

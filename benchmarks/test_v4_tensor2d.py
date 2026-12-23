@@ -17,9 +17,9 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "target" / "release" / "pyrattle"
-CHECKER = ROOT / "target" / "release" / "pyrattle-check"
-RUNTIME = ROOT / "target" / "release" / "libpyrattle_runtime.a"
+CLI = ROOT / "target" / "release" / "nytro"
+CHECKER = ROOT / "target" / "release" / "nytro-check"
+RUNTIME = ROOT / "target" / "release" / "libnytro_runtime.a"
 BUILD = ROOT / "build"
 
 sys.path.insert(0, str(ROOT / "python"))
@@ -184,7 +184,7 @@ def test_live_2d_execution_and_benchmarks():
         _ = e_tmp / e_tmp.sum(axis=1, keepdims=True)
     t_np_sm = (time.perf_counter_ns() - t0) / 30
     print(
-        f"  [PASS] row_softmax_2d_f32 (512x512 f32): PyRattle={t_pyr_sm/1e3:.1f} us | "
+        f"  [PASS] row_softmax_2d_f32 (512x512 f32): Nytro={t_pyr_sm/1e3:.1f} us | "
         f"NumPy={t_np_sm/1e3:.1f} us ({t_np_sm / t_pyr_sm:.2f}x)"
     )
 
@@ -337,8 +337,8 @@ def test_2d_vm_differential_fuzzing():
 
 def test_decorator_and_2d_redteam():
     print("\n=== 6. Native `@verified` 2D Decorator & Adversarial 2D Red-Team Checks ===")
-    import pyrattle
-    from pyrattle import MutSlice2D, Slice2D, cols, f64, i64, requires, rows, verified
+    import nytro
+    from nytro import MutSlice2D, Slice2D, cols, f64, i64, requires, rows, verified
 
     @verified
     def add_mat_2d(a: Slice2D[f64], b: Slice2D[f64], out: MutSlice2D[f64]) -> i64:
@@ -358,7 +358,7 @@ def test_decorator_and_2d_redteam():
     z = np.zeros((2, 2))
     assert add_mat_2d(x, y, z) == 2
     assert np.array_equal(z, x + y)
-    chk = pyrattle.verify_certificate(add_mat_2d)
+    chk = nytro.verify_certificate(add_mat_2d)
     assert "witnesses_bound=true" in chk
     print(f"  [PASS] `@verified` native 2D decorator verified & executed -> {chk}")
 
@@ -396,7 +396,7 @@ def test_decorator_and_2d_redteam():
         )
         dig = hashlib.sha256(bad_pyvir.encode()).hexdigest()
         fab_cert = (
-            f"PYRATTLE_CERT v1\nMODULE fab2d\nPYVIR_SHA256 {dig}\n"
+            f"NYTRO_CERT v1\nMODULE fab2d\nPYVIR_SHA256 {dig}\n"
             "FUNC bad2d OBLIGATIONS 3\n"
             "RULE NON_VACUOUS WITNESS cols_a=1,rows_a=1 CHECKS rows_a>=1;cols_a>=1\n"
             "RULE OVERFLOW_INT add A 0 999999999 B 1 1 TARGET -9223372036854775808 9223372036854775807\n"

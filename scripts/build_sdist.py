@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Zero-dependency PEP 625 source distribution (`sdist`) builder for PyRattle.
+"""Zero-dependency PEP 625 source distribution (`sdist`) builder for Nytro.
 
-Produces a deterministic, PyPI-compliant `dist/pyrattle-<version>.tar.gz` containing
+Produces a deterministic, PyPI-compliant `dist/nytro-<version>.tar.gz` containing
 `PKG-INFO` (Metadata-Version 2.1), Rust crates, Python package, build scripts, docs,
 and legal files (excluding `target/`, `build/`, `dist/`, `.git/`, and local venvs).
 """
@@ -87,16 +87,16 @@ def render_pkg_info(version: str) -> bytes:
     readme = (ROOT / "README.md").read_text(encoding="utf-8") if (ROOT / "README.md").is_file() else ""
     return (
         f"Metadata-Version: 2.1\n"
-        f"Name: pyrattle\n"
+        f"Name: nytro\n"
         f"Version: {version}\n"
         f"Summary: Formally verified, proof-carrying, bounds-elided native Python kernels with "
         f"zero-rustc C11/LLVM & Apple Metal backends, CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry\n"
-        f"Home-page: https://github.com/pyrattle/pyrattle\n"
-        f"Author: PyRattle Contributors\n"
+        f"Home-page: https://github.com/nytro-lang/nytro\n"
+        f"Author: Nytro Contributors\n"
         f"License: Apache-2.0 OR MIT\n"
-        f"Project-URL: Homepage, https://github.com/pyrattle/pyrattle\n"
-        f"Project-URL: Repository, https://github.com/pyrattle/pyrattle\n"
-        f"Project-URL: Issues, https://github.com/pyrattle/pyrattle/issues\n"
+        f"Project-URL: Homepage, https://github.com/nytro-lang/nytro\n"
+        f"Project-URL: Repository, https://github.com/nytro-lang/nytro\n"
+        f"Project-URL: Issues, https://github.com/nytro-lang/nytro/issues\n"
         f"Requires-Python: >=3.9\n"
         f"Description-Content-Type: text/markdown\n\n"
         f"{readme}"
@@ -127,7 +127,7 @@ def collect_source_files() -> List[Path]:
 def build_sdist(out_dir: Path) -> Path:
     version = read_version()
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"pyrattle-{version}"
+    stem = f"nytro-{version}"
     sdist_path = out_dir / f"{stem}.tar.gz"
     pkg_info = render_pkg_info(version)
     files = collect_source_files()
@@ -165,7 +165,7 @@ def build_sdist(out_dir: Path) -> Path:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build deterministic PEP 625 sdist for PyRattle")
+    parser = argparse.ArgumentParser(description="Build deterministic PEP 625 sdist for Nytro")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "dist", help="Output directory (default: dist/)")
     args = parser.parse_args()
     build_sdist(args.out_dir)

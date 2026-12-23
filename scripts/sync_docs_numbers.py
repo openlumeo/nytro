@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle Receipt-Locked Documentation & Benchmark Verifier (`scripts/sync_docs_numbers.py`).
+"""Nytro Receipt-Locked Documentation & Benchmark Verifier (`scripts/sync_docs_numbers.py`).
 
 Enforces strict integrity across hardware receipts, version manifests, licenses, and docs:
   1. Re-hashes every committed baseline JSON file against `benchmarks/baselines/verified_receipts.json`
@@ -8,7 +8,7 @@ Enforces strict integrity across hardware receipts, version manifests, licenses,
      numeric-boundary regex (`(?<!\\d)<val>(?!\\d)`) so `99124.71`, hidden comments, or
      swapped model rows CANNOT spoof the check.
   3. Uses semantic version sorting (`v2.7.0 < v3.0.0`, never lexicographical `v2120 > v300`).
-  4. Audits version lockstep across `pyproject.toml`, `python/pyrattle/__init__.py`, `Cargo.toml`,
+  4. Audits version lockstep across `pyproject.toml`, `python/nytro/__init__.py`, `Cargo.toml`,
      `editors/vscode/package.json`, `README.md`, `PRD.md`, and `CHANGELOG.md`, plus dual-license
      files (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`).
   5. Distinguishes local Apple Silicon receipts from GPU-absent NVIDIA receipts: NVIDIA receipts
@@ -72,9 +72,9 @@ def _extract_version_pyproject() -> str:
 
 
 def _extract_version_init() -> str:
-    txt = (ROOT / "python" / "pyrattle" / "__init__.py").read_text(encoding="utf-8")
+    txt = (ROOT / "python" / "nytro" / "__init__.py").read_text(encoding="utf-8")
     m = re.search(r'^__version__\s*=\s*"([^"]+)"', txt, re.M)
-    assert m, "Missing __version__ in python/pyrattle/__init__.py"
+    assert m, "Missing __version__ in python/nytro/__init__.py"
     return m.group(1)
 
 
@@ -100,7 +100,7 @@ def build_manifest() -> Dict[str, Any]:
                 continue
             summary[model_name] = {
                 "device": rep.get("device"),
-                "pyrattle_version": rep.get("pyrattle_version"),
+                "nytro_version": rep.get("nytro_version"),
                 "weight_gb": rep.get("weight_gb"),
                 "b4_vs_b1_max_logit_err": rep.get("b4_vs_b1_max_logit_err"),
                 "batches": {
@@ -135,7 +135,7 @@ def build_manifest() -> Dict[str, Any]:
 
     latest = max(receipts.keys(), key=_parse_receipt_semver) if receipts else ""
     return {
-        "schema": "pyrattle.verified_receipts.v1",
+        "schema": "nytro.verified_receipts.v1",
         "latest_baseline": latest,
         "receipts": receipts,
         "nvidia_receipts": nvidia_receipts,
@@ -150,7 +150,7 @@ def check_all() -> Tuple[List[str], List[str]]:
         return [f"Missing receipt manifest: {RECEIPTS_MANIFEST} (run with --update)"], warnings
 
     manifest = json.loads(RECEIPTS_MANIFEST.read_text(encoding="utf-8"))
-    if manifest.get("schema") != "pyrattle.verified_receipts.v1":
+    if manifest.get("schema") != "nytro.verified_receipts.v1":
         errors.append(f"Invalid manifest schema: {manifest.get('schema')}")
 
     # 1. Apple M3 Pro receipts: SHA-256 + sanity bounds + zero fallbacks
@@ -255,7 +255,7 @@ def check_all() -> Tuple[List[str], List[str]]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Verify or update SHA-256-pinned PyRattle benchmark receipts & docs")
+    ap = argparse.ArgumentParser(description="Verify or update SHA-256-pinned Nytro benchmark receipts & docs")
     ap.add_argument("--update", action="store_true", help="Regenerate verified_receipts.json from baseline JSONs")
     ap.add_argument("--check", action="store_true", help="Fail non-zero if any receipt hash or doc claim drifted")
     args = ap.parse_args()

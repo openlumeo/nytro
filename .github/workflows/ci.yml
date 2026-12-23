@@ -1,4 +1,4 @@
-name: PyRattle CI & Release Wheel
+name: Nytro CI & Release Wheel
 
 on:
   push:
@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: pyrattle-${{ github.workflow }}-${{ github.ref }}
+  group: nytro-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -51,7 +51,7 @@ jobs:
             brew install z3
           fi
 
-      - name: Run full PyRattle CI + zero-rustc standalone wheel verification
+      - name: Run full Nytro CI + zero-rustc standalone wheel verification
         run: python scripts/run_ci.py
 
       - name: Verify live 29/29 Z3 SMT closure on Linux & macOS
@@ -70,23 +70,23 @@ jobs:
 
       - name: Run PR proof-diff audit & publish step summary
         run: |
-          PYTHONPATH=python python -m pyrattle.ci_tools \
+          PYTHONPATH=python python -m nytro.ci_tools \
             examples/ml_kernels.py examples/finance_engine.py examples/verified_while_demos.py examples/verified_v11_expressiveness.py \
             --require-smt --markdown "$GITHUB_STEP_SUMMARY"
 
-      - name: Build portable platform wheel (`PYRATTLE_PORTABLE=1`) & sdist
+      - name: Build portable platform wheel (`NYTRO_PORTABLE=1`) & sdist
         run: |
-          PYRATTLE_PORTABLE=1 python benchmarks/test_v24_doctor_and_packaging.py
-          PYRATTLE_PORTABLE=1 python scripts/build_wheel.py --skip-cargo --portable
+          NYTRO_PORTABLE=1 python benchmarks/test_v24_doctor_and_packaging.py
+          NYTRO_PORTABLE=1 python scripts/build_wheel.py --skip-cargo --portable
           python scripts/build_sdist.py
 
       - name: Upload self-contained platform wheel, sdist & SHA256SUMS
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: pyrattle-dist-${{ matrix.os }}
+          name: nytro-dist-${{ matrix.os }}
           path: |
-            dist/pyrattle-*.whl
-            dist/pyrattle-*.tar.gz
+            dist/nytro-*.whl
+            dist/nytro-*.tar.gz
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -104,7 +104,7 @@ jobs:
       - name: Download built platform wheel
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: pyrattle-dist-${{ matrix.os }}
+          name: nytro-dist-${{ matrix.os }}
           path: dist
 
       - name: Set up Python ${{ matrix.python-version }}
@@ -112,11 +112,11 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
 
-      - name: Install wheel offline & run `pyrattle doctor` (zero rustc, zero numpy)
+      - name: Install wheel offline & run `nytro doctor` (zero rustc, zero numpy)
         run: |
-          python -m pip install --no-deps --no-index dist/pyrattle-*.whl
-          pyrattle doctor --json
-          python -c "import pyrattle; print('Installed pyrattle', pyrattle.__version__)"
+          python -m pip install --no-deps --no-index dist/nytro-*.whl
+          nytro doctor --json
+          python -c "import nytro; print('Installed nytro', nytro.__version__)"
 
   docs-strict-check:
     name: MkDocs Strict Build Check

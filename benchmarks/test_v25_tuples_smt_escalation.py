@@ -3,7 +3,7 @@
 
 Gates:
   1. Build `examples/verified_v11_expressiveness.py` on BOTH C11 and Rust backends, verify
-     `RULE BOUNDS_SMT` + `RULE WHILE_TERM` emission, and pass independent `pyrattle-check`
+     `RULE BOUNDS_SMT` + `RULE WHILE_TERM` emission, and pass independent `nytro-check`
      (`--pyvir` + live Z3 `--smt` audit).
   2. Functional correctness & C11 == Rust == Python parity:
      - `decode_varint_tuple`: multi-byte LEB128 stream decoding, truncated/overflowing streams -> `(-1, start)`
@@ -14,7 +14,7 @@ Gates:
   3. Adversarial red-team (compiler + independent TCB):
      - Compiler rejects OOB ring buffer `(head + k) % (cap + 1)` even with Z3 escalation (`OUT_OF_BOUNDS`)
      - Compiler rejects Tuple return arity mismatch (`RETURN_TUPLE_ARITY`)
-     - TCB `pyrattle-check` rejects forged `VC_SHA256` on `RULE BOUNDS_SMT` (`WITNESS_FABRICATED`)
+     - TCB `nytro-check` rejects forged `VC_SHA256` on `RULE BOUNDS_SMT` (`WITNESS_FABRICATED`)
   4. Live performance benchmark: Verified UTF-8 Validator throughput (GB/s) vs Python `.decode("utf-8")`/loop.
 """
 
@@ -34,8 +34,8 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "python"))
 
-PYRATTLE_BIN = REPO / "target" / "release" / "pyrattle"
-CHECK_BIN = REPO / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = REPO / "target" / "release" / "nytro"
+CHECK_BIN = REPO / "target" / "release" / "nytro-check"
 DEMO_SRC = REPO / "examples" / "verified_v11_expressiveness.py"
 
 
@@ -70,7 +70,7 @@ def load_so(out_dir: Path, mod_name: str):
 
 
 def main() -> None:
-    print("=== PyRattle v25 (Option 2): Multi-Value `Tuple` Returns & Tier-1 Z3 SMT Escalation ===")
+    print("=== Nytro v25 (Option 2): Multi-Value `Tuple` Returns & Tier-1 Z3 SMT Escalation ===")
     z3_bin = find_z3()
     if not z3_bin:
         print("  [SKIP] Z3 not installed; Tier-1 SMT escalation tests require z3.")
@@ -82,10 +82,10 @@ def main() -> None:
         r_out = work / "r_build"
 
         # Gate 1: Build C11 + Rust + Independent TCB + live Z3
-        print("[Gate 1/4] Build C11 + Rust & audit `RULE BOUNDS_SMT` + `RULE WHILE_TERM` via `pyrattle-check` + Z3...")
+        print("[Gate 1/4] Build C11 + Rust & audit `RULE BOUNDS_SMT` + `RULE WHILE_TERM` via `nytro-check` + Z3...")
         for backend, out_dir in (("c", c_out), ("rust", r_out)):
             res = subprocess.run(
-                [str(PYRATTLE_BIN), "build", str(DEMO_SRC), "--out-dir", str(out_dir), "--backend", backend],
+                [str(NYTRO_BIN), "build", str(DEMO_SRC), "--out-dir", str(out_dir), "--backend", backend],
                 capture_output=True,
                 text=True,
             )
@@ -105,7 +105,7 @@ def main() -> None:
             capture_output=True,
             text=True,
         )
-        assert chk.returncode == 0, f"pyrattle-check failed:\n{chk.stdout}\n{chk.stderr}"
+        assert chk.returncode == 0, f"nytro-check failed:\n{chk.stdout}\n{chk.stderr}"
         print(f"  PASS: {chk.stdout.strip()} ({smt_rules} BOUNDS_SMT + {term_rules} WHILE_TERM rules)")
 
         mod_c = load_so(c_out, "verified_v11_expressiveness")
@@ -135,7 +135,7 @@ def main() -> None:
 
         # 2b. RFC 3629 UTF-8 stream validator returning (codepoints, err_offset)
         valid_texts = [
-            "Hello, PyRattle v1.1.0!",
+            "Hello, Nytro v1.1.0!",
             "Café naïve résumé",  # 2-byte UTF-8
             "日本語と한국어と中文",  # 3-byte UTF-8
             "Formal proofs 🚀🔒⚡🔥",  # 4-byte emoji UTF-8
@@ -186,7 +186,7 @@ def main() -> None:
         print("[Gate 3/4] Adversarial red-team (OOB modulo, Tuple arity, forged BOUNDS_SMT hash)...")
         bad_ring = work / "bad_ring.py"
         bad_ring.write_text(
-            "from pyrattle import verified, requires, Slice, i64\n"
+            "from nytro import verified, requires, Slice, i64\n"
             "@verified\n"
             "def bad(ring: Slice[i64], head: i64) -> i64:\n"
             "    requires(len(ring) >= 1)\n"
@@ -197,18 +197,18 @@ def main() -> None:
             "    slot: i64 = (head + 1) % (cap + 1)\n"
             "    return ring[slot]\n"
         )
-        r_bad = subprocess.run([str(PYRATTLE_BIN), "verify", str(bad_ring)], capture_output=True, text=True)
+        r_bad = subprocess.run([str(NYTRO_BIN), "verify", str(bad_ring)], capture_output=True, text=True)
         assert r_bad.returncode != 0 and "OUT_OF_BOUNDS" in (r_bad.stdout + r_bad.stderr)
         print("  rejected OOB `(head % (cap + 1))` even with Z3 escalation -> [OUT_OF_BOUNDS] OK")
 
         bad_arity = work / "bad_arity.py"
         bad_arity.write_text(
-            "from pyrattle import verified, Tuple, i64\n"
+            "from nytro import verified, Tuple, i64\n"
             "@verified\n"
             "def bad_t(x: i64) -> Tuple[i64, i64]:\n"
             "    return (x, x, x)\n"
         )
-        r_ar = subprocess.run([str(PYRATTLE_BIN), "verify", str(bad_arity)], capture_output=True, text=True)
+        r_ar = subprocess.run([str(NYTRO_BIN), "verify", str(bad_arity)], capture_output=True, text=True)
         assert r_ar.returncode != 0 and "RETURN_TUPLE_ARITY" in (r_ar.stdout + r_ar.stderr)
         print("  rejected mismatched Tuple arity -> [RETURN_TUPLE_ARITY] OK")
 

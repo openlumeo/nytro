@@ -5,7 +5,7 @@ Proves:
 1. All 3 real verified Python suites (`ml_parallel.py`, `ml_flash_attention.py`,
    `ml_flash_attention_v2.py`) compile unmodified with `--backend metal` to native
    `Metal.framework` `.abi3.so` + standalone `.metal` shaders + `.pyrcert` + `.lean`,
-   passing independent foundational `pyrattle-check` (`witnesses_bound=true`).
+   passing independent foundational `nytro-check` (`witnesses_bound=true`).
 2. Live Apple Silicon Metal GPU execution (with zero-copy `newBufferWithBytesNoCopy:` on
    16 KiB page-aligned unified memory when running on macOS Apple Silicon host, and
    verified C11 CPU fallback when headless/sandboxed/non-macOS).
@@ -16,7 +16,7 @@ Proves:
    - General 1D/2D `prange` Metal shaders (`par_swiglu_f32`, `gelu_tanh_f32` incl. `±1000`,
      `log_softmax_2d_f32` incl. `+100` logit shift)
    - Exact `f64` preservation (`par_matmul_f64` routes to verified C11 CPU, `<1e-12`, zero truncation!).
-4. Live `@verified(target="metal")` decorator, `pyrattle.metal_info(fn)`, Active Borrow Registry
+4. Live `@verified(target="metal")` decorator, `nytro.metal_info(fn)`, Active Borrow Registry
    aliasing trap BEFORE GPU dispatch, dynamic GQA boundary guard, and static `PAR_WRITE_RACE` rejection.
 5. Live Apple Silicon Metal GPU benchmarks (GEMM `2048x2048`/`1024x1024`, LLaMA-3 GQA
    FlashAttention-2 `[32Q/8KV x 1024 x 64]`, MHA `[12 x 1024 x 64]`, 4M GELU, `1024x1024` Log-Softmax).
@@ -36,12 +36,12 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "target" / "release" / "pyrattle"
-CHECKER = ROOT / "target" / "release" / "pyrattle-check"
+CLI = ROOT / "target" / "release" / "nytro"
+CHECKER = ROOT / "target" / "release" / "nytro-check"
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle
-from pyrattle import MutSlice, Slice, VerificationError, f32, i64, prange, requires, tanh, verified
+import nytro
+from nytro import MutSlice, Slice, VerificationError, f32, i64, prange, requires, tanh, verified
 
 
 def load_mod(name: str, so_path: Path):
@@ -98,7 +98,7 @@ def ref_gqa_attention(
 
 
 def build_metal_module(example_rel: str, out_dir: Path, mod_name: str):
-    py_inc = pyrattle._python_include_dir()
+    py_inc = nytro._python_include_dir()
     cmd = [
         str(CLI),
         "build",
@@ -126,8 +126,8 @@ def build_metal_module(example_rel: str, out_dir: Path, mod_name: str):
     )
     assert "completeness_audited=true" in chk.stdout and "witnesses_bound=true" in chk.stdout
     mod = load_mod(mod_name, so_path)
-    assert mod.__pyrattle_manifest__()["backend"] == "metal"
-    info = mod.__pyrattle_metal_info__()
+    assert mod.__nytro_manifest__()["backend"] == "metal"
+    info = mod.__nytro_metal_info__()
     assert info["last_error"] == "", f"Metal shader compile error in {mod_name}: {info['last_error']}"
     print(
         f"  [PASS] `{mod_name}` [metal]: {so_path.stat().st_size/1024:.1f} KiB | "
@@ -139,9 +139,9 @@ def build_metal_module(example_rel: str, out_dir: Path, mod_name: str):
 def test_exactness_and_zero_copy(m_par, m_fa1, m_fa2, require_gpu: bool):
     print("\n=== 2. Exact Numerical Parity (Metal GPU == NumPy f64), Zero-Copy & f64 Safety ===")
     rng = np.random.default_rng(202610)
-    gpu_avail = m_par.__pyrattle_metal_info__()["available"]
+    gpu_avail = m_par.__nytro_metal_info__()["available"]
     if require_gpu:
-        assert gpu_avail, f"--require-gpu set, but Metal GPU unavailable: {m_par.__pyrattle_metal_info__()}"
+        assert gpu_avail, f"--require-gpu set, but Metal GPU unavailable: {m_par.__nytro_metal_info__()}"
 
     # 2a. Threadgroup-tiled 32x32 Metal GEMM across prime, odd, and large zero-copy sizes!
     for M, K, N in [(1, 1, 1), (17, 33, 19), (137, 173, 149), (512, 512, 512)]:
@@ -158,10 +158,10 @@ def test_exactness_and_zero_copy(m_par, m_fa1, m_fa2, require_gpu: bool):
     A64 = rng.standard_normal((64, 64))
     B64 = rng.standard_normal((64, 64))
     C64 = np.zeros((64, 64))
-    fb_before = m_par.__pyrattle_metal_info__()["cpu_fallbacks"]
+    fb_before = m_par.__nytro_metal_info__()["cpu_fallbacks"]
     assert m_par.par_matmul_f64(A64, B64, C64) == 64 * 64
     assert float(np.max(np.abs(C64 - (A64 @ B64)))) < 1e-11
-    assert m_par.__pyrattle_metal_info__()["cpu_fallbacks"] == fb_before + 1
+    assert m_par.__nytro_metal_info__()["cpu_fallbacks"] == fb_before + 1
     print("  [PASS] `par_matmul_f64` safely executed on verified C11 CPU (<1e-11, zero f32 truncation!)")
 
     # 2c. 1D/2D General Metal kernels: SwiGLU, GELU (with ±1000 clamp check!), Log-Softmax (+100 shift!)
@@ -238,10 +238,10 @@ def test_exactness_and_zero_copy(m_par, m_fa1, m_fa2, require_gpu: bool):
     _bA, zA = page_aligned_f32((512, 512), rng, 0.25)
     _bB, zB = page_aligned_f32((512, 512), rng, 0.25)
     _bC, zC = page_aligned_f32((512, 512), None)
-    zc_before = m_par.__pyrattle_metal_info__()["zero_copy_binds"]
+    zc_before = m_par.__nytro_metal_info__()["zero_copy_binds"]
     assert m_par.par_matmul_f32(zA, zB, zC) == 512 * 512
     assert float(np.max(np.abs(zC - (zA.astype(np.float64) @ zB.astype(np.float64)).astype(np.float32)))) < 1e-4
-    info_par = m_par.__pyrattle_metal_info__()
+    info_par = m_par.__nytro_metal_info__()
     if gpu_avail:
         zc_delta = info_par["zero_copy_binds"] - zc_before
         assert zc_delta == 3, f"Expected 3 zero-copy unified-memory binds (A, B, C), got {zc_delta}"
@@ -270,8 +270,8 @@ def test_decorator_and_safety_guards(m_fa2, require_gpu: bool):
     _bo, o = page_aligned_f32((65536,), None)
     assert metal_tanh_scale(x, o, 0.75) == 65536
     assert float(np.max(np.abs(o - np.tanh(x * np.float32(0.75))))) < 1e-6
-    minfo = pyrattle.metal_info(metal_tanh_scale)
-    assert pyrattle.manifest(metal_tanh_scale)["backend"] == "metal"
+    minfo = nytro.metal_info(metal_tanh_scale)
+    assert nytro.manifest(metal_tanh_scale)["backend"] == "metal"
     if require_gpu:
         assert minfo["available"] and minfo["dispatches"] >= 1 and minfo["zero_copy_binds"] >= 2
     print(f"  [PASS] `@verified(target='metal')` ran cleanly | metal_info={minfo}")
@@ -315,7 +315,7 @@ def test_decorator_and_safety_guards(m_fa2, require_gpu: bool):
 
 
 def test_gpu_benchmarks(m_par, m_fa1, m_fa2):
-    info = m_par.__pyrattle_metal_info__()
+    info = m_par.__nytro_metal_info__()
     if not info["available"]:
         print("\n=== 4. Metal GPU Benchmarks Skipped (Sandboxed/Headless — run host with `--require-gpu`) ===")
         return
@@ -342,7 +342,7 @@ def test_gpu_benchmarks(m_par, m_fa1, m_fa2):
         gflops_np = (2.0 * N * N * N) / (t_np * 1e-3) / 1e9
         print(
             f"  Metal GEMM [{N}x{N} f32]:      "
-            f"PyRattle Metal={t_gpu:.2f} ms ({gflops_gpu:.1f} GFLOP/s) vs NumPy={t_np:.2f} ms ({gflops_np:.1f} GFLOP/s) -> {t_np / t_gpu:.2f}x"
+            f"Nytro Metal={t_gpu:.2f} ms ({gflops_gpu:.1f} GFLOP/s) vs NumPy={t_np:.2f} ms ({gflops_np:.1f} GFLOP/s) -> {t_np / t_gpu:.2f}x"
         )
 
     # 2. Metal FlashAttention-2 MHA [12, 1024, 64] f32
@@ -367,7 +367,7 @@ def test_gpu_benchmarks(m_par, m_fa1, m_fa2):
     gf_fa = flops_fa / (t_gpu_fa * 1e-3) / 1e9
     print(
         f"  Metal FA2 MHA [12x1024x64]:     "
-        f"PyRattle Metal={t_gpu_fa:.2f} ms ({gf_fa:.1f} GFLOP/s, 0 MiB O(T^2)) vs NumPy={t_np_fa:.2f} ms -> {t_np_fa / t_gpu_fa:.2f}x"
+        f"Nytro Metal={t_gpu_fa:.2f} ms ({gf_fa:.1f} GFLOP/s, 0 MiB O(T^2)) vs NumPy={t_np_fa:.2f} ms -> {t_np_fa / t_gpu_fa:.2f}x"
     )
 
     # 3. Metal FlashAttention-2 LLaMA-3 8B GQA [32Q/8KV, 1024, 64] f32
@@ -392,7 +392,7 @@ def test_gpu_benchmarks(m_par, m_fa1, m_fa2):
     gf_gqa = flops_gqa / (t_gpu_gqa * 1e-3) / 1e9
     print(
         f"  Metal FA2 GQA [32Q/8KVx1024x64]:"
-        f" PyRattle Metal={t_gpu_gqa:.2f} ms ({gf_gqa:.1f} GFLOP/s, 0 MiB O(T^2)) vs NumPy={t_np_gqa:.2f} ms -> {t_np_gqa / t_gpu_gqa:.2f}x"
+        f" Nytro Metal={t_gpu_gqa:.2f} ms ({gf_gqa:.1f} GFLOP/s, 0 MiB O(T^2)) vs NumPy={t_np_gqa:.2f} ms -> {t_np_gqa / t_gpu_gqa:.2f}x"
     )
 
     # 4. Metal 4M GELU & 1024x1024 Log-Softmax (zero-copy)
@@ -402,7 +402,7 @@ def test_gpu_benchmarks(m_par, m_fa1, m_fa2):
     c1 = np.float32(0.044715)
     t_gpu_g = bench_ms(lambda: m_fa1.gelu_tanh_f32(xg, og), 20)
     t_np_g = bench_ms(lambda: np.float32(0.5) * xg * (np.float32(1.0) + np.tanh(c0 * (xg + c1 * xg * xg * xg))), 10)
-    print(f"  Metal GELU tanh (4M f32):       PyRattle Metal={t_gpu_g:.2f} ms vs NumPy={t_np_g:.2f} ms -> {t_np_g / t_gpu_g:.2f}x")
+    print(f"  Metal GELU tanh (4M f32):       Nytro Metal={t_gpu_g:.2f} ms vs NumPy={t_np_g:.2f} ms -> {t_np_g / t_gpu_g:.2f}x")
 
     _bxl, xl = page_aligned_f32((1024, 1024), rng, 2.0)
     _bol, ol = page_aligned_f32((1024, 1024), None)
@@ -411,11 +411,11 @@ def test_gpu_benchmarks(m_par, m_fa1, m_fa2):
         lambda: xl - (np.max(xl, axis=1, keepdims=True) + np.log(np.sum(np.exp(xl - np.max(xl, axis=1, keepdims=True)), axis=1, keepdims=True))),
         10,
     )
-    print(f"  Metal Log-Softmax (1024x1024):  PyRattle Metal={t_gpu_ls:.2f} ms vs NumPy={t_np_ls:.2f} ms -> {t_np_ls / t_gpu_ls:.2f}x")
+    print(f"  Metal Log-Softmax (1024x1024):  Nytro Metal={t_gpu_ls:.2f} ms vs NumPy={t_np_ls:.2f} ms -> {t_np_ls / t_gpu_ls:.2f}x")
 
     print("\n  Final Metal GPU Telemetry:")
     for label, mod in [("ml_parallel", m_par), ("ml_flash_attention", m_fa1), ("ml_flash_attention_v2", m_fa2)]:
-        print(f"    {label:<22}: {mod.__pyrattle_metal_info__()}")
+        print(f"    {label:<22}: {mod.__nytro_metal_info__()}")
 
 
 def main():
@@ -423,7 +423,7 @@ def main():
     parser.add_argument("--require-gpu", action="store_true", help="Fail if live Apple Silicon Metal GPU is unavailable")
     args = parser.parse_args()
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v10_metal_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v10_metal_") as td:
         tmp = Path(td)
         print("=== 1. Build 3 Real Verified Suites with `--backend metal` + Foundational TCB ===")
         m_par, _ = build_metal_module("examples/ml_parallel.py", tmp / "par", "ml_parallel")

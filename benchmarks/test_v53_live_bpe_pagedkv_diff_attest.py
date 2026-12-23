@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v2.13.0 Live Verified BPE, Paged-KV Hot Path & Signed Differential Attestation Suite (`test_v53`).
+"""Nytro v2.13.0 Live Verified BPE, Paged-KV Hot Path & Signed Differential Attestation Suite (`test_v53`).
 
 Gates:
   1. Live `GGUFTokenizer.encode()` executes formally proved `bpe_merge_step_verified` (`WHILE_TERM` + `BOUNDS`)
@@ -7,7 +7,7 @@ Gates:
   2. Live `VerifiedPagedKVPool` writes scattered KV pages via `paged_kv_write_f32` and runs GQA
      attention decode via `paged_attention_decode_f32` matching dense NumPy f64 attention (`< 1e-5`)
      with zero page leaks after release.
-  3. Signed Multi-Backend Differential-Equivalence Attestation (`pyrattle.diff_attest`):
+  3. Signed Multi-Backend Differential-Equivalence Attestation (`nytro.diff_attest`):
      generates a SHA-256-bound attestation across `c`, `rust`, `metal` (macOS), and `cuda`,
      verifies it fail-closed against `.pyvir` + `.pyrcert`, and proves 1-bit tampers on either
      the attestation or `.pyvir` are rejected with `DIFF_ATTEST_TAMPERED` / `DIFF_ATTEST_PYVIR_MISMATCH`.
@@ -27,12 +27,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-from pyrattle.diff_attest import generate_diff_attestation, verify_diff_attestation
-from pyrattle.llm.engine import VerifiedPagedKVPool
-from pyrattle.llm.gguf_loader import GGUFTokenizer
-from pyrattle.llm.runtime_guards import runtime_guards_status
+from nytro.diff_attest import generate_diff_attestation, verify_diff_attestation
+from nytro.llm.engine import VerifiedPagedKVPool
+from nytro.llm.gguf_loader import GGUFTokenizer
+from nytro.llm.runtime_guards import runtime_guards_status
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
 
 
 def gate_1_live_verified_bpe() -> None:
@@ -115,7 +115,7 @@ def gate_3_signed_diff_attestation(tmp: Path) -> None:
     # Build canonical .pyvir + .pyrcert to verify against
     ref_dir = tmp / "ref"
     ref_dir.mkdir()
-    subprocess.run([str(PYRATTLE_BIN), "build", str(src), "--backend", "c", "--out-dir", str(ref_dir)], check=True, capture_output=True, text=True)
+    subprocess.run([str(NYTRO_BIN), "build", str(src), "--backend", "c", "--out-dir", str(ref_dir)], check=True, capture_output=True, text=True)
     verified = verify_diff_attestation(attest_p, ref_dir / "ml_kernels.pyvir", ref_dir / "ml_kernels.pyrcert")
     assert verified["attestation_sha256"] == doc["attestation_sha256"]
 
@@ -146,10 +146,10 @@ def gate_3_signed_diff_attestation(tmp: Path) -> None:
 
 
 def main() -> None:
-    print("=== PyRattle v2.13.0 Live Verified BPE, Paged-KV & Differential Attestation Suite ===")
+    print("=== Nytro v2.13.0 Live Verified BPE, Paged-KV & Differential Attestation Suite ===")
     gate_1_live_verified_bpe()
     gate_2_live_verified_paged_kv_pool()
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v53_p3_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v53_p3_") as td:
         gate_3_signed_diff_attestation(Path(td))
     print("\nALL V2.13.0 PRIORITY #3 VERIFICATION MOAT GATES PASSED!")
 

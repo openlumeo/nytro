@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 """
-PyRattle v0.14.0 (Priority #11) — Verified Backward (Autograd) Kernels +
+Nytro v0.14.0 (Priority #11) — Verified Backward (Autograd) Kernels +
 Zero-Copy PyTorch `torch.library` / `torch.compile` / `autograd` Seam Suite.
 
 Validates:
   1. Multi-backend build (`c`, `rust`, `metal`) of `examples/ml_autograd.py` (7 kernels),
-     identical `PyVIR` SHA-256, independent foundational `pyrattle-check` (`witnesses_bound=true`),
+     identical `PyVIR` SHA-256, independent foundational `nytro-check` (`witnesses_bound=true`),
      CPU/Metal FlashAttention-2 LSE codegen, and cross-backend numerical parity (`C11 == Rust == Metal`).
-  2. Central finite-difference `gradcheck` (`pyrattle.autograd.gradcheck`) across all 4
+  2. Central finite-difference `gradcheck` (`nytro.autograd.gradcheck`) across all 4
      differentiable Transformer ops (`rmsnorm_2d`, `gelu_tanh`, `log_softmax_2d`,
      zero-O(T^2)-memory `flash_attn_causal`).
   3. Live end-to-end formally-verified Causal Transformer Block training loop (strictly
      decreasing NLL loss >60% using 100% verified forward & backward `.abi3.so` kernels).
   4. 140-case multi-core confluence fuzzing (`PyVIR` VM Oracle vs 12-core `.abi3.so`,
      20 vectors x all 7 autograd kernels).
-  5. `pyrattle.torch_bridge` contract verification: `torch.library.custom_op`, MetaTensor
+  5. `nytro.torch_bridge` contract verification: `torch.library.custom_op`, MetaTensor
      `register_fake` (`torch.compile` zero-data shape tracing), `register_autograd`
      (`setup_context` + `backward`), and No-Proof-No-Op rejection of unverified/tampered certs
      (plus live real-PyTorch execution if `torch` is installed).
@@ -42,8 +42,8 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle.autograd import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro.autograd import (  # noqa: E402
     Tensor,
     add,
     gradcheck,
@@ -54,14 +54,14 @@ from pyrattle.autograd import (  # noqa: E402
     verified_log_softmax_2d,
     verified_rmsnorm_2d,
 )
-from pyrattle.torch_bridge import (  # noqa: E402
+from nytro.torch_bridge import (  # noqa: E402
     register_custom_op,
     register_transformer_ops,
     verify_module_manifest,
 )
 
-PYRATTLE = os.path.join(ROOT, "target", "release", "pyrattle")
-CHECKER = os.path.join(ROOT, "target", "release", "pyrattle-check")
+NYTRO = os.path.join(ROOT, "target", "release", "nytro")
+CHECKER = os.path.join(ROOT, "target", "release", "nytro-check")
 ML_AUTOGRAD = os.path.join(ROOT, "examples", "ml_autograd.py")
 ML_FA = os.path.join(ROOT, "examples", "ml_flash_attention.py")
 OUT_ROOT = os.path.join(ROOT, "build", "v11_autograd")
@@ -78,7 +78,7 @@ def _load_so(mod_name: str, so_path: str) -> Any:
 def _build(src_py: str, out_dir: str, backend: str) -> Tuple[str, str, str]:
     os.makedirs(out_dir, exist_ok=True)
     res = subprocess.run(
-        [PYRATTLE, "build", src_py, "--out-dir", out_dir, "--backend", backend],
+        [NYTRO, "build", src_py, "--out-dir", out_dir, "--backend", backend],
         capture_output=True,
         text=True,
     )
@@ -119,7 +119,7 @@ def _median_ms(fn: Callable[[], None], warmup: int = 2, iters: int = 7) -> float
 
 # ---------------------------------------------------------------------------
 # Faithful duck-typed PyTorch `torch.library` / MetaTensor / Autograd mock
-# (enables 100% contract testing of `pyrattle.torch_bridge` in zero-dep CI!)
+# (enables 100% contract testing of `nytro.torch_bridge` in zero-dep CI!)
 # ---------------------------------------------------------------------------
 class _MetaTensor:
     """Zero-data meta tensor used by `torch.compile` / `register_fake` tracing."""
@@ -269,9 +269,9 @@ def stage1_build_and_audit(require_gpu: bool) -> Tuple[Any, Any, Any, Any, Any, 
     fa_c = _load_so("ml_flash_attention", fa_c_so)
     fa_mt = _load_so("ml_flash_attention", fa_mt_so)
 
-    sha_c = mod_c.__pyrattle_manifest__()["pyvir_sha256"]
-    sha_rs = mod_rs.__pyrattle_manifest__()["pyvir_sha256"]
-    sha_mt = mod_mt.__pyrattle_manifest__()["pyvir_sha256"]
+    sha_c = mod_c.__nytro_manifest__()["pyvir_sha256"]
+    sha_rs = mod_rs.__nytro_manifest__()["pyvir_sha256"]
+    sha_mt = mod_mt.__nytro_manifest__()["pyvir_sha256"]
     assert sha_c == sha_rs == sha_mt, f"Cross-backend PyVIR SHA mismatch: {sha_c} vs {sha_rs} vs {sha_mt}"
     print(f"  ✓ Identical PyVIR SHA-256 across C11 / Rust / Metal: {sha_c[:16]}..{sha_c[-8:]}")
 
@@ -335,7 +335,7 @@ def stage1_build_and_audit(require_gpu: bool) -> Tuple[Any, Any, Any, Any, Any, 
         assert e_rs < 5e-4, f"C11 vs Rust mismatch on {key}: {e_rs}"
         assert e_mt < 5e-4, f"C11 vs Metal mismatch on {key}: {e_mt}"
 
-    info = mod_mt.__pyrattle_metal_info__()
+    info = mod_mt.__nytro_metal_info__()
     if require_gpu:
         assert info["available"], f"--require-gpu set but Metal device unavailable: {info}"
         assert info["dispatches"] >= 7, f"Expected >=7 live Metal GPU dispatches, got {info}"
@@ -521,7 +521,7 @@ def stage4_vm_oracle_fuzz(mod_c: Any) -> None:
 
     for fn in fns:
         proc = subprocess.run(
-            [PYRATTLE, "fuzz-oracle", ML_AUTOGRAD, "--fn", fn, "--cases", "20"],
+            [NYTRO, "fuzz-oracle", ML_AUTOGRAD, "--fn", fn, "--cases", "20"],
             capture_output=True,
             text=True,
             check=True,
@@ -581,7 +581,7 @@ def stage5_torch_bridge_verification(
     )
     assert isinstance(fa_o_m, _MetaTensor) and fa_o_m.shape == (4, 16, 32) and fa_lse_m.shape == (4, 16)
 
-    # 2. Verify forward + `setup_context` + `backward` parity against `pyrattle.autograd`!
+    # 2. Verify forward + `setup_context` + `backward` parity against `nytro.autograd`!
     rng = np.random.default_rng(14005)
     x = rng.standard_normal((6, 12)).astype(np.float32)
     w = rng.standard_normal((12,)).astype(np.float32)
@@ -621,9 +621,9 @@ def stage5_torch_bridge_verification(
 
     rejected_unverified = False
     try:
-        register_custom_op("pyrattle::fake", _UnverifiedMod(), lambda x: x, torch_mod=mock_torch)
+        register_custom_op("nytro::fake", _UnverifiedMod(), lambda x: x, torch_mod=mock_torch)
     except ValueError as e:
-        rejected_unverified = "__pyrattle_manifest__" in str(e)
+        rejected_unverified = "__nytro_manifest__" in str(e)
     assert rejected_unverified, "No-Proof-No-Op failed to reject unverified module!"
 
     with tempfile.TemporaryDirectory() as td:
@@ -635,7 +635,7 @@ def stage5_torch_bridge_verification(
         try:
             verify_module_manifest(mod_c, cert_path=forged_cert, pyvir_path=c_pyvir)
         except ValueError as e:
-            rejected_forged = "pyrattle-check" in str(e)
+            rejected_forged = "nytro-check" in str(e)
         assert rejected_forged, "No-Proof-No-Op failed to reject forged certificate!"
 
     # 4. Optional live real PyTorch check if installed
@@ -643,7 +643,7 @@ def stage5_torch_bridge_verification(
     try:
         import torch  # type: ignore
 
-        live_specs = register_transformer_ops(mod_c, fa_c, namespace="pyrattle_live")
+        live_specs = register_transformer_ops(mod_c, fa_c, namespace="nytro_live")
         tq_t = torch.randn(2, 5, 4, dtype=torch.float32, requires_grad=True)
         tk_t = torch.randn(2, 5, 4, dtype=torch.float32, requires_grad=True)
         tv_t = torch.randn(2, 5, 4, dtype=torch.float32, requires_grad=True)
@@ -666,7 +666,7 @@ def stage6_adversarial_red_team(mod_c: Any) -> None:
         (
             "racy_dw_in_prange",
             """
-from pyrattle import verified, Slice, Slice2D, MutSlice, requires, rows, cols, prange, f32, i64
+from nytro import verified, Slice, Slice2D, MutSlice, requires, rows, cols, prange, f32, i64
 
 @verified
 def racy_dw(dy: Slice2D[f32], x: Slice2D[f32], rstd: Slice[f32], dw: MutSlice[f32]) -> i64:
@@ -688,7 +688,7 @@ def racy_dw(dy: Slice2D[f32], x: Slice2D[f32], rstd: Slice[f32], dw: MutSlice[f3
         (
             "rmsnorm_eps_zero_div",
             """
-from pyrattle import verified, Slice, Slice2D, MutSlice, MutSlice2D, requires, rows, cols, prange, sqrt, f32, i64
+from nytro import verified, Slice, Slice2D, MutSlice, MutSlice2D, requires, rows, cols, prange, sqrt, f32, i64
 
 @verified
 def bad_eps_rn(x: Slice2D[f32], w: Slice[f32], out: MutSlice2D[f32], rstd: MutSlice[f32], eps: f32) -> i64:
@@ -717,7 +717,7 @@ def bad_eps_rn(x: Slice2D[f32], w: Slice[f32], out: MutSlice2D[f32], rstd: MutSl
         (
             "fa_bwd_causal_off_by_one",
             """
-from pyrattle import verified, Slice2D, Slice3D, MutSlice3D, requires, dim0, dim1, dim2, rows, cols, prange, exp, f32, i64
+from nytro import verified, Slice2D, Slice3D, MutSlice3D, requires, dim0, dim1, dim2, rows, cols, prange, exp, f32, i64
 
 @verified
 def bad_causal_bwd(
@@ -752,7 +752,7 @@ def bad_causal_bwd(
         for name, code, keywords in attacks:
             p = os.path.join(td, f"{name}.py")
             open(p, "w", encoding="utf-8").write(code)
-            res = subprocess.run([PYRATTLE, "verify", p], capture_output=True, text=True)
+            res = subprocess.run([NYTRO, "verify", p], capture_output=True, text=True)
             assert res.returncode != 0, f"Red-team attack `{name}` unexpectedly verified!"
             combined = (res.stdout + res.stderr).lower()
             assert any(kw.lower() in combined for kw in keywords), (
@@ -920,7 +920,7 @@ def stage7_benchmarks(mod_c: Any, mod_mt: Any, fa_c: Any, fa_mt: Any, require_gp
         f"C11-12c(zero-O(T^2))={t_c_fab:6.2f} ms ({bwd_flops/(t_c_fab*1e6):5.1f} GFLOP/s)"
     )
 
-    info = mod_mt.__pyrattle_metal_info__()
+    info = mod_mt.__nytro_metal_info__()
     if require_gpu:
         assert info["available"] and info["zero_copy_binds"] > 0, f"Expected live Metal zero-copy binds: {info}"
         print(
@@ -936,7 +936,7 @@ def main() -> None:
     args = parser.parse_args()
 
     print("=" * 78)
-    print("PyRattle v0.14.0 — Priority #11 Verified Autograd & torch.library Seam Suite")
+    print("Nytro v0.14.0 — Priority #11 Verified Autograd & torch.library Seam Suite")
     print("=" * 78)
     mod_c, mod_rs, mod_mt, fa_c, fa_mt, c_cert, c_pyvir, fa_c_cert, fa_c_pyvir = stage1_build_and_audit(
         args.require_gpu

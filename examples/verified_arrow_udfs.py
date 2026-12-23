@@ -8,7 +8,7 @@ Demonstrates zero-copy, bounds-elided, overflow-proved columnar analytics over:
   3. Exact `i64` overflow-proved nullable running VWAP for financial/analytics pipelines.
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     Slice,
     Tuple,

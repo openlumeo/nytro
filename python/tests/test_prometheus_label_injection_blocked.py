@@ -14,12 +14,12 @@ from __future__ import annotations
 import os
 import sys
 
-# This test lives in python/tests/, so the dir containing the `pyrattle`
+# This test lives in python/tests/, so the dir containing the `nytro`
 # package is the parent of this file's directory.
 PKG_PARENT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PKG_PARENT)
 
-from pyrattle.serve import escape_prometheus_label  # noqa: E402
+from nytro.serve import escape_prometheus_label  # noqa: E402
 
 
 def test_escape_unit() -> None:
@@ -50,8 +50,8 @@ def test_combined_injection() -> None:
     malicious = 'abc,bar="xyz'
     escaped = escape_prometheus_label(malicious)
     assert escaped == 'abc,bar=\\"xyz'
-    metric_line = f'pyrattle_proof_verified{{sha256="{escaped}"}} 1'
-    assert metric_line == 'pyrattle_proof_verified{sha256="abc,bar=\\"xyz"} 1'
+    metric_line = f'nytro_proof_verified{{sha256="{escaped}"}} 1'
+    assert metric_line == 'nytro_proof_verified{sha256="abc,bar=\\"xyz"} 1'
     print("  ✓ injection attempt neutralized inside quoted label value")
 
 
@@ -59,7 +59,7 @@ def test_metrics_integration() -> None:
     """Tampered manifest values cannot break the live metrics exposition."""
     from unittest.mock import MagicMock
 
-    from pyrattle.serve import VerifiedLLMServer
+    from nytro.serve import VerifiedLLMServer
 
     proof_meta = {
         "pyvir_sha256": 'abc",backend="injected"',  # attempt to break out of label
@@ -74,7 +74,7 @@ def test_metrics_integration() -> None:
     lines = out.strip().split("\n")
     assert lines, "metrics output must not be empty"
 
-    proof_lines = [l for l in lines if l.startswith("pyrattle_proof_verified{")]
+    proof_lines = [l for l in lines if l.startswith("nytro_proof_verified{")]
     assert len(proof_lines) == 1, f"expected exactly one proof_verified line, got {proof_lines}"
     proof_line = proof_lines[0]
     # Braces must stay balanced (injection did not spawn extra label blocks)

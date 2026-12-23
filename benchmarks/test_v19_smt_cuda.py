@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v0.20.0 (Priority #19 / Option 3): Live Z3 SMT Closure & Dynamic `libcuda` PTX Suite.
+"""Nytro v0.20.0 (Priority #19 / Option 3): Live Z3 SMT Closure & Dynamic `libcuda` PTX Suite.
 
 Verifies:
   Gate 1: Independent external SMT solver (`z3`/`cvc5`) audit across ALL 14 verified example
@@ -33,7 +33,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 
 ALL_14_EXAMPLES = [
     "ml_kernels",
@@ -89,7 +89,7 @@ CUresult cuInit(unsigned int flags) { (void)flags; return 0; }
 CUresult cuDeviceGet(CUdevice *dev, int ord) { *dev = ord; return 0; }
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
     (void)dev;
-    const char *s = "PyRattle Mock NVIDIA H100 (CUDA ABI)";
+    const char *s = "Nytro Mock NVIDIA H100 (CUDA ABI)";
     size_t n = strlen(s);
     if ((int)n >= len) n = (size_t)(len - 1);
     memcpy(name, s, n);
@@ -196,13 +196,13 @@ def main() -> None:
     parser.add_argument("--require-smt", action="store_true", help="Fail if neither z3 nor cvc5 is installed")
     args = parser.parse_args()
 
-    cli = pyrattle._bin_path("pyrattle")
-    checker = pyrattle._bin_path("pyrattle-check")
-    rt = pyrattle._runtime_lib_path()
+    cli = nytro._bin_path("nytro")
+    checker = nytro._bin_path("nytro-check")
+    rt = nytro._runtime_lib_path()
 
-    print("=== PyRattle v0.20.0 (Priority #19 / Option 3): Live Z3 SMT Closure & Dynamic `libcuda` PTX ===")
+    print("=== Nytro v0.20.0 (Priority #19 / Option 3): Live Z3 SMT Closure & Dynamic `libcuda` PTX ===")
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v19_smt_cuda_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="nytro_v19_smt_cuda_") as tmp:
         # =====================================================================
         # Gate 1: Independent Z3 SMT-LIB 2.6 Audit Across ALL 14 Modules
         # =====================================================================
@@ -216,7 +216,7 @@ def main() -> None:
         os.makedirs(smt_dir, exist_ok=True)
         os.makedirs(cas_dir, exist_ok=True)
         env = os.environ.copy()
-        env["PYRATTLE_CACHE_DIR"] = cas_dir
+        env["NYTRO_CACHE_DIR"] = cas_dir
 
         total_vcs = 0
         total_obligations = 0
@@ -236,7 +236,7 @@ def main() -> None:
             if smt_solver is not None:
                 chk_cmd.extend(["--smt-solver", smt_solver, "--require-external"])
             chk = subprocess.run(chk_cmd, capture_output=True, text=True)
-            assert chk.returncode == 0, f"pyrattle-check SMT failed on {ex}:\n{chk.stdout}\n{chk.stderr}"
+            assert chk.returncode == 0, f"nytro-check SMT failed on {ex}:\n{chk.stdout}\n{chk.stderr}"
             assert "witnesses_bound=true" in chk.stdout
             if smt_solver is not None:
                 assert "EXTERNAL_SMT OK:" in chk.stdout, f"Missing EXTERNAL_SMT OK on {ex}: {chk.stdout}"
@@ -309,12 +309,12 @@ def main() -> None:
 
         mod_cuda = _load_so("gpu_ml_kernels", os.path.join(cuda_dir, "gpu_ml_kernels.abi3.so"))
         mod_c11 = _load_so("gpu_ml_kernels", os.path.join(c11_dir, "gpu_ml_kernels.abi3.so"))
-        mf_cuda = mod_cuda.__pyrattle_manifest__()
-        mf_c11 = mod_c11.__pyrattle_manifest__()
+        mf_cuda = mod_cuda.__nytro_manifest__()
+        mf_c11 = mod_c11.__nytro_manifest__()
         assert mf_cuda["backend"] == "cuda"
         assert mf_cuda["pyvir_sha256"] == mf_c11["pyvir_sha256"]
 
-        info = mod_cuda.__pyrattle_cuda_info__()
+        info = mod_cuda.__nytro_cuda_info__()
         assert info["ptx_sha256"] == ptx_sha
         assert set(info["gpu_kernels"]) == {"gpu_swiglu", "gpu_axpy_relu"}
 
@@ -363,14 +363,14 @@ mod.gpu_swiglu(x, y, out1)
 mod.gpu_axpy_relu(x, y, out2, 3.25)
 assert np.allclose(out1, (x / (1.0 + np.exp(-x))) * y, atol=1e-12), "swiglu CUDA ABI mismatch"
 assert np.allclose(out2, np.maximum(0.0, 3.25 * x + y), atol=1e-12), "axpy_relu CUDA ABI mismatch"
-info = mod.__pyrattle_cuda_info__()
+info = mod.__nytro_cuda_info__()
 assert info["available"] is True, f"expected available=True, got {{info}}"
 assert "Mock NVIDIA H100" in info["device"], f"bad device: {{info}}"
 assert info["dispatches"] == 2 and info["cpu_fallbacks"] == 0, f"bad telemetry: {{info}}"
 print(f"MOCK_CUDA_OK device={{info['device']}} dispatches={{info['dispatches']}} fallbacks={{info['cpu_fallbacks']}}")
 """
         sub_env = os.environ.copy()
-        sub_env["PYRATTLE_CUDA_LIB"] = mock_so
+        sub_env["NYTRO_CUDA_LIB"] = mock_so
         sub = subprocess.run([sys.executable, "-c", sub_code], env=sub_env, capture_output=True, text=True)
         assert sub.returncode == 0 and "MOCK_CUDA_OK" in sub.stdout, (
             f"Live dlopen CUDA ABI test failed:\nstdout={sub.stdout}\nstderr={sub.stderr}"

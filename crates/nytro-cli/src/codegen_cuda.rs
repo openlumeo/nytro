@@ -1,0 +1,6503 @@
+//! Zero-Dependency Dynamic `libcuda` (`--backend cuda`) PTX 8.0 Code Generator & Runtime (`v2.9.0`).
+//!
+//! Lowers formally-verified frozen `PyVIR` (`gpu_grid`, 1D/2D/3D `prange` race-free LLM kernels) into:
+//! 1. **Strictly 7-bit ASCII NVIDIA PTX 8.0 (`sm_80`, forward-compatible with Ada `sm_89` / Hopper `sm_90`)**
+//!    covering 13+ verified LLM & ML kernels:
+//!    - `rmsnorm_2d_f32` (128-thread 4-warp shared-mem reduction + `rsqrt.approx.f32`)
+//!    - `add_bias_2d_f32` (2D row-broadcast bias add)
+//!    - `q4_0_gemv_f32` (128-thread vectorized `ld.global.u32` + `bfe.u32` + `ld.global.v4.f32`)
+//!    - `q4_0_gemm_f32` (128-thread multi-token prefill/batched decode 4-bit GEMM)
+//!    - `q4_0_gate_up_swiglu_gemv_f32` (128-thread fused Gate + Up + SwiGLU decode GEMV)
+//!    - `q4_0_qkv_gemv_f32` (128-thread fused Q + K + V decode GEMV)
+//!    - `q8_0_gemv_f32` (128-thread vectorized `ld.global.u32` + `bfe.s32` + `ld.global.v4.f32`)
+//!    - `q6_k_gemv_f32` (128-thread bit-exact 6-bit `Q6_K` superblock GEMV)
+//!    - `rope_3d_pos_f32` (position-offset NeoX half-split 3D RoPE)
+//!    - `kv_cache_append_3d_f32` (zero-copy static 3D KV-cache append)
+//!    - `flash_attn_gqa_decode_f32` (warp-parallel shared-mem online-softmax GQA FlashAttention-2 decode)
+//!    - General 1D `f32`/`f64` kernels (`swiglu_f32`, `vec_add_scaled_f32`, `gpu_swiglu`, `gpu_axpy_relu`, etc.)
+//! 2. **Zero-CUDA-SDK Dynamic `libcuda` Driver API C11 Runtime (`<dlfcn.h>`)** fused into the
+//!    CPython `abi3` `.abi3.so` extension:
+//!    - Probes `NYTRO_CUDA_LIB` -> `libcuda.so.1` -> `libcuda.so` at runtime.
+//!    - Reuses active CUDA context via `cuCtxGetCurrent` (e.g. alongside PyTorch CUDA) or creates one.
+//!    - Captures exact driver JIT error diagnostics via `CU_JIT_ERROR_LOG_BUFFER`.
+//!    - Persistent VRAM buffer pinning (`__nytro_cuda_pin__`, `__nytro_cuda_pin_device__`,
+//!      `__nytro_cuda_upload__`, `__nytro_cuda_readback__`, `__nytro_cuda_unpin_all__`)
+//!      for zero per-token PCIe weight transfers, plus deferred-sync batching (`__nytro_cuda_batch_begin__` /
+//!      `__nytro_cuda_batch_end__`) and cached `CUfunction` handles.
+//!    - Falls back transparently to the identically-verified C11 CPU kernel (`nytro_cpu_fn_*`) on
+//!      hosts without an NVIDIA GPU.
+
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write;
+
+use nytro_checker::sha256::sha256_hex;
+
+use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Stmt, Ty, UnaryOp};
+
+#[derive(Clone, Debug)]
+enum CudaKernelKind {
+    Kernel1D,
+    RmsNorm2D {
+        x_buf: String,
+        w_buf: String,
+        out_buf: String,
+        eps_var: String,
+    },
+    AddBias2D {
+        x_buf: String,
+        b_buf: String,
+        out_buf: String,
+    },
+    Q4_0Gemv {
+        w_buf: String,
+        scales_buf: String,
+        x_buf: String,
+        out_buf: String,
+    },
+    Q4_0Gemm {
+        x_buf: String,
+        w_buf: String,
+        scales_buf: String,
+        out_buf: String,
+    },
+    Q4_0GateUpSwigluGemv {
+        wg_buf: String,
+        sg_buf: String,
+        wu_buf: String,
+        su_buf: String,
+        x_buf: String,
+        out_buf: String,
+    },
+    Q4_0QkvGemv {
+        wq_buf: String,
+        sq_buf: String,
+        wk_buf: String,
+        sk_buf: String,
+        wv_buf: String,
+        sv_buf: String,
+        x_buf: String,
+        qo_buf: String,
+        ko_buf: String,
+        vo_buf: String,
+    },
+    Q4_0GateUpSwigluGemm {
+        x_buf: String,
+        wg_buf: String,
+        sg_buf: String,
+        wu_buf: String,
+        su_buf: String,
+        out_buf: String,
+    },
+    Q4_0QkvGemm {
+        x_buf: String,
+        wq_buf: String,
+        sq_buf: String,
+        wk_buf: String,
+        sk_buf: String,
+        wv_buf: String,
+        sv_buf: String,
+        qo_buf: String,
+        ko_buf: String,
+        vo_buf: String,
+    },
+    Q8_0Gemv {
+        w_buf: String,
+        scales_buf: String,
+        x_buf: String,
+        out_buf: String,
+    },
+    Q8_0Gemm {
+        x_buf: String,
+        w_buf: String,
+        scales_buf: String,
+        out_buf: String,
+    },
+    Q4KGemv {
+        w_buf: String,
+        scales_buf: String,
+        mins_buf: String,
+        x_buf: String,
+        out_buf: String,
+    },
+    Q4KGemm {
+        x_buf: String,
+        w_buf: String,
+        scales_buf: String,
+        mins_buf: String,
+        out_buf: String,
+    },
+    Q4KGateUpSwigluGemv {
+        wg_buf: String,
+        sg_buf: String,
+        mg_buf: String,
+        wu_buf: String,
+        su_buf: String,
+        mu_buf: String,
+        x_buf: String,
+        out_buf: String,
+    },
+    Q4KGateUpSwigluGemm {
+        x_buf: String,
+        wg_buf: String,
+        sg_buf: String,
+        mg_buf: String,
+        wu_buf: String,
+        su_buf: String,
+        mu_buf: String,
+        out_buf: String,
+    },
+    Q4KQkvGemv {
+        wq_buf: String,
+        sq_buf: String,
+        mq_buf: String,
+        wk_buf: String,
+        sk_buf: String,
+        mk_buf: String,
+        wv_buf: String,
+        sv_buf: String,
+        mv_buf: String,
+        x_buf: String,
+        qo_buf: String,
+        ko_buf: String,
+        vo_buf: String,
+    },
+    Q4KQkvGemm {
+        x_buf: String,
+        wq_buf: String,
+        sq_buf: String,
+        mq_buf: String,
+        wk_buf: String,
+        sk_buf: String,
+        mk_buf: String,
+        wv_buf: String,
+        sv_buf: String,
+        mv_buf: String,
+        qo_buf: String,
+        ko_buf: String,
+        vo_buf: String,
+    },
+    Q6KGemv {
+        wql_buf: String,
+        wqh_buf: String,
+        scales_buf: String,
+        x_buf: String,
+        out_buf: String,
+    },
+    Q6KGemm {
+        x_buf: String,
+        wql_buf: String,
+        wqh_buf: String,
+        scales_buf: String,
+        out_buf: String,
+    },
+    BatchedRopeKvAppend {
+        q_buf: String,
+        k_buf: String,
+        v_buf: String,
+        cos_buf: String,
+        sin_buf: String,
+        sids_buf: String,
+        pos_buf: String,
+        qrot_buf: String,
+        kpool_buf: String,
+        vpool_buf: String,
+        nh_var: String,
+        nkvh_var: String,
+        hd_var: String,
+        maxslots_var: String,
+    },
+    BatchedFlashAttnGqaDecode {
+        q_buf: String,
+        kpool_buf: String,
+        vpool_buf: String,
+        sids_buf: String,
+        pos_buf: String,
+        att_buf: String,
+        nh_var: String,
+        nkvh_var: String,
+        kvg_var: String,
+        hd_var: String,
+        maxslots_var: String,
+        scale_var: String,
+    },
+    FlashAttnGqaTreeKvCache {
+        q_buf: String,
+        k_buf: String,
+        v_buf: String,
+        mask_buf: String,
+        out_buf: String,
+        kv_groups_var: String,
+        past_len_var: String,
+        scale_var: String,
+    },
+    KvCacheAppendQ8_0_3D {
+        src_buf: String,
+        dst_q8_buf: String,
+        dst_s_buf: String,
+        past_var: String,
+    },
+    FlashAttnGqaDecodeQ8_0 {
+        q_buf: String,
+        kq8_buf: String,
+        ks_buf: String,
+        vq8_buf: String,
+        vs_buf: String,
+        out_buf: String,
+        kv_groups_var: String,
+        cache_len_var: String,
+        scale_var: String,
+    },
+    Rope3DPos {
+        q_buf: String,
+        cos_buf: String,
+        sin_buf: String,
+        out_buf: String,
+        past_var: String,
+    },
+    KvCacheAppend3D {
+        src_buf: String,
+        cache_buf: String,
+        past_var: String,
+    },
+    FlashAttnGqaDecode {
+        q_buf: String,
+        k_buf: String,
+        v_buf: String,
+        out_buf: String,
+        kv_groups_var: String,
+        cache_len_var: String,
+        scale_var: String,
+    },
+    FlashAttnGqaKvCache {
+        q_buf: String,
+        k_buf: String,
+        v_buf: String,
+        out_buf: String,
+        kv_groups_var: String,
+        past_len_var: String,
+        scale_var: String,
+    },
+    Transpose01_3D {
+        x_buf: String,
+        out_buf: String,
+    },
+    BlackScholesChainF64 {
+        spots_buf: String,
+        strikes_buf: String,
+        rates_buf: String,
+        times_buf: String,
+        sigmas_buf: String,
+        out_price_buf: String,
+        out_delta_buf: String,
+    },
+    MonteCarloGbmF64 {
+        out_losses_buf: String,
+        s0_var: String,
+        mu_var: String,
+        sigma_var: String,
+        horizon_var: String,
+        seed_var: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct CudaBundle {
+    pub ptx_src: String,
+    pub ptx_sha256: String,
+    pub c_runtime_and_dispatch: String,
+    pub gpu_kernel_names: Vec<String>,
+}
+
+pub fn emit_cuda_bundle(
+    module: &Module,
+    fn_var_types: &HashMap<String, HashMap<String, Ty>>,
+    pyvir_sha256: &str,
+) -> CudaBundle {
+    let mut ptx = String::new();
+    let _ = writeln!(
+        &mut ptx,
+        "// Auto-generated by Nytro v3.0.0 - Formally Verified Race-Free NVIDIA PTX"
+    );
+    let _ = writeln!(&mut ptx, "// Module: {} | PyVIR SHA-256: {}", module.name, pyvir_sha256);
+    let _ = writeln!(&mut ptx, ".version 8.0\n.target sm_80\n.address_size 64\n");
+
+    let mut gpu_kernel_names = Vec::new();
+    let mut gpu_kinds: HashMap<String, CudaKernelKind> = HashMap::new();
+    let empty = HashMap::new();
+
+    for func in &module.functions {
+        let vt = fn_var_types.get(&func.name).unwrap_or(&empty);
+        if let Some(kind) = detect_cuda_llm_kernel(func) {
+            match &kind {
+                CudaKernelKind::RmsNorm2D { .. } => emit_ptx_rmsnorm_2d(&mut ptx, func),
+                CudaKernelKind::AddBias2D { .. } => emit_ptx_add_bias_2d(&mut ptx, func),
+                CudaKernelKind::Q4_0Gemv { .. } => emit_ptx_q4_0_gemv(&mut ptx, func),
+                CudaKernelKind::Q4_0Gemm { .. } => emit_ptx_q4_0_gemm(&mut ptx, func),
+                CudaKernelKind::Q4_0GateUpSwigluGemv { .. } => {
+                    emit_ptx_q4_0_gate_up_swiglu_gemv(&mut ptx, func)
+                }
+                CudaKernelKind::Q4_0QkvGemv { .. } => emit_ptx_q4_0_qkv_gemv(&mut ptx, func),
+                CudaKernelKind::Q4_0GateUpSwigluGemm { .. } => {
+                    emit_ptx_q4_0_gate_up_swiglu_gemm(&mut ptx, func)
+                }
+                CudaKernelKind::Q4_0QkvGemm { .. } => emit_ptx_q4_0_qkv_gemm(&mut ptx, func),
+                CudaKernelKind::Q8_0Gemv { .. } => emit_ptx_q8_0_gemv(&mut ptx, func),
+                CudaKernelKind::Q8_0Gemm { .. } => emit_ptx_q8_0_gemm(&mut ptx, func),
+                CudaKernelKind::Q4KGemv { .. } => emit_ptx_q4_k_gemv(&mut ptx, func),
+                CudaKernelKind::Q4KGemm { .. } => emit_ptx_q4_k_gemm(&mut ptx, func),
+                CudaKernelKind::Q4KGateUpSwigluGemv { .. } => {
+                    emit_ptx_q4_k_gate_up_swiglu_gemv(&mut ptx, func)
+                }
+                CudaKernelKind::Q4KGateUpSwigluGemm { .. } => {
+                    emit_ptx_q4_k_gate_up_swiglu_gemm(&mut ptx, func)
+                }
+                CudaKernelKind::Q4KQkvGemv { .. } => emit_ptx_q4_k_qkv_gemv(&mut ptx, func),
+                CudaKernelKind::Q4KQkvGemm { .. } => emit_ptx_q4_k_qkv_gemm(&mut ptx, func),
+                CudaKernelKind::Q6KGemv { .. } => emit_ptx_q6_k_gemv(&mut ptx, func),
+                CudaKernelKind::Q6KGemm { .. } => emit_ptx_q6_k_gemm(&mut ptx, func),
+                CudaKernelKind::BatchedRopeKvAppend { .. } => {
+                    emit_ptx_batched_rope_kv_append(&mut ptx, func)
+                }
+                CudaKernelKind::BatchedFlashAttnGqaDecode { .. } => {
+                    emit_ptx_batched_flash_attn_gqa_decode(&mut ptx, func)
+                }
+                CudaKernelKind::FlashAttnGqaTreeKvCache { .. } => {
+                    emit_ptx_flash_attn_gqa_tree(&mut ptx, func)
+                }
+                CudaKernelKind::KvCacheAppendQ8_0_3D { .. } => {
+                    emit_ptx_kv_cache_append_q8_0_3d(&mut ptx, func)
+                }
+                CudaKernelKind::FlashAttnGqaDecodeQ8_0 { .. } => {
+                    emit_ptx_flash_attn_gqa_decode_q8_0(&mut ptx, func)
+                }
+                CudaKernelKind::Rope3DPos { .. } => emit_ptx_rope_3d_pos(&mut ptx, func),
+                CudaKernelKind::KvCacheAppend3D { .. } => emit_ptx_kv_cache_append_3d(&mut ptx, func),
+                CudaKernelKind::FlashAttnGqaDecode { .. } => {
+                    emit_ptx_flash_attn_gqa(&mut ptx, func, false)
+                }
+                CudaKernelKind::FlashAttnGqaKvCache { .. } => {
+                    emit_ptx_flash_attn_gqa(&mut ptx, func, true)
+                }
+                CudaKernelKind::Transpose01_3D { .. } => emit_ptx_transpose_01_3d(&mut ptx, func),
+                CudaKernelKind::BlackScholesChainF64 { .. } => {
+                    emit_ptx_black_scholes_chain_f64(&mut ptx, func)
+                }
+                CudaKernelKind::MonteCarloGbmF64 { .. } => {
+                    emit_ptx_monte_carlo_gbm_f64(&mut ptx, func)
+                }
+                CudaKernelKind::Kernel1D => {}
+            }
+            gpu_kernel_names.push(func.name.clone());
+            gpu_kinds.insert(func.name.clone(), kind);
+        } else if let Some((pre_lets, tid_var, body, elem_ty)) = detect_cuda_1d_kernel(func, vt) {
+            emit_ptx_1d_kernel(&mut ptx, func, &pre_lets, tid_var, body, elem_ty, vt);
+            gpu_kernel_names.push(func.name.clone());
+            gpu_kinds.insert(func.name.clone(), CudaKernelKind::Kernel1D);
+        }
+    }
+
+    debug_assert!(
+        ptx.is_ascii(),
+        "Generated PTX must be strictly 7-bit ASCII for NVIDIA ptxas"
+    );
+    let ptx_sha256 = sha256_hex(ptx.as_bytes());
+    let c_rt = emit_cuda_c_runtime(module, &ptx, &ptx_sha256, &gpu_kernel_names, &gpu_kinds);
+
+    CudaBundle {
+        ptx_src: ptx,
+        ptx_sha256,
+        c_runtime_and_dispatch: c_rt,
+        gpu_kernel_names,
+    }
+}
+
+/// Detects verified 2D/3D LLM `prange` kernels for warp/CTA-parallel PTX 8.0 (`sm_80`) lowering.
+fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
+    if !func.has_parallel_loop() && func.name != "batched_rope_kv_append_f32" {
+        return None;
+    }
+    let p = &func.params;
+    // 1. rmsnorm_2d_f32
+    if p.len() == 4
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice(ElemTy::F32)
+        && p[2].ty == Ty::MutSlice2D(ElemTy::F32)
+        && p[3].ty == Ty::F32
+        && func.name.contains("rmsnorm")
+    {
+        return Some(CudaKernelKind::RmsNorm2D {
+            x_buf: p[0].name.clone(),
+            w_buf: p[1].name.clone(),
+            out_buf: p[2].name.clone(),
+            eps_var: p[3].name.clone(),
+        });
+    }
+    // 2. add_bias_2d_f32
+    if p.len() == 3
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice(ElemTy::F32)
+        && p[2].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name.contains("add_bias")
+    {
+        return Some(CudaKernelKind::AddBias2D {
+            x_buf: p[0].name.clone(),
+            b_buf: p[1].name.clone(),
+            out_buf: p[2].name.clone(),
+        });
+    }
+    // 3. q4_0_gemv_f32
+    if p.len() == 4
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[1].ty == Ty::Slice2D(ElemTy::F16)
+        && p[2].ty == Ty::Slice(ElemTy::F32)
+        && p[3].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q4_0_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q4_0Gemv {
+            w_buf: p[0].name.clone(),
+            scales_buf: p[1].name.clone(),
+            x_buf: p[2].name.clone(),
+            out_buf: p[3].name.clone(),
+        });
+    }
+    // 4. q4_0_gemm_f32
+    if p.len() == 4
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q4_0_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q4_0Gemm {
+            x_buf: p[0].name.clone(),
+            w_buf: p[1].name.clone(),
+            scales_buf: p[2].name.clone(),
+            out_buf: p[3].name.clone(),
+        });
+    }
+    // 5. q4_0_gate_up_swiglu_gemv_f32
+    if p.len() == 6
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[1].ty == Ty::Slice2D(ElemTy::F16)
+        && p[2].ty == Ty::Slice2D(ElemTy::U8)
+        && p[3].ty == Ty::Slice2D(ElemTy::F16)
+        && p[4].ty == Ty::Slice(ElemTy::F32)
+        && p[5].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q4_0_gate_up_swiglu_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q4_0GateUpSwigluGemv {
+            wg_buf: p[0].name.clone(),
+            sg_buf: p[1].name.clone(),
+            wu_buf: p[2].name.clone(),
+            su_buf: p[3].name.clone(),
+            x_buf: p[4].name.clone(),
+            out_buf: p[5].name.clone(),
+        });
+    }
+    // 6. q4_0_qkv_gemv_f32
+    if p.len() == 10
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[1].ty == Ty::Slice2D(ElemTy::F16)
+        && p[2].ty == Ty::Slice2D(ElemTy::U8)
+        && p[3].ty == Ty::Slice2D(ElemTy::F16)
+        && p[4].ty == Ty::Slice2D(ElemTy::U8)
+        && p[5].ty == Ty::Slice2D(ElemTy::F16)
+        && p[6].ty == Ty::Slice(ElemTy::F32)
+        && p[7].ty == Ty::MutSlice(ElemTy::F32)
+        && p[8].ty == Ty::MutSlice(ElemTy::F32)
+        && p[9].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q4_0_qkv_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q4_0QkvGemv {
+            wq_buf: p[0].name.clone(),
+            sq_buf: p[1].name.clone(),
+            wk_buf: p[2].name.clone(),
+            sk_buf: p[3].name.clone(),
+            wv_buf: p[4].name.clone(),
+            sv_buf: p[5].name.clone(),
+            x_buf: p[6].name.clone(),
+            qo_buf: p[7].name.clone(),
+            ko_buf: p[8].name.clone(),
+            vo_buf: p[9].name.clone(),
+        });
+    }
+    // 19b. q4_k_gate_up_swiglu_gemv_f32
+    if p.len() == 8
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[1].ty == Ty::Slice2D(ElemTy::F16)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice2D(ElemTy::U8)
+        && p[4].ty == Ty::Slice2D(ElemTy::F16)
+        && p[5].ty == Ty::Slice2D(ElemTy::F16)
+        && p[6].ty == Ty::Slice(ElemTy::F32)
+        && p[7].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q4_k_gate_up_swiglu_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q4KGateUpSwigluGemv {
+            wg_buf: p[0].name.clone(),
+            sg_buf: p[1].name.clone(),
+            mg_buf: p[2].name.clone(),
+            wu_buf: p[3].name.clone(),
+            su_buf: p[4].name.clone(),
+            mu_buf: p[5].name.clone(),
+            x_buf: p[6].name.clone(),
+            out_buf: p[7].name.clone(),
+        });
+    }
+    // 19c. q4_k_gate_up_swiglu_gemm_f32
+    if p.len() == 8
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice2D(ElemTy::F16)
+        && p[4].ty == Ty::Slice2D(ElemTy::U8)
+        && p[5].ty == Ty::Slice2D(ElemTy::F16)
+        && p[6].ty == Ty::Slice2D(ElemTy::F16)
+        && p[7].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q4_k_gate_up_swiglu_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q4KGateUpSwigluGemm {
+            x_buf: p[0].name.clone(),
+            wg_buf: p[1].name.clone(),
+            sg_buf: p[2].name.clone(),
+            mg_buf: p[3].name.clone(),
+            wu_buf: p[4].name.clone(),
+            su_buf: p[5].name.clone(),
+            mu_buf: p[6].name.clone(),
+            out_buf: p[7].name.clone(),
+        });
+    }
+    // 19d. q4_k_qkv_gemv_f32
+    if p.len() == 13
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[9].ty == Ty::Slice(ElemTy::F32)
+        && p[10].ty == Ty::MutSlice(ElemTy::F32)
+        && p[11].ty == Ty::MutSlice(ElemTy::F32)
+        && p[12].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q4_k_qkv_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q4KQkvGemv {
+            wq_buf: p[0].name.clone(),
+            sq_buf: p[1].name.clone(),
+            mq_buf: p[2].name.clone(),
+            wk_buf: p[3].name.clone(),
+            sk_buf: p[4].name.clone(),
+            mk_buf: p[5].name.clone(),
+            wv_buf: p[6].name.clone(),
+            sv_buf: p[7].name.clone(),
+            mv_buf: p[8].name.clone(),
+            x_buf: p[9].name.clone(),
+            qo_buf: p[10].name.clone(),
+            ko_buf: p[11].name.clone(),
+            vo_buf: p[12].name.clone(),
+        });
+    }
+    // 19e. q4_k_qkv_gemm_f32
+    if p.len() == 13
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[10].ty == Ty::MutSlice2D(ElemTy::F32)
+        && p[11].ty == Ty::MutSlice2D(ElemTy::F32)
+        && p[12].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q4_k_qkv_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q4KQkvGemm {
+            x_buf: p[0].name.clone(),
+            wq_buf: p[1].name.clone(),
+            sq_buf: p[2].name.clone(),
+            mq_buf: p[3].name.clone(),
+            wk_buf: p[4].name.clone(),
+            sk_buf: p[5].name.clone(),
+            mk_buf: p[6].name.clone(),
+            wv_buf: p[7].name.clone(),
+            sv_buf: p[8].name.clone(),
+            mv_buf: p[9].name.clone(),
+            qo_buf: p[10].name.clone(),
+            ko_buf: p[11].name.clone(),
+            vo_buf: p[12].name.clone(),
+        });
+    }
+    // 7. q8_0_gemv_f32
+    if p.len() == 4
+        && p[0].ty == Ty::Slice2D(ElemTy::I8)
+        && p[1].ty == Ty::Slice2D(ElemTy::F16)
+        && p[2].ty == Ty::Slice(ElemTy::F32)
+        && p[3].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q8_0_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q8_0Gemv {
+            w_buf: p[0].name.clone(),
+            scales_buf: p[1].name.clone(),
+            x_buf: p[2].name.clone(),
+            out_buf: p[3].name.clone(),
+        });
+    }
+    // 8. q6_k_gemv_f32
+    if p.len() == 5
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice(ElemTy::F32)
+        && p[4].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q6_k_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q6KGemv {
+            wql_buf: p[0].name.clone(),
+            wqh_buf: p[1].name.clone(),
+            scales_buf: p[2].name.clone(),
+            x_buf: p[3].name.clone(),
+            out_buf: p[4].name.clone(),
+        });
+    }
+    // 9. rope_3d_pos_f32
+    if p.len() == 5
+        && p[0].ty == Ty::Slice3D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::F32)
+        && p[2].ty == Ty::Slice2D(ElemTy::F32)
+        && p[3].ty == Ty::MutSlice3D(ElemTy::F32)
+        && p[4].ty == Ty::I64
+        && func.name == "rope_3d_pos_f32"
+    {
+        return Some(CudaKernelKind::Rope3DPos {
+            q_buf: p[0].name.clone(),
+            cos_buf: p[1].name.clone(),
+            sin_buf: p[2].name.clone(),
+            out_buf: p[3].name.clone(),
+            past_var: p[4].name.clone(),
+        });
+    }
+    // 10. kv_cache_append_3d_f32
+    if p.len() == 3
+        && p[0].ty == Ty::Slice3D(ElemTy::F32)
+        && p[1].ty == Ty::MutSlice3D(ElemTy::F32)
+        && p[2].ty == Ty::I64
+        && func.name == "kv_cache_append_3d_f32"
+    {
+        return Some(CudaKernelKind::KvCacheAppend3D {
+            src_buf: p[0].name.clone(),
+            cache_buf: p[1].name.clone(),
+            past_var: p[2].name.clone(),
+        });
+    }
+    // 11. flash_attn_gqa_decode_f32
+    if p.len() == 7
+        && p[0].ty == Ty::Slice3D(ElemTy::F32)
+        && p[1].ty == Ty::Slice3D(ElemTy::F32)
+        && p[2].ty == Ty::Slice3D(ElemTy::F32)
+        && p[3].ty == Ty::MutSlice3D(ElemTy::F32)
+        && p[4].ty == Ty::I64
+        && p[5].ty == Ty::I64
+        && p[6].ty == Ty::F32
+        && func.name == "flash_attn_gqa_decode_f32"
+    {
+        return Some(CudaKernelKind::FlashAttnGqaDecode {
+            q_buf: p[0].name.clone(),
+            k_buf: p[1].name.clone(),
+            v_buf: p[2].name.clone(),
+            out_buf: p[3].name.clone(),
+            kv_groups_var: p[4].name.clone(),
+            cache_len_var: p[5].name.clone(),
+            scale_var: p[6].name.clone(),
+        });
+    }
+    // 12. flash_attn_gqa_kvcache_f32 (causal prefill + KV-offset)
+    if p.len() == 7
+        && p[0].ty == Ty::Slice3D(ElemTy::F32)
+        && p[1].ty == Ty::Slice3D(ElemTy::F32)
+        && p[2].ty == Ty::Slice3D(ElemTy::F32)
+        && p[3].ty == Ty::MutSlice3D(ElemTy::F32)
+        && p[4].ty == Ty::I64
+        && p[5].ty == Ty::I64
+        && p[6].ty == Ty::F32
+        && func.name == "flash_attn_gqa_kvcache_f32"
+    {
+        return Some(CudaKernelKind::FlashAttnGqaKvCache {
+            q_buf: p[0].name.clone(),
+            k_buf: p[1].name.clone(),
+            v_buf: p[2].name.clone(),
+            out_buf: p[3].name.clone(),
+            kv_groups_var: p[4].name.clone(),
+            past_len_var: p[5].name.clone(),
+            scale_var: p[6].name.clone(),
+        });
+    }
+    // 13. transpose_01_3d_f32
+    if p.len() == 2
+        && p[0].ty == Ty::Slice3D(ElemTy::F32)
+        && p[1].ty == Ty::MutSlice3D(ElemTy::F32)
+        && func.name == "transpose_01_3d_f32"
+    {
+        return Some(CudaKernelKind::Transpose01_3D {
+            x_buf: p[0].name.clone(),
+            out_buf: p[1].name.clone(),
+        });
+    }
+    // 14. q4_k_gemv_f32
+    if p.len() == 5
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[1].ty == Ty::Slice2D(ElemTy::F16)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice(ElemTy::F32)
+        && p[4].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q4_k_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q4KGemv {
+            w_buf: p[0].name.clone(),
+            scales_buf: p[1].name.clone(),
+            mins_buf: p[2].name.clone(),
+            x_buf: p[3].name.clone(),
+            out_buf: p[4].name.clone(),
+        });
+    }
+    // 15. q4_k_gemm_f32
+    if p.len() == 5
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice2D(ElemTy::F16)
+        && p[4].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q4_k_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q4KGemm {
+            x_buf: p[0].name.clone(),
+            w_buf: p[1].name.clone(),
+            scales_buf: p[2].name.clone(),
+            mins_buf: p[3].name.clone(),
+            out_buf: p[4].name.clone(),
+        });
+    }
+    // 16. q6_k_gemm_f32
+    if p.len() == 5
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[2].ty == Ty::Slice2D(ElemTy::U8)
+        && p[3].ty == Ty::Slice2D(ElemTy::F16)
+        && p[4].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q6_k_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q6KGemm {
+            x_buf: p[0].name.clone(),
+            wql_buf: p[1].name.clone(),
+            wqh_buf: p[2].name.clone(),
+            scales_buf: p[3].name.clone(),
+            out_buf: p[4].name.clone(),
+        });
+    }
+    // 17. q8_0_gemm_f32
+    if p.len() == 4
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::I8)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q8_0_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q8_0Gemm {
+            x_buf: p[0].name.clone(),
+            w_buf: p[1].name.clone(),
+            scales_buf: p[2].name.clone(),
+            out_buf: p[3].name.clone(),
+        });
+    }
+    // 18. q4_0_gate_up_swiglu_gemm_f32
+    if p.len() == 6
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice2D(ElemTy::U8)
+        && p[4].ty == Ty::Slice2D(ElemTy::F16)
+        && p[5].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q4_0_gate_up_swiglu_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q4_0GateUpSwigluGemm {
+            x_buf: p[0].name.clone(),
+            wg_buf: p[1].name.clone(),
+            sg_buf: p[2].name.clone(),
+            wu_buf: p[3].name.clone(),
+            su_buf: p[4].name.clone(),
+            out_buf: p[5].name.clone(),
+        });
+    }
+    // 19. q4_0_qkv_gemm_f32
+    if p.len() == 10
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice2D(ElemTy::U8)
+        && p[4].ty == Ty::Slice2D(ElemTy::F16)
+        && p[5].ty == Ty::Slice2D(ElemTy::U8)
+        && p[6].ty == Ty::Slice2D(ElemTy::F16)
+        && p[7].ty == Ty::MutSlice2D(ElemTy::F32)
+        && p[8].ty == Ty::MutSlice2D(ElemTy::F32)
+        && p[9].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q4_0_qkv_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q4_0QkvGemm {
+            x_buf: p[0].name.clone(),
+            wq_buf: p[1].name.clone(),
+            sq_buf: p[2].name.clone(),
+            wk_buf: p[3].name.clone(),
+            sk_buf: p[4].name.clone(),
+            wv_buf: p[5].name.clone(),
+            sv_buf: p[6].name.clone(),
+            qo_buf: p[7].name.clone(),
+            ko_buf: p[8].name.clone(),
+            vo_buf: p[9].name.clone(),
+        });
+    }
+    // 19b. q4_k_gate_up_swiglu_gemv_f32
+    if p.len() == 8
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[1].ty == Ty::Slice2D(ElemTy::F16)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice2D(ElemTy::U8)
+        && p[4].ty == Ty::Slice2D(ElemTy::F16)
+        && p[5].ty == Ty::Slice2D(ElemTy::F16)
+        && p[6].ty == Ty::Slice(ElemTy::F32)
+        && p[7].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q4_k_gate_up_swiglu_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q4KGateUpSwigluGemv {
+            wg_buf: p[0].name.clone(),
+            sg_buf: p[1].name.clone(),
+            mg_buf: p[2].name.clone(),
+            wu_buf: p[3].name.clone(),
+            su_buf: p[4].name.clone(),
+            mu_buf: p[5].name.clone(),
+            x_buf: p[6].name.clone(),
+            out_buf: p[7].name.clone(),
+        });
+    }
+    // 19c. q4_k_gate_up_swiglu_gemm_f32
+    if p.len() == 8
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[2].ty == Ty::Slice2D(ElemTy::F16)
+        && p[3].ty == Ty::Slice2D(ElemTy::F16)
+        && p[4].ty == Ty::Slice2D(ElemTy::U8)
+        && p[5].ty == Ty::Slice2D(ElemTy::F16)
+        && p[6].ty == Ty::Slice2D(ElemTy::F16)
+        && p[7].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q4_k_gate_up_swiglu_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q4KGateUpSwigluGemm {
+            x_buf: p[0].name.clone(),
+            wg_buf: p[1].name.clone(),
+            sg_buf: p[2].name.clone(),
+            mg_buf: p[3].name.clone(),
+            wu_buf: p[4].name.clone(),
+            su_buf: p[5].name.clone(),
+            mu_buf: p[6].name.clone(),
+            out_buf: p[7].name.clone(),
+        });
+    }
+    // 19d. q4_k_qkv_gemv_f32
+    if p.len() == 13
+        && p[0].ty == Ty::Slice2D(ElemTy::U8)
+        && p[9].ty == Ty::Slice(ElemTy::F32)
+        && p[10].ty == Ty::MutSlice(ElemTy::F32)
+        && p[11].ty == Ty::MutSlice(ElemTy::F32)
+        && p[12].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name == "q4_k_qkv_gemv_f32"
+    {
+        return Some(CudaKernelKind::Q4KQkvGemv {
+            wq_buf: p[0].name.clone(),
+            sq_buf: p[1].name.clone(),
+            mq_buf: p[2].name.clone(),
+            wk_buf: p[3].name.clone(),
+            sk_buf: p[4].name.clone(),
+            mk_buf: p[5].name.clone(),
+            wv_buf: p[6].name.clone(),
+            sv_buf: p[7].name.clone(),
+            mv_buf: p[8].name.clone(),
+            x_buf: p[9].name.clone(),
+            qo_buf: p[10].name.clone(),
+            ko_buf: p[11].name.clone(),
+            vo_buf: p[12].name.clone(),
+        });
+    }
+    // 19e. q4_k_qkv_gemm_f32
+    if p.len() == 13
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::U8)
+        && p[10].ty == Ty::MutSlice2D(ElemTy::F32)
+        && p[11].ty == Ty::MutSlice2D(ElemTy::F32)
+        && p[12].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "q4_k_qkv_gemm_f32"
+    {
+        return Some(CudaKernelKind::Q4KQkvGemm {
+            x_buf: p[0].name.clone(),
+            wq_buf: p[1].name.clone(),
+            sq_buf: p[2].name.clone(),
+            mq_buf: p[3].name.clone(),
+            wk_buf: p[4].name.clone(),
+            sk_buf: p[5].name.clone(),
+            mk_buf: p[6].name.clone(),
+            wv_buf: p[7].name.clone(),
+            sv_buf: p[8].name.clone(),
+            mv_buf: p[9].name.clone(),
+            qo_buf: p[10].name.clone(),
+            ko_buf: p[11].name.clone(),
+            vo_buf: p[12].name.clone(),
+        });
+    }
+    // 20. batched_rope_kv_append_f32
+    if p.len() == 14
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice2D(ElemTy::F32)
+        && p[2].ty == Ty::Slice2D(ElemTy::F32)
+        && p[3].ty == Ty::Slice2D(ElemTy::F32)
+        && p[4].ty == Ty::Slice2D(ElemTy::F32)
+        && p[5].ty == Ty::Slice(ElemTy::I32)
+        && p[6].ty == Ty::Slice(ElemTy::I32)
+        && p[7].ty == Ty::MutSlice2D(ElemTy::F32)
+        && p[8].ty == Ty::MutSlice3D(ElemTy::F32)
+        && p[9].ty == Ty::MutSlice3D(ElemTy::F32)
+        && func.name == "batched_rope_kv_append_f32"
+    {
+        return Some(CudaKernelKind::BatchedRopeKvAppend {
+            q_buf: p[0].name.clone(),
+            k_buf: p[1].name.clone(),
+            v_buf: p[2].name.clone(),
+            cos_buf: p[3].name.clone(),
+            sin_buf: p[4].name.clone(),
+            sids_buf: p[5].name.clone(),
+            pos_buf: p[6].name.clone(),
+            qrot_buf: p[7].name.clone(),
+            kpool_buf: p[8].name.clone(),
+            vpool_buf: p[9].name.clone(),
+            nh_var: p[10].name.clone(),
+            nkvh_var: p[11].name.clone(),
+            hd_var: p[12].name.clone(),
+            maxslots_var: p[13].name.clone(),
+        });
+    }
+    // 21. batched_flash_attn_gqa_decode_f32
+    if p.len() == 12
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::Slice3D(ElemTy::F32)
+        && p[2].ty == Ty::Slice3D(ElemTy::F32)
+        && p[3].ty == Ty::Slice(ElemTy::I32)
+        && p[4].ty == Ty::Slice(ElemTy::I32)
+        && p[5].ty == Ty::MutSlice2D(ElemTy::F32)
+        && func.name == "batched_flash_attn_gqa_decode_f32"
+    {
+        return Some(CudaKernelKind::BatchedFlashAttnGqaDecode {
+            q_buf: p[0].name.clone(),
+            kpool_buf: p[1].name.clone(),
+            vpool_buf: p[2].name.clone(),
+            sids_buf: p[3].name.clone(),
+            pos_buf: p[4].name.clone(),
+            att_buf: p[5].name.clone(),
+            nh_var: p[6].name.clone(),
+            nkvh_var: p[7].name.clone(),
+            kvg_var: p[8].name.clone(),
+            hd_var: p[9].name.clone(),
+            maxslots_var: p[10].name.clone(),
+            scale_var: p[11].name.clone(),
+        });
+    }
+    // 22. flash_attn_gqa_tree_kvcache_f32
+    if p.len() == 8
+        && p[0].ty == Ty::Slice3D(ElemTy::F32)
+        && p[1].ty == Ty::Slice3D(ElemTy::F32)
+        && p[2].ty == Ty::Slice3D(ElemTy::F32)
+        && p[3].ty == Ty::Slice2D(ElemTy::I32)
+        && p[4].ty == Ty::MutSlice3D(ElemTy::F32)
+        && p[5].ty == Ty::I64
+        && p[6].ty == Ty::I64
+        && p[7].ty == Ty::F32
+        && func.name == "flash_attn_gqa_tree_kvcache_f32"
+    {
+        return Some(CudaKernelKind::FlashAttnGqaTreeKvCache {
+            q_buf: p[0].name.clone(),
+            k_buf: p[1].name.clone(),
+            v_buf: p[2].name.clone(),
+            mask_buf: p[3].name.clone(),
+            out_buf: p[4].name.clone(),
+            kv_groups_var: p[5].name.clone(),
+            past_len_var: p[6].name.clone(),
+            scale_var: p[7].name.clone(),
+        });
+    }
+    // 23. kv_cache_append_q8_0_3d
+    if p.len() == 4
+        && p[0].ty == Ty::Slice3D(ElemTy::F32)
+        && p[1].ty == Ty::MutSlice3D(ElemTy::I8)
+        && p[2].ty == Ty::MutSlice3D(ElemTy::F16)
+        && p[3].ty == Ty::I64
+        && func.name == "kv_cache_append_q8_0_3d"
+    {
+        return Some(CudaKernelKind::KvCacheAppendQ8_0_3D {
+            src_buf: p[0].name.clone(),
+            dst_q8_buf: p[1].name.clone(),
+            dst_s_buf: p[2].name.clone(),
+            past_var: p[3].name.clone(),
+        });
+    }
+    // 24. flash_attn_gqa_decode_q8_0_f32
+    if p.len() == 9
+        && p[0].ty == Ty::Slice3D(ElemTy::F32)
+        && p[1].ty == Ty::Slice3D(ElemTy::I8)
+        && p[2].ty == Ty::Slice3D(ElemTy::F16)
+        && p[3].ty == Ty::Slice3D(ElemTy::I8)
+        && p[4].ty == Ty::Slice3D(ElemTy::F16)
+        && p[5].ty == Ty::MutSlice3D(ElemTy::F32)
+        && p[6].ty == Ty::I64
+        && p[7].ty == Ty::I64
+        && p[8].ty == Ty::F32
+        && func.name == "flash_attn_gqa_decode_q8_0_f32"
+    {
+        return Some(CudaKernelKind::FlashAttnGqaDecodeQ8_0 {
+            q_buf: p[0].name.clone(),
+            kq8_buf: p[1].name.clone(),
+            ks_buf: p[2].name.clone(),
+            vq8_buf: p[3].name.clone(),
+            vs_buf: p[4].name.clone(),
+            out_buf: p[5].name.clone(),
+            kv_groups_var: p[6].name.clone(),
+            cache_len_var: p[7].name.clone(),
+            scale_var: p[8].name.clone(),
+        });
+    }
+    // 25. black_scholes_chain_prange_f64 (FP64 Quant Option Chain Pricer)
+    if p.len() == 7
+        && p[0].ty == Ty::Slice(ElemTy::F64)
+        && p[1].ty == Ty::Slice(ElemTy::F64)
+        && p[2].ty == Ty::Slice(ElemTy::F64)
+        && p[3].ty == Ty::Slice(ElemTy::F64)
+        && p[4].ty == Ty::Slice(ElemTy::F64)
+        && p[5].ty == Ty::MutSlice(ElemTy::F64)
+        && p[6].ty == Ty::MutSlice(ElemTy::F64)
+        && func.name == "black_scholes_chain_prange_f64"
+    {
+        return Some(CudaKernelKind::BlackScholesChainF64 {
+            spots_buf: p[0].name.clone(),
+            strikes_buf: p[1].name.clone(),
+            rates_buf: p[2].name.clone(),
+            times_buf: p[3].name.clone(),
+            sigmas_buf: p[4].name.clone(),
+            out_price_buf: p[5].name.clone(),
+            out_delta_buf: p[6].name.clone(),
+        });
+    }
+    // 26. monte_carlo_gbm_losses_prange_f64 (FP64 Deterministic Monte Carlo VaR/CVaR Paths)
+    if p.len() == 6
+        && p[0].ty == Ty::MutSlice(ElemTy::F64)
+        && p[1].ty == Ty::F64
+        && p[2].ty == Ty::F64
+        && p[3].ty == Ty::F64
+        && p[4].ty == Ty::F64
+        && p[5].ty == Ty::I64
+        && func.name == "monte_carlo_gbm_losses_prange_f64"
+    {
+        return Some(CudaKernelKind::MonteCarloGbmF64 {
+            out_losses_buf: p[0].name.clone(),
+            s0_var: p[1].name.clone(),
+            mu_var: p[2].name.clone(),
+            sigma_var: p[3].name.clone(),
+            horizon_var: p[4].name.clone(),
+            seed_var: p[5].name.clone(),
+        });
+    }
+    None
+}
+
+fn ptx_f64(v: f64) -> String {
+    format!("0d{:016X}", v.to_bits())
+}
+
+/// Emits branchless FP64 Abramowitz-Stegun 7.1.26 Normal CDF `dst = Phi(x)` into PTX 8.0.
+fn emit_ptx_norm_cdf_f64(out: &mut String, dst: &str, x: &str) {
+    let c_inv_sqrt2 = ptx_f64(0.7071067811865475);
+    let c_03275911 = ptx_f64(0.3275911);
+    let c_1 = ptx_f64(1.0);
+    let c_2 = ptx_f64(2.0);
+    let c_half = ptx_f64(0.5);
+    let c_zero = ptx_f64(0.0);
+    let c_a5 = ptx_f64(1.061405429);
+    let c_a4 = ptx_f64(1.453152027);
+    let c_a3 = ptx_f64(1.421413741);
+    let c_a2 = ptx_f64(0.284496736);
+    let c_a1 = ptx_f64(0.254829592);
+    let _ = writeln!(
+        out,
+        "    mul.f64 %fd_ax, {x}, {c_inv_sqrt2};\n\
+         \x20   abs.f64 %fd_ax, %fd_ax;\n\
+         \x20   mul.f64 %fd_t, %fd_ax, {c_03275911};\n\
+         \x20   add.f64 %fd_t, %fd_t, {c_1};\n\
+         \x20   div.rn.f64 %fd_t, {c_1}, %fd_t;\n\
+         \x20   mul.f64 %fd_p, %fd_t, {c_a5}; sub.f64 %fd_p, %fd_p, {c_a4};\n\
+         \x20   mul.f64 %fd_p, %fd_p, %fd_t; add.f64 %fd_p, %fd_p, {c_a3};\n\
+         \x20   mul.f64 %fd_p, %fd_p, %fd_t; sub.f64 %fd_p, %fd_p, {c_a2};\n\
+         \x20   mul.f64 %fd_p, %fd_p, %fd_t; add.f64 %fd_p, %fd_p, {c_a1};\n\
+         \x20   mul.f64 %fd_p, %fd_p, %fd_t;\n\
+         \x20   mul.f64 %fd_ex, %fd_ax, %fd_ax; neg.f64 %fd_ex, %fd_ex;\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_ex; mul.f32 %fs0, %fs0, 0f3FB8AA3B; ex2.approx.f32 %fs1, %fs0; cvt.f64.f32 %fd_ex, %fs1;\n\
+         \x20   mul.f64 %fd_erfc, %fd_p, %fd_ex;\n\
+         \x20   sub.f64 %fd_pos, {c_2}, %fd_erfc; mul.f64 %fd_pos, %fd_pos, {c_half};\n\
+         \x20   mul.f64 %fd_neg, %fd_erfc, {c_half};\n\
+         \x20   setp.ge.f64 %p_nc, {x}, {c_zero};\n\
+         \x20   selp.f64 {dst}, %fd_pos, %fd_neg, %p_nc;"
+    );
+}
+
+/// Emits 256-thread branchless FP64 PTX 8.0 (`sm_80`) Black-Scholes Option-Chain Pricer.
+fn emit_ptx_black_scholes_chain_f64(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let c_zero = ptx_f64(0.0);
+    let c_half = ptx_f64(0.5);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_r,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_sig,\n\
+         \x20   .param .u64 p_opx,\n\
+         \x20   .param .u64 p_odl,\n\
+         \x20   .param .u64 p_n\n\
+         ) {{\n\
+         \x20   .reg .pred %p<6>, %p_nc;\n\
+         \x20   .reg .b32 %r<4>;\n\
+         \x20   .reg .f32 %fs<2>;\n\
+         \x20   .reg .b64 %rd<12>;\n\
+         \x20   .reg .f64 %fd_s, %fd_k, %fd_r, %fd_tm, %fd_sig, %fd_sqt, %fd_vs, %fd_d1, %fd_d2, %fd_nd1, %fd_nd2, %fd_df, %fd_px, %fd_tmp;\n\
+         \x20   .reg .f64 %fd_ax, %fd_t, %fd_p, %fd_ex, %fd_erfc, %fd_pos, %fd_neg;\n\
+         \x20   ld.param.u64 %rd1, [p_s];\n\
+         \x20   ld.param.u64 %rd2, [p_k];\n\
+         \x20   ld.param.u64 %rd3, [p_r];\n\
+         \x20   ld.param.u64 %rd4, [p_t];\n\
+         \x20   ld.param.u64 %rd5, [p_sig];\n\
+         \x20   ld.param.u64 %rd6, [p_opx];\n\
+         \x20   ld.param.u64 %rd7, [p_odl];\n\
+         \x20   ld.param.u64 %rd8, [p_n];\n\
+         \x20   mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;\n\
+         \x20   mad.lo.u32 %r1, %r1, %r2, %r3;\n\
+         \x20   cvt.u64.u32 %rd9, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd9, %rd8;\n\
+         \x20   @%p1 bra L_BSC_DONE;\n\
+         \x20   shl.b64 %rd10, %rd9, 3;\n\
+         \x20   add.u64 %rd11, %rd1, %rd10; ld.global.f64 %fd_s, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd2, %rd10; ld.global.f64 %fd_k, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd3, %rd10; ld.global.f64 %fd_r, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd4, %rd10; ld.global.f64 %fd_tm, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd5, %rd10; ld.global.f64 %fd_sig, [%rd11];\n\
+         \x20   setp.le.f64 %p2, %fd_s, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   setp.le.f64 %p2, %fd_k, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   setp.lt.f64 %p2, %fd_r, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   setp.le.f64 %p2, %fd_tm, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   setp.le.f64 %p2, %fd_sig, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   sqrt.rn.f64 %fd_sqt, %fd_tm;\n\
+         \x20   mul.f64 %fd_vs, %fd_sig, %fd_sqt;\n\
+         \x20   setp.le.f64 %p2, %fd_vs, {c_zero}; @%p2 bra L_BSC_ZERO;\n\
+         \x20   div.rn.f64 %fd_tmp, %fd_s, %fd_k;\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_tmp; lg2.approx.f32 %fs1, %fs0; mul.f32 %fs1, %fs1, 0f3F317218; cvt.f64.f32 %fd_d1, %fs1;\n\
+         \x20   mul.f64 %fd_tmp, %fd_sig, %fd_sig; mul.f64 %fd_tmp, %fd_tmp, {c_half}; add.f64 %fd_tmp, %fd_r, %fd_tmp;\n\
+         \x20   mul.f64 %fd_tmp, %fd_tmp, %fd_tm; add.f64 %fd_d1, %fd_d1, %fd_tmp;\n\
+         \x20   div.rn.f64 %fd_d1, %fd_d1, %fd_vs;\n\
+         \x20   sub.f64 %fd_d2, %fd_d1, %fd_vs;"
+    );
+    emit_ptx_norm_cdf_f64(out, "%fd_nd1", "%fd_d1");
+    emit_ptx_norm_cdf_f64(out, "%fd_nd2", "%fd_d2");
+    let _ = writeln!(
+        out,
+        "    mul.f64 %fd_tmp, %fd_r, %fd_tm; neg.f64 %fd_tmp, %fd_tmp;\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_tmp; mul.f32 %fs0, %fs0, 0f3FB8AA3B; ex2.approx.f32 %fs1, %fs0; cvt.f64.f32 %fd_df, %fs1;\n\
+         \x20   mul.f64 %fd_px, %fd_s, %fd_nd1;\n\
+         \x20   mul.f64 %fd_tmp, %fd_k, %fd_df; mul.f64 %fd_tmp, %fd_tmp, %fd_nd2;\n\
+         \x20   sub.f64 %fd_px, %fd_px, %fd_tmp;\n\
+         \x20   max.f64 %fd_px, %fd_px, {c_zero};\n\
+         \x20   add.u64 %rd11, %rd6, %rd10; st.global.f64 [%rd11], %fd_px;\n\
+         \x20   add.u64 %rd11, %rd7, %rd10; st.global.f64 [%rd11], %fd_nd1;\n\
+         \x20   bra L_BSC_DONE;\n\
+         L_BSC_ZERO:\n\
+         \x20   mov.f64 %fd_px, {c_zero};\n\
+         \x20   add.u64 %rd11, %rd6, %rd10; st.global.f64 [%rd11], %fd_px;\n\
+         \x20   add.u64 %rd11, %rd7, %rd10; st.global.f64 [%rd11], %fd_px;\n\
+         L_BSC_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 256-thread branchless FP64 PTX 8.0 (`sm_80`) Deterministic GBM Monte Carlo Loss Kernel.
+fn emit_ptx_monte_carlo_gbm_f64(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let c_zero = ptx_f64(0.0);
+    let c_half = ptx_f64(0.5);
+    let c_one = ptx_f64(1.0);
+    let c_neg1 = ptx_f64(-1.0);
+    let c_neg2 = ptx_f64(-2.0);
+    let c_lo_u = ptx_f64(1e-6);
+    let c_hi_u = ptx_f64(0.999999);
+    let c_div231 = ptx_f64(2147483648.0);
+    let c_n2 = ptx_f64(0.010328);
+    let c_n1 = ptx_f64(0.802853);
+    let c_n0 = ptx_f64(2.515517);
+    let c_d3 = ptx_f64(0.001308);
+    let c_d2 = ptx_f64(0.189269);
+    let c_d1 = ptx_f64(1.432788);
+    let c_e20 = ptx_f64(20.0);
+    let c_em20 = ptx_f64(-20.0);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .f64 p_s0,\n\
+         \x20   .param .f64 p_mu,\n\
+         \x20   .param .f64 p_sig,\n\
+         \x20   .param .f64 p_hor,\n\
+         \x20   .param .s64 p_seed,\n\
+         \x20   .param .u64 p_n\n\
+         ) {{\n\
+         \x20   .reg .pred %p<4>;\n\
+         \x20   .reg .b32 %r<4>;\n\
+         \x20   .reg .f32 %fs<2>;\n\
+         \x20   .reg .b64 %rd<10>;\n\
+         \x20   .reg .s64 %rs<6>;\n\
+         \x20   .reg .f64 %fd_s0, %fd_mu, %fd_sig, %fd_hor, %fd_drift, %fd_volt, %fd_u, %fd_p, %fd_sgn, %fd_lp, %fd_tt, %fd_num, %fd_den, %fd_z, %fd_ex, %fd_val;\n\
+         \x20   ld.param.u64 %rd1, [p_out];\n\
+         \x20   ld.param.f64 %fd_s0, [p_s0];\n\
+         \x20   ld.param.f64 %fd_mu, [p_mu];\n\
+         \x20   ld.param.f64 %fd_sig, [p_sig];\n\
+         \x20   ld.param.f64 %fd_hor, [p_hor];\n\
+         \x20   ld.param.s64 %rs1, [p_seed];\n\
+         \x20   ld.param.u64 %rd2, [p_n];\n\
+         \x20   mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;\n\
+         \x20   mad.lo.u32 %r1, %r1, %r2, %r3;\n\
+         \x20   cvt.u64.u32 %rd3, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd3, %rd2;\n\
+         \x20   @%p1 bra L_MC_DONE;\n\
+         \x20   sqrt.rn.f64 %fd_volt, %fd_hor; mul.f64 %fd_volt, %fd_sig, %fd_volt;\n\
+         \x20   mul.f64 %fd_drift, %fd_sig, %fd_sig; mul.f64 %fd_drift, %fd_drift, {c_half};\n\
+         \x20   sub.f64 %fd_drift, %fd_mu, %fd_drift; mul.f64 %fd_drift, %fd_drift, %fd_hor;\n\
+         \x20   mov.b64 %rs2, %rd3; add.s64 %rs2, %rs2, %rs1; add.s64 %rs2, %rs2, 1;\n\
+         \x20   mul.lo.s64 %rs2, %rs2, 1103515245; add.s64 %rs2, %rs2, 12345; and.b64 %rs2, %rs2, 2147483647;\n\
+         \x20   mul.lo.s64 %rs2, %rs2, 1103515245; add.s64 %rs2, %rs2, 12345; and.b64 %rs2, %rs2, 2147483647;\n\
+         \x20   mul.lo.s64 %rs2, %rs2, 1103515245; add.s64 %rs2, %rs2, 12345; and.b64 %rs2, %rs2, 2147483647;\n\
+         \x20   cvt.rn.f64.s64 %fd_u, %rs2; add.f64 %fd_u, %fd_u, {c_half}; div.rn.f64 %fd_u, %fd_u, {c_div231};\n\
+         \x20   max.f64 %fd_u, %fd_u, {c_lo_u}; min.f64 %fd_u, %fd_u, {c_hi_u};\n\
+         \x20   setp.gt.f64 %p2, %fd_u, {c_half};\n\
+         \x20   sub.f64 %fd_p, {c_one}, %fd_u;\n\
+         \x20   selp.f64 %fd_p, %fd_p, %fd_u, %p2;\n\
+         \x20   selp.f64 %fd_sgn, {c_one}, {c_neg1}, %p2;\n\
+         \x20   max.f64 %fd_p, %fd_p, {c_lo_u};\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_p; lg2.approx.f32 %fs1, %fs0; mul.f32 %fs1, %fs1, 0f3F317218; cvt.f64.f32 %fd_lp, %fs1;\n\
+         \x20   mul.f64 %fd_lp, %fd_lp, {c_neg2}; max.f64 %fd_lp, %fd_lp, {c_zero};\n\
+         \x20   sqrt.rn.f64 %fd_tt, %fd_lp;\n\
+         \x20   mul.f64 %fd_num, %fd_tt, {c_n2}; add.f64 %fd_num, %fd_num, {c_n1};\n\
+         \x20   mul.f64 %fd_num, %fd_num, %fd_tt; add.f64 %fd_num, %fd_num, {c_n0};\n\
+         \x20   mul.f64 %fd_den, %fd_tt, {c_d3}; add.f64 %fd_den, %fd_den, {c_d2};\n\
+         \x20   mul.f64 %fd_den, %fd_den, %fd_tt; add.f64 %fd_den, %fd_den, {c_d1};\n\
+         \x20   mul.f64 %fd_den, %fd_den, %fd_tt; add.f64 %fd_den, %fd_den, {c_one};\n\
+         \x20   div.rn.f64 %fd_z, %fd_num, %fd_den; sub.f64 %fd_z, %fd_tt, %fd_z; mul.f64 %fd_z, %fd_sgn, %fd_z;\n\
+         \x20   mul.f64 %fd_ex, %fd_volt, %fd_z; add.f64 %fd_ex, %fd_drift, %fd_ex;\n\
+         \x20   min.f64 %fd_ex, %fd_ex, {c_e20}; max.f64 %fd_ex, %fd_ex, {c_em20};\n\
+         \x20   cvt.rn.f32.f64 %fs0, %fd_ex; mul.f32 %fs0, %fs0, 0f3FB8AA3B; ex2.approx.f32 %fs1, %fs0; cvt.f64.f32 %fd_val, %fs1;\n\
+         \x20   mul.f64 %fd_val, %fd_s0, %fd_val; sub.f64 %fd_val, %fd_s0, %fd_val;\n\
+         \x20   shl.b64 %rd4, %rd3, 3; add.u64 %rd4, %rd1, %rd4;\n\
+         \x20   st.global.f64 [%rd4], %fd_val;\n\
+         L_MC_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread (4-warp) shared-memory PTX 8.0 (`sm_80`) 2D RMSNorm.
+fn emit_ptx_rmsnorm_2d(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_w,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .f32 p_eps,\n\
+         \x20   .param .u64 p_rows,\n\
+         \x20   .param .u64 p_cols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[4];\n\
+         \x20   .reg .pred %p<5>;\n\
+         \x20   .reg .b32 %r<8>;\n\
+         \x20   .reg .b64 %rd<14>;\n\
+         \x20   .reg .f32 %f<16>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_w];\n\
+         \x20   ld.param.u64 %rd3, [p_out];\n\
+         \x20   ld.param.f32 %f1, [p_eps];\n\
+         \x20   ld.param.u64 %rd4, [p_rows];\n\
+         \x20   ld.param.u64 %rd5, [p_cols];\n\
+         \x20   mov.u32 %r1, %ctaid.x;\n\
+         \x20   cvt.u64.u32 %rd6, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd6, %rd4;\n\
+         \x20   @%p1 bra L_RMS_DONE;\n\
+         \x20   mul.lo.u64 %rd7, %rd6, %rd5;\n\
+         \x20   shl.b64 %rd7, %rd7, 2;\n\
+         \x20   add.u64 %rd1, %rd1, %rd7;\n\
+         \x20   add.u64 %rd3, %rd3, %rd7;\n\
+         \x20   mov.u32 %r2, %tid.x;\n\
+         \x20   cvt.u64.u32 %rd8, %r2;\n\
+         \x20   mov.f32 %f2, 0f00000000;\n\
+         L_RMS_SUM:\n\
+         \x20   setp.ge.u64 %p2, %rd8, %rd5;\n\
+         \x20   @%p2 bra L_RMS_REDUCE;\n\
+         \x20   shl.b64 %rd9, %rd8, 2;\n\
+         \x20   add.u64 %rd10, %rd1, %rd9;\n\
+         \x20   ld.global.f32 %f3, [%rd10];\n\
+         \x20   fma.rn.f32 %f2, %f3, %f3, %f2;\n\
+         \x20   add.u64 %rd8, %rd8, 128;\n\
+         \x20   bra L_RMS_SUM;\n\
+         L_RMS_REDUCE:\n\
+         \x20   shfl.sync.bfly.b32 %f4, %f2, 16, 31, 0xffffffff; add.f32 %f2, %f2, %f4;\n\
+         \x20   shfl.sync.bfly.b32 %f4, %f2, 8,  31, 0xffffffff; add.f32 %f2, %f2, %f4;\n\
+         \x20   shfl.sync.bfly.b32 %f4, %f2, 4,  31, 0xffffffff; add.f32 %f2, %f2, %f4;\n\
+         \x20   shfl.sync.bfly.b32 %f4, %f2, 2,  31, 0xffffffff; add.f32 %f2, %f2, %f4;\n\
+         \x20   shfl.sync.bfly.b32 %f4, %f2, 1,  31, 0xffffffff; add.f32 %f2, %f2, %f4;\n\
+         \x20   and.b32 %r3, %r2, 31;\n\
+         \x20   setp.ne.u32 %p4, %r3, 0;\n\
+         \x20   @%p4 bra L_RMS_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5;\n\
+         \x20   cvt.u64.u32 %rd12, %r4;\n\
+         \x20   shl.b64 %rd12, %rd12, 2;\n\
+         \x20   mov.u64 %rd13, smem;\n\
+         \x20   add.u64 %rd13, %rd13, %rd12;\n\
+         \x20   st.shared.f32 [%rd13], %f2;\n\
+         L_RMS_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   ld.shared.f32 %f11, [smem];\n\
+         \x20   ld.shared.f32 %f12, [smem+4];\n\
+         \x20   ld.shared.f32 %f13, [smem+8];\n\
+         \x20   ld.shared.f32 %f14, [smem+12];\n\
+         \x20   add.f32 %f11, %f11, %f12;\n\
+         \x20   add.f32 %f13, %f13, %f14;\n\
+         \x20   add.f32 %f2, %f11, %f13;\n\
+         \x20   cvt.rn.f32.u64 %f5, %rd5;\n\
+         \x20   div.rn.f32 %f6, %f2, %f5;\n\
+         \x20   add.f32 %f6, %f6, %f1;\n\
+         \x20   rsqrt.approx.f32 %f7, %f6;\n\
+         \x20   cvt.u64.u32 %rd8, %r2;\n\
+         L_RMS_WRITE:\n\
+         \x20   setp.ge.u64 %p3, %rd8, %rd5;\n\
+         \x20   @%p3 bra L_RMS_DONE;\n\
+         \x20   shl.b64 %rd9, %rd8, 2;\n\
+         \x20   add.u64 %rd10, %rd1, %rd9;\n\
+         \x20   ld.global.f32 %f8, [%rd10];\n\
+         \x20   add.u64 %rd11, %rd2, %rd9;\n\
+         \x20   ld.global.f32 %f9, [%rd11];\n\
+         \x20   mul.f32 %f10, %f8, %f7;\n\
+         \x20   mul.f32 %f10, %f10, %f9;\n\
+         \x20   add.u64 %rd10, %rd3, %rd9;\n\
+         \x20   st.global.f32 [%rd10], %f10;\n\
+         \x20   add.u64 %rd8, %rd8, 128;\n\
+         \x20   bra L_RMS_WRITE;\n\
+         L_RMS_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 2D PTX 8.0 (`sm_80`) row-broadcast bias addition (`out[r, c] = x[r, c] + b[c]`).
+fn emit_ptx_add_bias_2d(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_b,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_rows,\n\
+         \x20   .param .u64 p_cols\n\
+         ) {{\n\
+         \x20   .reg .pred %p<3>;\n\
+         \x20   .reg .b32 %r<6>;\n\
+         \x20   .reg .b64 %rd<12>;\n\
+         \x20   .reg .f32 %f<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_b];\n\
+         \x20   ld.param.u64 %rd3, [p_out];\n\
+         \x20   ld.param.u64 %rd4, [p_rows];\n\
+         \x20   ld.param.u64 %rd5, [p_cols];\n\
+         \x20   mov.u32 %r1, %ctaid.y;\n\
+         \x20   cvt.u64.u32 %rd6, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd6, %rd4;\n\
+         \x20   @%p1 bra L_BIAS_DONE;\n\
+         \x20   mov.u32 %r2, %ctaid.x;\n\
+         \x20   mov.u32 %r3, %ntid.x;\n\
+         \x20   mov.u32 %r4, %tid.x;\n\
+         \x20   mad.lo.u32 %r5, %r2, %r3, %r4;\n\
+         \x20   cvt.u64.u32 %rd7, %r5;\n\
+         \x20   setp.ge.u64 %p2, %rd7, %rd5;\n\
+         \x20   @%p2 bra L_BIAS_DONE;\n\
+         \x20   mul.lo.u64 %rd8, %rd6, %rd5;\n\
+         \x20   add.u64 %rd8, %rd8, %rd7;\n\
+         \x20   shl.b64 %rd9, %rd8, 2;\n\
+         \x20   shl.b64 %rd10, %rd7, 2;\n\
+         \x20   add.u64 %rd11, %rd1, %rd9; ld.global.f32 %f1, [%rd11];\n\
+         \x20   add.u64 %rd11, %rd2, %rd10; ld.global.f32 %f2, [%rd11];\n\
+         \x20   add.f32 %f3, %f1, %f2;\n\
+         \x20   add.u64 %rd11, %rd3, %rd9; st.global.f32 [%rd11], %f3;\n\
+         L_BIAS_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Reusable PTX body snippet: unpack 1 `u32` (8 x q4_0 nibbles in `%r_w`), multiply-add with
+/// `{%fx0..%fx7}` and scale `%fsc`, accumulating into `%facc`. Uses `%r_n`, `%f_q`, `%f_dot`.
+fn emit_q4_u32_dot8(
+    out: &mut String,
+    w_reg: &str,
+    sc_reg: &str,
+    acc_reg: &str,
+    x_regs: [&str; 8],
+) {
+    let _ = writeln!(out, "    mov.f32 %f_dot, 0f00000000;");
+    for (idx, xr) in x_regs.iter().enumerate() {
+        let bit_off = idx * 4;
+        let _ = writeln!(out, "    bfe.u32 %r_n, {w_reg}, {bit_off}, 4;");
+        let _ = writeln!(out, "    cvt.rn.f32.s32 %f_q, %r_n;");
+        let _ = writeln!(out, "    sub.f32 %f_q, %f_q, 0f41000000;");
+        let _ = writeln!(out, "    fma.rn.f32 %f_dot, %f_q, {xr}, %f_dot;");
+    }
+    let _ = writeln!(out, "    fma.rn.f32 {acc_reg}, %f_dot, {sc_reg}, {acc_reg};");
+}
+
+/// Reusable PTX body snippet: unpack 1 `u32` (8 x unsigned q4_k nibbles in `w_reg`),
+/// compute `sum_j (q_j * sc - mn) * x_j` and accumulate into `acc_reg`.
+/// Uses `%r_n`, `%f_q`, `%f_dot`, `%f_xs`.
+fn emit_q4k_u32_dot8(
+    out: &mut String,
+    w_reg: &str,
+    sc_reg: &str,
+    mn_reg: &str,
+    acc_reg: &str,
+    x_regs: [&str; 8],
+) {
+    let _ = writeln!(out, "    mov.f32 %f_dot, 0f00000000;");
+    let _ = writeln!(out, "    add.f32 %f_xs, {}, {};", x_regs[0], x_regs[1]);
+    let _ = writeln!(out, "    add.f32 %f_q, {}, {}; add.f32 %f_xs, %f_xs, %f_q;", x_regs[2], x_regs[3]);
+    let _ = writeln!(out, "    add.f32 %f_q, {}, {}; add.f32 %f_xs, %f_xs, %f_q;", x_regs[4], x_regs[5]);
+    let _ = writeln!(out, "    add.f32 %f_q, {}, {}; add.f32 %f_xs, %f_xs, %f_q;", x_regs[6], x_regs[7]);
+    for (idx, xr) in x_regs.iter().enumerate() {
+        let bit_off = idx * 4;
+        let _ = writeln!(out, "    bfe.u32 %r_n, {w_reg}, {bit_off}, 4;");
+        let _ = writeln!(out, "    cvt.rn.f32.u32 %f_q, %r_n;");
+        let _ = writeln!(out, "    fma.rn.f32 %f_dot, %f_q, {xr}, %f_dot;");
+    }
+    let _ = writeln!(out, "    fma.rn.f32 {acc_reg}, %f_dot, {sc_reg}, {acc_reg};");
+    let _ = writeln!(out, "    neg.f32 %f_xs, %f_xs;");
+    let _ = writeln!(out, "    fma.rn.f32 {acc_reg}, %f_xs, {mn_reg}, {acc_reg};");
+}
+
+/// Unpacks 8 4-bit weights from `w_reg` into `%fw0..%fw7`, pre-dequantized with `sc_reg`
+/// (and optional `mn_reg` for asymmetric Q4_K; if `None`, subtracts 8.0 for signed Q4_0).
+fn emit_q4_unpack8_scaled(
+    out: &mut String,
+    w_reg: &str,
+    sc_reg: &str,
+    mn_reg: Option<&str>,
+) {
+    for idx in 0..8 {
+        let bit_off = idx * 4;
+        let _ = writeln!(out, "    bfe.u32 %r_n, {w_reg}, {bit_off}, 4;");
+        if let Some(mn) = mn_reg {
+            let _ = writeln!(out, "    cvt.rn.f32.u32 %fw{idx}, %r_n;");
+            let _ = writeln!(out, "    mul.f32 %fw{idx}, %fw{idx}, {sc_reg};");
+            let _ = writeln!(out, "    sub.f32 %fw{idx}, %fw{idx}, {mn};");
+        } else {
+            let _ = writeln!(out, "    cvt.rn.f32.s32 %fw{idx}, %r_n;");
+            let _ = writeln!(out, "    sub.f32 %fw{idx}, %fw{idx}, 0f41000000;");
+            let _ = writeln!(out, "    mul.f32 %fw{idx}, %fw{idx}, {sc_reg};");
+        }
+    }
+}
+
+/// Accumulates `%fw0..%fw7` against up to 4 rows of `x` (`x_bases[0..4] + off_reg`) into `accs[0..4]`.
+/// Uses `%rd_xt`, `%f1..%f8`.
+fn emit_t4_accum8(
+    out: &mut String,
+    x_bases: [&str; 4],
+    off_reg: &str,
+    preds: [&str; 3],
+    accs: [&str; 4],
+    tag: &str,
+) {
+    for row in 0..4 {
+        if row > 0 {
+            let _ = writeln!(out, "    @!{} bra L_{tag}_SKIP{row};", preds[row - 1]);
+        }
+        let _ = writeln!(
+            out,
+            "    add.u64 %rd_xt, {}, {off_reg};\n\
+             \x20   ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd_xt];\n\
+             \x20   ld.global.v4.f32 {{%f5, %f6, %f7, %f8}}, [%rd_xt+16];",
+            x_bases[row]
+        );
+        for j in 0..8 {
+            let _ = writeln!(out, "    fma.rn.f32 {}, %fw{j}, %f{}, {};", accs[row], j + 1, accs[row]);
+        }
+        if row > 0 {
+            let _ = writeln!(out, "L_{tag}_SKIP{row}:");
+        }
+    }
+}
+
+/// Emits warp butterfly reduction for one f32 register `reg` using scratch `%f9`.
+fn emit_warp_shfl_sum(out: &mut String, reg: &str) {
+    for delta in [16, 8, 4, 2, 1] {
+        let _ = writeln!(
+            out,
+            "    shfl.sync.bfly.b32 %f9, {reg}, {delta}, 31, 0xffffffff; add.f32 {reg}, {reg}, %f9;"
+        );
+    }
+}
+
+/// Emits 128-thread vectorized PTX 8.0 (`sm_80`) 4-bit `q4_0` dequant GEMV (`ld.global.u32` +
+/// `bfe.u32` + `ld.global.v4.f32` + 4-warp shared-mem reduction).
+fn emit_ptx_q4_0_gemv(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_w,\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[4];\n\
+         \x20   .reg .pred %p<5>;\n\
+         \x20   .reg .b16 %h<2>;\n\
+         \x20   .reg .b32 %r<8>, %r_w, %r_n;\n\
+         \x20   .reg .b64 %rd<18>;\n\
+         \x20   .reg .f32 %f<16>, %f_dot, %f_q, %f_sc, %f_acc;\n\
+         \x20   ld.param.u64 %rd1, [p_w];\n\
+         \x20   ld.param.u64 %rd2, [p_s];\n\
+         \x20   ld.param.u64 %rd3, [p_x];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_m];\n\
+         \x20   ld.param.u64 %rd6, [p_k];\n\
+         \x20   ld.param.u64 %rd7, [p_wcols];\n\
+         \x20   ld.param.u64 %rd8, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x;\n\
+         \x20   cvt.u64.u32 %rd9, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd9, %rd5;\n\
+         \x20   @%p1 bra L_Q4_DONE;\n\
+         \x20   mul.lo.u64 %rd10, %rd9, %rd7; add.u64 %rd1, %rd1, %rd10;\n\
+         \x20   mul.lo.u64 %rd10, %rd9, %rd8; shl.b64 %rd10, %rd10, 1; add.u64 %rd2, %rd2, %rd10;\n\
+         \x20   shr.u64 %rd11, %rd6, 3;\n\
+         \x20   mov.u32 %r2, %tid.x;\n\
+         \x20   cvt.u64.u32 %rd12, %r2;\n\
+         \x20   mov.f32 %f_acc, 0f00000000;\n\
+         L_Q4_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd12, %rd11;\n\
+         \x20   @%p2 bra L_Q4_RED;\n\
+         \x20   shl.b64 %rd13, %rd12, 2; add.u64 %rd13, %rd1, %rd13;\n\
+         \x20   ld.global.u32 %r_w, [%rd13];\n\
+         \x20   shr.u64 %rd14, %rd12, 2; shl.b64 %rd14, %rd14, 1; add.u64 %rd14, %rd2, %rd14;\n\
+         \x20   ld.global.b16 %h1, [%rd14];\n\
+         \x20   cvt.f32.f16 %f_sc, %h1;\n\
+         \x20   shl.b64 %rd15, %rd12, 5; add.u64 %rd15, %rd3, %rd15;\n\
+         \x20   ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd15];\n\
+         \x20   ld.global.v4.f32 {{%f5, %f6, %f7, %f8}}, [%rd15+16];"
+    );
+    emit_q4_u32_dot8(
+        out,
+        "%r_w",
+        "%f_sc",
+        "%f_acc",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    let _ = writeln!(
+        out,
+        "    add.u64 %rd12, %rd12, 128;\n\
+         \x20   bra L_Q4_LOOP;\n\
+         L_Q4_RED:\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 16, 31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 8,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 4,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 2,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 1,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   and.b32 %r3, %r2, 31;\n\
+         \x20   setp.ne.u32 %p3, %r3, 0;\n\
+         \x20   @%p3 bra L_Q4_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5;\n\
+         \x20   cvt.u64.u32 %rd16, %r4; shl.b64 %rd16, %rd16, 2;\n\
+         \x20   mov.u64 %rd17, smem; add.u64 %rd17, %rd17, %rd16;\n\
+         \x20   st.shared.f32 [%rd17], %f_acc;\n\
+         L_Q4_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0;\n\
+         \x20   @%p4 bra L_Q4_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem];\n\
+         \x20   ld.shared.f32 %f11, [smem+4];\n\
+         \x20   ld.shared.f32 %f12, [smem+8];\n\
+         \x20   ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11;\n\
+         \x20   add.f32 %f12, %f12, %f13;\n\
+         \x20   add.f32 %f_acc, %f10, %f12;\n\
+         \x20   shl.b64 %rd13, %rd9, 2; add.u64 %rd13, %rd4, %rd13;\n\
+         \x20   st.global.f32 [%rd13], %f_acc;\n\
+         L_Q4_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread 4-row weight-reusing vectorized PTX 8.0 (`sm_80`) multi-token `q4_0` GEMM.
+/// `grid = (m, (t + 3) / 4, 1), block = (128, 1, 1)` — reads 4-bit weights ONCE for up to 4 tokens!
+fn emit_ptx_q4_0_gemm(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_w,\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[16];\n\
+         \x20   .reg .pred %p<10>;\n\
+         \x20   .reg .b16 %h<2>;\n\
+         \x20   .reg .b32 %r<8>, %r_w, %r_n;\n\
+         \x20   .reg .b64 %rd<26>, %rd_x<4>, %rd_xt;\n\
+         \x20   .reg .f32 %f<16>, %fw<8>, %f_sc, %fa<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_w];\n\
+         \x20   ld.param.u64 %rd3, [p_s];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_t];\n\
+         \x20   ld.param.u64 %rd6, [p_m];\n\
+         \x20   ld.param.u64 %rd7, [p_k];\n\
+         \x20   ld.param.u64 %rd8, [p_wcols];\n\
+         \x20   ld.param.u64 %rd9, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd10, %r1;\n\
+         \x20   mov.u32 %r5, %ctaid.y; cvt.u64.u32 %rd11, %r5; shl.b64 %rd11, %rd11, 2;\n\
+         \x20   setp.ge.u64 %p1, %rd10, %rd6; @%p1 bra L_Q4M_DONE;\n\
+         \x20   setp.ge.u64 %p5, %rd11, %rd5; @%p5 bra L_Q4M_DONE;\n\
+         \x20   add.u64 %rd21, %rd11, 1; setp.lt.u64 %p6, %rd21, %rd5;\n\
+         \x20   add.u64 %rd22, %rd11, 2; setp.lt.u64 %p7, %rd22, %rd5;\n\
+         \x20   add.u64 %rd23, %rd11, 3; setp.lt.u64 %p8, %rd23, %rd5;\n\
+         \x20   shl.b64 %rd24, %rd7, 2;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd24; add.u64 %rd_x0, %rd1, %rd12;\n\
+         \x20   add.u64 %rd_x1, %rd_x0, %rd24;\n\
+         \x20   add.u64 %rd_x2, %rd_x1, %rd24;\n\
+         \x20   add.u64 %rd_x3, %rd_x2, %rd24;\n\
+         \x20   mul.lo.u64 %rd12, %rd10, %rd8; add.u64 %rd2, %rd2, %rd12;\n\
+         \x20   mul.lo.u64 %rd12, %rd10, %rd9; shl.b64 %rd12, %rd12, 1; add.u64 %rd3, %rd3, %rd12;\n\
+         \x20   shr.u64 %rd13, %rd7, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd14, %r2;\n\
+         \x20   mov.f32 %fa0, 0f00000000; mov.f32 %fa1, 0f00000000;\n\
+         \x20   mov.f32 %fa2, 0f00000000; mov.f32 %fa3, 0f00000000;\n\
+         L_Q4M_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd14, %rd13;\n\
+         \x20   @%p2 bra L_Q4M_RED;\n\
+         \x20   shl.b64 %rd15, %rd14, 2; add.u64 %rd15, %rd2, %rd15;\n\
+         \x20   ld.global.u32 %r_w, [%rd15];\n\
+         \x20   shr.u64 %rd16, %rd14, 2; shl.b64 %rd16, %rd16, 1; add.u64 %rd16, %rd3, %rd16;\n\
+         \x20   ld.global.b16 %h1, [%rd16];\n\
+         \x20   cvt.f32.f16 %f_sc, %h1;\n\
+         \x20   shl.b64 %rd17, %rd14, 5;"
+    );
+    emit_q4_unpack8_scaled(out, "%r_w", "%f_sc", None);
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd17",
+        ["%p6", "%p7", "%p8"],
+        ["%fa0", "%fa1", "%fa2", "%fa3"],
+        "Q4M",
+    );
+    let _ = writeln!(out, "    add.u64 %rd14, %rd14, 128;\n    bra L_Q4M_LOOP;\nL_Q4M_RED:");
+    for a in ["%fa0", "%fa1", "%fa2", "%fa3"] {
+        emit_warp_shfl_sum(out, a);
+    }
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31;\n\
+         \x20   setp.ne.u32 %p3, %r3, 0;\n\
+         \x20   @%p3 bra L_Q4M_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5;\n\
+         \x20   cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   mov.u64 %rd19, smem; add.u64 %rd19, %rd19, %rd18;\n\
+         \x20   st.shared.f32 [%rd19], %fa0;\n\
+         \x20   st.shared.f32 [%rd19+16], %fa1;\n\
+         \x20   st.shared.f32 [%rd19+32], %fa2;\n\
+         \x20   st.shared.f32 [%rd19+48], %fa3;\n\
+         L_Q4M_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0;\n\
+         \x20   @%p4 bra L_Q4M_DONE;\n\
+         \x20   shl.b64 %rd25, %rd6, 2;\n\
+         \x20   mul.lo.u64 %rd20, %rd11, %rd6; add.u64 %rd20, %rd20, %rd10;\n\
+         \x20   shl.b64 %rd20, %rd20, 2; add.u64 %rd20, %rd4, %rd20;\n\
+         \x20   ld.shared.f32 %f10, [smem]; ld.shared.f32 %f11, [smem+4]; ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa0, %f10, %f12; st.global.f32 [%rd20], %fa0;\n\
+         \x20   @!%p6 bra L_Q4M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+16]; ld.shared.f32 %f11, [smem+20]; ld.shared.f32 %f12, [smem+24]; ld.shared.f32 %f13, [smem+28];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa1, %f10, %f12; st.global.f32 [%rd20], %fa1;\n\
+         \x20   @!%p7 bra L_Q4M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+32]; ld.shared.f32 %f11, [smem+36]; ld.shared.f32 %f12, [smem+40]; ld.shared.f32 %f13, [smem+44];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa2, %f10, %f12; st.global.f32 [%rd20], %fa2;\n\
+         \x20   @!%p8 bra L_Q4M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+48]; ld.shared.f32 %f11, [smem+52]; ld.shared.f32 %f12, [smem+56]; ld.shared.f32 %f13, [smem+60];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa3, %f10, %f12; st.global.f32 [%rd20], %fa3;\n\
+         L_Q4M_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread vectorized PTX 8.0 (`sm_80`) fused Gate + Up + SwiGLU decode GEMV.
+fn emit_ptx_q4_0_gate_up_swiglu_gemv(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_wg,\n\
+         \x20   .param .u64 p_sg,\n\
+         \x20   .param .u64 p_wu,\n\
+         \x20   .param .u64 p_su,\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[8];\n\
+         \x20   .reg .pred %p<5>;\n\
+         \x20   .reg .b16 %h<3>;\n\
+         \x20   .reg .b32 %r<8>, %r_wg, %r_wu, %r_n;\n\
+         \x20   .reg .b64 %rd<22>;\n\
+         \x20   .reg .f32 %f<18>, %f_dot, %f_q, %f_scg, %f_scu, %f_ag, %f_au;\n\
+         \x20   ld.param.u64 %rd1, [p_wg];\n\
+         \x20   ld.param.u64 %rd2, [p_sg];\n\
+         \x20   ld.param.u64 %rd3, [p_wu];\n\
+         \x20   ld.param.u64 %rd4, [p_su];\n\
+         \x20   ld.param.u64 %rd5, [p_x];\n\
+         \x20   ld.param.u64 %rd6, [p_out];\n\
+         \x20   ld.param.u64 %rd7, [p_m];\n\
+         \x20   ld.param.u64 %rd8, [p_k];\n\
+         \x20   ld.param.u64 %rd9, [p_wcols];\n\
+         \x20   ld.param.u64 %rd10, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd11, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd11, %rd7; @%p1 bra L_GU_DONE;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd9; add.u64 %rd1, %rd1, %rd12; add.u64 %rd3, %rd3, %rd12;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd10; shl.b64 %rd12, %rd12, 1; add.u64 %rd2, %rd2, %rd12; add.u64 %rd4, %rd4, %rd12;\n\
+         \x20   shr.u64 %rd13, %rd8, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd14, %r2;\n\
+         \x20   mov.f32 %f_ag, 0f00000000;\n\
+         \x20   mov.f32 %f_au, 0f00000000;\n\
+         L_GU_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd14, %rd13;\n\
+         \x20   @%p2 bra L_GU_RED;\n\
+         \x20   shl.b64 %rd15, %rd14, 2;\n\
+         \x20   add.u64 %rd16, %rd1, %rd15; ld.global.u32 %r_wg, [%rd16];\n\
+         \x20   add.u64 %rd16, %rd3, %rd15; ld.global.u32 %r_wu, [%rd16];\n\
+         \x20   shr.u64 %rd17, %rd14, 2; shl.b64 %rd17, %rd17, 1;\n\
+         \x20   add.u64 %rd18, %rd2, %rd17; ld.global.b16 %h1, [%rd18]; cvt.f32.f16 %f_scg, %h1;\n\
+         \x20   add.u64 %rd18, %rd4, %rd17; ld.global.b16 %h2, [%rd18]; cvt.f32.f16 %f_scu, %h2;\n\
+         \x20   shl.b64 %rd19, %rd14, 5; add.u64 %rd19, %rd5, %rd19;\n\
+         \x20   ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd19];\n\
+         \x20   ld.global.v4.f32 {{%f5, %f6, %f7, %f8}}, [%rd19+16];"
+    );
+    emit_q4_u32_dot8(
+        out,
+        "%r_wg",
+        "%f_scg",
+        "%f_ag",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    emit_q4_u32_dot8(
+        out,
+        "%r_wu",
+        "%f_scu",
+        "%f_au",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    let _ = writeln!(
+        out,
+        "    add.u64 %rd14, %rd14, 128;\n\
+         \x20   bra L_GU_LOOP;\n\
+         L_GU_RED:\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ag, 16, 31, 0xffffffff; add.f32 %f_ag, %f_ag, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ag, 8,  31, 0xffffffff; add.f32 %f_ag, %f_ag, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ag, 4,  31, 0xffffffff; add.f32 %f_ag, %f_ag, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ag, 2,  31, 0xffffffff; add.f32 %f_ag, %f_ag, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ag, 1,  31, 0xffffffff; add.f32 %f_ag, %f_ag, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_au, 16, 31, 0xffffffff; add.f32 %f_au, %f_au, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_au, 8,  31, 0xffffffff; add.f32 %f_au, %f_au, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_au, 4,  31, 0xffffffff; add.f32 %f_au, %f_au, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_au, 2,  31, 0xffffffff; add.f32 %f_au, %f_au, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_au, 1,  31, 0xffffffff; add.f32 %f_au, %f_au, %f9;\n\
+         \x20   and.b32 %r3, %r2, 31;\n\
+         \x20   setp.ne.u32 %p3, %r3, 0;\n\
+         \x20   @%p3 bra L_GU_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5;\n\
+         \x20   cvt.u64.u32 %rd20, %r4; shl.b64 %rd20, %rd20, 2;\n\
+         \x20   mov.u64 %rd21, smem; add.u64 %rd21, %rd21, %rd20;\n\
+         \x20   st.shared.f32 [%rd21], %f_ag;\n\
+         \x20   st.shared.f32 [%rd21+16], %f_au;\n\
+         L_GU_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0;\n\
+         \x20   @%p4 bra L_GU_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem];   ld.shared.f32 %f11, [smem+4];\n\
+         \x20   ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_ag, %f10, %f12;\n\
+         \x20   ld.shared.f32 %f10, [smem+16]; ld.shared.f32 %f11, [smem+20];\n\
+         \x20   ld.shared.f32 %f12, [smem+24]; ld.shared.f32 %f13, [smem+28];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_au, %f10, %f12;\n\
+         \x20   neg.f32 %f14, %f_ag;\n\
+         \x20   mul.f32 %f14, %f14, 0f3FB8AA3B;\n\
+         \x20   ex2.approx.f32 %f14, %f14;\n\
+         \x20   add.f32 %f14, %f14, 0f3F800000;\n\
+         \x20   div.rn.f32 %f15, %f_ag, %f14;\n\
+         \x20   mul.f32 %f16, %f15, %f_au;\n\
+         \x20   shl.b64 %rd20, %rd11, 2; add.u64 %rd20, %rd6, %rd20;\n\
+         \x20   st.global.f32 [%rd20], %f16;\n\
+         L_GU_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread vectorized PTX 8.0 (`sm_80`) fused Q + K + V decode GEMV.
+fn emit_ptx_q4_0_qkv_gemv(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_wq,\n\
+         \x20   .param .u64 p_sq,\n\
+         \x20   .param .u64 p_wk,\n\
+         \x20   .param .u64 p_sk,\n\
+         \x20   .param .u64 p_wv,\n\
+         \x20   .param .u64 p_sv,\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_qo,\n\
+         \x20   .param .u64 p_ko,\n\
+         \x20   .param .u64 p_vo,\n\
+         \x20   .param .u64 p_mq,\n\
+         \x20   .param .u64 p_mkv,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[12];\n\
+         \x20   .reg .pred %p<7>;\n\
+         \x20   .reg .b16 %h<4>;\n\
+         \x20   .reg .b32 %r<8>, %r_wq, %r_wk, %r_wv, %r_n;\n\
+         \x20   .reg .b64 %rd<28>;\n\
+         \x20   .reg .f32 %f<16>, %f_dot, %f_q, %f_scq, %f_sck, %f_scv, %f_aq, %f_ak, %f_av;\n\
+         \x20   ld.param.u64 %rd1, [p_wq];\n\
+         \x20   ld.param.u64 %rd2, [p_sq];\n\
+         \x20   ld.param.u64 %rd3, [p_wk];\n\
+         \x20   ld.param.u64 %rd4, [p_sk];\n\
+         \x20   ld.param.u64 %rd5, [p_wv];\n\
+         \x20   ld.param.u64 %rd6, [p_sv];\n\
+         \x20   ld.param.u64 %rd7, [p_x];\n\
+         \x20   ld.param.u64 %rd8, [p_qo];\n\
+         \x20   ld.param.u64 %rd9, [p_ko];\n\
+         \x20   ld.param.u64 %rd10, [p_vo];\n\
+         \x20   ld.param.u64 %rd11, [p_mq];\n\
+         \x20   ld.param.u64 %rd12, [p_mkv];\n\
+         \x20   ld.param.u64 %rd13, [p_k];\n\
+         \x20   ld.param.u64 %rd14, [p_wcols];\n\
+         \x20   ld.param.u64 %rd15, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd16, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd16, %rd11; @%p1 bra L_QKV_DONE;\n\
+         \x20   setp.lt.u64 %p6, %rd16, %rd12;\n\
+         \x20   mul.lo.u64 %rd17, %rd16, %rd14;\n\
+         \x20   add.u64 %rd1, %rd1, %rd17; add.u64 %rd3, %rd3, %rd17; add.u64 %rd5, %rd5, %rd17;\n\
+         \x20   mul.lo.u64 %rd17, %rd16, %rd15; shl.b64 %rd17, %rd17, 1;\n\
+         \x20   add.u64 %rd2, %rd2, %rd17; add.u64 %rd4, %rd4, %rd17; add.u64 %rd6, %rd6, %rd17;\n\
+         \x20   shr.u64 %rd18, %rd13, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd19, %r2;\n\
+         \x20   mov.f32 %f_aq, 0f00000000;\n\
+         \x20   mov.f32 %f_ak, 0f00000000;\n\
+         \x20   mov.f32 %f_av, 0f00000000;\n\
+         L_QKV_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd19, %rd18;\n\
+         \x20   @%p2 bra L_QKV_RED;\n\
+         \x20   shl.b64 %rd20, %rd19, 2;\n\
+         \x20   add.u64 %rd21, %rd1, %rd20; ld.global.u32 %r_wq, [%rd21];\n\
+         \x20   shr.u64 %rd22, %rd19, 2; shl.b64 %rd22, %rd22, 1;\n\
+         \x20   add.u64 %rd23, %rd2, %rd22; ld.global.b16 %h1, [%rd23]; cvt.f32.f16 %f_scq, %h1;\n\
+         \x20   shl.b64 %rd24, %rd19, 5; add.u64 %rd24, %rd7, %rd24;\n\
+         \x20   ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd24];\n\
+         \x20   ld.global.v4.f32 {{%f5, %f6, %f7, %f8}}, [%rd24+16];"
+    );
+    emit_q4_u32_dot8(
+        out,
+        "%r_wq",
+        "%f_scq",
+        "%f_aq",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    let _ = writeln!(
+        out,
+        "    @!%p6 bra L_QKV_NEXT;\n\
+         \x20   add.u64 %rd21, %rd3, %rd20; ld.global.u32 %r_wk, [%rd21];\n\
+         \x20   add.u64 %rd21, %rd5, %rd20; ld.global.u32 %r_wv, [%rd21];\n\
+         \x20   add.u64 %rd23, %rd4, %rd22; ld.global.b16 %h2, [%rd23]; cvt.f32.f16 %f_sck, %h2;\n\
+         \x20   add.u64 %rd23, %rd6, %rd22; ld.global.b16 %h3, [%rd23]; cvt.f32.f16 %f_scv, %h3;"
+    );
+    emit_q4_u32_dot8(
+        out,
+        "%r_wk",
+        "%f_sck",
+        "%f_ak",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    emit_q4_u32_dot8(
+        out,
+        "%r_wv",
+        "%f_scv",
+        "%f_av",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    let _ = writeln!(
+        out,
+        "L_QKV_NEXT:\n\
+         \x20   add.u64 %rd19, %rd19, 128;\n\
+         \x20   bra L_QKV_LOOP;\n\
+         L_QKV_RED:\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_aq, 16, 31, 0xffffffff; add.f32 %f_aq, %f_aq, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_aq, 8,  31, 0xffffffff; add.f32 %f_aq, %f_aq, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_aq, 4,  31, 0xffffffff; add.f32 %f_aq, %f_aq, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_aq, 2,  31, 0xffffffff; add.f32 %f_aq, %f_aq, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_aq, 1,  31, 0xffffffff; add.f32 %f_aq, %f_aq, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ak, 16, 31, 0xffffffff; add.f32 %f_ak, %f_ak, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ak, 8,  31, 0xffffffff; add.f32 %f_ak, %f_ak, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ak, 4,  31, 0xffffffff; add.f32 %f_ak, %f_ak, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ak, 2,  31, 0xffffffff; add.f32 %f_ak, %f_ak, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_ak, 1,  31, 0xffffffff; add.f32 %f_ak, %f_ak, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_av, 16, 31, 0xffffffff; add.f32 %f_av, %f_av, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_av, 8,  31, 0xffffffff; add.f32 %f_av, %f_av, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_av, 4,  31, 0xffffffff; add.f32 %f_av, %f_av, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_av, 2,  31, 0xffffffff; add.f32 %f_av, %f_av, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_av, 1,  31, 0xffffffff; add.f32 %f_av, %f_av, %f9;\n\
+         \x20   and.b32 %r3, %r2, 31;\n\
+         \x20   setp.ne.u32 %p3, %r3, 0;\n\
+         \x20   @%p3 bra L_QKV_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5;\n\
+         \x20   cvt.u64.u32 %rd25, %r4; shl.b64 %rd25, %rd25, 2;\n\
+         \x20   mov.u64 %rd26, smem; add.u64 %rd26, %rd26, %rd25;\n\
+         \x20   st.shared.f32 [%rd26], %f_aq;\n\
+         \x20   st.shared.f32 [%rd26+16], %f_ak;\n\
+         \x20   st.shared.f32 [%rd26+32], %f_av;\n\
+         L_QKV_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0;\n\
+         \x20   @%p4 bra L_QKV_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem];   ld.shared.f32 %f11, [smem+4];\n\
+         \x20   ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_aq, %f10, %f12;\n\
+         \x20   shl.b64 %rd27, %rd16, 2; add.u64 %rd25, %rd8, %rd27; st.global.f32 [%rd25], %f_aq;\n\
+         \x20   @!%p6 bra L_QKV_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem+16]; ld.shared.f32 %f11, [smem+20];\n\
+         \x20   ld.shared.f32 %f12, [smem+24]; ld.shared.f32 %f13, [smem+28];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_ak, %f10, %f12;\n\
+         \x20   add.u64 %rd25, %rd9, %rd27; st.global.f32 [%rd25], %f_ak;\n\
+         \x20   ld.shared.f32 %f10, [smem+32]; ld.shared.f32 %f11, [smem+36];\n\
+         \x20   ld.shared.f32 %f12, [smem+40]; ld.shared.f32 %f13, [smem+44];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_av, %f10, %f12;\n\
+         \x20   add.u64 %rd25, %rd10, %rd27; st.global.f32 [%rd25], %f_av;\n\
+         L_QKV_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread vectorized PTX 8.0 (`sm_80`) 8-bit `q8_0` GEMV (`ld.global.u32` + `bfe.s32` + `v4.f32`).
+fn emit_ptx_q8_0_gemv(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_w,\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[4];\n\
+         \x20   .reg .pred %p<5>;\n\
+         \x20   .reg .b16 %h<2>;\n\
+         \x20   .reg .b32 %r<10>, %r_w;\n\
+         \x20   .reg .b64 %rd<18>;\n\
+         \x20   .reg .f32 %f<16>, %f_sc, %f_acc, %f_dot;\n\
+         \x20   ld.param.u64 %rd1, [p_w];\n\
+         \x20   ld.param.u64 %rd2, [p_s];\n\
+         \x20   ld.param.u64 %rd3, [p_x];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_m];\n\
+         \x20   ld.param.u64 %rd6, [p_k];\n\
+         \x20   ld.param.u64 %rd7, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd8, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd8, %rd5; @%p1 bra L_Q8_DONE;\n\
+         \x20   mul.lo.u64 %rd9, %rd8, %rd6; add.u64 %rd1, %rd1, %rd9;\n\
+         \x20   mul.lo.u64 %rd9, %rd8, %rd7; shl.b64 %rd9, %rd9, 1; add.u64 %rd2, %rd2, %rd9;\n\
+         \x20   shr.u64 %rd10, %rd6, 2;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd11, %r2;\n\
+         \x20   mov.f32 %f_acc, 0f00000000;\n\
+         L_Q8_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd11, %rd10;\n\
+         \x20   @%p2 bra L_Q8_RED;\n\
+         \x20   shl.b64 %rd12, %rd11, 2; add.u64 %rd12, %rd1, %rd12;\n\
+         \x20   ld.global.u32 %r_w, [%rd12];\n\
+         \x20   shr.u64 %rd13, %rd11, 3; shl.b64 %rd13, %rd13, 1; add.u64 %rd13, %rd2, %rd13;\n\
+         \x20   ld.global.b16 %h1, [%rd13]; cvt.f32.f16 %f_sc, %h1;\n\
+         \x20   shl.b64 %rd14, %rd11, 4; add.u64 %rd14, %rd3, %rd14;\n\
+         \x20   ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd14];\n\
+         \x20   bfe.s32 %r5, %r_w, 0,  8; cvt.rn.f32.s32 %f5, %r5;\n\
+         \x20   bfe.s32 %r6, %r_w, 8,  8; cvt.rn.f32.s32 %f6, %r6;\n\
+         \x20   bfe.s32 %r7, %r_w, 16, 8; cvt.rn.f32.s32 %f7, %r7;\n\
+         \x20   bfe.s32 %r8, %r_w, 24, 8; cvt.rn.f32.s32 %f8, %r8;\n\
+         \x20   mul.f32 %f_dot, %f5, %f1;\n\
+         \x20   fma.rn.f32 %f_dot, %f6, %f2, %f_dot;\n\
+         \x20   fma.rn.f32 %f_dot, %f7, %f3, %f_dot;\n\
+         \x20   fma.rn.f32 %f_dot, %f8, %f4, %f_dot;\n\
+         \x20   fma.rn.f32 %f_acc, %f_dot, %f_sc, %f_acc;\n\
+         \x20   add.u64 %rd11, %rd11, 128;\n\
+         \x20   bra L_Q8_LOOP;\n\
+         L_Q8_RED:\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 16, 31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 8,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 4,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 2,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 1,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   and.b32 %r3, %r2, 31;\n\
+         \x20   setp.ne.u32 %p3, %r3, 0;\n\
+         \x20   @%p3 bra L_Q8_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5;\n\
+         \x20   cvt.u64.u32 %rd15, %r4; shl.b64 %rd15, %rd15, 2;\n\
+         \x20   mov.u64 %rd16, smem; add.u64 %rd16, %rd16, %rd15;\n\
+         \x20   st.shared.f32 [%rd16], %f_acc;\n\
+         L_Q8_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0;\n\
+         \x20   @%p4 bra L_Q8_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem];   ld.shared.f32 %f11, [smem+4];\n\
+         \x20   ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_acc, %f10, %f12;\n\
+         \x20   shl.b64 %rd17, %rd8, 2; add.u64 %rd17, %rd4, %rd17;\n\
+         \x20   st.global.f32 [%rd17], %f_acc;\n\
+         L_Q8_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread PTX 8.0 (`sm_80`) bit-exact 6-bit `Q6_K` superblock GEMV.
+fn emit_ptx_q6_k_gemv(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_wql,\n\
+         \x20   .param .u64 p_wqh,\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_qlc,\n\
+         \x20   .param .u64 p_qhc,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[4];\n\
+         \x20   .reg .pred %p<5>;\n\
+         \x20   .reg .b16 %h<2>;\n\
+         \x20   .reg .b32 %r<14>;\n\
+         \x20   .reg .b64 %rd<22>;\n\
+         \x20   .reg .f32 %f<16>, %f_acc;\n\
+         \x20   ld.param.u64 %rd1, [p_wql];\n\
+         \x20   ld.param.u64 %rd2, [p_wqh];\n\
+         \x20   ld.param.u64 %rd3, [p_s];\n\
+         \x20   ld.param.u64 %rd4, [p_x];\n\
+         \x20   ld.param.u64 %rd5, [p_out];\n\
+         \x20   ld.param.u64 %rd6, [p_m];\n\
+         \x20   ld.param.u64 %rd7, [p_k];\n\
+         \x20   ld.param.u64 %rd8, [p_qlc];\n\
+         \x20   ld.param.u64 %rd9, [p_qhc];\n\
+         \x20   ld.param.u64 %rd10, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd11, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd11, %rd6; @%p1 bra L_Q6_DONE;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd8; add.u64 %rd1, %rd1, %rd12;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd9; add.u64 %rd2, %rd2, %rd12;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd10; shl.b64 %rd12, %rd12, 1; add.u64 %rd3, %rd3, %rd12;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd13, %r2;\n\
+         \x20   mov.f32 %f_acc, 0f00000000;\n\
+         L_Q6_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd13, %rd7;\n\
+         \x20   @%p2 bra L_Q6_RED;\n\
+         \x20   shr.u64 %rd14, %rd13, 1; add.u64 %rd14, %rd1, %rd14; ld.global.u8 %r5, [%rd14];\n\
+         \x20   shr.u64 %rd15, %rd13, 2; add.u64 %rd15, %rd2, %rd15; ld.global.u8 %r6, [%rd15];\n\
+         \x20   cvt.u32.u64 %r7, %rd13;\n\
+         \x20   and.b32 %r8, %r7, 1; shl.b32 %r8, %r8, 2;\n\
+         \x20   shr.u32 %r9, %r5, %r8; and.b32 %r9, %r9, 15;\n\
+         \x20   and.b32 %r10, %r7, 3; shl.b32 %r10, %r10, 1;\n\
+         \x20   shr.u32 %r11, %r6, %r10; and.b32 %r11, %r11, 3;\n\
+         \x20   shl.b32 %r11, %r11, 4; or.b32 %r12, %r9, %r11;\n\
+         \x20   sub.s32 %r12, %r12, 32;\n\
+         \x20   cvt.rn.f32.s32 %f1, %r12;\n\
+         \x20   shr.u64 %rd16, %rd13, 4; shl.b64 %rd16, %rd16, 1; add.u64 %rd16, %rd3, %rd16;\n\
+         \x20   ld.global.b16 %h1, [%rd16]; cvt.f32.f16 %f2, %h1;\n\
+         \x20   shl.b64 %rd17, %rd13, 2; add.u64 %rd17, %rd4, %rd17; ld.global.f32 %f3, [%rd17];\n\
+         \x20   mul.f32 %f4, %f1, %f2;\n\
+         \x20   fma.rn.f32 %f_acc, %f4, %f3, %f_acc;\n\
+         \x20   add.u64 %rd13, %rd13, 128;\n\
+         \x20   bra L_Q6_LOOP;\n\
+         L_Q6_RED:\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 16, 31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 8,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 4,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 2,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   shfl.sync.bfly.b32 %f9, %f_acc, 1,  31, 0xffffffff; add.f32 %f_acc, %f_acc, %f9;\n\
+         \x20   and.b32 %r3, %r2, 31;\n\
+         \x20   setp.ne.u32 %p3, %r3, 0;\n\
+         \x20   @%p3 bra L_Q6_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5;\n\
+         \x20   cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   mov.u64 %rd19, smem; add.u64 %rd19, %rd19, %rd18;\n\
+         \x20   st.shared.f32 [%rd19], %f_acc;\n\
+         L_Q6_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0;\n\
+         \x20   @%p4 bra L_Q6_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem];   ld.shared.f32 %f11, [smem+4];\n\
+         \x20   ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_acc, %f10, %f12;\n\
+         \x20   shl.b64 %rd20, %rd11, 2; add.u64 %rd20, %rd5, %rd20;\n\
+         \x20   st.global.f32 [%rd20], %f_acc;\n\
+         L_Q6_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits PTX 8.0 (`sm_80`) 3D position-offset NeoX RoPE (`grid=(heads, seq_q, 1), block=(128,1,1)`).
+fn emit_ptx_rope_3d_pos(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_q,\n\
+         \x20   .param .u64 p_cos,\n\
+         \x20   .param .u64 p_sin,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_past,\n\
+         \x20   .param .u64 p_heads,\n\
+         \x20   .param .u64 p_seq,\n\
+         \x20   .param .u64 p_half_d\n\
+         ) {{\n\
+         \x20   .reg .pred %p<4>;\n\
+         \x20   .reg .b32 %r<4>;\n\
+         \x20   .reg .b64 %rd<20>;\n\
+         \x20   .reg .f32 %f<10>;\n\
+         \x20   ld.param.u64 %rd1, [p_q];\n\
+         \x20   ld.param.u64 %rd2, [p_cos];\n\
+         \x20   ld.param.u64 %rd3, [p_sin];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_past];\n\
+         \x20   ld.param.u64 %rd6, [p_heads];\n\
+         \x20   ld.param.u64 %rd7, [p_seq];\n\
+         \x20   ld.param.u64 %rd8, [p_half_d];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd9, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd10, %r2;\n\
+         \x20   setp.ge.u64 %p1, %rd9, %rd6; @%p1 bra L_RP_DONE;\n\
+         \x20   setp.ge.u64 %p2, %rd10, %rd7; @%p2 bra L_RP_DONE;\n\
+         \x20   shl.b64 %rd11, %rd8, 1;\n\
+         \x20   mul.lo.u64 %rd12, %rd9, %rd7; add.u64 %rd12, %rd12, %rd10; mul.lo.u64 %rd12, %rd12, %rd11;\n\
+         \x20   shl.b64 %rd12, %rd12, 2;\n\
+         \x20   add.u64 %rd1, %rd1, %rd12;\n\
+         \x20   add.u64 %rd4, %rd4, %rd12;\n\
+         \x20   add.u64 %rd13, %rd5, %rd10; mul.lo.u64 %rd13, %rd13, %rd8; shl.b64 %rd13, %rd13, 2;\n\
+         \x20   add.u64 %rd2, %rd2, %rd13;\n\
+         \x20   add.u64 %rd3, %rd3, %rd13;\n\
+         \x20   shl.b64 %rd14, %rd8, 2;\n\
+         \x20   mov.u32 %r3, %tid.x; cvt.u64.u32 %rd15, %r3;\n\
+         L_RP_LOOP:\n\
+         \x20   setp.ge.u64 %p3, %rd15, %rd8; @%p3 bra L_RP_DONE;\n\
+         \x20   shl.b64 %rd16, %rd15, 2;\n\
+         \x20   add.u64 %rd17, %rd2, %rd16; ld.global.f32 %f1, [%rd17];\n\
+         \x20   add.u64 %rd17, %rd3, %rd16; ld.global.f32 %f2, [%rd17];\n\
+         \x20   add.u64 %rd17, %rd1, %rd16; ld.global.f32 %f3, [%rd17];\n\
+         \x20   add.u64 %rd18, %rd17, %rd14; ld.global.f32 %f4, [%rd18];\n\
+         \x20   mul.f32 %f5, %f3, %f1; mul.f32 %f6, %f4, %f2; sub.f32 %f7, %f5, %f6;\n\
+         \x20   mul.f32 %f5, %f3, %f2; fma.rn.f32 %f8, %f4, %f1, %f5;\n\
+         \x20   add.u64 %rd17, %rd4, %rd16; st.global.f32 [%rd17], %f7;\n\
+         \x20   add.u64 %rd18, %rd17, %rd14; st.global.f32 [%rd18], %f8;\n\
+         \x20   add.u64 %rd15, %rd15, 128;\n\
+         \x20   bra L_RP_LOOP;\n\
+         L_RP_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits PTX 8.0 (`sm_80`) 3D static KV-cache append (`grid=(heads, seq_q, 1), block=(128,1,1)`).
+fn emit_ptx_kv_cache_append_3d(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_src,\n\
+         \x20   .param .u64 p_cache,\n\
+         \x20   .param .u64 p_past,\n\
+         \x20   .param .u64 p_heads,\n\
+         \x20   .param .u64 p_seq,\n\
+         \x20   .param .u64 p_max_seq,\n\
+         \x20   .param .u64 p_hd\n\
+         ) {{\n\
+         \x20   .reg .pred %p<4>;\n\
+         \x20   .reg .b32 %r<4>;\n\
+         \x20   .reg .b64 %rd<18>;\n\
+         \x20   .reg .f32 %f<2>;\n\
+         \x20   ld.param.u64 %rd1, [p_src];\n\
+         \x20   ld.param.u64 %rd2, [p_cache];\n\
+         \x20   ld.param.u64 %rd3, [p_past];\n\
+         \x20   ld.param.u64 %rd4, [p_heads];\n\
+         \x20   ld.param.u64 %rd5, [p_seq];\n\
+         \x20   ld.param.u64 %rd6, [p_max_seq];\n\
+         \x20   ld.param.u64 %rd7, [p_hd];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd8, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd9, %r2;\n\
+         \x20   setp.ge.u64 %p1, %rd8, %rd4; @%p1 bra L_KV_DONE;\n\
+         \x20   setp.ge.u64 %p2, %rd9, %rd5; @%p2 bra L_KV_DONE;\n\
+         \x20   mul.lo.u64 %rd10, %rd8, %rd5; add.u64 %rd10, %rd10, %rd9; mul.lo.u64 %rd10, %rd10, %rd7;\n\
+         \x20   shl.b64 %rd10, %rd10, 2; add.u64 %rd1, %rd1, %rd10;\n\
+         \x20   mul.lo.u64 %rd11, %rd8, %rd6; add.u64 %rd12, %rd3, %rd9; add.u64 %rd11, %rd11, %rd12;\n\
+         \x20   mul.lo.u64 %rd11, %rd11, %rd7; shl.b64 %rd11, %rd11, 2; add.u64 %rd2, %rd2, %rd11;\n\
+         \x20   mov.u32 %r3, %tid.x; cvt.u64.u32 %rd13, %r3;\n\
+         L_KV_LOOP:\n\
+         \x20   setp.ge.u64 %p3, %rd13, %rd7; @%p3 bra L_KV_DONE;\n\
+         \x20   shl.b64 %rd14, %rd13, 2;\n\
+         \x20   add.u64 %rd15, %rd1, %rd14; ld.global.f32 %f1, [%rd15];\n\
+         \x20   add.u64 %rd16, %rd2, %rd14; st.global.f32 [%rd16], %f1;\n\
+         \x20   add.u64 %rd13, %rd13, 128;\n\
+         \x20   bra L_KV_LOOP;\n\
+         L_KV_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits PTX 8.0 (`sm_80`) 3D axis-0/1 transpose (`out[a, b, d] = x[b, a, d]`).
+fn emit_ptx_transpose_01_3d(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_d0,\n\
+         \x20   .param .u64 p_d1,\n\
+         \x20   .param .u64 p_d2\n\
+         ) {{\n\
+         \x20   .reg .pred %p<4>;\n\
+         \x20   .reg .b32 %r<4>;\n\
+         \x20   .reg .b64 %rd<16>;\n\
+         \x20   .reg .f32 %f<2>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_out];\n\
+         \x20   ld.param.u64 %rd3, [p_d0];\n\
+         \x20   ld.param.u64 %rd4, [p_d1];\n\
+         \x20   ld.param.u64 %rd5, [p_d2];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd6, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd7, %r2;\n\
+         \x20   setp.ge.u64 %p1, %rd6, %rd4; @%p1 bra L_TR_DONE;\n\
+         \x20   setp.ge.u64 %p2, %rd7, %rd3; @%p2 bra L_TR_DONE;\n\
+         \x20   mul.lo.u64 %rd8, %rd7, %rd4; add.u64 %rd8, %rd8, %rd6; mul.lo.u64 %rd8, %rd8, %rd5;\n\
+         \x20   shl.b64 %rd8, %rd8, 2; add.u64 %rd1, %rd1, %rd8;\n\
+         \x20   mul.lo.u64 %rd9, %rd6, %rd3; add.u64 %rd9, %rd9, %rd7; mul.lo.u64 %rd9, %rd9, %rd5;\n\
+         \x20   shl.b64 %rd9, %rd9, 2; add.u64 %rd2, %rd2, %rd9;\n\
+         \x20   mov.u32 %r3, %tid.x; cvt.u64.u32 %rd10, %r3;\n\
+         L_TR_LOOP:\n\
+         \x20   setp.ge.u64 %p3, %rd10, %rd5; @%p3 bra L_TR_DONE;\n\
+         \x20   shl.b64 %rd11, %rd10, 2;\n\
+         \x20   add.u64 %rd12, %rd1, %rd11; ld.global.f32 %f1, [%rd12];\n\
+         \x20   add.u64 %rd13, %rd2, %rd11; st.global.f32 [%rd13], %f1;\n\
+         \x20   add.u64 %rd10, %rd10, 128;\n\
+         \x20   bra L_TR_LOOP;\n\
+         L_TR_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits warp-parallel shared-memory PTX 8.0 (`sm_80`) GQA FlashAttention-2 (streaming decode or causal prefill).
+/// `grid=(heads, seq_q, 1), block=(32, 1, 1)`, supports any `head_dim <= 256` (`D=64, 128, 256`).
+fn emit_ptx_flash_attn_gqa(out: &mut String, func: &Function, causal_past_len: bool) {
+    let fname = &func.name;
+    let causal_adj = if causal_past_len {
+        "    add.u64 %rd10, %rd10, %rd12;\n    add.u64 %rd10, %rd10, 1;\n"
+    } else {
+        ""
+    };
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_q,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_v,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_heads,\n\
+         \x20   .param .u64 p_seq_q,\n\
+         \x20   .param .u64 p_hd,\n\
+         \x20   .param .u64 p_k_max_seq,\n\
+         \x20   .param .u64 p_kv_groups,\n\
+         \x20   .param .u64 p_cache_len,\n\
+         \x20   .param .f32 p_scale\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 s_q[256];\n\
+         \x20   .shared .align 4 .f32 s_o[256];\n\
+         \x20   .reg .pred %p<8>;\n\
+         \x20   .reg .b32 %r<6>;\n\
+         \x20   .reg .b64 %rd<28>;\n\
+         \x20   .reg .f32 %f<18>;\n\
+         \x20   ld.param.u64 %rd1, [p_q];\n\
+         \x20   ld.param.u64 %rd2, [p_k];\n\
+         \x20   ld.param.u64 %rd3, [p_v];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_heads];\n\
+         \x20   ld.param.u64 %rd6, [p_seq_q];\n\
+         \x20   ld.param.u64 %rd7, [p_hd];\n\
+         \x20   ld.param.u64 %rd8, [p_k_max_seq];\n\
+         \x20   ld.param.u64 %rd9, [p_kv_groups];\n\
+         \x20   ld.param.u64 %rd10, [p_cache_len];\n\
+         \x20   ld.param.f32 %f1, [p_scale];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd11, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd12, %r2;\n\
+         \x20   setp.ge.u64 %p1, %rd11, %rd5; @%p1 bra L_FA_DONE;\n\
+         \x20   setp.ge.u64 %p2, %rd12, %rd6; @%p2 bra L_FA_DONE;\n\
+         {causal_adj}\
+         \x20   div.u64 %rd13, %rd11, %rd9;\n\
+         \x20   mul.lo.u64 %rd14, %rd11, %rd6; add.u64 %rd14, %rd14, %rd12; mul.lo.u64 %rd14, %rd14, %rd7; shl.b64 %rd14, %rd14, 2;\n\
+         \x20   add.u64 %rd1, %rd1, %rd14;\n\
+         \x20   add.u64 %rd4, %rd4, %rd14;\n\
+         \x20   mul.lo.u64 %rd15, %rd13, %rd8; mul.lo.u64 %rd15, %rd15, %rd7; shl.b64 %rd15, %rd15, 2;\n\
+         \x20   add.u64 %rd2, %rd2, %rd15;\n\
+         \x20   add.u64 %rd3, %rd3, %rd15;\n\
+         \x20   mov.u32 %r3, %tid.x;\n\
+         \x20   mov.u64 %rd16, s_q;\n\
+         \x20   mov.u64 %rd17, s_o;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FA_LOADQ:\n\
+         \x20   setp.ge.u64 %p3, %rd18, %rd7; @%p3 bra L_FA_J0;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd1, %rd19; ld.global.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd16, %rd19; st.shared.f32 [%rd21], %f2;\n\
+         \x20   add.u64 %rd20, %rd3, %rd19; ld.global.f32 %f3, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd17, %rd19; st.shared.f32 [%rd21], %f3;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_FA_LOADQ;\n\
+         L_FA_J0:\n\
+         \x20   bar.sync 0;\n\
+         \x20   mov.f32 %f4, 0f00000000;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FA_DOT0:\n\
+         \x20   setp.ge.u64 %p3, %rd18, %rd7; @%p3 bra L_FA_RED0;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd2, %rd19; ld.global.f32 %f3, [%rd21];\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_FA_DOT0;\n\
+         L_FA_RED0:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f6, %f4, %f1;\n\
+         \x20   mov.f32 %f7, 0f3F800000;\n\
+         \x20   mov.u64 %rd22, 1;\n\
+         \x20   shl.b64 %rd23, %rd7, 2;\n\
+         L_FA_JLOOP:\n\
+         \x20   setp.ge.u64 %p4, %rd22, %rd10; @%p4 bra L_FA_NORM;\n\
+         \x20   mul.lo.u64 %rd24, %rd22, %rd23;\n\
+         \x20   add.u64 %rd25, %rd2, %rd24;\n\
+         \x20   add.u64 %rd26, %rd3, %rd24;\n\
+         \x20   mov.f32 %f4, 0f00000000;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FA_DOTJ:\n\
+         \x20   setp.ge.u64 %p5, %rd18, %rd7; @%p5 bra L_FA_REDJ;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd25, %rd19; ld.global.f32 %f3, [%rd21];\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_FA_DOTJ;\n\
+         L_FA_REDJ:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f8, %f4, %f1;\n\
+         \x20   max.f32 %f9, %f6, %f8;\n\
+         \x20   sub.f32 %f10, %f6, %f9; mul.f32 %f10, %f10, 0f3FB8AA3B; ex2.approx.f32 %f10, %f10;\n\
+         \x20   sub.f32 %f11, %f8, %f9; mul.f32 %f11, %f11, 0f3FB8AA3B; ex2.approx.f32 %f11, %f11;\n\
+         \x20   fma.rn.f32 %f7, %f7, %f10, %f11;\n\
+         \x20   mov.f32 %f6, %f9;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FA_ACCV:\n\
+         \x20   setp.ge.u64 %p6, %rd18, %rd7; @%p6 bra L_FA_JNEXT;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f12, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd26, %rd19; ld.global.f32 %f13, [%rd21];\n\
+         \x20   mul.f32 %f12, %f12, %f10;\n\
+         \x20   fma.rn.f32 %f12, %f11, %f13, %f12;\n\
+         \x20   st.shared.f32 [%rd20], %f12;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_FA_ACCV;\n\
+         L_FA_JNEXT:\n\
+         \x20   add.u64 %rd22, %rd22, 1;\n\
+         \x20   bra L_FA_JLOOP;\n\
+         L_FA_NORM:\n\
+         \x20   rcp.rn.f32 %f14, %f7;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FA_STORE:\n\
+         \x20   setp.ge.u64 %p7, %rd18, %rd7; @%p7 bra L_FA_DONE;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f15, [%rd20];\n\
+         \x20   mul.f32 %f15, %f15, %f14;\n\
+         \x20   add.u64 %rd21, %rd4, %rd19; st.global.f32 [%rd21], %f15;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_FA_STORE;\n\
+         L_FA_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread vectorized PTX 8.0 (`sm_80`) asymmetric 4-bit `Q4_K` GEMV.
+fn emit_ptx_q4_k_gemv(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_w,\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_min,\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[4];\n\
+         \x20   .reg .pred %p<5>;\n\
+         \x20   .reg .b16 %h<3>;\n\
+         \x20   .reg .b32 %r<8>, %r_w, %r_n;\n\
+         \x20   .reg .b64 %rd<20>;\n\
+         \x20   .reg .f32 %f<16>, %f_dot, %f_q, %f_xs, %f_sc, %f_mn, %f_acc;\n\
+         \x20   ld.param.u64 %rd1, [p_w];\n\
+         \x20   ld.param.u64 %rd2, [p_s];\n\
+         \x20   ld.param.u64 %rd3, [p_min];\n\
+         \x20   ld.param.u64 %rd4, [p_x];\n\
+         \x20   ld.param.u64 %rd5, [p_out];\n\
+         \x20   ld.param.u64 %rd6, [p_m];\n\
+         \x20   ld.param.u64 %rd7, [p_k];\n\
+         \x20   ld.param.u64 %rd8, [p_wcols];\n\
+         \x20   ld.param.u64 %rd9, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd10, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd10, %rd6; @%p1 bra L_Q4KV_DONE;\n\
+         \x20   mul.lo.u64 %rd11, %rd10, %rd8; add.u64 %rd1, %rd1, %rd11;\n\
+         \x20   mul.lo.u64 %rd11, %rd10, %rd9; shl.b64 %rd11, %rd11, 1;\n\
+         \x20   add.u64 %rd2, %rd2, %rd11; add.u64 %rd3, %rd3, %rd11;\n\
+         \x20   shr.u64 %rd12, %rd7, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd13, %r2;\n\
+         \x20   mov.f32 %f_acc, 0f00000000;\n\
+         L_Q4KV_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd13, %rd12; @%p2 bra L_Q4KV_RED;\n\
+         \x20   shl.b64 %rd14, %rd13, 2; add.u64 %rd14, %rd1, %rd14;\n\
+         \x20   ld.global.u32 %r_w, [%rd14];\n\
+         \x20   shr.u64 %rd15, %rd13, 2; shl.b64 %rd15, %rd15, 1;\n\
+         \x20   add.u64 %rd16, %rd2, %rd15; ld.global.b16 %h1, [%rd16]; cvt.f32.f16 %f_sc, %h1;\n\
+         \x20   add.u64 %rd16, %rd3, %rd15; ld.global.b16 %h2, [%rd16]; cvt.f32.f16 %f_mn, %h2;\n\
+         \x20   shl.b64 %rd17, %rd13, 5; add.u64 %rd17, %rd4, %rd17;\n\
+         \x20   ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd17];\n\
+         \x20   ld.global.v4.f32 {{%f5, %f6, %f7, %f8}}, [%rd17+16];"
+    );
+    emit_q4k_u32_dot8(
+        out,
+        "%r_w",
+        "%f_sc",
+        "%f_mn",
+        "%f_acc",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    let _ = writeln!(out, "    add.u64 %rd13, %rd13, 128;\n    bra L_Q4KV_LOOP;\nL_Q4KV_RED:");
+    emit_warp_shfl_sum(out, "%f_acc");
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_Q4KV_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   mov.u64 %rd19, smem; add.u64 %rd19, %rd19, %rd18; st.shared.f32 [%rd19], %f_acc;\n\
+         L_Q4KV_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_Q4KV_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem]; ld.shared.f32 %f11, [smem+4];\n\
+         \x20   ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_acc, %f10, %f12;\n\
+         \x20   shl.b64 %rd18, %rd10, 2; add.u64 %rd18, %rd5, %rd18; st.global.f32 [%rd18], %f_acc;\n\
+         L_Q4KV_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread 4-row weight-reusing PTX 8.0 (`sm_80`) asymmetric 4-bit `Q4_K` GEMM.
+fn emit_ptx_q4_k_gemm(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_w,\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_min,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[16];\n\
+         \x20   .reg .pred %p<10>;\n\
+         \x20   .reg .b16 %h<3>;\n\
+         \x20   .reg .b32 %r<8>, %r_w, %r_n;\n\
+         \x20   .reg .b64 %rd<28>, %rd_x<4>, %rd_xt;\n\
+         \x20   .reg .f32 %f<16>, %fw<8>, %f_sc, %f_mn, %fa<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_w];\n\
+         \x20   ld.param.u64 %rd3, [p_s];\n\
+         \x20   ld.param.u64 %rd27, [p_min];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_t];\n\
+         \x20   ld.param.u64 %rd6, [p_m];\n\
+         \x20   ld.param.u64 %rd7, [p_k];\n\
+         \x20   ld.param.u64 %rd8, [p_wcols];\n\
+         \x20   ld.param.u64 %rd9, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd10, %r1;\n\
+         \x20   mov.u32 %r5, %ctaid.y; cvt.u64.u32 %rd11, %r5; shl.b64 %rd11, %rd11, 2;\n\
+         \x20   setp.ge.u64 %p1, %rd10, %rd6; @%p1 bra L_Q4KM_DONE;\n\
+         \x20   setp.ge.u64 %p5, %rd11, %rd5; @%p5 bra L_Q4KM_DONE;\n\
+         \x20   add.u64 %rd21, %rd11, 1; setp.lt.u64 %p6, %rd21, %rd5;\n\
+         \x20   add.u64 %rd22, %rd11, 2; setp.lt.u64 %p7, %rd22, %rd5;\n\
+         \x20   add.u64 %rd23, %rd11, 3; setp.lt.u64 %p8, %rd23, %rd5;\n\
+         \x20   shl.b64 %rd24, %rd7, 2;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd24; add.u64 %rd_x0, %rd1, %rd12;\n\
+         \x20   add.u64 %rd_x1, %rd_x0, %rd24; add.u64 %rd_x2, %rd_x1, %rd24; add.u64 %rd_x3, %rd_x2, %rd24;\n\
+         \x20   mul.lo.u64 %rd12, %rd10, %rd8; add.u64 %rd2, %rd2, %rd12;\n\
+         \x20   mul.lo.u64 %rd12, %rd10, %rd9; shl.b64 %rd12, %rd12, 1;\n\
+         \x20   add.u64 %rd3, %rd3, %rd12; add.u64 %rd27, %rd27, %rd12;\n\
+         \x20   shr.u64 %rd13, %rd7, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd14, %r2;\n\
+         \x20   mov.f32 %fa0, 0f00000000; mov.f32 %fa1, 0f00000000;\n\
+         \x20   mov.f32 %fa2, 0f00000000; mov.f32 %fa3, 0f00000000;\n\
+         L_Q4KM_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd14, %rd13; @%p2 bra L_Q4KM_RED;\n\
+         \x20   shl.b64 %rd15, %rd14, 2; add.u64 %rd15, %rd2, %rd15; ld.global.u32 %r_w, [%rd15];\n\
+         \x20   shr.u64 %rd16, %rd14, 2; shl.b64 %rd16, %rd16, 1;\n\
+         \x20   add.u64 %rd26, %rd3, %rd16; ld.global.b16 %h1, [%rd26]; cvt.f32.f16 %f_sc, %h1;\n\
+         \x20   add.u64 %rd26, %rd27, %rd16; ld.global.b16 %h2, [%rd26]; cvt.f32.f16 %f_mn, %h2;\n\
+         \x20   shl.b64 %rd17, %rd14, 5;"
+    );
+    emit_q4_unpack8_scaled(out, "%r_w", "%f_sc", Some("%f_mn"));
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd17",
+        ["%p6", "%p7", "%p8"],
+        ["%fa0", "%fa1", "%fa2", "%fa3"],
+        "Q4KM",
+    );
+    let _ = writeln!(out, "    add.u64 %rd14, %rd14, 128;\n    bra L_Q4KM_LOOP;\nL_Q4KM_RED:");
+    for a in ["%fa0", "%fa1", "%fa2", "%fa3"] {
+        emit_warp_shfl_sum(out, a);
+    }
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_Q4KM_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   mov.u64 %rd19, smem; add.u64 %rd19, %rd19, %rd18;\n\
+         \x20   st.shared.f32 [%rd19], %fa0; st.shared.f32 [%rd19+16], %fa1;\n\
+         \x20   st.shared.f32 [%rd19+32], %fa2; st.shared.f32 [%rd19+48], %fa3;\n\
+         L_Q4KM_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_Q4KM_DONE;\n\
+         \x20   shl.b64 %rd25, %rd6, 2;\n\
+         \x20   mul.lo.u64 %rd20, %rd11, %rd6; add.u64 %rd20, %rd20, %rd10;\n\
+         \x20   shl.b64 %rd20, %rd20, 2; add.u64 %rd20, %rd4, %rd20;\n\
+         \x20   ld.shared.f32 %f10, [smem]; ld.shared.f32 %f11, [smem+4]; ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa0, %f10, %f12; st.global.f32 [%rd20], %fa0;\n\
+         \x20   @!%p6 bra L_Q4KM_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+16]; ld.shared.f32 %f11, [smem+20]; ld.shared.f32 %f12, [smem+24]; ld.shared.f32 %f13, [smem+28];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa1, %f10, %f12; st.global.f32 [%rd20], %fa1;\n\
+         \x20   @!%p7 bra L_Q4KM_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+32]; ld.shared.f32 %f11, [smem+36]; ld.shared.f32 %f12, [smem+40]; ld.shared.f32 %f13, [smem+44];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa2, %f10, %f12; st.global.f32 [%rd20], %fa2;\n\
+         \x20   @!%p8 bra L_Q4KM_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+48]; ld.shared.f32 %f11, [smem+52]; ld.shared.f32 %f12, [smem+56]; ld.shared.f32 %f13, [smem+60];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa3, %f10, %f12; st.global.f32 [%rd20], %fa3;\n\
+         L_Q4KM_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread 4-row weight-reusing PTX 8.0 (`sm_80`) 6-bit `Q6_K` GEMM.
+fn emit_ptx_q6_k_gemm(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_wql,\n\
+         \x20   .param .u64 p_wqh,\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_qlc,\n\
+         \x20   .param .u64 p_qhc,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[16];\n\
+         \x20   .reg .pred %p<10>;\n\
+         \x20   .reg .b16 %h<2>;\n\
+         \x20   .reg .b32 %r<16>;\n\
+         \x20   .reg .b64 %rd<28>, %rd_x<4>, %rd_xt;\n\
+         \x20   .reg .f32 %f<16>, %fa<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_wql];\n\
+         \x20   ld.param.u64 %rd3, [p_wqh];\n\
+         \x20   ld.param.u64 %rd4, [p_s];\n\
+         \x20   ld.param.u64 %rd5, [p_out];\n\
+         \x20   ld.param.u64 %rd6, [p_t];\n\
+         \x20   ld.param.u64 %rd7, [p_m];\n\
+         \x20   ld.param.u64 %rd8, [p_k];\n\
+         \x20   ld.param.u64 %rd9, [p_qlc];\n\
+         \x20   ld.param.u64 %rd10, [p_qhc];\n\
+         \x20   ld.param.u64 %rd11, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd12, %r1;\n\
+         \x20   mov.u32 %r14, %ctaid.y; cvt.u64.u32 %rd13, %r14; shl.b64 %rd13, %rd13, 2;\n\
+         \x20   setp.ge.u64 %p1, %rd12, %rd7; @%p1 bra L_Q6M_DONE;\n\
+         \x20   setp.ge.u64 %p5, %rd13, %rd6; @%p5 bra L_Q6M_DONE;\n\
+         \x20   add.u64 %rd21, %rd13, 1; setp.lt.u64 %p6, %rd21, %rd6;\n\
+         \x20   add.u64 %rd22, %rd13, 2; setp.lt.u64 %p7, %rd22, %rd6;\n\
+         \x20   add.u64 %rd23, %rd13, 3; setp.lt.u64 %p8, %rd23, %rd6;\n\
+         \x20   shl.b64 %rd24, %rd8, 2;\n\
+         \x20   mul.lo.u64 %rd14, %rd13, %rd24; add.u64 %rd_x0, %rd1, %rd14;\n\
+         \x20   add.u64 %rd_x1, %rd_x0, %rd24; add.u64 %rd_x2, %rd_x1, %rd24; add.u64 %rd_x3, %rd_x2, %rd24;\n\
+         \x20   mul.lo.u64 %rd14, %rd12, %rd9; add.u64 %rd2, %rd2, %rd14;\n\
+         \x20   mul.lo.u64 %rd14, %rd12, %rd10; add.u64 %rd3, %rd3, %rd14;\n\
+         \x20   mul.lo.u64 %rd14, %rd12, %rd11; shl.b64 %rd14, %rd14, 1; add.u64 %rd4, %rd4, %rd14;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd15, %r2;\n\
+         \x20   mov.f32 %fa0, 0f00000000; mov.f32 %fa1, 0f00000000;\n\
+         \x20   mov.f32 %fa2, 0f00000000; mov.f32 %fa3, 0f00000000;\n\
+         L_Q6M_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd15, %rd8; @%p2 bra L_Q6M_RED;\n\
+         \x20   shr.u64 %rd16, %rd15, 1; add.u64 %rd16, %rd2, %rd16; ld.global.u8 %r5, [%rd16];\n\
+         \x20   shr.u64 %rd17, %rd15, 2; add.u64 %rd17, %rd3, %rd17; ld.global.u8 %r6, [%rd17];\n\
+         \x20   cvt.u32.u64 %r7, %rd15;\n\
+         \x20   and.b32 %r8, %r7, 1; shl.b32 %r8, %r8, 2; shr.u32 %r9, %r5, %r8; and.b32 %r9, %r9, 15;\n\
+         \x20   and.b32 %r10, %r7, 3; shl.b32 %r10, %r10, 1; shr.u32 %r11, %r6, %r10; and.b32 %r11, %r11, 3;\n\
+         \x20   shl.b32 %r11, %r11, 4; or.b32 %r12, %r9, %r11; sub.s32 %r12, %r12, 32;\n\
+         \x20   cvt.rn.f32.s32 %f1, %r12;\n\
+         \x20   shr.u64 %rd18, %rd15, 4; shl.b64 %rd18, %rd18, 1; add.u64 %rd18, %rd4, %rd18;\n\
+         \x20   ld.global.b16 %h1, [%rd18]; cvt.f32.f16 %f2, %h1;\n\
+         \x20   mul.f32 %f4, %f1, %f2;\n\
+         \x20   shl.b64 %rd19, %rd15, 2;\n\
+         \x20   add.u64 %rd_xt, %rd_x0, %rd19; ld.global.f32 %f3, [%rd_xt]; fma.rn.f32 %fa0, %f4, %f3, %fa0;\n\
+         \x20   @!%p6 bra L_Q6M_S1;\n\
+         \x20   add.u64 %rd_xt, %rd_x1, %rd19; ld.global.f32 %f3, [%rd_xt]; fma.rn.f32 %fa1, %f4, %f3, %fa1;\n\
+         L_Q6M_S1:\n\
+         \x20   @!%p7 bra L_Q6M_S2;\n\
+         \x20   add.u64 %rd_xt, %rd_x2, %rd19; ld.global.f32 %f3, [%rd_xt]; fma.rn.f32 %fa2, %f4, %f3, %fa2;\n\
+         L_Q6M_S2:\n\
+         \x20   @!%p8 bra L_Q6M_S3;\n\
+         \x20   add.u64 %rd_xt, %rd_x3, %rd19; ld.global.f32 %f3, [%rd_xt]; fma.rn.f32 %fa3, %f4, %f3, %fa3;\n\
+         L_Q6M_S3:\n\
+         \x20   add.u64 %rd15, %rd15, 128; bra L_Q6M_LOOP;\n\
+         L_Q6M_RED:"
+    );
+    for a in ["%fa0", "%fa1", "%fa2", "%fa3"] {
+        emit_warp_shfl_sum(out, a);
+    }
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_Q6M_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   mov.u64 %rd19, smem; add.u64 %rd19, %rd19, %rd18;\n\
+         \x20   st.shared.f32 [%rd19], %fa0; st.shared.f32 [%rd19+16], %fa1;\n\
+         \x20   st.shared.f32 [%rd19+32], %fa2; st.shared.f32 [%rd19+48], %fa3;\n\
+         L_Q6M_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_Q6M_DONE;\n\
+         \x20   shl.b64 %rd25, %rd7, 2;\n\
+         \x20   mul.lo.u64 %rd20, %rd13, %rd7; add.u64 %rd20, %rd20, %rd12;\n\
+         \x20   shl.b64 %rd20, %rd20, 2; add.u64 %rd20, %rd5, %rd20;\n\
+         \x20   ld.shared.f32 %f10, [smem]; ld.shared.f32 %f11, [smem+4]; ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa0, %f10, %f12; st.global.f32 [%rd20], %fa0;\n\
+         \x20   @!%p6 bra L_Q6M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+16]; ld.shared.f32 %f11, [smem+20]; ld.shared.f32 %f12, [smem+24]; ld.shared.f32 %f13, [smem+28];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa1, %f10, %f12; st.global.f32 [%rd20], %fa1;\n\
+         \x20   @!%p7 bra L_Q6M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+32]; ld.shared.f32 %f11, [smem+36]; ld.shared.f32 %f12, [smem+40]; ld.shared.f32 %f13, [smem+44];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa2, %f10, %f12; st.global.f32 [%rd20], %fa2;\n\
+         \x20   @!%p8 bra L_Q6M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+48]; ld.shared.f32 %f11, [smem+52]; ld.shared.f32 %f12, [smem+56]; ld.shared.f32 %f13, [smem+60];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa3, %f10, %f12; st.global.f32 [%rd20], %fa3;\n\
+         L_Q6M_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread 4-row weight-reusing vectorized PTX 8.0 (`sm_80`) 8-bit `Q8_0` GEMM.
+fn emit_ptx_q8_0_gemm(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_w,\n\
+         \x20   .param .u64 p_s,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[16];\n\
+         \x20   .reg .pred %p<10>;\n\
+         \x20   .reg .b16 %h<2>;\n\
+         \x20   .reg .b32 %r<10>, %r_w;\n\
+         \x20   .reg .b64 %rd<26>, %rd_x<4>, %rd_xt;\n\
+         \x20   .reg .f32 %f<16>, %fw<4>, %f_sc, %fa<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_w];\n\
+         \x20   ld.param.u64 %rd3, [p_s];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_t];\n\
+         \x20   ld.param.u64 %rd6, [p_m];\n\
+         \x20   ld.param.u64 %rd7, [p_k];\n\
+         \x20   ld.param.u64 %rd8, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd10, %r1;\n\
+         \x20   mov.u32 %r9, %ctaid.y; cvt.u64.u32 %rd11, %r9; shl.b64 %rd11, %rd11, 2;\n\
+         \x20   setp.ge.u64 %p1, %rd10, %rd6; @%p1 bra L_Q8M_DONE;\n\
+         \x20   setp.ge.u64 %p5, %rd11, %rd5; @%p5 bra L_Q8M_DONE;\n\
+         \x20   add.u64 %rd21, %rd11, 1; setp.lt.u64 %p6, %rd21, %rd5;\n\
+         \x20   add.u64 %rd22, %rd11, 2; setp.lt.u64 %p7, %rd22, %rd5;\n\
+         \x20   add.u64 %rd23, %rd11, 3; setp.lt.u64 %p8, %rd23, %rd5;\n\
+         \x20   shl.b64 %rd24, %rd7, 2;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd24; add.u64 %rd_x0, %rd1, %rd12;\n\
+         \x20   add.u64 %rd_x1, %rd_x0, %rd24; add.u64 %rd_x2, %rd_x1, %rd24; add.u64 %rd_x3, %rd_x2, %rd24;\n\
+         \x20   mul.lo.u64 %rd12, %rd10, %rd7; add.u64 %rd2, %rd2, %rd12;\n\
+         \x20   mul.lo.u64 %rd12, %rd10, %rd8; shl.b64 %rd12, %rd12, 1; add.u64 %rd3, %rd3, %rd12;\n\
+         \x20   shr.u64 %rd13, %rd7, 2;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd14, %r2;\n\
+         \x20   mov.f32 %fa0, 0f00000000; mov.f32 %fa1, 0f00000000;\n\
+         \x20   mov.f32 %fa2, 0f00000000; mov.f32 %fa3, 0f00000000;\n\
+         L_Q8M_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd14, %rd13; @%p2 bra L_Q8M_RED;\n\
+         \x20   shl.b64 %rd15, %rd14, 2; add.u64 %rd15, %rd2, %rd15; ld.global.u32 %r_w, [%rd15];\n\
+         \x20   shr.u64 %rd16, %rd14, 3; shl.b64 %rd16, %rd16, 1; add.u64 %rd16, %rd3, %rd16;\n\
+         \x20   ld.global.b16 %h1, [%rd16]; cvt.f32.f16 %f_sc, %h1;\n\
+         \x20   bfe.s32 %r5, %r_w, 0,  8; cvt.rn.f32.s32 %fw0, %r5; mul.f32 %fw0, %fw0, %f_sc;\n\
+         \x20   bfe.s32 %r6, %r_w, 8,  8; cvt.rn.f32.s32 %fw1, %r6; mul.f32 %fw1, %fw1, %f_sc;\n\
+         \x20   bfe.s32 %r7, %r_w, 16, 8; cvt.rn.f32.s32 %fw2, %r7; mul.f32 %fw2, %fw2, %f_sc;\n\
+         \x20   bfe.s32 %r8, %r_w, 24, 8; cvt.rn.f32.s32 %fw3, %r8; mul.f32 %fw3, %fw3, %f_sc;\n\
+         \x20   shl.b64 %rd17, %rd14, 4;\n\
+         \x20   add.u64 %rd_xt, %rd_x0, %rd17; ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd_xt];\n\
+         \x20   fma.rn.f32 %fa0, %fw0, %f1, %fa0; fma.rn.f32 %fa0, %fw1, %f2, %fa0; fma.rn.f32 %fa0, %fw2, %f3, %fa0; fma.rn.f32 %fa0, %fw3, %f4, %fa0;\n\
+         \x20   @!%p6 bra L_Q8M_S1;\n\
+         \x20   add.u64 %rd_xt, %rd_x1, %rd17; ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd_xt];\n\
+         \x20   fma.rn.f32 %fa1, %fw0, %f1, %fa1; fma.rn.f32 %fa1, %fw1, %f2, %fa1; fma.rn.f32 %fa1, %fw2, %f3, %fa1; fma.rn.f32 %fa1, %fw3, %f4, %fa1;\n\
+         L_Q8M_S1:\n\
+         \x20   @!%p7 bra L_Q8M_S2;\n\
+         \x20   add.u64 %rd_xt, %rd_x2, %rd17; ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd_xt];\n\
+         \x20   fma.rn.f32 %fa2, %fw0, %f1, %fa2; fma.rn.f32 %fa2, %fw1, %f2, %fa2; fma.rn.f32 %fa2, %fw2, %f3, %fa2; fma.rn.f32 %fa2, %fw3, %f4, %fa2;\n\
+         L_Q8M_S2:\n\
+         \x20   @!%p8 bra L_Q8M_S3;\n\
+         \x20   add.u64 %rd_xt, %rd_x3, %rd17; ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd_xt];\n\
+         \x20   fma.rn.f32 %fa3, %fw0, %f1, %fa3; fma.rn.f32 %fa3, %fw1, %f2, %fa3; fma.rn.f32 %fa3, %fw2, %f3, %fa3; fma.rn.f32 %fa3, %fw3, %f4, %fa3;\n\
+         L_Q8M_S3:\n\
+         \x20   add.u64 %rd14, %rd14, 128; bra L_Q8M_LOOP;\n\
+         L_Q8M_RED:"
+    );
+    for a in ["%fa0", "%fa1", "%fa2", "%fa3"] {
+        emit_warp_shfl_sum(out, a);
+    }
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_Q8M_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   mov.u64 %rd19, smem; add.u64 %rd19, %rd19, %rd18;\n\
+         \x20   st.shared.f32 [%rd19], %fa0; st.shared.f32 [%rd19+16], %fa1;\n\
+         \x20   st.shared.f32 [%rd19+32], %fa2; st.shared.f32 [%rd19+48], %fa3;\n\
+         L_Q8M_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_Q8M_DONE;\n\
+         \x20   shl.b64 %rd25, %rd6, 2;\n\
+         \x20   mul.lo.u64 %rd20, %rd11, %rd6; add.u64 %rd20, %rd20, %rd10;\n\
+         \x20   shl.b64 %rd20, %rd20, 2; add.u64 %rd20, %rd4, %rd20;\n\
+         \x20   ld.shared.f32 %f10, [smem]; ld.shared.f32 %f11, [smem+4]; ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa0, %f10, %f12; st.global.f32 [%rd20], %fa0;\n\
+         \x20   @!%p6 bra L_Q8M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+16]; ld.shared.f32 %f11, [smem+20]; ld.shared.f32 %f12, [smem+24]; ld.shared.f32 %f13, [smem+28];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa1, %f10, %f12; st.global.f32 [%rd20], %fa1;\n\
+         \x20   @!%p7 bra L_Q8M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+32]; ld.shared.f32 %f11, [smem+36]; ld.shared.f32 %f12, [smem+40]; ld.shared.f32 %f13, [smem+44];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa2, %f10, %f12; st.global.f32 [%rd20], %fa2;\n\
+         \x20   @!%p8 bra L_Q8M_DONE;\n\
+         \x20   add.u64 %rd20, %rd20, %rd25;\n\
+         \x20   ld.shared.f32 %f10, [smem+48]; ld.shared.f32 %f11, [smem+52]; ld.shared.f32 %f12, [smem+56]; ld.shared.f32 %f13, [smem+60];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %fa3, %f10, %f12; st.global.f32 [%rd20], %fa3;\n\
+         L_Q8M_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread 4-row weight-reusing PTX 8.0 (`sm_80`) fused Gate + Up + SwiGLU batched GEMM.
+fn emit_ptx_q4_0_gate_up_swiglu_gemm(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_wg,\n\
+         \x20   .param .u64 p_sg,\n\
+         \x20   .param .u64 p_wu,\n\
+         \x20   .param .u64 p_su,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[32];\n\
+         \x20   .reg .pred %p<10>;\n\
+         \x20   .reg .b16 %h<3>;\n\
+         \x20   .reg .b32 %r<8>, %r_wg, %r_wu, %r_n;\n\
+         \x20   .reg .b64 %rd<28>, %rd_x<4>, %rd_xt;\n\
+         \x20   .reg .f32 %f<18>, %fw<8>, %f_scg, %f_scu, %fag<4>, %fau<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_wg];\n\
+         \x20   ld.param.u64 %rd3, [p_sg];\n\
+         \x20   ld.param.u64 %rd4, [p_wu];\n\
+         \x20   ld.param.u64 %rd5, [p_su];\n\
+         \x20   ld.param.u64 %rd6, [p_out];\n\
+         \x20   ld.param.u64 %rd7, [p_t];\n\
+         \x20   ld.param.u64 %rd8, [p_m];\n\
+         \x20   ld.param.u64 %rd9, [p_k];\n\
+         \x20   ld.param.u64 %rd10, [p_wcols];\n\
+         \x20   ld.param.u64 %rd11, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd12, %r1;\n\
+         \x20   mov.u32 %r5, %ctaid.y; cvt.u64.u32 %rd13, %r5; shl.b64 %rd13, %rd13, 2;\n\
+         \x20   setp.ge.u64 %p1, %rd12, %rd8; @%p1 bra L_GUM_DONE;\n\
+         \x20   setp.ge.u64 %p5, %rd13, %rd7; @%p5 bra L_GUM_DONE;\n\
+         \x20   add.u64 %rd21, %rd13, 1; setp.lt.u64 %p6, %rd21, %rd7;\n\
+         \x20   add.u64 %rd22, %rd13, 2; setp.lt.u64 %p7, %rd22, %rd7;\n\
+         \x20   add.u64 %rd23, %rd13, 3; setp.lt.u64 %p8, %rd23, %rd7;\n\
+         \x20   shl.b64 %rd24, %rd9, 2;\n\
+         \x20   mul.lo.u64 %rd14, %rd13, %rd24; add.u64 %rd_x0, %rd1, %rd14;\n\
+         \x20   add.u64 %rd_x1, %rd_x0, %rd24; add.u64 %rd_x2, %rd_x1, %rd24; add.u64 %rd_x3, %rd_x2, %rd24;\n\
+         \x20   mul.lo.u64 %rd14, %rd12, %rd10; add.u64 %rd2, %rd2, %rd14; add.u64 %rd4, %rd4, %rd14;\n\
+         \x20   mul.lo.u64 %rd14, %rd12, %rd11; shl.b64 %rd14, %rd14, 1; add.u64 %rd3, %rd3, %rd14; add.u64 %rd5, %rd5, %rd14;\n\
+         \x20   shr.u64 %rd15, %rd9, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd16, %r2;\n\
+         \x20   mov.f32 %fag0, 0f00000000; mov.f32 %fag1, 0f00000000; mov.f32 %fag2, 0f00000000; mov.f32 %fag3, 0f00000000;\n\
+         \x20   mov.f32 %fau0, 0f00000000; mov.f32 %fau1, 0f00000000; mov.f32 %fau2, 0f00000000; mov.f32 %fau3, 0f00000000;\n\
+         L_GUM_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd16, %rd15; @%p2 bra L_GUM_RED;\n\
+         \x20   shl.b64 %rd17, %rd16, 2;\n\
+         \x20   add.u64 %rd18, %rd2, %rd17; ld.global.u32 %r_wg, [%rd18];\n\
+         \x20   add.u64 %rd18, %rd4, %rd17; ld.global.u32 %r_wu, [%rd18];\n\
+         \x20   shr.u64 %rd19, %rd16, 2; shl.b64 %rd19, %rd19, 1;\n\
+         \x20   add.u64 %rd20, %rd3, %rd19; ld.global.b16 %h1, [%rd20]; cvt.f32.f16 %f_scg, %h1;\n\
+         \x20   add.u64 %rd20, %rd5, %rd19; ld.global.b16 %h2, [%rd20]; cvt.f32.f16 %f_scu, %h2;\n\
+         \x20   shl.b64 %rd26, %rd16, 5;"
+    );
+    emit_q4_unpack8_scaled(out, "%r_wg", "%f_scg", None);
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd26",
+        ["%p6", "%p7", "%p8"],
+        ["%fag0", "%fag1", "%fag2", "%fag3"],
+        "GUG",
+    );
+    emit_q4_unpack8_scaled(out, "%r_wu", "%f_scu", None);
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd26",
+        ["%p6", "%p7", "%p8"],
+        ["%fau0", "%fau1", "%fau2", "%fau3"],
+        "GUU",
+    );
+    let _ = writeln!(out, "    add.u64 %rd16, %rd16, 128;\n    bra L_GUM_LOOP;\nL_GUM_RED:");
+    for a in ["%fag0", "%fag1", "%fag2", "%fag3", "%fau0", "%fau1", "%fau2", "%fau3"] {
+        emit_warp_shfl_sum(out, a);
+    }
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_GUM_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   mov.u64 %rd19, smem; add.u64 %rd19, %rd19, %rd18;\n\
+         \x20   st.shared.f32 [%rd19], %fag0; st.shared.f32 [%rd19+16], %fag1; st.shared.f32 [%rd19+32], %fag2; st.shared.f32 [%rd19+48], %fag3;\n\
+         \x20   st.shared.f32 [%rd19+64], %fau0; st.shared.f32 [%rd19+80], %fau1; st.shared.f32 [%rd19+96], %fau2; st.shared.f32 [%rd19+112], %fau3;\n\
+         L_GUM_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_GUM_DONE;\n\
+         \x20   shl.b64 %rd25, %rd8, 2;\n\
+         \x20   mul.lo.u64 %rd20, %rd13, %rd8; add.u64 %rd20, %rd20, %rd12; shl.b64 %rd20, %rd20, 2; add.u64 %rd20, %rd6, %rd20;"
+    );
+    for (row, pred) in [(0usize, None), (1, Some("%p6")), (2, Some("%p7")), (3, Some("%p8"))] {
+        if let Some(pr) = pred {
+            let _ = writeln!(out, "    @!{pr} bra L_GUM_DONE;\n    add.u64 %rd20, %rd20, %rd25;");
+        }
+        let goff = row * 16;
+        let uoff = 64 + row * 16;
+        let _ = writeln!(
+            out,
+            "    ld.shared.f32 %f10, [smem+{goff}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f14, %f10, %f12;\n\
+             \x20   ld.shared.f32 %f10, [smem+{uoff}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f15, %f10, %f12;\n\
+             \x20   neg.f32 %f16, %f14; mul.f32 %f16, %f16, 0f3FB8AA3B; ex2.approx.f32 %f16, %f16;\n\
+             \x20   add.f32 %f16, %f16, 0f3F800000; div.rn.f32 %f17, %f14, %f16; mul.f32 %f17, %f17, %f15;\n\
+             \x20   st.global.f32 [%rd20], %f17;",
+            goff + 4,
+            goff + 8,
+            goff + 12,
+            uoff + 4,
+            uoff + 8,
+            uoff + 12
+        );
+    }
+    let _ = writeln!(out, "L_GUM_DONE:\n    ret;\n}}\n");
+}
+
+/// Emits 128-thread 4-row weight-reusing PTX 8.0 (`sm_80`) fused Q + K + V batched GEMM.
+fn emit_ptx_q4_0_qkv_gemm(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_wq,\n\
+         \x20   .param .u64 p_sq,\n\
+         \x20   .param .u64 p_wk,\n\
+         \x20   .param .u64 p_sk,\n\
+         \x20   .param .u64 p_wv,\n\
+         \x20   .param .u64 p_sv,\n\
+         \x20   .param .u64 p_qo,\n\
+         \x20   .param .u64 p_ko,\n\
+         \x20   .param .u64 p_vo,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_mq,\n\
+         \x20   .param .u64 p_mkv,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[48];\n\
+         \x20   .reg .pred %p<11>;\n\
+         \x20   .reg .b16 %h<4>;\n\
+         \x20   .reg .b32 %r<8>, %r_wq, %r_wk, %r_wv, %r_n;\n\
+         \x20   .reg .b64 %rd<34>, %rd_x<4>, %rd_xt;\n\
+         \x20   .reg .f32 %f<16>, %fw<8>, %f_scq, %f_sck, %f_scv, %faq<4>, %fak<4>, %fav<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_wq];\n\
+         \x20   ld.param.u64 %rd3, [p_sq];\n\
+         \x20   ld.param.u64 %rd4, [p_wk];\n\
+         \x20   ld.param.u64 %rd5, [p_sk];\n\
+         \x20   ld.param.u64 %rd6, [p_wv];\n\
+         \x20   ld.param.u64 %rd7, [p_sv];\n\
+         \x20   ld.param.u64 %rd8, [p_qo];\n\
+         \x20   ld.param.u64 %rd9, [p_ko];\n\
+         \x20   ld.param.u64 %rd10, [p_vo];\n\
+         \x20   ld.param.u64 %rd11, [p_t];\n\
+         \x20   ld.param.u64 %rd12, [p_mq];\n\
+         \x20   ld.param.u64 %rd13, [p_mkv];\n\
+         \x20   ld.param.u64 %rd14, [p_k];\n\
+         \x20   ld.param.u64 %rd15, [p_wcols];\n\
+         \x20   ld.param.u64 %rd16, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd17, %r1;\n\
+         \x20   mov.u32 %r5, %ctaid.y; cvt.u64.u32 %rd18, %r5; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   setp.ge.u64 %p1, %rd17, %rd12; @%p1 bra L_QKVM_DONE;\n\
+         \x20   setp.ge.u64 %p5, %rd18, %rd11; @%p5 bra L_QKVM_DONE;\n\
+         \x20   setp.lt.u64 %p9, %rd17, %rd13;\n\
+         \x20   add.u64 %rd21, %rd18, 1; setp.lt.u64 %p6, %rd21, %rd11;\n\
+         \x20   add.u64 %rd22, %rd18, 2; setp.lt.u64 %p7, %rd22, %rd11;\n\
+         \x20   add.u64 %rd23, %rd18, 3; setp.lt.u64 %p8, %rd23, %rd11;\n\
+         \x20   shl.b64 %rd24, %rd14, 2;\n\
+         \x20   mul.lo.u64 %rd19, %rd18, %rd24; add.u64 %rd_x0, %rd1, %rd19;\n\
+         \x20   add.u64 %rd_x1, %rd_x0, %rd24; add.u64 %rd_x2, %rd_x1, %rd24; add.u64 %rd_x3, %rd_x2, %rd24;\n\
+         \x20   mul.lo.u64 %rd19, %rd17, %rd15;\n\
+         \x20   add.u64 %rd2, %rd2, %rd19; add.u64 %rd4, %rd4, %rd19; add.u64 %rd6, %rd6, %rd19;\n\
+         \x20   mul.lo.u64 %rd19, %rd17, %rd16; shl.b64 %rd19, %rd19, 1;\n\
+         \x20   add.u64 %rd3, %rd3, %rd19; add.u64 %rd5, %rd5, %rd19; add.u64 %rd7, %rd7, %rd19;\n\
+         \x20   shr.u64 %rd20, %rd14, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd25, %r2;\n\
+         \x20   mov.f32 %faq0, 0f00000000; mov.f32 %faq1, 0f00000000; mov.f32 %faq2, 0f00000000; mov.f32 %faq3, 0f00000000;\n\
+         \x20   mov.f32 %fak0, 0f00000000; mov.f32 %fak1, 0f00000000; mov.f32 %fak2, 0f00000000; mov.f32 %fak3, 0f00000000;\n\
+         \x20   mov.f32 %fav0, 0f00000000; mov.f32 %fav1, 0f00000000; mov.f32 %fav2, 0f00000000; mov.f32 %fav3, 0f00000000;\n\
+         L_QKVM_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd25, %rd20; @%p2 bra L_QKVM_RED;\n\
+         \x20   shl.b64 %rd26, %rd25, 2;\n\
+         \x20   add.u64 %rd27, %rd2, %rd26; ld.global.u32 %r_wq, [%rd27];\n\
+         \x20   shr.u64 %rd28, %rd25, 2; shl.b64 %rd28, %rd28, 1;\n\
+         \x20   add.u64 %rd29, %rd3, %rd28; ld.global.b16 %h1, [%rd29]; cvt.f32.f16 %f_scq, %h1;\n\
+         \x20   shl.b64 %rd30, %rd25, 5;"
+    );
+    emit_q4_unpack8_scaled(out, "%r_wq", "%f_scq", None);
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd30",
+        ["%p6", "%p7", "%p8"],
+        ["%faq0", "%faq1", "%faq2", "%faq3"],
+        "QKVQ",
+    );
+    let _ = writeln!(
+        out,
+        "    @!%p9 bra L_QKVM_NEXT;\n\
+         \x20   add.u64 %rd27, %rd4, %rd26; ld.global.u32 %r_wk, [%rd27];\n\
+         \x20   add.u64 %rd27, %rd6, %rd26; ld.global.u32 %r_wv, [%rd27];\n\
+         \x20   add.u64 %rd29, %rd5, %rd28; ld.global.b16 %h2, [%rd29]; cvt.f32.f16 %f_sck, %h2;\n\
+         \x20   add.u64 %rd29, %rd7, %rd28; ld.global.b16 %h3, [%rd29]; cvt.f32.f16 %f_scv, %h3;"
+    );
+    emit_q4_unpack8_scaled(out, "%r_wk", "%f_sck", None);
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd30",
+        ["%p6", "%p7", "%p8"],
+        ["%fak0", "%fak1", "%fak2", "%fak3"],
+        "QKVK",
+    );
+    emit_q4_unpack8_scaled(out, "%r_wv", "%f_scv", None);
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd30",
+        ["%p6", "%p7", "%p8"],
+        ["%fav0", "%fav1", "%fav2", "%fav3"],
+        "QKVV",
+    );
+    let _ = writeln!(out, "L_QKVM_NEXT:\n    add.u64 %rd25, %rd25, 128;\n    bra L_QKVM_LOOP;\nL_QKVM_RED:");
+    for a in [
+        "%faq0", "%faq1", "%faq2", "%faq3", "%fak0", "%fak1", "%fak2", "%fak3", "%fav0", "%fav1",
+        "%fav2", "%fav3",
+    ] {
+        emit_warp_shfl_sum(out, a);
+    }
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_QKVM_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd27, %r4; shl.b64 %rd27, %rd27, 2;\n\
+         \x20   mov.u64 %rd28, smem; add.u64 %rd28, %rd28, %rd27;\n\
+         \x20   st.shared.f32 [%rd28], %faq0; st.shared.f32 [%rd28+16], %faq1; st.shared.f32 [%rd28+32], %faq2; st.shared.f32 [%rd28+48], %faq3;\n\
+         \x20   st.shared.f32 [%rd28+64], %fak0; st.shared.f32 [%rd28+80], %fak1; st.shared.f32 [%rd28+96], %fak2; st.shared.f32 [%rd28+112], %fak3;\n\
+         \x20   st.shared.f32 [%rd28+128], %fav0; st.shared.f32 [%rd28+144], %fav1; st.shared.f32 [%rd28+160], %fav2; st.shared.f32 [%rd28+176], %fav3;\n\
+         L_QKVM_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_QKVM_DONE;\n\
+         \x20   shl.b64 %rd31, %rd12, 2;\n\
+         \x20   mul.lo.u64 %rd29, %rd18, %rd12; add.u64 %rd29, %rd29, %rd17; shl.b64 %rd29, %rd29, 2; add.u64 %rd29, %rd8, %rd29;"
+    );
+    for (row, pred) in [(0usize, None), (1, Some("%p6")), (2, Some("%p7")), (3, Some("%p8"))] {
+        if let Some(pr) = pred {
+            let _ = writeln!(out, "    @!{pr} bra L_QKVM_KV;\n    add.u64 %rd29, %rd29, %rd31;");
+        }
+        let off = row * 16;
+        let _ = writeln!(
+            out,
+            "    ld.shared.f32 %f10, [smem+{off}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f14, %f10, %f12; st.global.f32 [%rd29], %f14;",
+            off + 4,
+            off + 8,
+            off + 12
+        );
+    }
+    let _ = writeln!(
+        out,
+        "L_QKVM_KV:\n\
+         \x20   @!%p9 bra L_QKVM_DONE;\n\
+         \x20   shl.b64 %rd32, %rd13, 2;\n\
+         \x20   mul.lo.u64 %rd29, %rd18, %rd13; add.u64 %rd29, %rd29, %rd17; shl.b64 %rd29, %rd29, 2;\n\
+         \x20   add.u64 %rd33, %rd10, %rd29; add.u64 %rd29, %rd9, %rd29;"
+    );
+    for (row, pred) in [(0usize, None), (1, Some("%p6")), (2, Some("%p7")), (3, Some("%p8"))] {
+        if let Some(pr) = pred {
+            let _ = writeln!(
+                out,
+                "    @!{pr} bra L_QKVM_DONE;\n    add.u64 %rd29, %rd29, %rd32; add.u64 %rd33, %rd33, %rd32;"
+            );
+        }
+        let koff = 64 + row * 16;
+        let voff = 128 + row * 16;
+        let _ = writeln!(
+            out,
+            "    ld.shared.f32 %f10, [smem+{koff}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f14, %f10, %f12; st.global.f32 [%rd29], %f14;\n\
+             \x20   ld.shared.f32 %f10, [smem+{voff}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f14, %f10, %f12; st.global.f32 [%rd33], %f14;",
+            koff + 4,
+            koff + 8,
+            koff + 12,
+            voff + 4,
+            voff + 8,
+            voff + 12
+        );
+    }
+    let _ = writeln!(out, "L_QKVM_DONE:\n    ret;\n}}\n");
+}
+
+/// Emits 128-thread vectorized PTX 8.0 (`sm_80`) fused asymmetric `Q4_K` Gate + Up + SwiGLU decode GEMV.
+fn emit_ptx_q4_k_gate_up_swiglu_gemv(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_wg,\n\
+         \x20   .param .u64 p_sg,\n\
+         \x20   .param .u64 p_mg,\n\
+         \x20   .param .u64 p_wu,\n\
+         \x20   .param .u64 p_su,\n\
+         \x20   .param .u64 p_mu,\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[8];\n\
+         \x20   .reg .pred %p<5>;\n\
+         \x20   .reg .b16 %h<5>;\n\
+         \x20   .reg .b32 %r<8>, %r_wg, %r_wu, %r_n;\n\
+         \x20   .reg .b64 %rd<25>;\n\
+         \x20   .reg .f32 %f<18>, %f_dot, %f_q, %f_xs, %f_scg, %f_mng, %f_scu, %f_mnu, %f_ag, %f_au;\n\
+         \x20   ld.param.u64 %rd1, [p_wg];\n\
+         \x20   ld.param.u64 %rd2, [p_sg];\n\
+         \x20   ld.param.u64 %rd22, [p_mg];\n\
+         \x20   ld.param.u64 %rd3, [p_wu];\n\
+         \x20   ld.param.u64 %rd4, [p_su];\n\
+         \x20   ld.param.u64 %rd23, [p_mu];\n\
+         \x20   ld.param.u64 %rd5, [p_x];\n\
+         \x20   ld.param.u64 %rd6, [p_out];\n\
+         \x20   ld.param.u64 %rd7, [p_m];\n\
+         \x20   ld.param.u64 %rd8, [p_k];\n\
+         \x20   ld.param.u64 %rd9, [p_wcols];\n\
+         \x20   ld.param.u64 %rd10, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd11, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd11, %rd7; @%p1 bra L_Q4KGU_DONE;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd9; add.u64 %rd1, %rd1, %rd12; add.u64 %rd3, %rd3, %rd12;\n\
+         \x20   mul.lo.u64 %rd12, %rd11, %rd10; shl.b64 %rd12, %rd12, 1;\n\
+         \x20   add.u64 %rd2, %rd2, %rd12; add.u64 %rd22, %rd22, %rd12;\n\
+         \x20   add.u64 %rd4, %rd4, %rd12; add.u64 %rd23, %rd23, %rd12;\n\
+         \x20   shr.u64 %rd13, %rd8, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd14, %r2;\n\
+         \x20   mov.f32 %f_ag, 0f00000000;\n\
+         \x20   mov.f32 %f_au, 0f00000000;\n\
+         L_Q4KGU_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd14, %rd13; @%p2 bra L_Q4KGU_RED;\n\
+         \x20   shl.b64 %rd15, %rd14, 2;\n\
+         \x20   add.u64 %rd16, %rd1, %rd15; ld.global.u32 %r_wg, [%rd16];\n\
+         \x20   add.u64 %rd16, %rd3, %rd15; ld.global.u32 %r_wu, [%rd16];\n\
+         \x20   shr.u64 %rd17, %rd14, 2; shl.b64 %rd17, %rd17, 1;\n\
+         \x20   add.u64 %rd18, %rd2, %rd17; ld.global.b16 %h1, [%rd18]; cvt.f32.f16 %f_scg, %h1;\n\
+         \x20   add.u64 %rd18, %rd22, %rd17; ld.global.b16 %h2, [%rd18]; cvt.f32.f16 %f_mng, %h2;\n\
+         \x20   add.u64 %rd18, %rd4, %rd17; ld.global.b16 %h3, [%rd18]; cvt.f32.f16 %f_scu, %h3;\n\
+         \x20   add.u64 %rd18, %rd23, %rd17; ld.global.b16 %h4, [%rd18]; cvt.f32.f16 %f_mnu, %h4;\n\
+         \x20   shl.b64 %rd19, %rd14, 5; add.u64 %rd19, %rd5, %rd19;\n\
+         \x20   ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd19];\n\
+         \x20   ld.global.v4.f32 {{%f5, %f6, %f7, %f8}}, [%rd19+16];"
+    );
+    emit_q4k_u32_dot8(
+        out,
+        "%r_wg",
+        "%f_scg",
+        "%f_mng",
+        "%f_ag",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    emit_q4k_u32_dot8(
+        out,
+        "%r_wu",
+        "%f_scu",
+        "%f_mnu",
+        "%f_au",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    let _ = writeln!(out, "    add.u64 %rd14, %rd14, 128;\n    bra L_Q4KGU_LOOP;\nL_Q4KGU_RED:");
+    emit_warp_shfl_sum(out, "%f_ag");
+    emit_warp_shfl_sum(out, "%f_au");
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_Q4KGU_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd20, %r4; shl.b64 %rd20, %rd20, 2;\n\
+         \x20   mov.u64 %rd21, smem; add.u64 %rd21, %rd21, %rd20;\n\
+         \x20   st.shared.f32 [%rd21], %f_ag; st.shared.f32 [%rd21+16], %f_au;\n\
+         L_Q4KGU_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_Q4KGU_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem]; ld.shared.f32 %f11, [smem+4];\n\
+         \x20   ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_ag, %f10, %f12;\n\
+         \x20   ld.shared.f32 %f10, [smem+16]; ld.shared.f32 %f11, [smem+20];\n\
+         \x20   ld.shared.f32 %f12, [smem+24]; ld.shared.f32 %f13, [smem+28];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_au, %f10, %f12;\n\
+         \x20   neg.f32 %f14, %f_ag; mul.f32 %f14, %f14, 0f3FB8AA3B; ex2.approx.f32 %f14, %f14;\n\
+         \x20   add.f32 %f14, %f14, 0f3F800000; div.rn.f32 %f15, %f_ag, %f14; mul.f32 %f16, %f15, %f_au;\n\
+         \x20   shl.b64 %rd20, %rd11, 2; add.u64 %rd20, %rd6, %rd20; st.global.f32 [%rd20], %f16;\n\
+         L_Q4KGU_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread 4-row weight-reusing PTX 8.0 (`sm_80`) fused asymmetric `Q4_K` Gate + Up + SwiGLU GEMM.
+fn emit_ptx_q4_k_gate_up_swiglu_gemm(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_wg,\n\
+         \x20   .param .u64 p_sg,\n\
+         \x20   .param .u64 p_mg,\n\
+         \x20   .param .u64 p_wu,\n\
+         \x20   .param .u64 p_su,\n\
+         \x20   .param .u64 p_mu,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_t,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_wcols,\n\
+         \x20   .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[32];\n\
+         \x20   .reg .pred %p<10>;\n\
+         \x20   .reg .b16 %h<5>;\n\
+         \x20   .reg .b32 %r<8>, %r_wg, %r_wu, %r_n;\n\
+         \x20   .reg .b64 %rd<31>, %rd_x<4>, %rd_xt;\n\
+         \x20   .reg .f32 %f<18>, %fw<8>, %f_scg, %f_mng, %f_scu, %f_mnu, %fag<4>, %fau<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_wg];\n\
+         \x20   ld.param.u64 %rd3, [p_sg];\n\
+         \x20   ld.param.u64 %rd28, [p_mg];\n\
+         \x20   ld.param.u64 %rd4, [p_wu];\n\
+         \x20   ld.param.u64 %rd5, [p_su];\n\
+         \x20   ld.param.u64 %rd29, [p_mu];\n\
+         \x20   ld.param.u64 %rd6, [p_out];\n\
+         \x20   ld.param.u64 %rd7, [p_t];\n\
+         \x20   ld.param.u64 %rd8, [p_m];\n\
+         \x20   ld.param.u64 %rd9, [p_k];\n\
+         \x20   ld.param.u64 %rd10, [p_wcols];\n\
+         \x20   ld.param.u64 %rd11, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd12, %r1;\n\
+         \x20   mov.u32 %r5, %ctaid.y; cvt.u64.u32 %rd13, %r5; shl.b64 %rd13, %rd13, 2;\n\
+         \x20   setp.ge.u64 %p1, %rd12, %rd8; @%p1 bra L_Q4KGUM_DONE;\n\
+         \x20   setp.ge.u64 %p5, %rd13, %rd7; @%p5 bra L_Q4KGUM_DONE;\n\
+         \x20   add.u64 %rd21, %rd13, 1; setp.lt.u64 %p6, %rd21, %rd7;\n\
+         \x20   add.u64 %rd22, %rd13, 2; setp.lt.u64 %p7, %rd22, %rd7;\n\
+         \x20   add.u64 %rd23, %rd13, 3; setp.lt.u64 %p8, %rd23, %rd7;\n\
+         \x20   shl.b64 %rd24, %rd9, 2;\n\
+         \x20   mul.lo.u64 %rd14, %rd13, %rd24; add.u64 %rd_x0, %rd1, %rd14;\n\
+         \x20   add.u64 %rd_x1, %rd_x0, %rd24; add.u64 %rd_x2, %rd_x1, %rd24; add.u64 %rd_x3, %rd_x2, %rd24;\n\
+         \x20   mul.lo.u64 %rd14, %rd12, %rd10; add.u64 %rd2, %rd2, %rd14; add.u64 %rd4, %rd4, %rd14;\n\
+         \x20   mul.lo.u64 %rd14, %rd12, %rd11; shl.b64 %rd14, %rd14, 1;\n\
+         \x20   add.u64 %rd3, %rd3, %rd14; add.u64 %rd28, %rd28, %rd14;\n\
+         \x20   add.u64 %rd5, %rd5, %rd14; add.u64 %rd29, %rd29, %rd14;\n\
+         \x20   shr.u64 %rd15, %rd9, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd16, %r2;\n\
+         \x20   mov.f32 %fag0, 0f00000000; mov.f32 %fag1, 0f00000000; mov.f32 %fag2, 0f00000000; mov.f32 %fag3, 0f00000000;\n\
+         \x20   mov.f32 %fau0, 0f00000000; mov.f32 %fau1, 0f00000000; mov.f32 %fau2, 0f00000000; mov.f32 %fau3, 0f00000000;\n\
+         L_Q4KGUM_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd16, %rd15; @%p2 bra L_Q4KGUM_RED;\n\
+         \x20   shl.b64 %rd17, %rd16, 2;\n\
+         \x20   add.u64 %rd18, %rd2, %rd17; ld.global.u32 %r_wg, [%rd18];\n\
+         \x20   add.u64 %rd18, %rd4, %rd17; ld.global.u32 %r_wu, [%rd18];\n\
+         \x20   shr.u64 %rd19, %rd16, 2; shl.b64 %rd19, %rd19, 1;\n\
+         \x20   add.u64 %rd20, %rd3, %rd19; ld.global.b16 %h1, [%rd20]; cvt.f32.f16 %f_scg, %h1;\n\
+         \x20   add.u64 %rd20, %rd28, %rd19; ld.global.b16 %h2, [%rd20]; cvt.f32.f16 %f_mng, %h2;\n\
+         \x20   add.u64 %rd20, %rd5, %rd19; ld.global.b16 %h3, [%rd20]; cvt.f32.f16 %f_scu, %h3;\n\
+         \x20   add.u64 %rd20, %rd29, %rd19; ld.global.b16 %h4, [%rd20]; cvt.f32.f16 %f_mnu, %h4;\n\
+         \x20   shl.b64 %rd26, %rd16, 5;"
+    );
+    emit_q4_unpack8_scaled(out, "%r_wg", "%f_scg", Some("%f_mng"));
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd26",
+        ["%p6", "%p7", "%p8"],
+        ["%fag0", "%fag1", "%fag2", "%fag3"],
+        "Q4KGUG",
+    );
+    emit_q4_unpack8_scaled(out, "%r_wu", "%f_scu", Some("%f_mnu"));
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd26",
+        ["%p6", "%p7", "%p8"],
+        ["%fau0", "%fau1", "%fau2", "%fau3"],
+        "Q4KGUU",
+    );
+    let _ = writeln!(out, "    add.u64 %rd16, %rd16, 128;\n    bra L_Q4KGUM_LOOP;\nL_Q4KGUM_RED:");
+    for a in ["%fag0", "%fag1", "%fag2", "%fag3", "%fau0", "%fau1", "%fau2", "%fau3"] {
+        emit_warp_shfl_sum(out, a);
+    }
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_Q4KGUM_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd18, %r4; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   mov.u64 %rd19, smem; add.u64 %rd19, %rd19, %rd18;\n\
+         \x20   st.shared.f32 [%rd19], %fag0; st.shared.f32 [%rd19+16], %fag1; st.shared.f32 [%rd19+32], %fag2; st.shared.f32 [%rd19+48], %fag3;\n\
+         \x20   st.shared.f32 [%rd19+64], %fau0; st.shared.f32 [%rd19+80], %fau1; st.shared.f32 [%rd19+96], %fau2; st.shared.f32 [%rd19+112], %fau3;\n\
+         L_Q4KGUM_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_Q4KGUM_DONE;\n\
+         \x20   shl.b64 %rd25, %rd8, 2;\n\
+         \x20   mul.lo.u64 %rd20, %rd13, %rd8; add.u64 %rd20, %rd20, %rd12; shl.b64 %rd20, %rd20, 2; add.u64 %rd20, %rd6, %rd20;"
+    );
+    for (row, pred) in [(0usize, None), (1, Some("%p6")), (2, Some("%p7")), (3, Some("%p8"))] {
+        if let Some(pr) = pred {
+            let _ = writeln!(out, "    @!{pr} bra L_Q4KGUM_DONE;\n    add.u64 %rd20, %rd20, %rd25;");
+        }
+        let goff = row * 16;
+        let uoff = 64 + row * 16;
+        let _ = writeln!(
+            out,
+            "    ld.shared.f32 %f10, [smem+{goff}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f14, %f10, %f12;\n\
+             \x20   ld.shared.f32 %f10, [smem+{uoff}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f15, %f10, %f12;\n\
+             \x20   neg.f32 %f16, %f14; mul.f32 %f16, %f16, 0f3FB8AA3B; ex2.approx.f32 %f16, %f16;\n\
+             \x20   add.f32 %f16, %f16, 0f3F800000; div.rn.f32 %f17, %f14, %f16; mul.f32 %f17, %f17, %f15;\n\
+             \x20   st.global.f32 [%rd20], %f17;",
+            goff + 4,
+            goff + 8,
+            goff + 12,
+            uoff + 4,
+            uoff + 8,
+            uoff + 12
+        );
+    }
+    let _ = writeln!(out, "L_Q4KGUM_DONE:\n    ret;\n}}\n");
+}
+
+/// Emits 128-thread vectorized PTX 8.0 (`sm_80`) fused asymmetric `Q4_K` Q + K + V decode GEMV.
+fn emit_ptx_q4_k_qkv_gemv(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_wq, .param .u64 p_sq, .param .u64 p_mq,\n\
+         \x20   .param .u64 p_wk, .param .u64 p_sk, .param .u64 p_mk,\n\
+         \x20   .param .u64 p_wv, .param .u64 p_sv, .param .u64 p_mv,\n\
+         \x20   .param .u64 p_x, .param .u64 p_qo, .param .u64 p_ko, .param .u64 p_vo,\n\
+         \x20   .param .u64 p_mq_dim, .param .u64 p_mkv_dim, .param .u64 p_k, .param .u64 p_wcols, .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[12];\n\
+         \x20   .reg .pred %p<7>;\n\
+         \x20   .reg .b16 %h<7>;\n\
+         \x20   .reg .b32 %r<8>, %r_wq, %r_wk, %r_wv, %r_n;\n\
+         \x20   .reg .b64 %rd<32>;\n\
+         \x20   .reg .f32 %f<16>, %f_dot, %f_q, %f_xs, %f_scq, %f_mnq, %f_sck, %f_mnk, %f_scv, %f_mnv, %f_aq, %f_ak, %f_av;\n\
+         \x20   ld.param.u64 %rd1, [p_wq]; ld.param.u64 %rd2, [p_sq]; ld.param.u64 %rd28, [p_mq];\n\
+         \x20   ld.param.u64 %rd3, [p_wk]; ld.param.u64 %rd4, [p_sk]; ld.param.u64 %rd29, [p_mk];\n\
+         \x20   ld.param.u64 %rd5, [p_wv]; ld.param.u64 %rd6, [p_sv]; ld.param.u64 %rd30, [p_mv];\n\
+         \x20   ld.param.u64 %rd7, [p_x]; ld.param.u64 %rd8, [p_qo]; ld.param.u64 %rd9, [p_ko]; ld.param.u64 %rd10, [p_vo];\n\
+         \x20   ld.param.u64 %rd11, [p_mq_dim]; ld.param.u64 %rd12, [p_mkv_dim]; ld.param.u64 %rd13, [p_k];\n\
+         \x20   ld.param.u64 %rd14, [p_wcols]; ld.param.u64 %rd15, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd16, %r1;\n\
+         \x20   setp.ge.u64 %p1, %rd16, %rd11; @%p1 bra L_Q4KQKV_DONE;\n\
+         \x20   setp.lt.u64 %p6, %rd16, %rd12;\n\
+         \x20   mul.lo.u64 %rd17, %rd16, %rd14;\n\
+         \x20   add.u64 %rd1, %rd1, %rd17; add.u64 %rd3, %rd3, %rd17; add.u64 %rd5, %rd5, %rd17;\n\
+         \x20   mul.lo.u64 %rd17, %rd16, %rd15; shl.b64 %rd17, %rd17, 1;\n\
+         \x20   add.u64 %rd2, %rd2, %rd17; add.u64 %rd28, %rd28, %rd17;\n\
+         \x20   add.u64 %rd4, %rd4, %rd17; add.u64 %rd29, %rd29, %rd17;\n\
+         \x20   add.u64 %rd6, %rd6, %rd17; add.u64 %rd30, %rd30, %rd17;\n\
+         \x20   shr.u64 %rd18, %rd13, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd19, %r2;\n\
+         \x20   mov.f32 %f_aq, 0f00000000; mov.f32 %f_ak, 0f00000000; mov.f32 %f_av, 0f00000000;\n\
+         L_Q4KQKV_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd19, %rd18; @%p2 bra L_Q4KQKV_RED;\n\
+         \x20   shl.b64 %rd20, %rd19, 2;\n\
+         \x20   add.u64 %rd21, %rd1, %rd20; ld.global.u32 %r_wq, [%rd21];\n\
+         \x20   shr.u64 %rd22, %rd19, 2; shl.b64 %rd22, %rd22, 1;\n\
+         \x20   add.u64 %rd23, %rd2, %rd22; ld.global.b16 %h1, [%rd23]; cvt.f32.f16 %f_scq, %h1;\n\
+         \x20   add.u64 %rd23, %rd28, %rd22; ld.global.b16 %h4, [%rd23]; cvt.f32.f16 %f_mnq, %h4;\n\
+         \x20   shl.b64 %rd24, %rd19, 5; add.u64 %rd24, %rd7, %rd24;\n\
+         \x20   ld.global.v4.f32 {{%f1, %f2, %f3, %f4}}, [%rd24];\n\
+         \x20   ld.global.v4.f32 {{%f5, %f6, %f7, %f8}}, [%rd24+16];"
+    );
+    emit_q4k_u32_dot8(
+        out,
+        "%r_wq",
+        "%f_scq",
+        "%f_mnq",
+        "%f_aq",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    let _ = writeln!(
+        out,
+        "    @!%p6 bra L_Q4KQKV_NEXT;\n\
+         \x20   add.u64 %rd21, %rd3, %rd20; ld.global.u32 %r_wk, [%rd21];\n\
+         \x20   add.u64 %rd21, %rd5, %rd20; ld.global.u32 %r_wv, [%rd21];\n\
+         \x20   add.u64 %rd23, %rd4, %rd22; ld.global.b16 %h2, [%rd23]; cvt.f32.f16 %f_sck, %h2;\n\
+         \x20   add.u64 %rd23, %rd29, %rd22; ld.global.b16 %h5, [%rd23]; cvt.f32.f16 %f_mnk, %h5;\n\
+         \x20   add.u64 %rd23, %rd6, %rd22; ld.global.b16 %h3, [%rd23]; cvt.f32.f16 %f_scv, %h3;\n\
+         \x20   add.u64 %rd23, %rd30, %rd22; ld.global.b16 %h6, [%rd23]; cvt.f32.f16 %f_mnv, %h6;"
+    );
+    emit_q4k_u32_dot8(
+        out,
+        "%r_wk",
+        "%f_sck",
+        "%f_mnk",
+        "%f_ak",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    emit_q4k_u32_dot8(
+        out,
+        "%r_wv",
+        "%f_scv",
+        "%f_mnv",
+        "%f_av",
+        ["%f1", "%f2", "%f3", "%f4", "%f5", "%f6", "%f7", "%f8"],
+    );
+    let _ = writeln!(out, "L_Q4KQKV_NEXT:\n    add.u64 %rd19, %rd19, 128;\n    bra L_Q4KQKV_LOOP;\nL_Q4KQKV_RED:");
+    emit_warp_shfl_sum(out, "%f_aq");
+    emit_warp_shfl_sum(out, "%f_ak");
+    emit_warp_shfl_sum(out, "%f_av");
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_Q4KQKV_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd25, %r4; shl.b64 %rd25, %rd25, 2;\n\
+         \x20   mov.u64 %rd26, smem; add.u64 %rd26, %rd26, %rd25;\n\
+         \x20   st.shared.f32 [%rd26], %f_aq; st.shared.f32 [%rd26+16], %f_ak; st.shared.f32 [%rd26+32], %f_av;\n\
+         L_Q4KQKV_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_Q4KQKV_DONE;\n\
+         \x20   shl.b64 %rd27, %rd16, 2;\n\
+         \x20   ld.shared.f32 %f10, [smem]; ld.shared.f32 %f11, [smem+4];\n\
+         \x20   ld.shared.f32 %f12, [smem+8]; ld.shared.f32 %f13, [smem+12];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_aq, %f10, %f12;\n\
+         \x20   add.u64 %rd25, %rd8, %rd27; st.global.f32 [%rd25], %f_aq;\n\
+         \x20   @!%p6 bra L_Q4KQKV_DONE;\n\
+         \x20   ld.shared.f32 %f10, [smem+16]; ld.shared.f32 %f11, [smem+20];\n\
+         \x20   ld.shared.f32 %f12, [smem+24]; ld.shared.f32 %f13, [smem+28];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_ak, %f10, %f12;\n\
+         \x20   add.u64 %rd25, %rd9, %rd27; st.global.f32 [%rd25], %f_ak;\n\
+         \x20   ld.shared.f32 %f10, [smem+32]; ld.shared.f32 %f11, [smem+36];\n\
+         \x20   ld.shared.f32 %f12, [smem+40]; ld.shared.f32 %f13, [smem+44];\n\
+         \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f_av, %f10, %f12;\n\
+         \x20   add.u64 %rd25, %rd10, %rd27; st.global.f32 [%rd25], %f_av;\n\
+         L_Q4KQKV_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 128-thread 4-row weight-reusing PTX 8.0 (`sm_80`) fused asymmetric `Q4_K` Q + K + V batched GEMM.
+fn emit_ptx_q4_k_qkv_gemm(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_x,\n\
+         \x20   .param .u64 p_wq, .param .u64 p_sq, .param .u64 p_mq,\n\
+         \x20   .param .u64 p_wk, .param .u64 p_sk, .param .u64 p_mk,\n\
+         \x20   .param .u64 p_wv, .param .u64 p_sv, .param .u64 p_mv,\n\
+         \x20   .param .u64 p_qo, .param .u64 p_ko, .param .u64 p_vo,\n\
+         \x20   .param .u64 p_t, .param .u64 p_mq_dim, .param .u64 p_mkv_dim, .param .u64 p_k, .param .u64 p_wcols, .param .u64 p_scols\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 smem[48];\n\
+         \x20   .reg .pred %p<11>;\n\
+         \x20   .reg .b16 %h<7>;\n\
+         \x20   .reg .b32 %r<8>, %r_wq, %r_wk, %r_wv, %r_n;\n\
+         \x20   .reg .b64 %rd<37>, %rd_x<4>, %rd_xt;\n\
+         \x20   .reg .f32 %f<16>, %fw<8>, %f_scq, %f_mnq, %f_sck, %f_mnk, %f_scv, %f_mnv, %faq<4>, %fak<4>, %fav<4>;\n\
+         \x20   ld.param.u64 %rd1, [p_x];\n\
+         \x20   ld.param.u64 %rd2, [p_wq]; ld.param.u64 %rd3, [p_sq]; ld.param.u64 %rd34, [p_mq];\n\
+         \x20   ld.param.u64 %rd4, [p_wk]; ld.param.u64 %rd5, [p_sk]; ld.param.u64 %rd35, [p_mk];\n\
+         \x20   ld.param.u64 %rd6, [p_wv]; ld.param.u64 %rd7, [p_sv]; ld.param.u64 %rd36, [p_mv];\n\
+         \x20   ld.param.u64 %rd8, [p_qo]; ld.param.u64 %rd9, [p_ko]; ld.param.u64 %rd10, [p_vo];\n\
+         \x20   ld.param.u64 %rd11, [p_t]; ld.param.u64 %rd12, [p_mq_dim]; ld.param.u64 %rd13, [p_mkv_dim];\n\
+         \x20   ld.param.u64 %rd14, [p_k]; ld.param.u64 %rd15, [p_wcols]; ld.param.u64 %rd16, [p_scols];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd17, %r1;\n\
+         \x20   mov.u32 %r5, %ctaid.y; cvt.u64.u32 %rd18, %r5; shl.b64 %rd18, %rd18, 2;\n\
+         \x20   setp.ge.u64 %p1, %rd17, %rd12; @%p1 bra L_Q4KQKVM_DONE;\n\
+         \x20   setp.ge.u64 %p5, %rd18, %rd11; @%p5 bra L_Q4KQKVM_DONE;\n\
+         \x20   setp.lt.u64 %p9, %rd17, %rd13;\n\
+         \x20   add.u64 %rd21, %rd18, 1; setp.lt.u64 %p6, %rd21, %rd11;\n\
+         \x20   add.u64 %rd22, %rd18, 2; setp.lt.u64 %p7, %rd22, %rd11;\n\
+         \x20   add.u64 %rd23, %rd18, 3; setp.lt.u64 %p8, %rd23, %rd11;\n\
+         \x20   shl.b64 %rd24, %rd14, 2;\n\
+         \x20   mul.lo.u64 %rd19, %rd18, %rd24; add.u64 %rd_x0, %rd1, %rd19;\n\
+         \x20   add.u64 %rd_x1, %rd_x0, %rd24; add.u64 %rd_x2, %rd_x1, %rd24; add.u64 %rd_x3, %rd_x2, %rd24;\n\
+         \x20   mul.lo.u64 %rd19, %rd17, %rd15;\n\
+         \x20   add.u64 %rd2, %rd2, %rd19; add.u64 %rd4, %rd4, %rd19; add.u64 %rd6, %rd6, %rd19;\n\
+         \x20   mul.lo.u64 %rd19, %rd17, %rd16; shl.b64 %rd19, %rd19, 1;\n\
+         \x20   add.u64 %rd3, %rd3, %rd19; add.u64 %rd34, %rd34, %rd19;\n\
+         \x20   add.u64 %rd5, %rd5, %rd19; add.u64 %rd35, %rd35, %rd19;\n\
+         \x20   add.u64 %rd7, %rd7, %rd19; add.u64 %rd36, %rd36, %rd19;\n\
+         \x20   shr.u64 %rd20, %rd14, 3;\n\
+         \x20   mov.u32 %r2, %tid.x; cvt.u64.u32 %rd25, %r2;\n\
+         \x20   mov.f32 %faq0, 0f00000000; mov.f32 %faq1, 0f00000000; mov.f32 %faq2, 0f00000000; mov.f32 %faq3, 0f00000000;\n\
+         \x20   mov.f32 %fak0, 0f00000000; mov.f32 %fak1, 0f00000000; mov.f32 %fak2, 0f00000000; mov.f32 %fak3, 0f00000000;\n\
+         \x20   mov.f32 %fav0, 0f00000000; mov.f32 %fav1, 0f00000000; mov.f32 %fav2, 0f00000000; mov.f32 %fav3, 0f00000000;\n\
+         L_Q4KQKVM_LOOP:\n\
+         \x20   setp.ge.u64 %p2, %rd25, %rd20; @%p2 bra L_Q4KQKVM_RED;\n\
+         \x20   shl.b64 %rd26, %rd25, 2;\n\
+         \x20   add.u64 %rd27, %rd2, %rd26; ld.global.u32 %r_wq, [%rd27];\n\
+         \x20   shr.u64 %rd28, %rd25, 2; shl.b64 %rd28, %rd28, 1;\n\
+         \x20   add.u64 %rd29, %rd3, %rd28; ld.global.b16 %h1, [%rd29]; cvt.f32.f16 %f_scq, %h1;\n\
+         \x20   add.u64 %rd29, %rd34, %rd28; ld.global.b16 %h4, [%rd29]; cvt.f32.f16 %f_mnq, %h4;\n\
+         \x20   shl.b64 %rd30, %rd25, 5;"
+    );
+    emit_q4_unpack8_scaled(out, "%r_wq", "%f_scq", Some("%f_mnq"));
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd30",
+        ["%p6", "%p7", "%p8"],
+        ["%faq0", "%faq1", "%faq2", "%faq3"],
+        "Q4KQKVQ",
+    );
+    let _ = writeln!(
+        out,
+        "    @!%p9 bra L_Q4KQKVM_NEXT;\n\
+         \x20   add.u64 %rd27, %rd4, %rd26; ld.global.u32 %r_wk, [%rd27];\n\
+         \x20   add.u64 %rd27, %rd6, %rd26; ld.global.u32 %r_wv, [%rd27];\n\
+         \x20   add.u64 %rd29, %rd5, %rd28; ld.global.b16 %h2, [%rd29]; cvt.f32.f16 %f_sck, %h2;\n\
+         \x20   add.u64 %rd29, %rd35, %rd28; ld.global.b16 %h5, [%rd29]; cvt.f32.f16 %f_mnk, %h5;\n\
+         \x20   add.u64 %rd29, %rd7, %rd28; ld.global.b16 %h3, [%rd29]; cvt.f32.f16 %f_scv, %h3;\n\
+         \x20   add.u64 %rd29, %rd36, %rd28; ld.global.b16 %h6, [%rd29]; cvt.f32.f16 %f_mnv, %h6;"
+    );
+    emit_q4_unpack8_scaled(out, "%r_wk", "%f_sck", Some("%f_mnk"));
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd30",
+        ["%p6", "%p7", "%p8"],
+        ["%fak0", "%fak1", "%fak2", "%fak3"],
+        "Q4KQKVK",
+    );
+    emit_q4_unpack8_scaled(out, "%r_wv", "%f_scv", Some("%f_mnv"));
+    emit_t4_accum8(
+        out,
+        ["%rd_x0", "%rd_x1", "%rd_x2", "%rd_x3"],
+        "%rd30",
+        ["%p6", "%p7", "%p8"],
+        ["%fav0", "%fav1", "%fav2", "%fav3"],
+        "Q4KQKVV",
+    );
+    let _ = writeln!(out, "L_Q4KQKVM_NEXT:\n    add.u64 %rd25, %rd25, 128;\n    bra L_Q4KQKVM_LOOP;\nL_Q4KQKVM_RED:");
+    for a in [
+        "%faq0", "%faq1", "%faq2", "%faq3", "%fak0", "%fak1", "%fak2", "%fak3", "%fav0", "%fav1",
+        "%fav2", "%fav3",
+    ] {
+        emit_warp_shfl_sum(out, a);
+    }
+    let _ = writeln!(
+        out,
+        "    and.b32 %r3, %r2, 31; setp.ne.u32 %p3, %r3, 0; @%p3 bra L_Q4KQKVM_SYNC;\n\
+         \x20   shr.u32 %r4, %r2, 5; cvt.u64.u32 %rd27, %r4; shl.b64 %rd27, %rd27, 2;\n\
+         \x20   mov.u64 %rd28, smem; add.u64 %rd28, %rd28, %rd27;\n\
+         \x20   st.shared.f32 [%rd28], %faq0; st.shared.f32 [%rd28+16], %faq1; st.shared.f32 [%rd28+32], %faq2; st.shared.f32 [%rd28+48], %faq3;\n\
+         \x20   st.shared.f32 [%rd28+64], %fak0; st.shared.f32 [%rd28+80], %fak1; st.shared.f32 [%rd28+96], %fak2; st.shared.f32 [%rd28+112], %fak3;\n\
+         \x20   st.shared.f32 [%rd28+128], %fav0; st.shared.f32 [%rd28+144], %fav1; st.shared.f32 [%rd28+160], %fav2; st.shared.f32 [%rd28+176], %fav3;\n\
+         L_Q4KQKVM_SYNC:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ne.u32 %p4, %r2, 0; @%p4 bra L_Q4KQKVM_DONE;\n\
+         \x20   shl.b64 %rd31, %rd12, 2;\n\
+         \x20   mul.lo.u64 %rd29, %rd18, %rd12; add.u64 %rd29, %rd29, %rd17; shl.b64 %rd29, %rd29, 2; add.u64 %rd29, %rd8, %rd29;"
+    );
+    for (row, pred) in [(0usize, None), (1, Some("%p6")), (2, Some("%p7")), (3, Some("%p8"))] {
+        if let Some(pr) = pred {
+            let _ = writeln!(out, "    @!{pr} bra L_Q4KQKVM_KV;\n    add.u64 %rd29, %rd29, %rd31;");
+        }
+        let off = row * 16;
+        let _ = writeln!(
+            out,
+            "    ld.shared.f32 %f10, [smem+{off}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f14, %f10, %f12; st.global.f32 [%rd29], %f14;",
+            off + 4,
+            off + 8,
+            off + 12
+        );
+    }
+    let _ = writeln!(
+        out,
+        "L_Q4KQKVM_KV:\n\
+         \x20   @!%p9 bra L_Q4KQKVM_DONE;\n\
+         \x20   shl.b64 %rd32, %rd13, 2;\n\
+         \x20   mul.lo.u64 %rd29, %rd18, %rd13; add.u64 %rd29, %rd29, %rd17; shl.b64 %rd29, %rd29, 2;\n\
+         \x20   add.u64 %rd33, %rd10, %rd29; add.u64 %rd29, %rd9, %rd29;"
+    );
+    for (row, pred) in [(0usize, None), (1, Some("%p6")), (2, Some("%p7")), (3, Some("%p8"))] {
+        if let Some(pr) = pred {
+            let _ = writeln!(
+                out,
+                "    @!{pr} bra L_Q4KQKVM_DONE;\n    add.u64 %rd29, %rd29, %rd32; add.u64 %rd33, %rd33, %rd32;"
+            );
+        }
+        let koff = 64 + row * 16;
+        let voff = 128 + row * 16;
+        let _ = writeln!(
+            out,
+            "    ld.shared.f32 %f10, [smem+{koff}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f14, %f10, %f12; st.global.f32 [%rd29], %f14;\n\
+             \x20   ld.shared.f32 %f10, [smem+{voff}]; ld.shared.f32 %f11, [smem+{}]; ld.shared.f32 %f12, [smem+{}]; ld.shared.f32 %f13, [smem+{}];\n\
+             \x20   add.f32 %f10, %f10, %f11; add.f32 %f12, %f12, %f13; add.f32 %f14, %f10, %f12; st.global.f32 [%rd33], %f14;",
+            koff + 4,
+            koff + 8,
+            koff + 12,
+            voff + 4,
+            voff + 8,
+            voff + 12
+        );
+    }
+    let _ = writeln!(out, "L_Q4KQKVM_DONE:\n    ret;\n}}\n");
+}
+
+/// Emits 1-dispatch PTX 8.0 (`sm_80`) fused batched NeoX RoPE (Q+K) + KV-pool append across all `B` slots.
+/// `grid = (b_len, max(n_heads, n_kv_heads), 1), block = (128, 1, 1)`.
+fn emit_ptx_batched_rope_kv_append(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_q,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_v,\n\
+         \x20   .param .u64 p_cos,\n\
+         \x20   .param .u64 p_sin,\n\
+         \x20   .param .u64 p_sids,\n\
+         \x20   .param .u64 p_pos,\n\
+         \x20   .param .u64 p_qrot,\n\
+         \x20   .param .u64 p_kpool,\n\
+         \x20   .param .u64 p_vpool,\n\
+         \x20   .param .u64 p_b,\n\
+         \x20   .param .u64 p_nh,\n\
+         \x20   .param .u64 p_nkvh,\n\
+         \x20   .param .u64 p_hd,\n\
+         \x20   .param .u64 p_maxslots,\n\
+         \x20   .param .u64 p_maxseq\n\
+         ) {{\n\
+         \x20   .reg .pred %p<8>;\n\
+         \x20   .reg .b32 %r<6>;\n\
+         \x20   .reg .b64 %rd<36>;\n\
+         \x20   .reg .f32 %f<12>;\n\
+         \x20   ld.param.u64 %rd1, [p_q];\n\
+         \x20   ld.param.u64 %rd2, [p_k];\n\
+         \x20   ld.param.u64 %rd3, [p_v];\n\
+         \x20   ld.param.u64 %rd4, [p_cos];\n\
+         \x20   ld.param.u64 %rd5, [p_sin];\n\
+         \x20   ld.param.u64 %rd6, [p_sids];\n\
+         \x20   ld.param.u64 %rd7, [p_pos];\n\
+         \x20   ld.param.u64 %rd8, [p_qrot];\n\
+         \x20   ld.param.u64 %rd9, [p_kpool];\n\
+         \x20   ld.param.u64 %rd10, [p_vpool];\n\
+         \x20   ld.param.u64 %rd11, [p_b];\n\
+         \x20   ld.param.u64 %rd12, [p_nh];\n\
+         \x20   ld.param.u64 %rd13, [p_nkvh];\n\
+         \x20   ld.param.u64 %rd14, [p_hd];\n\
+         \x20   ld.param.u64 %rd15, [p_maxslots];\n\
+         \x20   ld.param.u64 %rd16, [p_maxseq];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd17, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd18, %r2;\n\
+         \x20   setp.ge.u64 %p1, %rd17, %rd11; @%p1 bra L_BRK_DONE;\n\
+         \x20   shl.b64 %rd19, %rd17, 2;\n\
+         \x20   add.u64 %rd20, %rd6, %rd19; ld.global.s32 %r3, [%rd20]; cvt.s64.s32 %rd21, %r3;\n\
+         \x20   add.u64 %rd20, %rd7, %rd19; ld.global.s32 %r4, [%rd20]; cvt.s64.s32 %rd22, %r4;\n\
+         \x20   setp.ge.u64 %p2, %rd21, %rd15; @%p2 bra L_BRK_DONE;\n\
+         \x20   setp.ge.u64 %p3, %rd22, %rd16; @%p3 bra L_BRK_DONE;\n\
+         \x20   shr.u64 %rd23, %rd14, 1;\n\
+         \x20   setp.lt.u64 %p4, %rd18, %rd12;\n\
+         \x20   setp.lt.u64 %p5, %rd18, %rd13;\n\
+         \x20   mul.lo.u64 %rd24, %rd22, %rd23; shl.b64 %rd24, %rd24, 2;\n\
+         \x20   add.u64 %rd4, %rd4, %rd24; add.u64 %rd5, %rd5, %rd24;\n\
+         \x20   mul.lo.u64 %rd25, %rd17, %rd12; add.u64 %rd25, %rd25, %rd18; mul.lo.u64 %rd25, %rd25, %rd14; shl.b64 %rd25, %rd25, 2;\n\
+         \x20   add.u64 %rd1, %rd1, %rd25; add.u64 %rd8, %rd8, %rd25;\n\
+         \x20   mul.lo.u64 %rd26, %rd17, %rd13; add.u64 %rd26, %rd26, %rd18; mul.lo.u64 %rd26, %rd26, %rd14; shl.b64 %rd26, %rd26, 2;\n\
+         \x20   add.u64 %rd2, %rd2, %rd26; add.u64 %rd3, %rd3, %rd26;\n\
+         \x20   mul.lo.u64 %rd27, %rd21, %rd13; add.u64 %rd27, %rd27, %rd18;\n\
+         \x20   mul.lo.u64 %rd27, %rd27, %rd16; add.u64 %rd27, %rd27, %rd22;\n\
+         \x20   mul.lo.u64 %rd27, %rd27, %rd14; shl.b64 %rd27, %rd27, 2;\n\
+         \x20   add.u64 %rd9, %rd9, %rd27; add.u64 %rd10, %rd10, %rd27;\n\
+         \x20   shl.b64 %rd28, %rd23, 2;\n\
+         \x20   mov.u32 %r5, %tid.x; cvt.u64.u32 %rd29, %r5;\n\
+         L_BRK_LOOP:\n\
+         \x20   setp.ge.u64 %p6, %rd29, %rd23; @%p6 bra L_BRK_DONE;\n\
+         \x20   shl.b64 %rd30, %rd29, 2;\n\
+         \x20   add.u64 %rd31, %rd30, %rd28;\n\
+         \x20   add.u64 %rd32, %rd4, %rd30; ld.global.f32 %f1, [%rd32];\n\
+         \x20   add.u64 %rd32, %rd5, %rd30; ld.global.f32 %f2, [%rd32];\n\
+         \x20   neg.f32 %f3, %f2;\n\
+         \x20   @!%p4 bra L_BRK_KV;\n\
+         \x20   add.u64 %rd33, %rd1, %rd30; ld.global.f32 %f4, [%rd33];\n\
+         \x20   add.u64 %rd33, %rd1, %rd31; ld.global.f32 %f5, [%rd33];\n\
+         \x20   mul.f32 %f6, %f4, %f1; fma.rn.f32 %f6, %f5, %f3, %f6;\n\
+         \x20   mul.f32 %f7, %f4, %f2; fma.rn.f32 %f7, %f5, %f1, %f7;\n\
+         \x20   add.u64 %rd34, %rd8, %rd30; st.global.f32 [%rd34], %f6;\n\
+         \x20   add.u64 %rd34, %rd8, %rd31; st.global.f32 [%rd34], %f7;\n\
+         L_BRK_KV:\n\
+         \x20   @!%p5 bra L_BRK_NEXT;\n\
+         \x20   add.u64 %rd33, %rd2, %rd30; ld.global.f32 %f4, [%rd33];\n\
+         \x20   add.u64 %rd33, %rd2, %rd31; ld.global.f32 %f5, [%rd33];\n\
+         \x20   mul.f32 %f6, %f4, %f1; fma.rn.f32 %f6, %f5, %f3, %f6;\n\
+         \x20   mul.f32 %f7, %f4, %f2; fma.rn.f32 %f7, %f5, %f1, %f7;\n\
+         \x20   add.u64 %rd34, %rd9, %rd30; st.global.f32 [%rd34], %f6;\n\
+         \x20   add.u64 %rd34, %rd9, %rd31; st.global.f32 [%rd34], %f7;\n\
+         \x20   add.u64 %rd33, %rd3, %rd30; ld.global.f32 %f8, [%rd33];\n\
+         \x20   add.u64 %rd33, %rd3, %rd31; ld.global.f32 %f9, [%rd33];\n\
+         \x20   add.u64 %rd34, %rd10, %rd30; st.global.f32 [%rd34], %f8;\n\
+         \x20   add.u64 %rd34, %rd10, %rd31; st.global.f32 [%rd34], %f9;\n\
+         L_BRK_NEXT:\n\
+         \x20   add.u64 %rd29, %rd29, 128;\n\
+         \x20   bra L_BRK_LOOP;\n\
+         L_BRK_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 1-dispatch warp-parallel shared-mem PTX 8.0 (`sm_80`) batched GQA FlashAttention-2 decode.
+/// `grid = (n_heads, b_len, 1), block = (32, 1, 1)`, supports any `head_dim <= 256`.
+fn emit_ptx_batched_flash_attn_gqa_decode(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_q,\n\
+         \x20   .param .u64 p_kpool,\n\
+         \x20   .param .u64 p_vpool,\n\
+         \x20   .param .u64 p_sids,\n\
+         \x20   .param .u64 p_pos,\n\
+         \x20   .param .u64 p_att,\n\
+         \x20   .param .u64 p_b,\n\
+         \x20   .param .u64 p_nh,\n\
+         \x20   .param .u64 p_nkvh,\n\
+         \x20   .param .u64 p_kvg,\n\
+         \x20   .param .u64 p_hd,\n\
+         \x20   .param .u64 p_maxslots,\n\
+         \x20   .param .u64 p_maxseq,\n\
+         \x20   .param .f32 p_scale\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 s_q[256];\n\
+         \x20   .shared .align 4 .f32 s_o[256];\n\
+         \x20   .reg .pred %p<10>;\n\
+         \x20   .reg .b32 %r<8>;\n\
+         \x20   .reg .b64 %rd<34>;\n\
+         \x20   .reg .f32 %f<18>;\n\
+         \x20   ld.param.u64 %rd1, [p_q];\n\
+         \x20   ld.param.u64 %rd2, [p_kpool];\n\
+         \x20   ld.param.u64 %rd3, [p_vpool];\n\
+         \x20   ld.param.u64 %rd29, [p_sids];\n\
+         \x20   ld.param.u64 %rd30, [p_pos];\n\
+         \x20   ld.param.u64 %rd4, [p_att];\n\
+         \x20   ld.param.u64 %rd6, [p_b];\n\
+         \x20   ld.param.u64 %rd5, [p_nh];\n\
+         \x20   ld.param.u64 %rd31, [p_nkvh];\n\
+         \x20   ld.param.u64 %rd9, [p_kvg];\n\
+         \x20   ld.param.u64 %rd7, [p_hd];\n\
+         \x20   ld.param.u64 %rd32, [p_maxslots];\n\
+         \x20   ld.param.u64 %rd8, [p_maxseq];\n\
+         \x20   ld.param.f32 %f1, [p_scale];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd11, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd12, %r2;\n\
+         \x20   setp.ge.u64 %p1, %rd11, %rd5; @%p1 bra L_BFA_DONE;\n\
+         \x20   setp.ge.u64 %p2, %rd12, %rd6; @%p2 bra L_BFA_DONE;\n\
+         \x20   shl.b64 %rd33, %rd12, 2;\n\
+         \x20   add.u64 %rd27, %rd29, %rd33; ld.global.s32 %r4, [%rd27]; cvt.s64.s32 %rd27, %r4;\n\
+         \x20   add.u64 %rd28, %rd30, %rd33; ld.global.s32 %r5, [%rd28]; cvt.s64.s32 %rd28, %r5;\n\
+         \x20   setp.ge.u64 %p8, %rd27, %rd32; @%p8 bra L_BFA_DONE;\n\
+         \x20   setp.ge.u64 %p9, %rd28, %rd8;  @%p9 bra L_BFA_DONE;\n\
+         \x20   add.u64 %rd10, %rd28, 1;\n\
+         \x20   div.u64 %rd13, %rd11, %rd9;\n\
+         \x20   mul.lo.u64 %rd14, %rd12, %rd5; add.u64 %rd14, %rd14, %rd11; mul.lo.u64 %rd14, %rd14, %rd7; shl.b64 %rd14, %rd14, 2;\n\
+         \x20   add.u64 %rd1, %rd1, %rd14;\n\
+         \x20   add.u64 %rd4, %rd4, %rd14;\n\
+         \x20   mul.lo.u64 %rd15, %rd27, %rd31; add.u64 %rd15, %rd15, %rd13;\n\
+         \x20   mul.lo.u64 %rd15, %rd15, %rd8; mul.lo.u64 %rd15, %rd15, %rd7; shl.b64 %rd15, %rd15, 2;\n\
+         \x20   add.u64 %rd2, %rd2, %rd15;\n\
+         \x20   add.u64 %rd3, %rd3, %rd15;\n\
+         \x20   mov.u32 %r3, %tid.x;\n\
+         \x20   mov.u64 %rd16, s_q;\n\
+         \x20   mov.u64 %rd17, s_o;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_BFA_LOADQ:\n\
+         \x20   setp.ge.u64 %p3, %rd18, %rd7; @%p3 bra L_BFA_J0;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd1, %rd19; ld.global.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd16, %rd19; st.shared.f32 [%rd21], %f2;\n\
+         \x20   add.u64 %rd20, %rd3, %rd19; ld.global.f32 %f3, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd17, %rd19; st.shared.f32 [%rd21], %f3;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_BFA_LOADQ;\n\
+         L_BFA_J0:\n\
+         \x20   bar.sync 0;\n\
+         \x20   mov.f32 %f4, 0f00000000;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_BFA_DOT0:\n\
+         \x20   setp.ge.u64 %p3, %rd18, %rd7; @%p3 bra L_BFA_RED0;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd2, %rd19; ld.global.f32 %f3, [%rd21];\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_BFA_DOT0;\n\
+         L_BFA_RED0:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f6, %f4, %f1;\n\
+         \x20   mov.f32 %f7, 0f3F800000;\n\
+         \x20   mov.u64 %rd22, 1;\n\
+         \x20   shl.b64 %rd23, %rd7, 2;\n\
+         L_BFA_JLOOP:\n\
+         \x20   setp.ge.u64 %p4, %rd22, %rd10; @%p4 bra L_BFA_NORM;\n\
+         \x20   mul.lo.u64 %rd24, %rd22, %rd23;\n\
+         \x20   add.u64 %rd25, %rd2, %rd24;\n\
+         \x20   add.u64 %rd26, %rd3, %rd24;\n\
+         \x20   mov.f32 %f4, 0f00000000;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_BFA_DOTJ:\n\
+         \x20   setp.ge.u64 %p5, %rd18, %rd7; @%p5 bra L_BFA_REDJ;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd25, %rd19; ld.global.f32 %f3, [%rd21];\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_BFA_DOTJ;\n\
+         L_BFA_REDJ:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f8, %f4, %f1;\n\
+         \x20   max.f32 %f9, %f6, %f8;\n\
+         \x20   sub.f32 %f10, %f6, %f9; mul.f32 %f10, %f10, 0f3FB8AA3B; ex2.approx.f32 %f10, %f10;\n\
+         \x20   sub.f32 %f11, %f8, %f9; mul.f32 %f11, %f11, 0f3FB8AA3B; ex2.approx.f32 %f11, %f11;\n\
+         \x20   fma.rn.f32 %f7, %f7, %f10, %f11;\n\
+         \x20   mov.f32 %f6, %f9;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_BFA_ACCV:\n\
+         \x20   setp.ge.u64 %p6, %rd18, %rd7; @%p6 bra L_BFA_JNEXT;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f12, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd26, %rd19; ld.global.f32 %f13, [%rd21];\n\
+         \x20   mul.f32 %f12, %f12, %f10;\n\
+         \x20   fma.rn.f32 %f12, %f11, %f13, %f12;\n\
+         \x20   st.shared.f32 [%rd20], %f12;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_BFA_ACCV;\n\
+         L_BFA_JNEXT:\n\
+         \x20   add.u64 %rd22, %rd22, 1;\n\
+         \x20   bra L_BFA_JLOOP;\n\
+         L_BFA_NORM:\n\
+         \x20   rcp.rn.f32 %f14, %f7;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_BFA_STORE:\n\
+         \x20   setp.ge.u64 %p7, %rd18, %rd7; @%p7 bra L_BFA_DONE;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f15, [%rd20];\n\
+         \x20   mul.f32 %f15, %f15, %f14;\n\
+         \x20   add.u64 %rd21, %rd4, %rd19; st.global.f32 [%rd21], %f15;\n\
+         \x20   add.u64 %rd18, %rd18, 32;\n\
+         \x20   bra L_BFA_STORE;\n\
+         L_BFA_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits warp-parallel shared-mem PTX 8.0 (`sm_80`) GQA Tree-Attention FlashAttention-2.
+/// `grid = (heads, seq_q, 1), block = (32, 1, 1)`, supports any `head_dim <= 256`.
+fn emit_ptx_flash_attn_gqa_tree(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_q,\n\
+         \x20   .param .u64 p_k,\n\
+         \x20   .param .u64 p_v,\n\
+         \x20   .param .u64 p_mask,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_heads,\n\
+         \x20   .param .u64 p_seq_q,\n\
+         \x20   .param .u64 p_hd,\n\
+         \x20   .param .u64 p_k_max_seq,\n\
+         \x20   .param .u64 p_kv_groups,\n\
+         \x20   .param .u64 p_past_len,\n\
+         \x20   .param .f32 p_scale\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 s_q[256];\n\
+         \x20   .shared .align 4 .f32 s_o[256];\n\
+         \x20   .reg .pred %p<12>;\n\
+         \x20   .reg .b32 %r<8>;\n\
+         \x20   .reg .b64 %rd<32>;\n\
+         \x20   .reg .f32 %f<18>;\n\
+         \x20   ld.param.u64 %rd1, [p_q];\n\
+         \x20   ld.param.u64 %rd2, [p_k];\n\
+         \x20   ld.param.u64 %rd3, [p_v];\n\
+         \x20   ld.param.u64 %rd27, [p_mask];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_heads];\n\
+         \x20   ld.param.u64 %rd6, [p_seq_q];\n\
+         \x20   ld.param.u64 %rd7, [p_hd];\n\
+         \x20   ld.param.u64 %rd8, [p_k_max_seq];\n\
+         \x20   ld.param.u64 %rd9, [p_kv_groups];\n\
+         \x20   ld.param.u64 %rd10, [p_past_len];\n\
+         \x20   ld.param.f32 %f1, [p_scale];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd11, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd12, %r2;\n\
+         \x20   setp.ge.u64 %p1, %rd11, %rd5; @%p1 bra L_FT_DONE;\n\
+         \x20   setp.ge.u64 %p2, %rd12, %rd6; @%p2 bra L_FT_DONE;\n\
+         \x20   div.u64 %rd13, %rd11, %rd9;\n\
+         \x20   mul.lo.u64 %rd14, %rd11, %rd6; add.u64 %rd14, %rd14, %rd12; mul.lo.u64 %rd14, %rd14, %rd7; shl.b64 %rd14, %rd14, 2;\n\
+         \x20   add.u64 %rd1, %rd1, %rd14; add.u64 %rd4, %rd4, %rd14;\n\
+         \x20   mul.lo.u64 %rd15, %rd13, %rd8; mul.lo.u64 %rd15, %rd15, %rd7; shl.b64 %rd15, %rd15, 2;\n\
+         \x20   add.u64 %rd2, %rd2, %rd15; add.u64 %rd3, %rd3, %rd15;\n\
+         \x20   mul.lo.u64 %rd28, %rd12, %rd6; shl.b64 %rd28, %rd28, 2; add.u64 %rd27, %rd27, %rd28;\n\
+         \x20   mov.u32 %r3, %tid.x;\n\
+         \x20   mov.u64 %rd16, s_q; mov.u64 %rd17, s_o;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FT_LOADQ:\n\
+         \x20   setp.ge.u64 %p3, %rd18, %rd7; @%p3 bra L_FT_J0;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd1, %rd19; ld.global.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd16, %rd19; st.shared.f32 [%rd21], %f2;\n\
+         \x20   add.u64 %rd20, %rd3, %rd19; ld.global.f32 %f3, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd17, %rd19; st.shared.f32 [%rd21], %f3;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FT_LOADQ;\n\
+         L_FT_J0:\n\
+         \x20   bar.sync 0;\n\
+         \x20   mov.f32 %f4, 0f00000000;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FT_DOT0:\n\
+         \x20   setp.ge.u64 %p3, %rd18, %rd7; @%p3 bra L_FT_RED0;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd2, %rd19; ld.global.f32 %f3, [%rd21];\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FT_DOT0;\n\
+         L_FT_RED0:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f6, %f4, %f1;\n\
+         \x20   mov.f32 %f7, 0f3F800000;\n\
+         \x20   mov.u64 %rd22, 1;\n\
+         \x20   shl.b64 %rd23, %rd7, 2;\n\
+         L_FT_JLOOP:\n\
+         \x20   setp.ge.u64 %p4, %rd22, %rd10; @%p4 bra L_FT_TINIT;\n\
+         \x20   mul.lo.u64 %rd24, %rd22, %rd23;\n\
+         \x20   add.u64 %rd25, %rd2, %rd24; add.u64 %rd26, %rd3, %rd24;\n\
+         \x20   mov.f32 %f4, 0f00000000; cvt.u64.u32 %rd18, %r3;\n\
+         L_FT_DOTJ:\n\
+         \x20   setp.ge.u64 %p5, %rd18, %rd7; @%p5 bra L_FT_REDJ;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd25, %rd19; ld.global.f32 %f3, [%rd21];\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FT_DOTJ;\n\
+         L_FT_REDJ:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f8, %f4, %f1; max.f32 %f9, %f6, %f8;\n\
+         \x20   sub.f32 %f10, %f6, %f9; mul.f32 %f10, %f10, 0f3FB8AA3B; ex2.approx.f32 %f10, %f10;\n\
+         \x20   sub.f32 %f11, %f8, %f9; mul.f32 %f11, %f11, 0f3FB8AA3B; ex2.approx.f32 %f11, %f11;\n\
+         \x20   fma.rn.f32 %f7, %f7, %f10, %f11; mov.f32 %f6, %f9;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FT_ACCV:\n\
+         \x20   setp.ge.u64 %p6, %rd18, %rd7; @%p6 bra L_FT_JNEXT;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f12, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd26, %rd19; ld.global.f32 %f13, [%rd21];\n\
+         \x20   mul.f32 %f12, %f12, %f10; fma.rn.f32 %f12, %f11, %f13, %f12;\n\
+         \x20   st.shared.f32 [%rd20], %f12;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FT_ACCV;\n\
+         L_FT_JNEXT:\n\
+         \x20   add.u64 %rd22, %rd22, 1; bra L_FT_JLOOP;\n\
+         L_FT_TINIT:\n\
+         \x20   mov.u64 %rd29, 0;\n\
+         L_FT_TLOOP:\n\
+         \x20   setp.ge.u64 %p8, %rd29, %rd6; @%p8 bra L_FT_NORM;\n\
+         \x20   shl.b64 %rd30, %rd29, 2; add.u64 %rd30, %rd27, %rd30; ld.global.s32 %r4, [%rd30];\n\
+         \x20   setp.eq.s32 %p9, %r4, 0; @%p9 bra L_FT_TNEXT;\n\
+         \x20   add.u64 %rd31, %rd10, %rd29; mul.lo.u64 %rd24, %rd31, %rd23;\n\
+         \x20   add.u64 %rd25, %rd2, %rd24; add.u64 %rd26, %rd3, %rd24;\n\
+         \x20   mov.f32 %f4, 0f00000000; cvt.u64.u32 %rd18, %r3;\n\
+         L_FT_TDOT:\n\
+         \x20   setp.ge.u64 %p10, %rd18, %rd7; @%p10 bra L_FT_TRED;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd25, %rd19; ld.global.f32 %f3, [%rd21];\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FT_TDOT;\n\
+         L_FT_TRED:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f8, %f4, %f1; max.f32 %f9, %f6, %f8;\n\
+         \x20   sub.f32 %f10, %f6, %f9; mul.f32 %f10, %f10, 0f3FB8AA3B; ex2.approx.f32 %f10, %f10;\n\
+         \x20   sub.f32 %f11, %f8, %f9; mul.f32 %f11, %f11, 0f3FB8AA3B; ex2.approx.f32 %f11, %f11;\n\
+         \x20   fma.rn.f32 %f7, %f7, %f10, %f11; mov.f32 %f6, %f9;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FT_TACCV:\n\
+         \x20   setp.ge.u64 %p11, %rd18, %rd7; @%p11 bra L_FT_TNEXT;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f12, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd26, %rd19; ld.global.f32 %f13, [%rd21];\n\
+         \x20   mul.f32 %f12, %f12, %f10; fma.rn.f32 %f12, %f11, %f13, %f12;\n\
+         \x20   st.shared.f32 [%rd20], %f12;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FT_TACCV;\n\
+         L_FT_TNEXT:\n\
+         \x20   add.u64 %rd29, %rd29, 1; bra L_FT_TLOOP;\n\
+         L_FT_NORM:\n\
+         \x20   rcp.rn.f32 %f14, %f7;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FT_STORE:\n\
+         \x20   setp.ge.u64 %p7, %rd18, %rd7; @%p7 bra L_FT_DONE;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f15, [%rd20];\n\
+         \x20   mul.f32 %f15, %f15, %f14;\n\
+         \x20   add.u64 %rd21, %rd4, %rd19; st.global.f32 [%rd21], %f15;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FT_STORE;\n\
+         L_FT_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits 1-warp-per-block32 PTX 8.0 (`sm_80`) 4x-compressed `q8_0` KV-cache quantize + append.
+/// `grid = (h_kv, t_q, n_blk), block = (32, 1, 1)`.
+fn emit_ptx_kv_cache_append_q8_0_3d(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_src,\n\
+         \x20   .param .u64 p_dq8,\n\
+         \x20   .param .u64 p_ds,\n\
+         \x20   .param .u64 p_past,\n\
+         \x20   .param .u64 p_hkv,\n\
+         \x20   .param .u64 p_tq,\n\
+         \x20   .param .u64 p_mseq,\n\
+         \x20   .param .u64 p_nblk\n\
+         ) {{\n\
+         \x20   .reg .pred %p<7>;\n\
+         \x20   .reg .b16 %h<2>;\n\
+         \x20   .reg .b32 %r<8>;\n\
+         \x20   .reg .b64 %rd<20>;\n\
+         \x20   .reg .f32 %f<10>;\n\
+         \x20   ld.param.u64 %rd1, [p_src];\n\
+         \x20   ld.param.u64 %rd2, [p_dq8];\n\
+         \x20   ld.param.u64 %rd3, [p_ds];\n\
+         \x20   ld.param.u64 %rd4, [p_past];\n\
+         \x20   ld.param.u64 %rd5, [p_hkv];\n\
+         \x20   ld.param.u64 %rd6, [p_tq];\n\
+         \x20   ld.param.u64 %rd7, [p_mseq];\n\
+         \x20   ld.param.u64 %rd8, [p_nblk];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd9, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd10, %r2;\n\
+         \x20   mov.u32 %r3, %ctaid.z; cvt.u64.u32 %rd11, %r3;\n\
+         \x20   setp.ge.u64 %p1, %rd9, %rd5; @%p1 bra L_KQ8_DONE;\n\
+         \x20   setp.ge.u64 %p2, %rd10, %rd6; @%p2 bra L_KQ8_DONE;\n\
+         \x20   setp.ge.u64 %p3, %rd11, %rd8; @%p3 bra L_KQ8_DONE;\n\
+         \x20   mov.u32 %r4, %tid.x; cvt.u64.u32 %rd12, %r4;\n\
+         \x20   shl.b64 %rd13, %rd8, 5;\n\
+         \x20   shl.b64 %rd14, %rd11, 5; add.u64 %rd14, %rd14, %rd12;\n\
+         \x20   mul.lo.u64 %rd15, %rd9, %rd6; add.u64 %rd15, %rd15, %rd10; mul.lo.u64 %rd15, %rd15, %rd13; add.u64 %rd15, %rd15, %rd14;\n\
+         \x20   shl.b64 %rd15, %rd15, 2; add.u64 %rd15, %rd1, %rd15;\n\
+         \x20   ld.global.f32 %f1, [%rd15];\n\
+         \x20   abs.f32 %f2, %f1;\n\
+         \x20   shfl.sync.bfly.b32 %f3, %f2, 16, 31, 0xffffffff; max.f32 %f2, %f2, %f3;\n\
+         \x20   shfl.sync.bfly.b32 %f3, %f2, 8,  31, 0xffffffff; max.f32 %f2, %f2, %f3;\n\
+         \x20   shfl.sync.bfly.b32 %f3, %f2, 4,  31, 0xffffffff; max.f32 %f2, %f2, %f3;\n\
+         \x20   shfl.sync.bfly.b32 %f3, %f2, 2,  31, 0xffffffff; max.f32 %f2, %f2, %f3;\n\
+         \x20   shfl.sync.bfly.b32 %f3, %f2, 1,  31, 0xffffffff; max.f32 %f2, %f2, %f3;\n\
+         \x20   mul.f32 %f4, %f2, 0f3C010204;\n\
+         \x20   add.u64 %rd16, %rd4, %rd10;\n\
+         \x20   mul.lo.u64 %rd17, %rd9, %rd7; add.u64 %rd17, %rd17, %rd16;\n\
+         \x20   mul.lo.u64 %rd18, %rd17, %rd13; add.u64 %rd18, %rd18, %rd14; add.u64 %rd18, %rd2, %rd18;\n\
+         \x20   mul.lo.u64 %rd19, %rd17, %rd8; add.u64 %rd19, %rd19, %rd11; shl.b64 %rd19, %rd19, 1; add.u64 %rd19, %rd3, %rd19;\n\
+         \x20   setp.le.f32 %p4, %f4, 0f00000000;\n\
+         \x20   @%p4 bra L_KQ8_ZERO;\n\
+         \x20   setp.ne.u32 %p5, %r4, 0; @%p5 bra L_KQ8_QVAL;\n\
+         \x20   cvt.rn.f16.f32 %h1, %f4; st.global.b16 [%rd19], %h1;\n\
+         L_KQ8_QVAL:\n\
+         \x20   div.rn.f32 %f5, %f1, %f4;\n\
+         \x20   setp.ge.f32 %p6, %f5, 0f00000000;\n\
+         \x20   selp.f32 %f6, 0f3F000000, 0fBF000000, %p6;\n\
+         \x20   add.f32 %f5, %f5, %f6;\n\
+         \x20   cvt.rzi.s32.f32 %r5, %f5;\n\
+         \x20   min.s32 %r5, %r5, 127;\n\
+         \x20   max.s32 %r5, %r5, -127;\n\
+         \x20   st.global.s8 [%rd18], %r5;\n\
+         \x20   bra L_KQ8_DONE;\n\
+         L_KQ8_ZERO:\n\
+         \x20   setp.ne.u32 %p5, %r4, 0; @%p5 bra L_KQ8_ZST;\n\
+         \x20   mov.f32 %f7, 0f3F800000; cvt.rn.f16.f32 %h1, %f7; st.global.b16 [%rd19], %h1;\n\
+         L_KQ8_ZST:\n\
+         \x20   mov.s32 %r5, 0; st.global.s8 [%rd18], %r5;\n\
+         L_KQ8_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Emits warp-parallel shared-mem PTX 8.0 (`sm_80`) GQA FlashAttention-2 reading 4x-compressed `q8_0` KV caches.
+/// `grid = (heads, seq_q, 1), block = (32, 1, 1)`, supports any `head_dim <= 256` (`head_dim % 32 == 0`).
+fn emit_ptx_flash_attn_gqa_decode_q8_0(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_q,\n\
+         \x20   .param .u64 p_kq8,\n\
+         \x20   .param .u64 p_ks,\n\
+         \x20   .param .u64 p_vq8,\n\
+         \x20   .param .u64 p_vs,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_heads,\n\
+         \x20   .param .u64 p_seq_q,\n\
+         \x20   .param .u64 p_hd,\n\
+         \x20   .param .u64 p_k_max_seq,\n\
+         \x20   .param .u64 p_kv_groups,\n\
+         \x20   .param .u64 p_cache_len,\n\
+         \x20   .param .f32 p_scale\n\
+         ) {{\n\
+         \x20   .shared .align 4 .f32 s_q[256];\n\
+         \x20   .shared .align 4 .f32 s_o[256];\n\
+         \x20   .reg .pred %p<8>;\n\
+         \x20   .reg .b16 %h<2>;\n\
+         \x20   .reg .b32 %r<8>;\n\
+         \x20   .reg .b64 %rd<36>;\n\
+         \x20   .reg .f32 %f<18>;\n\
+         \x20   ld.param.u64 %rd1, [p_q];\n\
+         \x20   ld.param.u64 %rd2, [p_kq8];\n\
+         \x20   ld.param.u64 %rd27, [p_ks];\n\
+         \x20   ld.param.u64 %rd3, [p_vq8];\n\
+         \x20   ld.param.u64 %rd28, [p_vs];\n\
+         \x20   ld.param.u64 %rd4, [p_out];\n\
+         \x20   ld.param.u64 %rd5, [p_heads];\n\
+         \x20   ld.param.u64 %rd6, [p_seq_q];\n\
+         \x20   ld.param.u64 %rd7, [p_hd];\n\
+         \x20   ld.param.u64 %rd8, [p_k_max_seq];\n\
+         \x20   ld.param.u64 %rd9, [p_kv_groups];\n\
+         \x20   ld.param.u64 %rd10, [p_cache_len];\n\
+         \x20   ld.param.f32 %f1, [p_scale];\n\
+         \x20   mov.u32 %r1, %ctaid.x; cvt.u64.u32 %rd11, %r1;\n\
+         \x20   mov.u32 %r2, %ctaid.y; cvt.u64.u32 %rd12, %r2;\n\
+         \x20   setp.ge.u64 %p1, %rd11, %rd5; @%p1 bra L_FAQ8_DONE;\n\
+         \x20   setp.ge.u64 %p2, %rd12, %rd6; @%p2 bra L_FAQ8_DONE;\n\
+         \x20   div.u64 %rd13, %rd11, %rd9;\n\
+         \x20   shr.u64 %rd29, %rd7, 5;\n\
+         \x20   mul.lo.u64 %rd14, %rd11, %rd6; add.u64 %rd14, %rd14, %rd12; mul.lo.u64 %rd14, %rd14, %rd7; shl.b64 %rd14, %rd14, 2;\n\
+         \x20   add.u64 %rd1, %rd1, %rd14; add.u64 %rd4, %rd4, %rd14;\n\
+         \x20   mul.lo.u64 %rd15, %rd13, %rd8; mul.lo.u64 %rd15, %rd15, %rd7;\n\
+         \x20   add.u64 %rd2, %rd2, %rd15; add.u64 %rd3, %rd3, %rd15;\n\
+         \x20   mul.lo.u64 %rd30, %rd13, %rd8; mul.lo.u64 %rd30, %rd30, %rd29; shl.b64 %rd30, %rd30, 1;\n\
+         \x20   add.u64 %rd27, %rd27, %rd30; add.u64 %rd28, %rd28, %rd30;\n\
+         \x20   mov.u32 %r3, %tid.x;\n\
+         \x20   mov.u64 %rd16, s_q; mov.u64 %rd17, s_o;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FAQ8_LOADQ:\n\
+         \x20   setp.ge.u64 %p3, %rd18, %rd7; @%p3 bra L_FAQ8_J0;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd1, %rd19; ld.global.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd16, %rd19; st.shared.f32 [%rd21], %f2;\n\
+         \x20   add.u64 %rd20, %rd3, %rd18; ld.global.s8 %r4, [%rd20]; cvt.rn.f32.s32 %f3, %r4;\n\
+         \x20   shr.u64 %rd31, %rd18, 5; shl.b64 %rd31, %rd31, 1; add.u64 %rd31, %rd28, %rd31;\n\
+         \x20   ld.global.b16 %h1, [%rd31]; cvt.f32.f16 %f16, %h1; mul.f32 %f3, %f3, %f16;\n\
+         \x20   add.u64 %rd21, %rd17, %rd19; st.shared.f32 [%rd21], %f3;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FAQ8_LOADQ;\n\
+         L_FAQ8_J0:\n\
+         \x20   bar.sync 0;\n\
+         \x20   mov.f32 %f4, 0f00000000; cvt.u64.u32 %rd18, %r3;\n\
+         L_FAQ8_DOT0:\n\
+         \x20   setp.ge.u64 %p3, %rd18, %rd7; @%p3 bra L_FAQ8_RED0;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd2, %rd18; ld.global.s8 %r4, [%rd21]; cvt.rn.f32.s32 %f3, %r4;\n\
+         \x20   shr.u64 %rd31, %rd18, 5; shl.b64 %rd31, %rd31, 1; add.u64 %rd31, %rd27, %rd31;\n\
+         \x20   ld.global.b16 %h1, [%rd31]; cvt.f32.f16 %f16, %h1; mul.f32 %f3, %f3, %f16;\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FAQ8_DOT0;\n\
+         L_FAQ8_RED0:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f6, %f4, %f1; mov.f32 %f7, 0f3F800000;\n\
+         \x20   mov.u64 %rd22, 1;\n\
+         \x20   shl.b64 %rd32, %rd29, 1;\n\
+         L_FAQ8_JLOOP:\n\
+         \x20   setp.ge.u64 %p4, %rd22, %rd10; @%p4 bra L_FAQ8_NORM;\n\
+         \x20   mul.lo.u64 %rd24, %rd22, %rd7;\n\
+         \x20   add.u64 %rd25, %rd2, %rd24; add.u64 %rd26, %rd3, %rd24;\n\
+         \x20   mul.lo.u64 %rd33, %rd22, %rd32;\n\
+         \x20   add.u64 %rd34, %rd27, %rd33; add.u64 %rd35, %rd28, %rd33;\n\
+         \x20   mov.f32 %f4, 0f00000000; cvt.u64.u32 %rd18, %r3;\n\
+         L_FAQ8_DOTJ:\n\
+         \x20   setp.ge.u64 %p5, %rd18, %rd7; @%p5 bra L_FAQ8_REDJ;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd16, %rd19; ld.shared.f32 %f2, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd25, %rd18; ld.global.s8 %r4, [%rd21]; cvt.rn.f32.s32 %f3, %r4;\n\
+         \x20   shr.u64 %rd31, %rd18, 5; shl.b64 %rd31, %rd31, 1; add.u64 %rd31, %rd34, %rd31;\n\
+         \x20   ld.global.b16 %h1, [%rd31]; cvt.f32.f16 %f16, %h1; mul.f32 %f3, %f3, %f16;\n\
+         \x20   fma.rn.f32 %f4, %f2, %f3, %f4;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FAQ8_DOTJ;\n\
+         L_FAQ8_REDJ:\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 16, 31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 8,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 4,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 2,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   shfl.sync.bfly.b32 %f5, %f4, 1,  31, 0xffffffff; add.f32 %f4, %f4, %f5;\n\
+         \x20   mul.f32 %f8, %f4, %f1; max.f32 %f9, %f6, %f8;\n\
+         \x20   sub.f32 %f10, %f6, %f9; mul.f32 %f10, %f10, 0f3FB8AA3B; ex2.approx.f32 %f10, %f10;\n\
+         \x20   sub.f32 %f11, %f8, %f9; mul.f32 %f11, %f11, 0f3FB8AA3B; ex2.approx.f32 %f11, %f11;\n\
+         \x20   fma.rn.f32 %f7, %f7, %f10, %f11; mov.f32 %f6, %f9;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FAQ8_ACCV:\n\
+         \x20   setp.ge.u64 %p6, %rd18, %rd7; @%p6 bra L_FAQ8_JNEXT;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f12, [%rd20];\n\
+         \x20   add.u64 %rd21, %rd26, %rd18; ld.global.s8 %r4, [%rd21]; cvt.rn.f32.s32 %f13, %r4;\n\
+         \x20   shr.u64 %rd31, %rd18, 5; shl.b64 %rd31, %rd31, 1; add.u64 %rd31, %rd35, %rd31;\n\
+         \x20   ld.global.b16 %h1, [%rd31]; cvt.f32.f16 %f16, %h1; mul.f32 %f13, %f13, %f16;\n\
+         \x20   mul.f32 %f12, %f12, %f10; fma.rn.f32 %f12, %f11, %f13, %f12;\n\
+         \x20   st.shared.f32 [%rd20], %f12;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FAQ8_ACCV;\n\
+         L_FAQ8_JNEXT:\n\
+         \x20   add.u64 %rd22, %rd22, 1; bra L_FAQ8_JLOOP;\n\
+         L_FAQ8_NORM:\n\
+         \x20   rcp.rn.f32 %f14, %f7;\n\
+         \x20   cvt.u64.u32 %rd18, %r3;\n\
+         L_FAQ8_STORE:\n\
+         \x20   setp.ge.u64 %p7, %rd18, %rd7; @%p7 bra L_FAQ8_DONE;\n\
+         \x20   shl.b64 %rd19, %rd18, 2;\n\
+         \x20   add.u64 %rd20, %rd17, %rd19; ld.shared.f32 %f15, [%rd20];\n\
+         \x20   mul.f32 %f15, %f15, %f14;\n\
+         \x20   add.u64 %rd21, %rd4, %rd19; st.global.f32 [%rd21], %f15;\n\
+         \x20   add.u64 %rd18, %rd18, 32; bra L_FAQ8_STORE;\n\
+         L_FAQ8_DONE:\n\
+         \x20   ret;\n\
+         }}\n"
+    );
+}
+
+/// Detects a 1D race-free `gpu_grid` or `prange` kernel eligible for direct PTX lowering
+/// (1D `Slice`/`MutSlice` of uniform `f64` or `f32` + scalar params, single parallel loop).
+fn detect_cuda_1d_kernel<'a>(
+    func: &'a Function,
+    vt: &HashMap<String, Ty>,
+) -> Option<(Vec<(&'a str, &'a Expr)>, &'a str, &'a [Stmt], ElemTy)> {
+    let has_gpu = func
+        .requires
+        .iter()
+        .any(|(e, _)| matches!(e, Expr::Call { name, .. } if name == "gpu_grid"));
+
+    let mut elem: Option<ElemTy> = None;
+    let mut has_mut = false;
+    let mut bound_flt_vars: HashSet<&str> = HashSet::new();
+    for p in &func.params {
+        match p.ty {
+            Ty::Slice(e @ (ElemTy::F64 | ElemTy::F32)) => {
+                if let Some(prev) = elem {
+                    if prev != e {
+                        return None;
+                    }
+                } else {
+                    elem = Some(e);
+                }
+            }
+            Ty::MutSlice(e @ (ElemTy::F64 | ElemTy::F32)) => {
+                has_mut = true;
+                if let Some(prev) = elem {
+                    if prev != e {
+                        return None;
+                    }
+                } else {
+                    elem = Some(e);
+                }
+            }
+            Ty::F64 | Ty::F32 => {
+                bound_flt_vars.insert(p.name.as_str());
+            }
+            Ty::I64 | Ty::I32 => {}
+            _ => return None,
+        }
+    }
+    let elem_ty = elem?;
+    if !has_mut {
+        return None;
+    }
+
+    let mut pre_lets: Vec<(&'a str, &'a Expr)> = Vec::new();
+    for stmt in &func.body {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if matches!(vt.get(name), Some(Ty::F64 | Ty::F32))
+                    && is_ptx_scalar_expr(value)
+                    && expr_vars_bound(value, &bound_flt_vars)
+                {
+                    pre_lets.push((name.as_str(), value));
+                    bound_flt_vars.insert(name.as_str());
+                }
+            }
+            Stmt::ForRange {
+                var,
+                parallel,
+                body,
+                ..
+            } if *parallel || has_gpu => {
+                if body.iter().all(is_ptx_lowerable_stmt) {
+                    let mut scoped = bound_flt_vars.clone();
+                    let mut ok = true;
+                    for s in body {
+                        match s {
+                            Stmt::Let { name, value, .. } => {
+                                if !expr_vars_bound(value, &scoped) {
+                                    ok = false;
+                                    break;
+                                }
+                                scoped.insert(name.as_str());
+                            }
+                            Stmt::IndexAssign { value, .. } => {
+                                if !expr_vars_bound(value, &scoped) {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return Some((pre_lets, var.as_str(), body.as_slice(), elem_ty));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_ptx_scalar_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Var(_, _) => true,
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => is_ptx_scalar_expr(expr),
+        Expr::BinOp {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            lhs,
+            rhs,
+            ..
+        } => is_ptx_scalar_expr(lhs) && is_ptx_scalar_expr(rhs),
+        Expr::Call { name, args, .. } => match name.as_str() {
+            "max" | "min" if args.len() == 2 => {
+                is_ptx_scalar_expr(&args[0]) && is_ptx_scalar_expr(&args[1])
+            }
+            "abs" | "sqrt" | "exp" | "f64" | "f32" | "float" if args.len() == 1 => {
+                is_ptx_scalar_expr(&args[0])
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn expr_vars_bound(expr: &Expr, bound: &HashSet<&str>) -> bool {
+    match expr {
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Index { .. } => true,
+        Expr::Var(v, _) => bound.contains(v.as_str()),
+        Expr::UnaryOp { expr, .. } => expr_vars_bound(expr, bound),
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_vars_bound(lhs, bound) && expr_vars_bound(rhs, bound)
+        }
+        Expr::Call { args, .. } => args.iter().all(|a| expr_vars_bound(a, bound)),
+        _ => false,
+    }
+}
+
+fn is_ptx_lowerable_stmt(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Let { value, .. } => is_ptx_lowerable_expr(value),
+        Stmt::IndexAssign { value, .. } => is_ptx_lowerable_expr(value),
+        _ => false,
+    }
+}
+
+fn is_ptx_lowerable_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Var(_, _) => true,
+        Expr::Index { .. } => true,
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => is_ptx_lowerable_expr(expr),
+        Expr::BinOp {
+            op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div,
+            lhs,
+            rhs,
+            ..
+        } => is_ptx_lowerable_expr(lhs) && is_ptx_lowerable_expr(rhs),
+        Expr::Call { name, args, .. } => match name.as_str() {
+            "max" | "min" if args.len() == 2 => {
+                is_ptx_lowerable_expr(&args[0]) && is_ptx_lowerable_expr(&args[1])
+            }
+            "abs" | "sqrt" | "exp" | "f64" | "f32" | "float" if args.len() == 1 => {
+                is_ptx_lowerable_expr(&args[0])
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn emit_ptx_1d_kernel(
+    out: &mut String,
+    func: &Function,
+    pre_lets: &[(&str, &Expr)],
+    tid_var: &str,
+    body: &[Stmt],
+    elem_ty: ElemTy,
+    _vt: &HashMap<String, Ty>,
+) {
+    let (ptx_ty, reg_pfx, shift_bits) = match elem_ty {
+        ElemTy::F32 => ("f32", "%f", 2u32),
+        _ => ("f64", "%fd", 3u32),
+    };
+
+    let mut ptx_params = Vec::new();
+    for p in &func.params {
+        match p.ty {
+            Ty::Slice(_) | Ty::MutSlice(_) => {
+                ptx_params.push(format!(".param .u64 param_{}", p.name));
+            }
+            Ty::F64 => ptx_params.push(format!(".param .f64 param_{}", p.name)),
+            Ty::F32 => ptx_params.push(format!(".param .f32 param_{}", p.name)),
+            Ty::I64 => ptx_params.push(format!(".param .s64 param_{}", p.name)),
+            Ty::I32 => ptx_params.push(format!(".param .s32 param_{}", p.name)),
+            _ => {}
+        }
+    }
+    ptx_params.push(".param .s64 param_grid_n".into());
+
+    let _ = writeln!(
+        out,
+        ".visible .entry {}(\n    {}\n) {{",
+        func.name,
+        ptx_params.join(",\n    ")
+    );
+    let _ = writeln!(out, "    .reg .pred %p<4>;");
+    let _ = writeln!(out, "    .reg .b32  %r<8>;");
+    let _ = writeln!(out, "    .reg .b64  %rd<32>;");
+    let _ = writeln!(out, "    .reg .{ptx_ty}  {reg_pfx}<48>;");
+    if elem_ty == ElemTy::F64 {
+        let _ = writeln!(out, "    .reg .f32  %ft<4>;");
+    }
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    // Global thread id `{tid_var}` = ctaid.x * ntid.x + tid.x");
+    let _ = writeln!(out, "    mov.u32     %r1, %ctaid.x;");
+    let _ = writeln!(out, "    mov.u32     %r2, %ntid.x;");
+    let _ = writeln!(out, "    mov.u32     %r3, %tid.x;");
+    let _ = writeln!(out, "    mad.lo.s32  %r4, %r1, %r2, %r3;");
+    let _ = writeln!(out, "    cvt.s64.s32 %rd1, %r4;");
+    let _ = writeln!(out, "    ld.param.s64 %rd2, [param_grid_n];");
+    let _ = writeln!(out, "    setp.ge.s64 %p1, %rd1, %rd2;");
+    let _ = writeln!(out, "    @%p1 bra    DONE;");
+    let _ = writeln!(out, "    shl.b64     %rd3, %rd1, {shift_bits};");
+
+    let mut ptr_regs: HashMap<String, String> = HashMap::new();
+    let mut flt_regs: HashMap<String, String> = HashMap::new();
+    let mut next_rd = 4usize;
+    let mut next_flt = 1usize;
+
+    for p in &func.params {
+        match p.ty {
+            Ty::Slice(_) | Ty::MutSlice(_) => {
+                let r = format!("%rd{next_rd}");
+                next_rd += 1;
+                let _ = writeln!(out, "    ld.param.u64 {r}, [param_{}];", p.name);
+                ptr_regs.insert(p.name.clone(), r);
+            }
+            Ty::F64 if elem_ty == ElemTy::F64 => {
+                let r = format!("{reg_pfx}{next_flt}");
+                next_flt += 1;
+                let _ = writeln!(out, "    ld.param.f64 {r}, [param_{}];", p.name);
+                flt_regs.insert(p.name.clone(), r);
+            }
+            Ty::F32 if elem_ty == ElemTy::F32 => {
+                let r = format!("{reg_pfx}{next_flt}");
+                next_flt += 1;
+                let _ = writeln!(out, "    ld.param.f32 {r}, [param_{}];", p.name);
+                flt_regs.insert(p.name.clone(), r);
+            }
+            _ => {}
+        }
+    }
+
+    for (lname, lval) in pre_lets {
+        let r = emit_ptx_expr(
+            out,
+            lval,
+            elem_ty,
+            &ptr_regs,
+            &flt_regs,
+            &mut next_rd,
+            &mut next_flt,
+        );
+        flt_regs.insert((*lname).to_string(), r);
+    }
+
+    for stmt in body {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                let r = emit_ptx_expr(
+                    out,
+                    value,
+                    elem_ty,
+                    &ptr_regs,
+                    &flt_regs,
+                    &mut next_rd,
+                    &mut next_flt,
+                );
+                flt_regs.insert(name.clone(), r);
+            }
+            Stmt::IndexAssign { buf, value, .. } => {
+                let val_r = emit_ptx_expr(
+                    out,
+                    value,
+                    elem_ty,
+                    &ptr_regs,
+                    &flt_regs,
+                    &mut next_rd,
+                    &mut next_flt,
+                );
+                if let Some(base_r) = ptr_regs.get(buf) {
+                    let addr_r = format!("%rd{next_rd}");
+                    next_rd += 1;
+                    let _ = writeln!(out, "    add.u64     {addr_r}, {base_r}, %rd3;");
+                    let _ = writeln!(
+                        out,
+                        "    st.global.{ptx_ty} [{addr_r}], {val_r};    // PAR_RACE_FREE injective store"
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let _ = writeln!(out, "DONE:\n    ret;\n}}\n");
+}
+
+fn alloc_flt_reg(reg_pfx: &str, next_flt: &mut usize) -> String {
+    let r = format!("{reg_pfx}{}", *next_flt);
+    *next_flt += 1;
+    r
+}
+
+fn emit_ptx_expr(
+    out: &mut String,
+    expr: &Expr,
+    elem_ty: ElemTy,
+    ptr_regs: &HashMap<String, String>,
+    flt_regs: &HashMap<String, String>,
+    next_rd: &mut usize,
+    next_flt: &mut usize,
+) -> String {
+    let (ptx_ty, reg_pfx) = match elem_ty {
+        ElemTy::F32 => ("f32", "%f"),
+        _ => ("f64", "%fd"),
+    };
+    match expr {
+        Expr::Var(v, _) => flt_regs.get(v).cloned().unwrap_or_else(|| {
+            let r = alloc_flt_reg(reg_pfx, next_flt);
+            let _ = writeln!(out, "    mov.{ptx_ty}     {r}, 0.0;");
+            r
+        }),
+        Expr::Float(v, _) => {
+            let r = alloc_flt_reg(reg_pfx, next_flt);
+            let lit = if elem_ty == ElemTy::F32 {
+                format!("0f{:08X}", (*v as f32).to_bits())
+            } else {
+                format!("0d{:016X}", v.to_bits())
+            };
+            let _ = writeln!(out, "    mov.{ptx_ty}     {r}, {lit};");
+            r
+        }
+        Expr::Int(v, _) => {
+            let r = alloc_flt_reg(reg_pfx, next_flt);
+            let lit = if elem_ty == ElemTy::F32 {
+                format!("0f{:08X}", (*v as f32).to_bits())
+            } else {
+                format!("0d{:016X}", (*v as f64).to_bits())
+            };
+            let _ = writeln!(out, "    mov.{ptx_ty}     {r}, {lit};");
+            r
+        }
+        Expr::Index { buf, .. } => {
+            let r = alloc_flt_reg(reg_pfx, next_flt);
+            if let Some(base_r) = ptr_regs.get(buf) {
+                let addr_r = format!("%rd{}", *next_rd);
+                *next_rd += 1;
+                let _ = writeln!(out, "    add.u64     {addr_r}, {base_r}, %rd3;");
+                let _ = writeln!(out, "    ld.global.{ptx_ty} {r}, [{addr_r}];");
+            } else {
+                let _ = writeln!(out, "    mov.{ptx_ty}     {r}, 0.0;");
+            }
+            r
+        }
+        Expr::UnaryOp {
+            op: UnaryOp::Neg,
+            expr,
+            ..
+        } => {
+            let a = emit_ptx_expr(out, expr, elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+            let r = alloc_flt_reg(reg_pfx, next_flt);
+            let _ = writeln!(out, "    neg.{ptx_ty}     {r}, {a};");
+            r
+        }
+        Expr::BinOp { op, lhs, rhs, .. } => {
+            let a = emit_ptx_expr(out, lhs, elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+            let b = emit_ptx_expr(out, rhs, elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+            let r = alloc_flt_reg(reg_pfx, next_flt);
+            let inst = match op {
+                BinOp::Add => format!("add.{ptx_ty}"),
+                BinOp::Sub => format!("sub.{ptx_ty}"),
+                BinOp::Mul => format!("mul.{ptx_ty}"),
+                BinOp::Div => format!("div.rn.{ptx_ty}"),
+                _ => format!("add.{ptx_ty}"),
+            };
+            let _ = writeln!(out, "    {inst:<11} {r}, {a}, {b};");
+            r
+        }
+        Expr::Call { name, args, .. } => match name.as_str() {
+            "max" if args.len() == 2 => {
+                let a = emit_ptx_expr(out, &args[0], elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+                let b = emit_ptx_expr(out, &args[1], elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+                let r = alloc_flt_reg(reg_pfx, next_flt);
+                let _ = writeln!(out, "    max.{ptx_ty}     {r}, {a}, {b};");
+                r
+            }
+            "min" if args.len() == 2 => {
+                let a = emit_ptx_expr(out, &args[0], elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+                let b = emit_ptx_expr(out, &args[1], elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+                let r = alloc_flt_reg(reg_pfx, next_flt);
+                let _ = writeln!(out, "    min.{ptx_ty}     {r}, {a}, {b};");
+                r
+            }
+            "abs" if args.len() == 1 => {
+                let a = emit_ptx_expr(out, &args[0], elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+                let r = alloc_flt_reg(reg_pfx, next_flt);
+                let _ = writeln!(out, "    abs.{ptx_ty}     {r}, {a};");
+                r
+            }
+            "sqrt" if args.len() == 1 => {
+                let a = emit_ptx_expr(out, &args[0], elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+                let r = alloc_flt_reg(reg_pfx, next_flt);
+                let _ = writeln!(out, "    sqrt.rn.{ptx_ty} {r}, {a};");
+                r
+            }
+            "exp" if args.len() == 1 => {
+                let a = emit_ptx_expr(out, &args[0], elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+                let r = alloc_flt_reg(reg_pfx, next_flt);
+                if elem_ty == ElemTy::F32 {
+                    let s = alloc_flt_reg(reg_pfx, next_flt);
+                    let _ = writeln!(out, "    mul.f32     {s}, {a}, 0f3FB8AA3B;");
+                    let _ = writeln!(out, "    ex2.approx.f32 {r}, {s};");
+                } else {
+                    let _ = writeln!(out, "    // exp(f64) lowered via f32 log2e + ex2.approx");
+                    let _ = writeln!(out, "    cvt.rn.f32.f64 %ft1, {a};");
+                    let _ = writeln!(out, "    mul.f32        %ft1, %ft1, 0f3FB8AA3B;");
+                    let _ = writeln!(out, "    ex2.approx.f32 %ft1, %ft1;");
+                    let _ = writeln!(out, "    cvt.f64.f32    {r}, %ft1;");
+                }
+                r
+            }
+            "f64" | "f32" | "float" if args.len() == 1 => {
+                emit_ptx_expr(out, &args[0], elem_ty, ptr_regs, flt_regs, next_rd, next_flt)
+            }
+            _ => {
+                let r = alloc_flt_reg(reg_pfx, next_flt);
+                let _ = writeln!(out, "    mov.{ptx_ty}     {r}, 0.0;");
+                r
+            }
+        },
+        _ => {
+            let r = alloc_flt_reg(reg_pfx, next_flt);
+            let _ = writeln!(out, "    mov.{ptx_ty}     {r}, 0.0;");
+            r
+        }
+    }
+}
+
+fn c_escape_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 64);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n\"\n\""),
+            '\r' => {}
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn c_elem_ty(e: ElemTy) -> &'static str {
+    match e {
+        ElemTy::F64 => "double",
+        ElemTy::F32 => "float",
+        ElemTy::F16 => "uint16_t",
+        ElemTy::I64 => "int64_t",
+        ElemTy::I32 => "int32_t",
+        ElemTy::I8 => "int8_t",
+        ElemTy::U8 => "uint8_t",
+    }
+}
+
+fn c_ret_ty(ty: Ty) -> &'static str {
+    match ty {
+        Ty::F64 => "double",
+        Ty::F32 => "float",
+        Ty::I64 => "int64_t",
+        Ty::I32 => "int32_t",
+        Ty::Bool => "bool",
+        _ => "int64_t",
+    }
+}
+
+fn c_param_sig_and_args(func: &Function) -> (String, String) {
+    let mut sigs = Vec::new();
+    let mut args = Vec::new();
+    for p in &func.params {
+        match p.ty {
+            Ty::Slice(e) => {
+                sigs.push(format!("const {} *{}", c_elem_ty(e), p.name));
+                sigs.push(format!("size_t {}_len", p.name));
+                args.push(p.name.clone());
+                args.push(format!("{}_len", p.name));
+            }
+            Ty::MutSlice(e) => {
+                sigs.push(format!("{} *{}", c_elem_ty(e), p.name));
+                sigs.push(format!("size_t {}_len", p.name));
+                args.push(p.name.clone());
+                args.push(format!("{}_len", p.name));
+            }
+            Ty::Slice2D(e) => {
+                sigs.push(format!("const {} *{}", c_elem_ty(e), p.name));
+                sigs.push(format!("size_t {}_rows", p.name));
+                sigs.push(format!("size_t {}_cols", p.name));
+                args.push(p.name.clone());
+                args.push(format!("{}_rows", p.name));
+                args.push(format!("{}_cols", p.name));
+            }
+            Ty::MutSlice2D(e) => {
+                sigs.push(format!("{} *{}", c_elem_ty(e), p.name));
+                sigs.push(format!("size_t {}_rows", p.name));
+                sigs.push(format!("size_t {}_cols", p.name));
+                args.push(p.name.clone());
+                args.push(format!("{}_rows", p.name));
+                args.push(format!("{}_cols", p.name));
+            }
+            Ty::Slice3D(e) => {
+                sigs.push(format!("const {} *{}", c_elem_ty(e), p.name));
+                sigs.push(format!("size_t {}_d0", p.name));
+                sigs.push(format!("size_t {}_d1", p.name));
+                sigs.push(format!("size_t {}_d2", p.name));
+                args.push(p.name.clone());
+                args.push(format!("{}_d0", p.name));
+                args.push(format!("{}_d1", p.name));
+                args.push(format!("{}_d2", p.name));
+            }
+            Ty::MutSlice3D(e) => {
+                sigs.push(format!("{} *{}", c_elem_ty(e), p.name));
+                sigs.push(format!("size_t {}_d0", p.name));
+                sigs.push(format!("size_t {}_d1", p.name));
+                sigs.push(format!("size_t {}_d2", p.name));
+                args.push(p.name.clone());
+                args.push(format!("{}_d0", p.name));
+                args.push(format!("{}_d1", p.name));
+                args.push(format!("{}_d2", p.name));
+            }
+            Ty::F64 => {
+                sigs.push(format!("double {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::F32 => {
+                sigs.push(format!("float {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::F16 => {
+                sigs.push(format!("uint16_t {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::I64 => {
+                sigs.push(format!("int64_t {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::I32 => {
+                sigs.push(format!("int32_t {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::I8 => {
+                sigs.push(format!("int8_t {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::U8 => {
+                sigs.push(format!("uint8_t {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::Bool => {
+                sigs.push(format!("bool {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::Void => {}
+        }
+    }
+    for (idx, &t) in func.ret_tuple.iter().enumerate() {
+        sigs.push(format!("{} *_pyr_ret_{idx}", c_ret_ty(t)));
+        args.push(format!("_pyr_ret_{idx}"));
+    }
+    (sigs.join(", "), args.join(", "))
+}
+
+fn emit_cuda_c_runtime(
+    module: &Module,
+    ptx_src: &str,
+    ptx_sha256: &str,
+    gpu_kernel_names: &[String],
+    gpu_kinds: &HashMap<String, CudaKernelKind>,
+) -> String {
+    let mut out = String::new();
+    let escaped_ptx = c_escape_string_literal(ptx_src);
+    let ptx_len = ptx_src.len();
+
+    let _ = writeln!(
+        &mut out,
+        "/*\n\
+         * Nytro v3.0.0 - Zero-Dependency Dynamic `libcuda` Driver API PTX Runtime\n\
+         * Loads `libcuda.so.1` via `dlopen` (zero CUDA SDK headers), JIT-loads verified PTX,\n\
+         * caches persistent VRAM pinned weights/KV pools, supports deferred-sync batching,\n\
+         * and falls back transparently to verified C11 CPU kernels when no NVIDIA GPU exists.\n\
+         */\n\
+         #ifdef _WIN32\n\
+         #define WIN32_LEAN_AND_MEAN\n\
+         #include <windows.h>\n\
+         #define pyr_cuda_dlopen(p) ((void *)LoadLibraryA(p))\n\
+         #define pyr_cuda_dlsym(h, s) ((void *)GetProcAddress((HMODULE)(h), (s)))\n\
+         #else\n\
+         #include <dlfcn.h>\n\
+         #define pyr_cuda_dlopen(p) dlopen((p), RTLD_LAZY)\n\
+         #define pyr_cuda_dlsym(h, s) dlsym((h), (s))\n\
+         #endif\n\
+         #include <stdio.h>\n\n\
+         typedef int PyrCUresult;\n\
+         typedef int PyrCUdevice;\n\
+         typedef void *PyrCUcontext;\n\
+         typedef void *PyrCUmodule;\n\
+         typedef void *PyrCUfunction;\n\
+         typedef void *PyrCUstream;\n\
+         typedef void *PyrCUgraph;\n\
+         typedef void *PyrCUgraphExec;\n\
+         typedef uint64_t PyrCUdeviceptr;\n\
+         typedef PyrCUresult (*pyr_cuInit_t)(unsigned int);\n\
+         typedef PyrCUresult (*pyr_cuDeviceGet_t)(PyrCUdevice *, int);\n\
+         typedef PyrCUresult (*pyr_cuDeviceGetName_t)(char *, int, PyrCUdevice);\n\
+         typedef PyrCUresult (*pyr_cuCtxCreate_t)(PyrCUcontext *, unsigned int, PyrCUdevice);\n\
+         typedef PyrCUresult (*pyr_cuCtxGetCurrent_t)(PyrCUcontext *);\n\
+         typedef PyrCUresult (*pyr_cuCtxSetCurrent_t)(PyrCUcontext);\n\
+         typedef PyrCUresult (*pyr_cuDevicePrimaryCtxRetain_t)(PyrCUcontext *, PyrCUdevice);\n\
+         typedef PyrCUresult (*pyr_cuModuleLoadDataEx_t)(PyrCUmodule *, const void *, unsigned int, int *, void **);\n\
+         typedef PyrCUresult (*pyr_cuModuleGetFunction_t)(PyrCUfunction *, PyrCUmodule, const char *);\n\
+         typedef PyrCUresult (*pyr_cuMemAlloc_t)(PyrCUdeviceptr *, size_t);\n\
+         typedef PyrCUresult (*pyr_cuMemcpyHtoD_t)(PyrCUdeviceptr, const void *, size_t);\n\
+         typedef PyrCUresult (*pyr_cuMemcpyDtoH_t)(void *, PyrCUdeviceptr, size_t);\n\
+         typedef PyrCUresult (*pyr_cuLaunchKernel_t)(PyrCUfunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, void *, void **, void **);\n\
+         typedef PyrCUresult (*pyr_cuCtxSynchronize_t)(void);\n\
+         typedef PyrCUresult (*pyr_cuMemFree_t)(PyrCUdeviceptr);\n\
+         typedef PyrCUresult (*pyr_cuStreamCreate_t)(PyrCUstream *, unsigned int);\n\
+         typedef PyrCUresult (*pyr_cuStreamSynchronize_t)(PyrCUstream);\n\
+         typedef PyrCUresult (*pyr_cuStreamBeginCapture_t)(PyrCUstream, unsigned int);\n\
+         typedef PyrCUresult (*pyr_cuStreamEndCapture_t)(PyrCUstream, PyrCUgraph *);\n\
+         typedef PyrCUresult (*pyr_cuGraphInstantiateWithFlags_t)(PyrCUgraphExec *, PyrCUgraph, uint64_t);\n\
+         typedef PyrCUresult (*pyr_cuGraphLaunch_t)(PyrCUgraphExec, PyrCUstream);\n\
+         typedef PyrCUresult (*pyr_cuGraphDestroy_t)(PyrCUgraph);\n\
+         typedef PyrCUresult (*pyr_cuGraphExecDestroy_t)(PyrCUgraphExec);\n\n\
+         static const char PYR_PTX_SRC[] =\n{escaped_ptx};\n\
+         static const size_t PYR_PTX_BYTES = {ptx_len};\n\
+         static const char PYR_PTX_SHA256[] = \"{ptx_sha256}\";\n\n\
+         static int g_cuda_inited = 0;\n\
+         static int g_cuda_avail = 0;\n\
+         static char g_cuda_dev_name[128] = \"none\";\n\
+         static char g_cuda_last_err[256] = \"\";\n\
+         static uint64_t g_cuda_dispatches = 0;\n\
+         static uint64_t g_cuda_cpu_fallbacks = 0;\n\
+         static uint64_t g_cuda_batch_commits = 0;\n\
+         static uint64_t g_cuda_graphs_captured = 0;\n\
+         static uint64_t g_cuda_graph_replays = 0;\n\
+         static int g_cuda_batch_depth = 0;\n\
+         static int g_cuda_capturing = 0;\n\
+         static int g_cuda_graphs_supported = 0;\n\
+         static void *g_cuda_dl = NULL;\n\
+         static PyrCUcontext g_cuda_ctx = NULL;\n\
+         static PyrCUmodule g_cuda_mod = NULL;\n\
+         static PyrCUstream g_cuda_stream = NULL;\n\
+         static pyr_cuStreamCreate_t p_cuStreamCreate = NULL;\n\
+         static pyr_cuStreamSynchronize_t p_cuStreamSynchronize = NULL;\n\
+         static pyr_cuStreamBeginCapture_t p_cuStreamBeginCapture = NULL;\n\
+         static pyr_cuStreamEndCapture_t p_cuStreamEndCapture = NULL;\n\
+         static pyr_cuGraphInstantiateWithFlags_t p_cuGraphInstantiateWithFlags = NULL;\n\
+         static pyr_cuGraphLaunch_t p_cuGraphLaunch = NULL;\n\
+         static pyr_cuGraphDestroy_t p_cuGraphDestroy = NULL;\n\
+         static pyr_cuGraphExecDestroy_t p_cuGraphExecDestroy = NULL;\n\
+         #define PYR_CUDA_GRAPH_CAP 64\n\
+         typedef struct {{ int active; int64_t key; PyrCUgraphExec exec; }} PyrCudaGraphEntry;\n\
+         static PyrCudaGraphEntry g_cuda_graphs[PYR_CUDA_GRAPH_CAP];\n\
+         static pyr_cuInit_t p_cuInit = NULL;\n\
+         static pyr_cuDeviceGet_t p_cuDeviceGet = NULL;\n\
+         static pyr_cuDeviceGetName_t p_cuDeviceGetName = NULL;\n\
+         static pyr_cuCtxCreate_t p_cuCtxCreate = NULL;\n\
+         static pyr_cuCtxGetCurrent_t p_cuCtxGetCurrent = NULL;\n\
+         static pyr_cuCtxSetCurrent_t p_cuCtxSetCurrent = NULL;\n\
+         static pyr_cuDevicePrimaryCtxRetain_t p_cuDevicePrimaryCtxRetain = NULL;\n\
+         static pyr_cuModuleLoadDataEx_t p_cuModuleLoadDataEx = NULL;\n\
+         static pyr_cuModuleGetFunction_t p_cuModuleGetFunction = NULL;\n\
+         static pyr_cuMemAlloc_t p_cuMemAlloc = NULL;\n\
+         static pyr_cuMemcpyHtoD_t p_cuMemcpyHtoD = NULL;\n\
+         static pyr_cuMemcpyDtoH_t p_cuMemcpyDtoH = NULL;\n\
+         static pyr_cuLaunchKernel_t p_cuLaunchKernel = NULL;\n\
+         static pyr_cuCtxSynchronize_t p_cuCtxSynchronize = NULL;\n\
+         static pyr_cuMemFree_t p_cuMemFree = NULL;\n\n\
+         /* Persistent GPU VRAM Pinning Table (open-addressed hash table, O(1) lookup) */\n\
+         #define PYR_CUDA_PIN_CAP 4096\n\
+         typedef struct {{\n\
+             const void *host_ptr;\n\
+             size_t bytes;\n\
+             PyrCUdeviceptr dptr;\n\
+             int device_only;\n\
+             Py_buffer view;\n\
+             int active;\n\
+         }} PyrCudaPinEntry;\n\
+         static PyrCudaPinEntry g_cuda_pins[PYR_CUDA_PIN_CAP];\n\
+         static size_t g_cuda_pin_count = 0;\n\
+         static size_t g_cuda_pin_bytes = 0;\n\n\
+         static size_t pyr_cuda_pin_hash(const void *p) {{\n\
+             uintptr_t x = (uintptr_t)p;\n\
+             x ^= x >> 16; x *= (uintptr_t)0x45d9f3bu; x ^= x >> 16;\n\
+             return (size_t)(x & (PYR_CUDA_PIN_CAP - 1));\n\
+         }}\n\n\
+         static PyrCudaPinEntry *pyr_cuda_pin_find_range(const void *hptr, size_t bytes, PyrCUdeviceptr *out_dptr) {{\n\
+             if (g_cuda_pin_count == 0 || !hptr) return NULL;\n\
+             size_t slot = pyr_cuda_pin_hash(hptr);\n\
+             for (size_t i = 0; i < PYR_CUDA_PIN_CAP; i++) {{\n\
+                 PyrCudaPinEntry *e = &g_cuda_pins[(slot + i) & (PYR_CUDA_PIN_CAP - 1)];\n\
+                 if (e->active == 0) break;\n\
+                 if (e->active == 1 && e->host_ptr == hptr && e->bytes >= bytes) {{\n\
+                     if (out_dptr) *out_dptr = e->dptr;\n\
+                     return e;\n\
+                 }}\n\
+             }}\n\
+             uintptr_t p0 = (uintptr_t)hptr;\n\
+             uintptr_t p1 = p0 + bytes;\n\
+             if (p1 < p0) return NULL;\n\
+             for (size_t i = 0; i < PYR_CUDA_PIN_CAP; i++) {{\n\
+                 PyrCudaPinEntry *e = &g_cuda_pins[i];\n\
+                 if (e->active != 1) continue;\n\
+                 uintptr_t e0 = (uintptr_t)e->host_ptr;\n\
+                 uintptr_t e1 = e0 + e->bytes;\n\
+                 if (p0 >= e0 && p1 <= e1) {{\n\
+                     if (out_dptr) *out_dptr = e->dptr + (PyrCUdeviceptr)(p0 - e0);\n\
+                     return e;\n\
+                 }}\n\
+             }}\n\
+             return NULL;\n\
+         }}\n\n\
+         static PyrCUdeviceptr pyr_cuda_acquire_ro(const void *hptr, size_t bytes, int *was_pinned) {{\n\
+             PyrCUdeviceptr dp = 0;\n\
+             PyrCudaPinEntry *e = pyr_cuda_pin_find_range(hptr, bytes, &dp);\n\
+             if (e) {{ *was_pinned = 1; return dp; }}\n\
+             *was_pinned = 0;\n\
+             PyrCUdeviceptr d = 0;\n\
+             if (p_cuMemAlloc(&d, bytes) != 0) return 0;\n\
+             if (p_cuMemcpyHtoD(d, hptr, bytes) != 0) {{ p_cuMemFree(d); return 0; }}\n\
+             return d;\n\
+         }}\n\n\
+         static PyrCUdeviceptr pyr_cuda_acquire_wo(void *hptr, size_t bytes, int copy_in, int *pin_mode) {{\n\
+             PyrCUdeviceptr dp = 0;\n\
+             PyrCudaPinEntry *e = pyr_cuda_pin_find_range(hptr, bytes, &dp);\n\
+             if (e) {{\n\
+                 *pin_mode = e->device_only ? 2 : 1;\n\
+                 if (copy_in && !e->device_only) p_cuMemcpyHtoD(dp, hptr, bytes);\n\
+                 return dp;\n\
+             }}\n\
+             *pin_mode = 0;\n\
+             PyrCUdeviceptr d = 0;\n\
+             if (p_cuMemAlloc(&d, bytes) != 0) return 0;\n\
+             if (copy_in && p_cuMemcpyHtoD(d, hptr, bytes) != 0) {{ p_cuMemFree(d); return 0; }}\n\
+             return d;\n\
+         }}\n\n\
+         static void pyr_cuda_release_ro(PyrCUdeviceptr d, int was_pinned) {{\n\
+             if (!was_pinned && d) p_cuMemFree(d);\n\
+         }}\n\n\
+         static void pyr_cuda_release_wo(void *hptr, PyrCUdeviceptr d, size_t bytes, int pin_mode, int ok) {{\n\
+             if (ok && pin_mode != 2 && d) p_cuMemcpyDtoH(hptr, d, bytes);\n\
+             if (pin_mode == 0 && d) p_cuMemFree(d);\n\
+         }}\n\n\
+         static PyrCUresult pyr_cuda_maybe_sync(PyrCUresult lr) {{\n\
+             if (lr != 0) return lr;\n\
+             if (g_cuda_batch_depth > 0 || g_cuda_capturing) return 0;\n\
+             if (g_cuda_stream && p_cuStreamSynchronize) return p_cuStreamSynchronize(g_cuda_stream);\n\
+             return p_cuCtxSynchronize();\n\
+         }}\n\n\
+         static int pyr_cuda_init(void) {{\n\
+             if (g_cuda_inited) {{\n\
+                 if (g_cuda_avail && g_cuda_ctx && p_cuCtxSetCurrent) {{\n\
+                     PyrCUcontext cur = NULL;\n\
+                     if (!p_cuCtxGetCurrent || p_cuCtxGetCurrent(&cur) != 0 || cur != g_cuda_ctx) {{\n\
+                         p_cuCtxSetCurrent(g_cuda_ctx);\n\
+                     }}\n\
+                 }}\n\
+                 return g_cuda_avail;\n\
+             }}\n\
+             g_cuda_inited = 1;\n\
+             const char *env_lib = getenv(\"NYTRO_CUDA_LIB\");\n\
+             #ifdef _WIN32\n\
+             const char *candidates[5] = {{\n\
+                 (env_lib && env_lib[0]) ? env_lib : NULL,\n\
+                 \"nvcuda.dll\",\n\
+                 \"C:\\\\Windows\\\\System32\\\\nvcuda.dll\",\n\
+                 NULL,\n\
+                 NULL\n\
+             }};\n\
+             #else\n\
+             const char *candidates[5] = {{\n\
+                 (env_lib && env_lib[0]) ? env_lib : NULL,\n\
+                 \"libcuda.so.1\",\n\
+                 \"libcuda.so\",\n\
+                 \"/usr/lib/x86_64-linux-gnu/libcuda.so.1\",\n\
+                 \"/usr/local/cuda/lib64/stubs/libcuda.so\"\n\
+             }};\n\
+             #endif\n\
+             for (int i = 0; i < 5; i++) {{\n\
+                 if (!candidates[i]) continue;\n\
+                 g_cuda_dl = pyr_cuda_dlopen(candidates[i]);\n\
+                 if (g_cuda_dl) break;\n\
+             }}\n\
+             if (!g_cuda_dl) {{\n\
+                 snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"libcuda/nvcuda not found (transparent C11 fallback active)\");\n\
+                 return 0;\n\
+             }}\n\
+             p_cuInit = (pyr_cuInit_t)pyr_cuda_dlsym(g_cuda_dl, \"cuInit\");\n\
+             p_cuDeviceGet = (pyr_cuDeviceGet_t)pyr_cuda_dlsym(g_cuda_dl, \"cuDeviceGet\");\n\
+             p_cuDeviceGetName = (pyr_cuDeviceGetName_t)pyr_cuda_dlsym(g_cuda_dl, \"cuDeviceGetName\");\n\
+             p_cuCtxCreate = (pyr_cuCtxCreate_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxCreate_v2\");\n\
+             if (!p_cuCtxCreate) p_cuCtxCreate = (pyr_cuCtxCreate_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxCreate\");\n\
+             p_cuCtxGetCurrent = (pyr_cuCtxGetCurrent_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxGetCurrent\");\n\
+             p_cuCtxSetCurrent = (pyr_cuCtxSetCurrent_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxSetCurrent\");\n\
+             p_cuDevicePrimaryCtxRetain = (pyr_cuDevicePrimaryCtxRetain_t)pyr_cuda_dlsym(g_cuda_dl, \"cuDevicePrimaryCtxRetain\");\n\
+             p_cuModuleLoadDataEx = (pyr_cuModuleLoadDataEx_t)pyr_cuda_dlsym(g_cuda_dl, \"cuModuleLoadDataEx\");\n\
+             p_cuModuleGetFunction = (pyr_cuModuleGetFunction_t)pyr_cuda_dlsym(g_cuda_dl, \"cuModuleGetFunction\");\n\
+             p_cuMemAlloc = (pyr_cuMemAlloc_t)pyr_cuda_dlsym(g_cuda_dl, \"cuMemAlloc_v2\");\n\
+             if (!p_cuMemAlloc) p_cuMemAlloc = (pyr_cuMemAlloc_t)pyr_cuda_dlsym(g_cuda_dl, \"cuMemAlloc\");\n\
+             p_cuMemcpyHtoD = (pyr_cuMemcpyHtoD_t)pyr_cuda_dlsym(g_cuda_dl, \"cuMemcpyHtoD_v2\");\n\
+             if (!p_cuMemcpyHtoD) p_cuMemcpyHtoD = (pyr_cuMemcpyHtoD_t)pyr_cuda_dlsym(g_cuda_dl, \"cuMemcpyHtoD\");\n\
+             p_cuMemcpyDtoH = (pyr_cuMemcpyDtoH_t)pyr_cuda_dlsym(g_cuda_dl, \"cuMemcpyDtoH_v2\");\n\
+             if (!p_cuMemcpyDtoH) p_cuMemcpyDtoH = (pyr_cuMemcpyDtoH_t)pyr_cuda_dlsym(g_cuda_dl, \"cuMemcpyDtoH\");\n\
+             p_cuLaunchKernel = (pyr_cuLaunchKernel_t)pyr_cuda_dlsym(g_cuda_dl, \"cuLaunchKernel\");\n\
+             p_cuCtxSynchronize = (pyr_cuCtxSynchronize_t)pyr_cuda_dlsym(g_cuda_dl, \"cuCtxSynchronize\");\n\
+             p_cuMemFree = (pyr_cuMemFree_t)pyr_cuda_dlsym(g_cuda_dl, \"cuMemFree_v2\");\n\
+             if (!p_cuMemFree) p_cuMemFree = (pyr_cuMemFree_t)pyr_cuda_dlsym(g_cuda_dl, \"cuMemFree\");\n\
+             p_cuStreamCreate = (pyr_cuStreamCreate_t)pyr_cuda_dlsym(g_cuda_dl, \"cuStreamCreate\");\n\
+             p_cuStreamSynchronize = (pyr_cuStreamSynchronize_t)pyr_cuda_dlsym(g_cuda_dl, \"cuStreamSynchronize\");\n\
+             p_cuStreamBeginCapture = (pyr_cuStreamBeginCapture_t)pyr_cuda_dlsym(g_cuda_dl, \"cuStreamBeginCapture_v2\");\n\
+             if (!p_cuStreamBeginCapture) p_cuStreamBeginCapture = (pyr_cuStreamBeginCapture_t)pyr_cuda_dlsym(g_cuda_dl, \"cuStreamBeginCapture\");\n\
+             p_cuStreamEndCapture = (pyr_cuStreamEndCapture_t)pyr_cuda_dlsym(g_cuda_dl, \"cuStreamEndCapture\");\n\
+             p_cuGraphInstantiateWithFlags = (pyr_cuGraphInstantiateWithFlags_t)pyr_cuda_dlsym(g_cuda_dl, \"cuGraphInstantiateWithFlags\");\n\
+             p_cuGraphLaunch = (pyr_cuGraphLaunch_t)pyr_cuda_dlsym(g_cuda_dl, \"cuGraphLaunch\");\n\
+             p_cuGraphDestroy = (pyr_cuGraphDestroy_t)pyr_cuda_dlsym(g_cuda_dl, \"cuGraphDestroy\");\n\
+             p_cuGraphExecDestroy = (pyr_cuGraphExecDestroy_t)pyr_cuda_dlsym(g_cuda_dl, \"cuGraphExecDestroy\");\n\
+             if (!p_cuInit || !p_cuDeviceGet || !p_cuDeviceGetName || !p_cuCtxCreate ||\n\
+                 !p_cuModuleLoadDataEx || !p_cuModuleGetFunction || !p_cuMemAlloc ||\n\
+                 !p_cuMemcpyHtoD || !p_cuMemcpyDtoH || !p_cuLaunchKernel || !p_cuCtxSynchronize || !p_cuMemFree) {{\n\
+                 snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"libcuda missing required driver symbols\");\n\
+                 return 0;\n\
+             }}\n\
+             if (p_cuInit(0) != 0) {{\n\
+                 snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuInit(0) failed\");\n\
+                 return 0;\n\
+             }}\n\
+             PyrCUdevice dev = 0;\n\
+             if (p_cuDeviceGet(&dev, 0) != 0) {{\n\
+                 snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuDeviceGet(0) failed\");\n\
+                 return 0;\n\
+             }}\n\
+             p_cuDeviceGetName(g_cuda_dev_name, (int)sizeof(g_cuda_dev_name), dev);\n\
+             PyrCUcontext cur_ctx = NULL;\n\
+             if (p_cuDevicePrimaryCtxRetain && p_cuCtxSetCurrent && p_cuDevicePrimaryCtxRetain(&g_cuda_ctx, dev) == 0 && g_cuda_ctx != NULL) {{\n\
+                 p_cuCtxSetCurrent(g_cuda_ctx);\n\
+             }} else if (p_cuCtxGetCurrent && p_cuCtxGetCurrent(&cur_ctx) == 0 && cur_ctx != NULL) {{\n\
+                 g_cuda_ctx = cur_ctx;\n\
+             }} else if (p_cuCtxCreate(&g_cuda_ctx, 0, dev) != 0) {{\n\
+                 snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuCtxCreate failed\");\n\
+                 return 0;\n\
+             }}\n\
+             char jit_err_buf[512];\n\
+             jit_err_buf[0] = '\\0';\n\
+             int jit_opts[2] = {{ 5, 6 }};\n\
+             void *jit_vals[2] = {{ (void *)jit_err_buf, (void *)(uintptr_t)sizeof(jit_err_buf) }};\n\
+             PyrCUresult _mod_rc = p_cuModuleLoadDataEx(&g_cuda_mod, PYR_PTX_SRC, 2, jit_opts, jit_vals);\n\
+             if (_mod_rc != 0) {{\n\
+                 if (jit_err_buf[0]) {{\n\
+                     snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuModuleLoadDataEx(PTX) rc=%d: %.180s\", _mod_rc, jit_err_buf);\n\
+                 }} else {{\n\
+                     snprintf(g_cuda_last_err, sizeof(g_cuda_last_err), \"cuModuleLoadDataEx(PTX) failed (rc=%d)\", _mod_rc);\n\
+                 }}\n\
+                 return 0;\n\
+             }}\n\
+             if (p_cuStreamCreate && p_cuStreamSynchronize) {{\n\
+                 /* Use CU_STREAM_DEFAULT (0u) rather than CU_STREAM_NON_BLOCKING (1u) so default-stream cuMemcpyHtoD/DtoH\n\
+                    automatically serialize with kernel launches on g_cuda_stream while retaining full CUDA Graph capture support. */\n\
+                 if (p_cuStreamCreate(&g_cuda_stream, 0u) != 0) g_cuda_stream = NULL;\n\
+             }}\n\
+             g_cuda_graphs_supported = (g_cuda_stream && p_cuStreamBeginCapture && p_cuStreamEndCapture &&\n\
+                 p_cuGraphInstantiateWithFlags && p_cuGraphLaunch && p_cuGraphDestroy && p_cuGraphExecDestroy) ? 1 : 0;\n\
+             g_cuda_avail = 1;\n\
+             return 1;\n\
+         }}\n"
+    );
+
+    // Emit cached PyrCUfunction handles + wrapper dispatchers `nytro_fn_<name>`
+    for func in &module.functions {
+        let (sig, call_args) = c_param_sig_and_args(func);
+        let is_void_ret = !func.ret_tuple.is_empty() || func.ret_ty == Ty::Void;
+        let ret = if is_void_ret { "void" } else { c_ret_ty(func.ret_ty) };
+        let kind_opt = gpu_kinds.get(&func.name);
+        let fn_cache = format!("g_cu_fn_{}", func.name);
+
+        if kind_opt.is_some() {
+            let _ = writeln!(&mut out, "static PyrCUfunction {fn_cache} = NULL;");
+        }
+        let _ = writeln!(&mut out, "static {ret} nytro_fn_{}({sig}) {{", func.name);
+        match kind_opt {
+            Some(CudaKernelKind::RmsNorm2D { x_buf, w_buf, out_buf, eps_var }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {x_buf}_cols > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bw = {w_buf}_len * sizeof(float);\n\
+                     \x20           int _px = 0, _pw = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dw = pyr_cuda_acquire_ro({w_buf}, _bw, &_pw);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bx, 0, &_po);\n\
+                     \x20           uint64_t _r64 = (uint64_t){x_buf}_rows, _c64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dw, &_do, &{eps_var}, &_r64, &_c64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_r64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_r64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::AddBias2D { x_buf, b_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {x_buf}_cols > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bb = {b_buf}_len * sizeof(float);\n\
+                     \x20           int _px = 0, _pb = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _db = pyr_cuda_acquire_ro({b_buf}, _bb, &_pb);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bx, 0, &_po);\n\
+                     \x20           uint64_t _r64 = (uint64_t){x_buf}_rows, _c64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_db, &_do, &_r64, &_c64 }};\n\
+                     \x20           unsigned int _gx = (unsigned int)((_c64 + 255) / 256);\n\
+                     \x20           PyrCUresult _lr = (_dx && _db && _do) ? p_cuLaunchKernel({fn_cache}, _gx, (unsigned int)_r64, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_db, _pb);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_r64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4_0Gemv { w_buf, scales_buf, x_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {w_buf}_rows > 0 && {x_buf}_len >= 8 && ({x_buf}_len & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bw = {w_buf}_rows * {w_buf}_cols;\n\
+                     \x20           size_t _bs = {scales_buf}_rows * {scales_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bx = {x_buf}_len * sizeof(float);\n\
+                     \x20           size_t _bo = {out_buf}_len * sizeof(float);\n\
+                     \x20           int _pw = 0, _ps = 0, _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dw = pyr_cuda_acquire_ro({w_buf}, _bw, &_pw);\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({scales_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){w_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dw, &_ds, &_dx, &_do, &_m64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dw && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4_0Gemm { x_buf, w_buf, scales_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {w_buf}_rows > 0 && ({x_buf}_cols & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bw = {w_buf}_rows * {w_buf}_cols;\n\
+                     \x20           size_t _bs = {scales_buf}_rows * {scales_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bo = {out_buf}_rows * {out_buf}_cols * sizeof(float);\n\
+                     \x20           int _px = 0, _pw = 0, _ps = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dw = pyr_cuda_acquire_ro({w_buf}, _bw, &_pw);\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({scales_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){w_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dw, &_ds, &_do, &_t64, &_m64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})(_t64 * _m64); }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4_0GateUpSwigluGemv { wg_buf, sg_buf, wu_buf, su_buf, x_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {wg_buf}_rows > 0 && ({x_buf}_len & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bw = {wg_buf}_rows * {wg_buf}_cols;\n\
+                     \x20           size_t _bs = {sg_buf}_rows * {sg_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bx = {x_buf}_len * sizeof(float);\n\
+                     \x20           size_t _bo = {out_buf}_len * sizeof(float);\n\
+                     \x20           int _pwg = 0, _psg = 0, _pwu = 0, _psu = 0, _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dwg = pyr_cuda_acquire_ro({wg_buf}, _bw, &_pwg);\n\
+                     \x20           PyrCUdeviceptr _dsg = pyr_cuda_acquire_ro({sg_buf}, _bs, &_psg);\n\
+                     \x20           PyrCUdeviceptr _dwu = pyr_cuda_acquire_ro({wu_buf}, _bw, &_pwu);\n\
+                     \x20           PyrCUdeviceptr _dsu = pyr_cuda_acquire_ro({su_buf}, _bs, &_psu);\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _do  = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _m64 = (uint64_t){wg_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){wg_buf}_cols, _sc64 = (uint64_t){sg_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dwg, &_dsg, &_dwu, &_dsu, &_dx, &_do, &_m64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dwg && _dsg && _dwu && _dsu && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dwg, _pwg); pyr_cuda_release_ro(_dsg, _psg);\n\
+                     \x20           pyr_cuda_release_ro(_dwu, _pwu); pyr_cuda_release_ro(_dsu, _psu); pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4_0QkvGemv { wq_buf, sq_buf, wk_buf, sk_buf, wv_buf, sv_buf, x_buf, qo_buf, ko_buf, vo_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {wq_buf}_rows > 0 && ({x_buf}_len & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bwq = {wq_buf}_rows * {wq_buf}_cols, _bsq = {sq_buf}_rows * {sq_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bwk = {wk_buf}_rows * {wk_buf}_cols, _bsk = {sk_buf}_rows * {sk_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bx = {x_buf}_len * sizeof(float);\n\
+                     \x20           size_t _bqo = {qo_buf}_len * sizeof(float), _bko = {ko_buf}_len * sizeof(float);\n\
+                     \x20           int _pwq=0,_psq=0,_pwk=0,_psk=0,_pwv=0,_psv=0,_px=0,_pqo=0,_pko=0,_pvo=0;\n\
+                     \x20           PyrCUdeviceptr _dwq = pyr_cuda_acquire_ro({wq_buf}, _bwq, &_pwq);\n\
+                     \x20           PyrCUdeviceptr _dsq = pyr_cuda_acquire_ro({sq_buf}, _bsq, &_psq);\n\
+                     \x20           PyrCUdeviceptr _dwk = pyr_cuda_acquire_ro({wk_buf}, _bwk, &_pwk);\n\
+                     \x20           PyrCUdeviceptr _dsk = pyr_cuda_acquire_ro({sk_buf}, _bsk, &_psk);\n\
+                     \x20           PyrCUdeviceptr _dwv = pyr_cuda_acquire_ro({wv_buf}, _bwk, &_pwv);\n\
+                     \x20           PyrCUdeviceptr _dsv = pyr_cuda_acquire_ro({sv_buf}, _bsk, &_psv);\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dqo = pyr_cuda_acquire_wo({qo_buf}, _bqo, 0, &_pqo);\n\
+                     \x20           PyrCUdeviceptr _dko = pyr_cuda_acquire_wo({ko_buf}, _bko, 0, &_pko);\n\
+                     \x20           PyrCUdeviceptr _dvo = pyr_cuda_acquire_wo({vo_buf}, _bko, 0, &_pvo);\n\
+                     \x20           uint64_t _mq64 = (uint64_t){wq_buf}_rows, _mkv64 = (uint64_t){wk_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){wq_buf}_cols, _sc64 = (uint64_t){sq_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dwq, &_dsq, &_dwk, &_dsk, &_dwv, &_dsv, &_dx, &_dqo, &_dko, &_dvo, &_mq64, &_mkv64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dwq && _dsq && _dwk && _dsk && _dwv && _dsv && _dx && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({qo_buf}, _dqo, _bqo, _pqo, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({ko_buf}, _dko, _bko, _pko, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({vo_buf}, _dvo, _bko, _pvo, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dwq, _pwq); pyr_cuda_release_ro(_dsq, _psq);\n\
+                     \x20           pyr_cuda_release_ro(_dwk, _pwk); pyr_cuda_release_ro(_dsk, _psk);\n\
+                     \x20           pyr_cuda_release_ro(_dwv, _pwv); pyr_cuda_release_ro(_dsv, _psv); pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_mq64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q8_0Gemv { w_buf, scales_buf, x_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {w_buf}_rows > 0 && ({x_buf}_len & 3) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bw = {w_buf}_rows * {w_buf}_cols;\n\
+                     \x20           size_t _bs = {scales_buf}_rows * {scales_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bx = {x_buf}_len * sizeof(float), _bo = {out_buf}_len * sizeof(float);\n\
+                     \x20           int _pw = 0, _ps = 0, _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dw = pyr_cuda_acquire_ro({w_buf}, _bw, &_pw);\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({scales_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_len, _sc64 = (uint64_t){scales_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dw, &_ds, &_dx, &_do, &_m64, &_k64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dw && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q6KGemv { wql_buf, wqh_buf, scales_buf, x_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {wql_buf}_rows > 0 && {x_buf}_len > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bql = {wql_buf}_rows * {wql_buf}_cols, _bqh = {wqh_buf}_rows * {wqh_buf}_cols;\n\
+                     \x20           size_t _bs = {scales_buf}_rows * {scales_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bx = {x_buf}_len * sizeof(float), _bo = {out_buf}_len * sizeof(float);\n\
+                     \x20           int _pql = 0, _pqh = 0, _ps = 0, _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dql = pyr_cuda_acquire_ro({wql_buf}, _bql, &_pql);\n\
+                     \x20           PyrCUdeviceptr _dqh = pyr_cuda_acquire_ro({wqh_buf}, _bqh, &_pqh);\n\
+                     \x20           PyrCUdeviceptr _ds  = pyr_cuda_acquire_ro({scales_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _do  = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _m64 = (uint64_t){wql_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
+                     \x20           uint64_t _qlc = (uint64_t){wql_buf}_cols, _qhc = (uint64_t){wqh_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dql, &_dqh, &_ds, &_dx, &_do, &_m64, &_k64, &_qlc, &_qhc, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dql && _dqh && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dql, _pql); pyr_cuda_release_ro(_dqh, _pqh);\n\
+                     \x20           pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Rope3DPos { q_buf, cos_buf, sin_buf, out_buf, past_var }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {q_buf}_d0 > 0 && {q_buf}_d1 > 0 && {cos_buf}_cols > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bq = {q_buf}_d0 * {q_buf}_d1 * {q_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bc = {cos_buf}_rows * {cos_buf}_cols * sizeof(float);\n\
+                     \x20           int _pq = 0, _pc = 0, _ps = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dq = pyr_cuda_acquire_ro({q_buf}, _bq, &_pq);\n\
+                     \x20           PyrCUdeviceptr _dc = pyr_cuda_acquire_ro({cos_buf}, _bc, &_pc);\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({sin_buf}, _bc, &_ps);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bq, 0, &_po);\n\
+                     \x20           uint64_t _past64 = (uint64_t){past_var}, _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){cos_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dq, &_dc, &_ds, &_do, &_past64, &_h64, &_sq64, &_hd64 }};\n\
+                     \x20           PyrCUresult _lr = (_dq && _dc && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dc, _pc); pyr_cuda_release_ro(_ds, _ps);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_h64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::KvCacheAppend3D { src_buf, cache_buf, past_var }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {src_buf}_d0 > 0 && {src_buf}_d1 > 0 && {src_buf}_d2 > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bs = {src_buf}_d0 * {src_buf}_d1 * {src_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bc = {cache_buf}_d0 * {cache_buf}_d1 * {cache_buf}_d2 * sizeof(float);\n\
+                     \x20           int _ps = 0, _pc = 0;\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({src_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dc = pyr_cuda_acquire_wo({cache_buf}, _bc, 1, &_pc);\n\
+                     \x20           uint64_t _past64 = (uint64_t){past_var}, _h64 = (uint64_t){src_buf}_d0, _sq64 = (uint64_t){src_buf}_d1;\n\
+                     \x20           uint64_t _ms64 = (uint64_t){cache_buf}_d1, _hd64 = (uint64_t){src_buf}_d2;\n\
+                     \x20           void *_cu_args[] = {{ &_ds, &_dc, &_past64, &_h64, &_sq64, &_ms64, &_hd64 }};\n\
+                     \x20           PyrCUresult _lr = (_ds && _dc) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({cache_buf}, _dc, _bc, _pc, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_ds, _ps);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_h64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::FlashAttnGqaDecode { q_buf, k_buf, v_buf, out_buf, kv_groups_var, cache_len_var, scale_var }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {q_buf}_d0 > 0 && {q_buf}_d1 > 0 && {q_buf}_d2 > 0 && {q_buf}_d2 <= 256 && {cache_len_var} >= 1) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bq = {q_buf}_d0 * {q_buf}_d1 * {q_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bk = {k_buf}_d0 * {k_buf}_d1 * {k_buf}_d2 * sizeof(float);\n\
+                     \x20           int _pq = 0, _pk = 0, _pv = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dq = pyr_cuda_acquire_ro({q_buf}, _bq, &_pq);\n\
+                     \x20           PyrCUdeviceptr _dk = pyr_cuda_acquire_ro({k_buf}, _bk, &_pk);\n\
+                     \x20           PyrCUdeviceptr _dv = pyr_cuda_acquire_ro({v_buf}, _bk, &_pv);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bq, 0, &_po);\n\
+                     \x20           uint64_t _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){q_buf}_d2;\n\
+                     \x20           uint64_t _kms64 = (uint64_t){k_buf}_d1, _kvg64 = (uint64_t){kv_groups_var}, _cl64 = (uint64_t){cache_len_var};\n\
+                     \x20           void *_cu_args[] = {{ &_dq, &_dk, &_dv, &_do, &_h64, &_sq64, &_hd64, &_kms64, &_kvg64, &_cl64, &{scale_var} }};\n\
+                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dv, _pv);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_h64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::FlashAttnGqaKvCache { q_buf, k_buf, v_buf, out_buf, kv_groups_var, past_len_var, scale_var }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {q_buf}_d0 > 0 && {q_buf}_d1 > 0 && {q_buf}_d2 > 0 && {q_buf}_d2 <= 256 && {past_len_var} >= 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bq = {q_buf}_d0 * {q_buf}_d1 * {q_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bk = {k_buf}_d0 * {k_buf}_d1 * {k_buf}_d2 * sizeof(float);\n\
+                     \x20           int _pq = 0, _pk = 0, _pv = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dq = pyr_cuda_acquire_ro({q_buf}, _bq, &_pq);\n\
+                     \x20           PyrCUdeviceptr _dk = pyr_cuda_acquire_ro({k_buf}, _bk, &_pk);\n\
+                     \x20           PyrCUdeviceptr _dv = pyr_cuda_acquire_ro({v_buf}, _bk, &_pv);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bq, 0, &_po);\n\
+                     \x20           uint64_t _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){q_buf}_d2;\n\
+                     \x20           uint64_t _kms64 = (uint64_t){k_buf}_d1, _kvg64 = (uint64_t){kv_groups_var}, _pl64 = (uint64_t){past_len_var};\n\
+                     \x20           void *_cu_args[] = {{ &_dq, &_dk, &_dv, &_do, &_h64, &_sq64, &_hd64, &_kms64, &_kvg64, &_pl64, &{scale_var} }};\n\
+                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dv, _pv);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_h64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Transpose01_3D { x_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_d0 > 0 && {x_buf}_d1 > 0 && {x_buf}_d2 > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_d0 * {x_buf}_d1 * {x_buf}_d2 * sizeof(float);\n\
+                     \x20           int _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bx, 0, &_po);\n\
+                     \x20           uint64_t _d0 = (uint64_t){x_buf}_d0, _d1 = (uint64_t){x_buf}_d1, _d2 = (uint64_t){x_buf}_d2;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_do, &_d0, &_d1, &_d2 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_d1, (unsigned int)_d0, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_d1; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4KGemv { w_buf, scales_buf, mins_buf, x_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {w_buf}_rows > 0 && {x_buf}_len >= 8 && ({x_buf}_len & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bw = {w_buf}_rows * {w_buf}_cols;\n\
+                     \x20           size_t _bs = {scales_buf}_rows * {scales_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bx = {x_buf}_len * sizeof(float), _bo = {out_buf}_len * sizeof(float);\n\
+                     \x20           int _pw = 0, _ps = 0, _pm = 0, _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dw = pyr_cuda_acquire_ro({w_buf}, _bw, &_pw);\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({scales_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dm = pyr_cuda_acquire_ro({mins_buf}, _bs, &_pm);\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){w_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dw, &_ds, &_dm, &_dx, &_do, &_m64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dw && _ds && _dm && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dm, _pm); pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4KGemm { x_buf, w_buf, scales_buf, mins_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {w_buf}_rows > 0 && ({x_buf}_cols & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bw = {w_buf}_rows * {w_buf}_cols;\n\
+                     \x20           size_t _bs = {scales_buf}_rows * {scales_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bo = {out_buf}_rows * {out_buf}_cols * sizeof(float);\n\
+                     \x20           int _px = 0, _pw = 0, _ps = 0, _pm = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dw = pyr_cuda_acquire_ro({w_buf}, _bw, &_pw);\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({scales_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dm = pyr_cuda_acquire_ro({mins_buf}, _bs, &_pm);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){w_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dw, &_ds, &_dm, &_do, &_t64, &_m64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _dm && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dm, _pm);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4KGateUpSwigluGemv { wg_buf, sg_buf, mg_buf, wu_buf, su_buf, mu_buf, x_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {wg_buf}_rows > 0 && {x_buf}_len >= 8 && ({x_buf}_len & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bw = {wg_buf}_rows * {wg_buf}_cols;\n\
+                     \x20           size_t _bs = {sg_buf}_rows * {sg_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bx = {x_buf}_len * sizeof(float), _bo = {out_buf}_len * sizeof(float);\n\
+                     \x20           int _pwg = 0, _psg = 0, _pmg = 0, _pwu = 0, _psu = 0, _pmu = 0, _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dwg = pyr_cuda_acquire_ro({wg_buf}, _bw, &_pwg);\n\
+                     \x20           PyrCUdeviceptr _dsg = pyr_cuda_acquire_ro({sg_buf}, _bs, &_psg);\n\
+                     \x20           PyrCUdeviceptr _dmg = pyr_cuda_acquire_ro({mg_buf}, _bs, &_pmg);\n\
+                     \x20           PyrCUdeviceptr _dwu = pyr_cuda_acquire_ro({wu_buf}, _bw, &_pwu);\n\
+                     \x20           PyrCUdeviceptr _dsu = pyr_cuda_acquire_ro({su_buf}, _bs, &_psu);\n\
+                     \x20           PyrCUdeviceptr _dmu = pyr_cuda_acquire_ro({mu_buf}, _bs, &_pmu);\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _do  = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _m64 = (uint64_t){wg_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){wg_buf}_cols, _sc64 = (uint64_t){sg_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dwg, &_dsg, &_dmg, &_dwu, &_dsu, &_dmu, &_dx, &_do, &_m64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dwg && _dsg && _dmg && _dwu && _dsu && _dmu && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dwg, _pwg); pyr_cuda_release_ro(_dsg, _psg); pyr_cuda_release_ro(_dmg, _pmg);\n\
+                     \x20           pyr_cuda_release_ro(_dwu, _pwu); pyr_cuda_release_ro(_dsu, _psu); pyr_cuda_release_ro(_dmu, _pmu); pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4KGateUpSwigluGemm { x_buf, wg_buf, sg_buf, mg_buf, wu_buf, su_buf, mu_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {wg_buf}_rows > 0 && ({x_buf}_cols & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bw = {wg_buf}_rows * {wg_buf}_cols;\n\
+                     \x20           size_t _bs = {sg_buf}_rows * {sg_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bo = {out_buf}_rows * {out_buf}_cols * sizeof(float);\n\
+                     \x20           int _px = 0, _pwg = 0, _psg = 0, _pmg = 0, _pwu = 0, _psu = 0, _pmu = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dwg = pyr_cuda_acquire_ro({wg_buf}, _bw, &_pwg);\n\
+                     \x20           PyrCUdeviceptr _dsg = pyr_cuda_acquire_ro({sg_buf}, _bs, &_psg);\n\
+                     \x20           PyrCUdeviceptr _dmg = pyr_cuda_acquire_ro({mg_buf}, _bs, &_pmg);\n\
+                     \x20           PyrCUdeviceptr _dwu = pyr_cuda_acquire_ro({wu_buf}, _bw, &_pwu);\n\
+                     \x20           PyrCUdeviceptr _dsu = pyr_cuda_acquire_ro({su_buf}, _bs, &_psu);\n\
+                     \x20           PyrCUdeviceptr _dmu = pyr_cuda_acquire_ro({mu_buf}, _bs, &_pmu);\n\
+                     \x20           PyrCUdeviceptr _do  = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){wg_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){wg_buf}_cols, _sc64 = (uint64_t){sg_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dwg, &_dsg, &_dmg, &_dwu, &_dsu, &_dmu, &_do, &_t64, &_m64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dwg && _dsg && _dmg && _dwu && _dsu && _dmu && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dwg, _pwg); pyr_cuda_release_ro(_dsg, _psg); pyr_cuda_release_ro(_dmg, _pmg);\n\
+                     \x20           pyr_cuda_release_ro(_dwu, _pwu); pyr_cuda_release_ro(_dsu, _psu); pyr_cuda_release_ro(_dmu, _pmu);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4KQkvGemv { wq_buf, sq_buf, mq_buf, wk_buf, sk_buf, mk_buf, wv_buf, sv_buf, mv_buf, x_buf, qo_buf, ko_buf, vo_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {wq_buf}_rows > 0 && {x_buf}_len >= 8 && ({x_buf}_len & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bwq = {wq_buf}_rows * {wq_buf}_cols, _bsq = {sq_buf}_rows * {sq_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bwk = {wk_buf}_rows * {wk_buf}_cols, _bsk = {sk_buf}_rows * {sk_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bx = {x_buf}_len * sizeof(float), _bqo = {qo_buf}_len * sizeof(float), _bko = {ko_buf}_len * sizeof(float);\n\
+                     \x20           int _pwq=0,_psq=0,_pmq=0,_pwk=0,_psk=0,_pmk=0,_pwv=0,_psv=0,_pmv=0,_px=0,_pqo=0,_pko=0,_pvo=0;\n\
+                     \x20           PyrCUdeviceptr _dwq = pyr_cuda_acquire_ro({wq_buf}, _bwq, &_pwq);\n\
+                     \x20           PyrCUdeviceptr _dsq = pyr_cuda_acquire_ro({sq_buf}, _bsq, &_psq);\n\
+                     \x20           PyrCUdeviceptr _dmq = pyr_cuda_acquire_ro({mq_buf}, _bsq, &_pmq);\n\
+                     \x20           PyrCUdeviceptr _dwk = pyr_cuda_acquire_ro({wk_buf}, _bwk, &_pwk);\n\
+                     \x20           PyrCUdeviceptr _dsk = pyr_cuda_acquire_ro({sk_buf}, _bsk, &_psk);\n\
+                     \x20           PyrCUdeviceptr _dmk = pyr_cuda_acquire_ro({mk_buf}, _bsk, &_pmk);\n\
+                     \x20           PyrCUdeviceptr _dwv = pyr_cuda_acquire_ro({wv_buf}, _bwk, &_pwv);\n\
+                     \x20           PyrCUdeviceptr _dsv = pyr_cuda_acquire_ro({sv_buf}, _bsk, &_psv);\n\
+                     \x20           PyrCUdeviceptr _dmv = pyr_cuda_acquire_ro({mv_buf}, _bsk, &_pmv);\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dqo = pyr_cuda_acquire_wo({qo_buf}, _bqo, 0, &_pqo);\n\
+                     \x20           PyrCUdeviceptr _dko = pyr_cuda_acquire_wo({ko_buf}, _bko, 0, &_pko);\n\
+                     \x20           PyrCUdeviceptr _dvo = pyr_cuda_acquire_wo({vo_buf}, _bko, 0, &_pvo);\n\
+                     \x20           uint64_t _mq64 = (uint64_t){wq_buf}_rows, _mkv64 = (uint64_t){wk_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){wq_buf}_cols, _sc64 = (uint64_t){sq_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dwq, &_dsq, &_dmq, &_dwk, &_dsk, &_dmk, &_dwv, &_dsv, &_dmv, &_dx, &_dqo, &_dko, &_dvo, &_mq64, &_mkv64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dwq && _dsq && _dmq && _dwk && _dsk && _dmk && _dwv && _dsv && _dmv && _dx && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({qo_buf}, _dqo, _bqo, _pqo, _sr == 0); pyr_cuda_release_wo({ko_buf}, _dko, _bko, _pko, _sr == 0); pyr_cuda_release_wo({vo_buf}, _dvo, _bko, _pvo, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dwq, _pwq); pyr_cuda_release_ro(_dsq, _psq); pyr_cuda_release_ro(_dmq, _pmq);\n\
+                     \x20           pyr_cuda_release_ro(_dwk, _pwk); pyr_cuda_release_ro(_dsk, _psk); pyr_cuda_release_ro(_dmk, _pmk);\n\
+                     \x20           pyr_cuda_release_ro(_dwv, _pwv); pyr_cuda_release_ro(_dsv, _psv); pyr_cuda_release_ro(_dmv, _pmv); pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_mq64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4KQkvGemm { x_buf, wq_buf, sq_buf, mq_buf, wk_buf, sk_buf, mk_buf, wv_buf, sv_buf, mv_buf, qo_buf, ko_buf, vo_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {wq_buf}_rows > 0 && ({x_buf}_cols & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bwq = {wq_buf}_rows * {wq_buf}_cols, _bsq = {sq_buf}_rows * {sq_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bwk = {wk_buf}_rows * {wk_buf}_cols, _bsk = {sk_buf}_rows * {sk_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bqo = {qo_buf}_rows * {qo_buf}_cols * sizeof(float), _bko = {ko_buf}_rows * {ko_buf}_cols * sizeof(float);\n\
+                     \x20           int _px=0,_pwq=0,_psq=0,_pmq=0,_pwk=0,_psk=0,_pmk=0,_pwv=0,_psv=0,_pmv=0,_pqo=0,_pko=0,_pvo=0;\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dwq = pyr_cuda_acquire_ro({wq_buf}, _bwq, &_pwq);\n\
+                     \x20           PyrCUdeviceptr _dsq = pyr_cuda_acquire_ro({sq_buf}, _bsq, &_psq);\n\
+                     \x20           PyrCUdeviceptr _dmq = pyr_cuda_acquire_ro({mq_buf}, _bsq, &_pmq);\n\
+                     \x20           PyrCUdeviceptr _dwk = pyr_cuda_acquire_ro({wk_buf}, _bwk, &_pwk);\n\
+                     \x20           PyrCUdeviceptr _dsk = pyr_cuda_acquire_ro({sk_buf}, _bsk, &_psk);\n\
+                     \x20           PyrCUdeviceptr _dmk = pyr_cuda_acquire_ro({mk_buf}, _bsk, &_pmk);\n\
+                     \x20           PyrCUdeviceptr _dwv = pyr_cuda_acquire_ro({wv_buf}, _bwk, &_pwv);\n\
+                     \x20           PyrCUdeviceptr _dsv = pyr_cuda_acquire_ro({sv_buf}, _bsk, &_psv);\n\
+                     \x20           PyrCUdeviceptr _dmv = pyr_cuda_acquire_ro({mv_buf}, _bsk, &_pmv);\n\
+                     \x20           PyrCUdeviceptr _dqo = pyr_cuda_acquire_wo({qo_buf}, _bqo, 0, &_pqo);\n\
+                     \x20           PyrCUdeviceptr _dko = pyr_cuda_acquire_wo({ko_buf}, _bko, 0, &_pko);\n\
+                     \x20           PyrCUdeviceptr _dvo = pyr_cuda_acquire_wo({vo_buf}, _bko, 0, &_pvo);\n\
+                     \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _mq64 = (uint64_t){wq_buf}_rows, _mkv64 = (uint64_t){wk_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){wq_buf}_cols, _sc64 = (uint64_t){sq_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dwq, &_dsq, &_dmq, &_dwk, &_dsk, &_dmk, &_dwv, &_dsv, &_dmv, &_dqo, &_dko, &_dvo, &_t64, &_mq64, &_mkv64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dwq && _dsq && _dmq && _dwk && _dsk && _dmk && _dwv && _dsv && _dmv && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({qo_buf}, _dqo, _bqo, _pqo, _sr == 0); pyr_cuda_release_wo({ko_buf}, _dko, _bko, _pko, _sr == 0); pyr_cuda_release_wo({vo_buf}, _dvo, _bko, _pvo, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dwq, _pwq); pyr_cuda_release_ro(_dsq, _psq); pyr_cuda_release_ro(_dmq, _pmq);\n\
+                     \x20           pyr_cuda_release_ro(_dwk, _pwk); pyr_cuda_release_ro(_dsk, _psk); pyr_cuda_release_ro(_dmk, _pmk);\n\
+                     \x20           pyr_cuda_release_ro(_dwv, _pwv); pyr_cuda_release_ro(_dsv, _psv); pyr_cuda_release_ro(_dmv, _pmv);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_mq64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q6KGemm { x_buf, wql_buf, wqh_buf, scales_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {wql_buf}_rows > 0 && {x_buf}_cols > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bql = {wql_buf}_rows * {wql_buf}_cols, _bqh = {wqh_buf}_rows * {wqh_buf}_cols;\n\
+                     \x20           size_t _bs = {scales_buf}_rows * {scales_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bo = {out_buf}_rows * {out_buf}_cols * sizeof(float);\n\
+                     \x20           int _px = 0, _pql = 0, _pqh = 0, _ps = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dql = pyr_cuda_acquire_ro({wql_buf}, _bql, &_pql);\n\
+                     \x20           PyrCUdeviceptr _dqh = pyr_cuda_acquire_ro({wqh_buf}, _bqh, &_pqh);\n\
+                     \x20           PyrCUdeviceptr _ds  = pyr_cuda_acquire_ro({scales_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _do  = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){wql_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           uint64_t _qlc = (uint64_t){wql_buf}_cols, _qhc = (uint64_t){wqh_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dql, &_dqh, &_ds, &_do, &_t64, &_m64, &_k64, &_qlc, &_qhc, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dql && _dqh && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dql, _pql); pyr_cuda_release_ro(_dqh, _pqh); pyr_cuda_release_ro(_ds, _ps);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q8_0Gemm { x_buf, w_buf, scales_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {w_buf}_rows > 0 && ({x_buf}_cols & 3) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bw = {w_buf}_rows * {w_buf}_cols;\n\
+                     \x20           size_t _bs = {scales_buf}_rows * {scales_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bo = {out_buf}_rows * {out_buf}_cols * sizeof(float);\n\
+                     \x20           int _px = 0, _pw = 0, _ps = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dw = pyr_cuda_acquire_ro({w_buf}, _bw, &_pw);\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({scales_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dw, &_ds, &_do, &_t64, &_m64, &_k64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4_0GateUpSwigluGemm { x_buf, wg_buf, sg_buf, wu_buf, su_buf, out_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {wg_buf}_rows > 0 && ({x_buf}_cols & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bw = {wg_buf}_rows * {wg_buf}_cols;\n\
+                     \x20           size_t _bs = {sg_buf}_rows * {sg_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bo = {out_buf}_rows * {out_buf}_cols * sizeof(float);\n\
+                     \x20           int _px = 0, _pwg = 0, _psg = 0, _pwu = 0, _psu = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dwg = pyr_cuda_acquire_ro({wg_buf}, _bw, &_pwg);\n\
+                     \x20           PyrCUdeviceptr _dsg = pyr_cuda_acquire_ro({sg_buf}, _bs, &_psg);\n\
+                     \x20           PyrCUdeviceptr _dwu = pyr_cuda_acquire_ro({wu_buf}, _bw, &_pwu);\n\
+                     \x20           PyrCUdeviceptr _dsu = pyr_cuda_acquire_ro({su_buf}, _bs, &_psu);\n\
+                     \x20           PyrCUdeviceptr _do  = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
+                     \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){wg_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){wg_buf}_cols, _sc64 = (uint64_t){sg_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dwg, &_dsg, &_dwu, &_dsu, &_do, &_t64, &_m64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dwg && _dsg && _dwu && _dsu && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dwg, _pwg); pyr_cuda_release_ro(_dsg, _psg);\n\
+                     \x20           pyr_cuda_release_ro(_dwu, _pwu); pyr_cuda_release_ro(_dsu, _psu);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_m64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Q4_0QkvGemm { x_buf, wq_buf, sq_buf, wk_buf, sk_buf, wv_buf, sv_buf, qo_buf, ko_buf, vo_buf }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_rows > 0 && {wq_buf}_rows > 0 && ({x_buf}_cols & 7) == 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bx = {x_buf}_rows * {x_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bwq = {wq_buf}_rows * {wq_buf}_cols, _bsq = {sq_buf}_rows * {sq_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bwk = {wk_buf}_rows * {wk_buf}_cols, _bsk = {sk_buf}_rows * {sk_buf}_cols * sizeof(uint16_t);\n\
+                     \x20           size_t _bqo = {qo_buf}_rows * {qo_buf}_cols * sizeof(float), _bko = {ko_buf}_rows * {ko_buf}_cols * sizeof(float);\n\
+                     \x20           int _px=0,_pwq=0,_psq=0,_pwk=0,_psk=0,_pwv=0,_psv=0,_pqo=0,_pko=0,_pvo=0;\n\
+                     \x20           PyrCUdeviceptr _dx  = pyr_cuda_acquire_ro({x_buf}, _bx, &_px);\n\
+                     \x20           PyrCUdeviceptr _dwq = pyr_cuda_acquire_ro({wq_buf}, _bwq, &_pwq);\n\
+                     \x20           PyrCUdeviceptr _dsq = pyr_cuda_acquire_ro({sq_buf}, _bsq, &_psq);\n\
+                     \x20           PyrCUdeviceptr _dwk = pyr_cuda_acquire_ro({wk_buf}, _bwk, &_pwk);\n\
+                     \x20           PyrCUdeviceptr _dsk = pyr_cuda_acquire_ro({sk_buf}, _bsk, &_psk);\n\
+                     \x20           PyrCUdeviceptr _dwv = pyr_cuda_acquire_ro({wv_buf}, _bwk, &_pwv);\n\
+                     \x20           PyrCUdeviceptr _dsv = pyr_cuda_acquire_ro({sv_buf}, _bsk, &_psv);\n\
+                     \x20           PyrCUdeviceptr _dqo = pyr_cuda_acquire_wo({qo_buf}, _bqo, 0, &_pqo);\n\
+                     \x20           PyrCUdeviceptr _dko = pyr_cuda_acquire_wo({ko_buf}, _bko, 0, &_pko);\n\
+                     \x20           PyrCUdeviceptr _dvo = pyr_cuda_acquire_wo({vo_buf}, _bko, 0, &_pvo);\n\
+                     \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _mq64 = (uint64_t){wq_buf}_rows, _mkv64 = (uint64_t){wk_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
+                     \x20           uint64_t _wc64 = (uint64_t){wq_buf}_cols, _sc64 = (uint64_t){sq_buf}_cols;\n\
+                     \x20           void *_cu_args[] = {{ &_dx, &_dwq, &_dsq, &_dwk, &_dsk, &_dwv, &_dsv, &_dqo, &_dko, &_dvo, &_t64, &_mq64, &_mkv64, &_k64, &_wc64, &_sc64 }};\n\
+                     \x20           PyrCUresult _lr = (_dx && _dwq && _dsq && _dwk && _dsk && _dwv && _dsv && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({qo_buf}, _dqo, _bqo, _pqo, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({ko_buf}, _dko, _bko, _pko, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({vo_buf}, _dvo, _bko, _pvo, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dwq, _pwq); pyr_cuda_release_ro(_dsq, _psq);\n\
+                     \x20           pyr_cuda_release_ro(_dwk, _pwk); pyr_cuda_release_ro(_dsk, _psk); pyr_cuda_release_ro(_dwv, _pwv); pyr_cuda_release_ro(_dsv, _psv);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_mq64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::BatchedRopeKvAppend {
+                q_buf, k_buf, v_buf, cos_buf, sin_buf, sids_buf, pos_buf, qrot_buf, kpool_buf, vpool_buf,
+                nh_var, nkvh_var, hd_var, maxslots_var
+            }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {q_buf}_rows > 0 && {nh_var} > 0 && {nkvh_var} > 0 && {hd_var} >= 2) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bq = {q_buf}_rows * {q_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bk = {k_buf}_rows * {k_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bc = {cos_buf}_rows * {cos_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bi = {sids_buf}_len * sizeof(int32_t);\n\
+                     \x20           size_t _bp = {kpool_buf}_d0 * {kpool_buf}_d1 * {kpool_buf}_d2 * sizeof(float);\n\
+                     \x20           int _pq=0,_pk=0,_pv=0,_pc=0,_ps=0,_psi=0,_ppo=0,_pqr=0,_pkp=0,_pvp=0;\n\
+                     \x20           PyrCUdeviceptr _dq   = pyr_cuda_acquire_ro({q_buf}, _bq, &_pq);\n\
+                     \x20           PyrCUdeviceptr _dk   = pyr_cuda_acquire_ro({k_buf}, _bk, &_pk);\n\
+                     \x20           PyrCUdeviceptr _dv   = pyr_cuda_acquire_ro({v_buf}, _bk, &_pv);\n\
+                     \x20           PyrCUdeviceptr _dc   = pyr_cuda_acquire_ro({cos_buf}, _bc, &_pc);\n\
+                     \x20           PyrCUdeviceptr _ds   = pyr_cuda_acquire_ro({sin_buf}, _bc, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dsi  = pyr_cuda_acquire_ro({sids_buf}, _bi, &_psi);\n\
+                     \x20           PyrCUdeviceptr _dpo  = pyr_cuda_acquire_ro({pos_buf}, _bi, &_ppo);\n\
+                     \x20           PyrCUdeviceptr _dqr  = pyr_cuda_acquire_wo({qrot_buf}, _bq, 0, &_pqr);\n\
+                     \x20           PyrCUdeviceptr _dkp  = pyr_cuda_acquire_wo({kpool_buf}, _bp, 1, &_pkp);\n\
+                     \x20           PyrCUdeviceptr _dvp  = pyr_cuda_acquire_wo({vpool_buf}, _bp, 1, &_pvp);\n\
+                     \x20           uint64_t _b64 = (uint64_t){q_buf}_rows, _nh64 = (uint64_t){nh_var}, _nkvh64 = (uint64_t){nkvh_var};\n\
+                     \x20           uint64_t _hd64 = (uint64_t){hd_var}, _msl64 = (uint64_t){maxslots_var}, _mseq64 = (uint64_t){cos_buf}_rows;\n\
+                     \x20           unsigned int _gy = (unsigned int)(_nh64 > _nkvh64 ? _nh64 : _nkvh64);\n\
+                     \x20           void *_cu_args[] = {{ &_dq, &_dk, &_dv, &_dc, &_ds, &_dsi, &_dpo, &_dqr, &_dkp, &_dvp, &_b64, &_nh64, &_nkvh64, &_hd64, &_msl64, &_mseq64 }};\n\
+                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _dc && _ds && _dsi && _dpo && _dqr && _dkp && _dvp) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_b64, _gy, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({qrot_buf}, _dqr, _bq, _pqr, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({kpool_buf}, _dkp, _bp, _pkp, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({vpool_buf}, _dvp, _bp, _pvp, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dv, _pv);\n\
+                     \x20           pyr_cuda_release_ro(_dc, _pc); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dsi, _psi); pyr_cuda_release_ro(_dpo, _ppo);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_b64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::BatchedFlashAttnGqaDecode {
+                q_buf, kpool_buf, vpool_buf, sids_buf, pos_buf, att_buf,
+                nh_var, nkvh_var, kvg_var, hd_var, maxslots_var, scale_var
+            }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {q_buf}_rows > 0 && {nh_var} > 0 && {hd_var} > 0 && {hd_var} <= 256) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bq = {q_buf}_rows * {q_buf}_cols * sizeof(float);\n\
+                     \x20           size_t _bp = {kpool_buf}_d0 * {kpool_buf}_d1 * {kpool_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bi = {sids_buf}_len * sizeof(int32_t);\n\
+                     \x20           int _pq=0,_pkp=0,_pvp=0,_psi=0,_ppo=0,_pa=0;\n\
+                     \x20           PyrCUdeviceptr _dq  = pyr_cuda_acquire_ro({q_buf}, _bq, &_pq);\n\
+                     \x20           PyrCUdeviceptr _dkp = pyr_cuda_acquire_ro({kpool_buf}, _bp, &_pkp);\n\
+                     \x20           PyrCUdeviceptr _dvp = pyr_cuda_acquire_ro({vpool_buf}, _bp, &_pvp);\n\
+                     \x20           PyrCUdeviceptr _dsi = pyr_cuda_acquire_ro({sids_buf}, _bi, &_psi);\n\
+                     \x20           PyrCUdeviceptr _dpo = pyr_cuda_acquire_ro({pos_buf}, _bi, &_ppo);\n\
+                     \x20           PyrCUdeviceptr _da  = pyr_cuda_acquire_wo({att_buf}, _bq, 0, &_pa);\n\
+                     \x20           uint64_t _b64 = (uint64_t){q_buf}_rows, _nh64 = (uint64_t){nh_var}, _nkvh64 = (uint64_t){nkvh_var};\n\
+                     \x20           uint64_t _kvg64 = (uint64_t){kvg_var}, _hd64 = (uint64_t){hd_var};\n\
+                     \x20           uint64_t _msl64 = (uint64_t){maxslots_var}, _mseq64 = (uint64_t){kpool_buf}_d1;\n\
+                     \x20           void *_cu_args[] = {{ &_dq, &_dkp, &_dvp, &_dsi, &_dpo, &_da, &_b64, &_nh64, &_nkvh64, &_kvg64, &_hd64, &_msl64, &_mseq64, &{scale_var} }};\n\
+                     \x20           PyrCUresult _lr = (_dq && _dkp && _dvp && _dsi && _dpo && _da) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_nh64, (unsigned int)_b64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({att_buf}, _da, _bq, _pa, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dkp, _pkp); pyr_cuda_release_ro(_dvp, _pvp);\n\
+                     \x20           pyr_cuda_release_ro(_dsi, _psi); pyr_cuda_release_ro(_dpo, _ppo);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_b64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::FlashAttnGqaTreeKvCache {
+                q_buf, k_buf, v_buf, mask_buf, out_buf, kv_groups_var, past_len_var, scale_var
+            }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {q_buf}_d0 > 0 && {q_buf}_d1 > 0 && {q_buf}_d2 > 0 && {q_buf}_d2 <= 256 && {past_len_var} >= 1) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bq = {q_buf}_d0 * {q_buf}_d1 * {q_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bk = {k_buf}_d0 * {k_buf}_d1 * {k_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bm = {mask_buf}_rows * {mask_buf}_cols * sizeof(int32_t);\n\
+                     \x20           int _pq=0,_pk=0,_pv=0,_pm=0,_po=0;\n\
+                     \x20           PyrCUdeviceptr _dq = pyr_cuda_acquire_ro({q_buf}, _bq, &_pq);\n\
+                     \x20           PyrCUdeviceptr _dk = pyr_cuda_acquire_ro({k_buf}, _bk, &_pk);\n\
+                     \x20           PyrCUdeviceptr _dv = pyr_cuda_acquire_ro({v_buf}, _bk, &_pv);\n\
+                     \x20           PyrCUdeviceptr _dm = pyr_cuda_acquire_ro({mask_buf}, _bm, &_pm);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bq, 0, &_po);\n\
+                     \x20           uint64_t _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){q_buf}_d2;\n\
+                     \x20           uint64_t _kms64 = (uint64_t){k_buf}_d1, _kvg64 = (uint64_t){kv_groups_var}, _pl64 = (uint64_t){past_len_var};\n\
+                     \x20           void *_cu_args[] = {{ &_dq, &_dk, &_dv, &_dm, &_do, &_h64, &_sq64, &_hd64, &_kms64, &_kvg64, &_pl64, &{scale_var} }};\n\
+                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _dm && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dv, _pv); pyr_cuda_release_ro(_dm, _pm);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_h64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::KvCacheAppendQ8_0_3D { src_buf, dst_q8_buf, dst_s_buf, past_var }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {src_buf}_d0 > 0 && {src_buf}_d1 > 0 && {dst_s_buf}_d2 > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bs = {src_buf}_d0 * {src_buf}_d1 * {src_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bq = {dst_q8_buf}_d0 * {dst_q8_buf}_d1 * {dst_q8_buf}_d2;\n\
+                     \x20           size_t _bsc = {dst_s_buf}_d0 * {dst_s_buf}_d1 * {dst_s_buf}_d2 * sizeof(uint16_t);\n\
+                     \x20           int _ps=0,_pq=0,_psc=0;\n\
+                     \x20           PyrCUdeviceptr _ds  = pyr_cuda_acquire_ro({src_buf}, _bs, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dq  = pyr_cuda_acquire_wo({dst_q8_buf}, _bq, 1, &_pq);\n\
+                     \x20           PyrCUdeviceptr _dsc = pyr_cuda_acquire_wo({dst_s_buf}, _bsc, 1, &_psc);\n\
+                     \x20           uint64_t _past64 = (uint64_t){past_var}, _h64 = (uint64_t){src_buf}_d0, _tq64 = (uint64_t){src_buf}_d1;\n\
+                     \x20           uint64_t _ms64 = (uint64_t){dst_q8_buf}_d1, _nb64 = (uint64_t){dst_s_buf}_d2;\n\
+                     \x20           void *_cu_args[] = {{ &_ds, &_dq, &_dsc, &_past64, &_h64, &_tq64, &_ms64, &_nb64 }};\n\
+                     \x20           PyrCUresult _lr = (_ds && _dq && _dsc) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_tq64, (unsigned int)_nb64, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({dst_q8_buf}, _dq, _bq, _pq, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({dst_s_buf}, _dsc, _bsc, _psc, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_ds, _ps);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_h64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::FlashAttnGqaDecodeQ8_0 {
+                q_buf, kq8_buf, ks_buf, vq8_buf, vs_buf, out_buf, kv_groups_var, cache_len_var, scale_var
+            }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {q_buf}_d0 > 0 && {q_buf}_d1 > 0 && {q_buf}_d2 >= 32 && {q_buf}_d2 <= 256 && {cache_len_var} >= 1) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bq = {q_buf}_d0 * {q_buf}_d1 * {q_buf}_d2 * sizeof(float);\n\
+                     \x20           size_t _bkq = {kq8_buf}_d0 * {kq8_buf}_d1 * {kq8_buf}_d2;\n\
+                     \x20           size_t _bks = {ks_buf}_d0 * {ks_buf}_d1 * {ks_buf}_d2 * sizeof(uint16_t);\n\
+                     \x20           int _pq=0,_pkq=0,_pks=0,_pvq=0,_pvs=0,_po=0;\n\
+                     \x20           PyrCUdeviceptr _dq  = pyr_cuda_acquire_ro({q_buf}, _bq, &_pq);\n\
+                     \x20           PyrCUdeviceptr _dkq = pyr_cuda_acquire_ro({kq8_buf}, _bkq, &_pkq);\n\
+                     \x20           PyrCUdeviceptr _dks = pyr_cuda_acquire_ro({ks_buf}, _bks, &_pks);\n\
+                     \x20           PyrCUdeviceptr _dvq = pyr_cuda_acquire_ro({vq8_buf}, _bkq, &_pvq);\n\
+                     \x20           PyrCUdeviceptr _dvs = pyr_cuda_acquire_ro({vs_buf}, _bks, &_pvs);\n\
+                     \x20           PyrCUdeviceptr _do  = pyr_cuda_acquire_wo({out_buf}, _bq, 0, &_po);\n\
+                     \x20           uint64_t _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){q_buf}_d2;\n\
+                     \x20           uint64_t _kms64 = (uint64_t){kq8_buf}_d1, _kvg64 = (uint64_t){kv_groups_var}, _cl64 = (uint64_t){cache_len_var};\n\
+                     \x20           void *_cu_args[] = {{ &_dq, &_dkq, &_dks, &_dvq, &_dvs, &_do, &_h64, &_sq64, &_hd64, &_kms64, &_kvg64, &_cl64, &{scale_var} }};\n\
+                     \x20           PyrCUresult _lr = (_dq && _dkq && _dks && _dvq && _dvs && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dkq, _pkq); pyr_cuda_release_ro(_dks, _pks);\n\
+                     \x20           pyr_cuda_release_ro(_dvq, _pvq); pyr_cuda_release_ro(_dvs, _pvs);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_h64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::Kernel1D) => {
+                let grid_len_expr = func
+                    .params
+                    .iter()
+                    .find(|p| matches!(p.ty, Ty::Slice(_) | Ty::MutSlice(_)))
+                    .map(|p| format!("{}_len", p.name))
+                    .unwrap_or_else(|| "0".into());
+
+                let _ = writeln!(&mut out, "    if (pyr_cuda_init() && {grid_len_expr} > 0) {{");
+                let _ = writeln!(
+                    &mut out,
+                    "        if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");",
+                    func.name
+                );
+                let _ = writeln!(&mut out, "        if ({fn_cache}) {{");
+
+                let mut dev_ptrs = Vec::new();
+                let mut arg_ptrs = Vec::new();
+                for p in &func.params {
+                    match p.ty {
+                        Ty::Slice(e) => {
+                            let dvar = format!("_d_{}", p.name);
+                            let pvar = format!("_p_{}", p.name);
+                            let bsz = format!("{}_len * sizeof({})", p.name, c_elem_ty(e));
+                            let _ = writeln!(&mut out, "            int {pvar} = 0;");
+                            let _ = writeln!(
+                                &mut out,
+                                "            PyrCUdeviceptr {dvar} = pyr_cuda_acquire_ro({}, {bsz}, &{pvar});",
+                                p.name
+                            );
+                            dev_ptrs.push((dvar.clone(), pvar, false, p.name.clone(), bsz));
+                            arg_ptrs.push(format!("&{dvar}"));
+                        }
+                        Ty::MutSlice(e) => {
+                            let dvar = format!("_d_{}", p.name);
+                            let pvar = format!("_p_{}", p.name);
+                            let bsz = format!("{}_len * sizeof({})", p.name, c_elem_ty(e));
+                            let _ = writeln!(&mut out, "            int {pvar} = 0;");
+                            let _ = writeln!(
+                                &mut out,
+                                "            PyrCUdeviceptr {dvar} = pyr_cuda_acquire_wo({}, {bsz}, 1, &{pvar});",
+                                p.name
+                            );
+                            dev_ptrs.push((dvar.clone(), pvar, true, p.name.clone(), bsz));
+                            arg_ptrs.push(format!("&{dvar}"));
+                        }
+                        Ty::F64 | Ty::F32 | Ty::I64 | Ty::I32 => {
+                            arg_ptrs.push(format!("&{}", p.name));
+                        }
+                        _ => {}
+                    }
+                }
+                let _ = writeln!(&mut out, "            int64_t _grid_n = (int64_t){grid_len_expr};");
+                arg_ptrs.push("&_grid_n".into());
+                let _ = writeln!(
+                    &mut out,
+                    "            void *_cu_args[] = {{ {} }};",
+                    arg_ptrs.join(", ")
+                );
+                let _ = writeln!(
+                    &mut out,
+                    "            unsigned int _gx = (unsigned int)((_grid_n + 255) / 256);\n\
+                     \x20           PyrCUresult _lr = p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL);\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);"
+                );
+                for (dvar, pvar, is_mut, pname, bsz) in &dev_ptrs {
+                    if *is_mut {
+                        let _ = writeln!(
+                            &mut out,
+                            "            pyr_cuda_release_wo({pname}, {dvar}, {bsz}, {pvar}, _sr == 0);"
+                        );
+                    } else {
+                        let _ = writeln!(&mut out, "            pyr_cuda_release_ro({dvar}, {pvar});");
+                    }
+                }
+                let _ = writeln!(&mut out, "            if (_sr == 0) {{");
+                let _ = writeln!(&mut out, "                g_cuda_dispatches++;");
+                let ret_val = match func.ret_ty {
+                    Ty::I64 | Ty::I32 => "_grid_n".to_string(),
+                    Ty::F64 => "0.0".to_string(),
+                    Ty::F32 => "0.0f".to_string(),
+                    Ty::Bool => "true".to_string(),
+                    _ => "0".to_string(),
+                };
+                let _ = writeln!(&mut out, "                return ({ret}){ret_val};");
+                let _ = writeln!(&mut out, "            }}");
+                let _ = writeln!(&mut out, "        }}");
+                let _ = writeln!(&mut out, "    }}");
+            }
+            Some(CudaKernelKind::BlackScholesChainF64 {
+                spots_buf,
+                strikes_buf,
+                rates_buf,
+                times_buf,
+                sigmas_buf,
+                out_price_buf,
+                out_delta_buf,
+            }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {spots_buf}_len > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bn = {spots_buf}_len * sizeof(double);\n\
+                     \x20           int _ps=0,_pk=0,_pr=0,_pt=0,_pv=0,_pop=0,_pod=0;\n\
+                     \x20           PyrCUdeviceptr _ds = pyr_cuda_acquire_ro({spots_buf}, _bn, &_ps);\n\
+                     \x20           PyrCUdeviceptr _dk = pyr_cuda_acquire_ro({strikes_buf}, _bn, &_pk);\n\
+                     \x20           PyrCUdeviceptr _dr = pyr_cuda_acquire_ro({rates_buf}, _bn, &_pr);\n\
+                     \x20           PyrCUdeviceptr _dt = pyr_cuda_acquire_ro({times_buf}, _bn, &_pt);\n\
+                     \x20           PyrCUdeviceptr _dv = pyr_cuda_acquire_ro({sigmas_buf}, _bn, &_pv);\n\
+                     \x20           PyrCUdeviceptr _dop = pyr_cuda_acquire_wo({out_price_buf}, _bn, 0, &_pop);\n\
+                     \x20           PyrCUdeviceptr _dod = pyr_cuda_acquire_wo({out_delta_buf}, _bn, 0, &_pod);\n\
+                     \x20           uint64_t _n64 = (uint64_t){spots_buf}_len;\n\
+                     \x20           void *_cu_args[] = {{ &_ds, &_dk, &_dr, &_dt, &_dv, &_dop, &_dod, &_n64 }};\n\
+                     \x20           unsigned int _gx = (unsigned int)((_n64 + 255) / 256);\n\
+                     \x20           PyrCUresult _lr = (_ds && _dk && _dr && _dt && _dv && _dop && _dod) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_price_buf}, _dop, _bn, _pop, _sr == 0);\n\
+                     \x20           pyr_cuda_release_wo({out_delta_buf}, _dod, _bn, _pod, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dr, _pr);\n\
+                     \x20           pyr_cuda_release_ro(_dt, _pt); pyr_cuda_release_ro(_dv, _pv);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_n64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            Some(CudaKernelKind::MonteCarloGbmF64 {
+                out_losses_buf,
+                s0_var,
+                mu_var,
+                sigma_var,
+                horizon_var,
+                seed_var,
+            }) => {
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {out_losses_buf}_len > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           size_t _bn = {out_losses_buf}_len * sizeof(double);\n\
+                     \x20           int _po = 0;\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_losses_buf}, _bn, 0, &_po);\n\
+                     \x20           uint64_t _n64 = (uint64_t){out_losses_buf}_len;\n\
+                     \x20           void *_cu_args[] = {{ &_do, &{s0_var}, &{mu_var}, &{sigma_var}, &{horizon_var}, &{seed_var}, &_n64 }};\n\
+                     \x20           unsigned int _gx = (unsigned int)((_n64 + 255) / 256);\n\
+                     \x20           PyrCUresult _lr = (_do) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_losses_buf}, _do, _bn, _po, _sr == 0);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_n64; }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
+            None => {}
+        }
+        let _ = writeln!(&mut out, "    g_cuda_cpu_fallbacks++;");
+        if is_void_ret {
+            let _ = writeln!(&mut out, "    nytro_cpu_fn_{}({call_args});", func.name);
+        } else {
+            let _ = writeln!(&mut out, "    return nytro_cpu_fn_{}({call_args});", func.name);
+        }
+        let _ = writeln!(&mut out, "}}\n");
+    }
+
+    // Persistent VRAM pinning & batching Python C API methods
+    let _ = writeln!(
+        &mut out,
+        "static PyObject *pyr_cuda_pin_impl(PyObject *obj, int device_only) {{\n\
+         \x20   if (!pyr_cuda_init()) Py_RETURN_FALSE;\n\
+         \x20   Py_buffer view;\n\
+         \x20   if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) != 0) return NULL;\n\
+         \x20   size_t bytes = (size_t)view.len;\n\
+         \x20   PyrCUdeviceptr ex_dp = 0;\n\
+         \x20   PyrCudaPinEntry *ex = pyr_cuda_pin_find_range(view.buf, bytes, &ex_dp);\n\
+         \x20   if (ex) {{\n\
+         \x20       if (bytes > 0) p_cuMemcpyHtoD(ex_dp, view.buf, bytes);\n\
+         \x20       if (ex->host_ptr == view.buf && ex->bytes == bytes) ex->device_only = device_only;\n\
+         \x20       PyBuffer_Release(&view);\n\
+         \x20       Py_RETURN_TRUE;\n\
+         \x20   }}\n\
+         \x20   /* Promote any smaller sub-slice pins contained inside this parent buffer */\n\
+         \x20   uintptr_t np0 = (uintptr_t)view.buf;\n\
+         \x20   uintptr_t np1 = np0 + bytes;\n\
+         \x20   if (np1 >= np0) {{\n\
+         \x20       for (size_t i = 0; i < PYR_CUDA_PIN_CAP; i++) {{\n\
+         \x20           if (g_cuda_pins[i].active == 1) {{\n\
+         \x20               uintptr_t e0 = (uintptr_t)g_cuda_pins[i].host_ptr;\n\
+         \x20               uintptr_t e1 = e0 + g_cuda_pins[i].bytes;\n\
+         \x20               if (e0 >= np0 && e1 <= np1) {{\n\
+         \x20                   if (p_cuMemFree && g_cuda_pins[i].dptr) p_cuMemFree(g_cuda_pins[i].dptr);\n\
+         \x20                   PyBuffer_Release(&g_cuda_pins[i].view);\n\
+         \x20                   g_cuda_pin_bytes -= g_cuda_pins[i].bytes;\n\
+         \x20                   g_cuda_pin_count--;\n\
+         \x20                   g_cuda_pins[i].active = 2;\n\
+         \x20                   g_cuda_pins[i].host_ptr = NULL;\n\
+         \x20                   g_cuda_pins[i].dptr = 0;\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   if (g_cuda_pin_count >= PYR_CUDA_PIN_CAP - 64) {{\n\
+         \x20       PyBuffer_Release(&view);\n\
+         \x20       PyErr_SetString(PyExc_RuntimeError, \"Nytro CUDA pin table full (4096 entries)\");\n\
+         \x20       return NULL;\n\
+         \x20   }}\n\
+         \x20   PyrCUdeviceptr dptr = 0;\n\
+         \x20   if (p_cuMemAlloc(&dptr, bytes > 0 ? bytes : 16) != 0) {{\n\
+         \x20       PyBuffer_Release(&view);\n\
+         \x20       PyErr_SetString(PyExc_RuntimeError, \"cuMemAlloc failed while pinning buffer\");\n\
+         \x20       return NULL;\n\
+         \x20   }}\n\
+         \x20   if (bytes > 0 && p_cuMemcpyHtoD(dptr, view.buf, bytes) != 0) {{\n\
+         \x20       p_cuMemFree(dptr);\n\
+         \x20       PyBuffer_Release(&view);\n\
+         \x20       PyErr_SetString(PyExc_RuntimeError, \"cuMemcpyHtoD failed while pinning buffer\");\n\
+         \x20       return NULL;\n\
+         \x20   }}\n\
+         \x20   size_t slot = pyr_cuda_pin_hash(view.buf);\n\
+         \x20   while (g_cuda_pins[slot].active == 1) slot = (slot + 1) & (PYR_CUDA_PIN_CAP - 1);\n\
+         \x20   g_cuda_pins[slot].host_ptr = view.buf;\n\
+         \x20   g_cuda_pins[slot].bytes = bytes;\n\
+         \x20   g_cuda_pins[slot].dptr = dptr;\n\
+         \x20   g_cuda_pins[slot].device_only = device_only;\n\
+         \x20   g_cuda_pins[slot].view = view;\n\
+         \x20   g_cuda_pins[slot].active = 1;\n\
+         \x20   g_cuda_pin_count++;\n\
+         \x20   g_cuda_pin_bytes += bytes;\n\
+         \x20   Py_RETURN_TRUE;\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_pin_fn(PyObject *self, PyObject *obj) {{\n\
+         \x20   (void)self; return pyr_cuda_pin_impl(obj, 0);\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_pin_device_fn(PyObject *self, PyObject *obj) {{\n\
+         \x20   (void)self; return pyr_cuda_pin_impl(obj, 1);\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_upload_fn(PyObject *self, PyObject *obj) {{\n\
+         \x20   (void)self;\n\
+         \x20   if (!pyr_cuda_init()) Py_RETURN_FALSE;\n\
+         \x20   Py_buffer view;\n\
+         \x20   if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) != 0) return NULL;\n\
+         \x20   PyrCUdeviceptr dp = 0;\n\
+         \x20   PyrCudaPinEntry *e = pyr_cuda_pin_find_range(view.buf, (size_t)view.len, &dp);\n\
+         \x20   int ok = 0;\n\
+         \x20   if (e && view.len > 0) ok = (p_cuMemcpyHtoD(dp, view.buf, (size_t)view.len) == 0);\n\
+         \x20   PyBuffer_Release(&view);\n\
+         \x20   return PyBool_FromLong(ok);\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_readback_fn(PyObject *self, PyObject *obj) {{\n\
+         \x20   (void)self;\n\
+         \x20   if (!pyr_cuda_init()) Py_RETURN_FALSE;\n\
+         \x20   Py_buffer view;\n\
+         \x20   if (PyObject_GetBuffer(obj, &view, PyBUF_WRITABLE) != 0) return NULL;\n\
+         \x20   PyrCUdeviceptr dp = 0;\n\
+         \x20   PyrCudaPinEntry *e = pyr_cuda_pin_find_range(view.buf, (size_t)view.len, &dp);\n\
+         \x20   int ok = 0;\n\
+         \x20   if (e && view.len > 0) ok = (p_cuMemcpyDtoH(view.buf, dp, (size_t)view.len) == 0);\n\
+         \x20   PyBuffer_Release(&view);\n\
+         \x20   return PyBool_FromLong(ok);\n\
+         }}\n\n\
+         static void pyr_cuda_graphs_clear_all(void) {{\n\
+         \x20   for (int i = 0; i < PYR_CUDA_GRAPH_CAP; i++) {{\n\
+         \x20       if (g_cuda_graphs[i].active) {{\n\
+         \x20           if (p_cuGraphExecDestroy && g_cuda_graphs[i].exec) p_cuGraphExecDestroy(g_cuda_graphs[i].exec);\n\
+         \x20           g_cuda_graphs[i].active = 0;\n\
+         \x20           g_cuda_graphs[i].exec = NULL;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_unpin_all_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
+         \x20   (void)self;\n\
+         \x20   pyr_cuda_graphs_clear_all();\n\
+         \x20   size_t freed = 0;\n\
+         \x20   for (size_t i = 0; i < PYR_CUDA_PIN_CAP; i++) {{\n\
+         \x20       if (g_cuda_pins[i].active == 1) {{\n\
+         \x20           if (p_cuMemFree && g_cuda_pins[i].dptr) p_cuMemFree(g_cuda_pins[i].dptr);\n\
+         \x20           PyBuffer_Release(&g_cuda_pins[i].view);\n\
+         \x20           freed++;\n\
+         \x20       }}\n\
+         \x20       g_cuda_pins[i].active = 0;\n\
+         \x20       g_cuda_pins[i].host_ptr = NULL;\n\
+         \x20       g_cuda_pins[i].dptr = 0;\n\
+         \x20   }}\n\
+         \x20   g_cuda_pin_count = 0;\n\
+         \x20   g_cuda_pin_bytes = 0;\n\
+         \x20   return PyLong_FromUnsignedLongLong((unsigned long long)freed);\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_batch_begin_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
+         \x20   (void)self;\n\
+         \x20   g_cuda_batch_depth++;\n\
+         \x20   Py_RETURN_NONE;\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_batch_end_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
+         \x20   (void)self;\n\
+         \x20   if (g_cuda_batch_depth > 0) g_cuda_batch_depth--;\n\
+         \x20   if (g_cuda_batch_depth == 0 && !g_cuda_capturing && g_cuda_avail) {{\n\
+         \x20       if (g_cuda_stream && p_cuStreamSynchronize) p_cuStreamSynchronize(g_cuda_stream);\n\
+         \x20       else if (p_cuCtxSynchronize) p_cuCtxSynchronize();\n\
+         \x20       g_cuda_batch_commits++;\n\
+         \x20   }}\n\
+         \x20   Py_RETURN_NONE;\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_graph_begin_fn(PyObject *self, PyObject *key_obj) {{\n\
+         \x20   (void)self; (void)key_obj;\n\
+         \x20   if (!pyr_cuda_init() || !g_cuda_graphs_supported || g_cuda_capturing) Py_RETURN_FALSE;\n\
+         \x20   if (p_cuStreamBeginCapture(g_cuda_stream, 0u) != 0) Py_RETURN_FALSE;\n\
+         \x20   g_cuda_capturing = 1;\n\
+         \x20   Py_RETURN_TRUE;\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_graph_end_fn(PyObject *self, PyObject *key_obj) {{\n\
+         \x20   (void)self;\n\
+         \x20   if (!g_cuda_capturing) Py_RETURN_FALSE;\n\
+         \x20   g_cuda_capturing = 0;\n\
+         \x20   int64_t key = (int64_t)PyLong_AsLongLong(key_obj);\n\
+         \x20   if (PyErr_Occurred()) return NULL;\n\
+         \x20   PyrCUgraph gr = NULL;\n\
+         \x20   if (p_cuStreamEndCapture(g_cuda_stream, &gr) != 0 || !gr) Py_RETURN_FALSE;\n\
+         \x20   PyrCUgraphExec ex = NULL;\n\
+         \x20   PyrCUresult rc = p_cuGraphInstantiateWithFlags(&ex, gr, 0ull);\n\
+         \x20   p_cuGraphDestroy(gr);\n\
+         \x20   if (rc != 0 || !ex) Py_RETURN_FALSE;\n\
+         \x20   int slot = -1;\n\
+         \x20   for (int i = 0; i < PYR_CUDA_GRAPH_CAP; i++) {{\n\
+         \x20       if (g_cuda_graphs[i].active && g_cuda_graphs[i].key == key) {{ slot = i; break; }}\n\
+         \x20       if (!g_cuda_graphs[i].active && slot < 0) slot = i;\n\
+         \x20   }}\n\
+         \x20   if (slot < 0) slot = 0;\n\
+         \x20   if (g_cuda_graphs[slot].active && g_cuda_graphs[slot].exec) p_cuGraphExecDestroy(g_cuda_graphs[slot].exec);\n\
+         \x20   g_cuda_graphs[slot].active = 1;\n\
+         \x20   g_cuda_graphs[slot].key = key;\n\
+         \x20   g_cuda_graphs[slot].exec = ex;\n\
+         \x20   g_cuda_graphs_captured++;\n\
+         \x20   if (p_cuGraphLaunch(ex, g_cuda_stream) != 0) Py_RETURN_FALSE;\n\
+         \x20   if (p_cuStreamSynchronize(g_cuda_stream) != 0) Py_RETURN_FALSE;\n\
+         \x20   g_cuda_batch_commits++;\n\
+         \x20   Py_RETURN_TRUE;\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_graph_replay_fn(PyObject *self, PyObject *key_obj) {{\n\
+         \x20   (void)self;\n\
+         \x20   if (!pyr_cuda_init() || !g_cuda_graphs_supported || g_cuda_capturing) Py_RETURN_FALSE;\n\
+         \x20   int64_t key = (int64_t)PyLong_AsLongLong(key_obj);\n\
+         \x20   if (PyErr_Occurred()) return NULL;\n\
+         \x20   for (int i = 0; i < PYR_CUDA_GRAPH_CAP; i++) {{\n\
+         \x20       if (g_cuda_graphs[i].active && g_cuda_graphs[i].key == key && g_cuda_graphs[i].exec) {{\n\
+         \x20           if (p_cuGraphLaunch(g_cuda_graphs[i].exec, g_cuda_stream) != 0) Py_RETURN_FALSE;\n\
+         \x20           if (p_cuStreamSynchronize(g_cuda_stream) != 0) Py_RETURN_FALSE;\n\
+         \x20           g_cuda_graph_replays++;\n\
+         \x20           g_cuda_batch_commits++;\n\
+         \x20           Py_RETURN_TRUE;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   Py_RETURN_FALSE;\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_graph_reset_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
+         \x20   (void)self;\n\
+         \x20   pyr_cuda_graphs_clear_all();\n\
+         \x20   Py_RETURN_NONE;\n\
+         }}\n"
+    );
+
+    // Telemetry function `nytro_cuda_info_fn`
+    let _ = writeln!(
+        &mut out,
+        "static PyObject *nytro_cuda_info_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
+         \x20   (void)self;\n\
+         \x20   pyr_cuda_init();\n\
+         \x20   PyObject *d = PyDict_New();\n\
+         \x20   if (!d) return NULL;\n\
+         \x20   PyObject *v_av = PyBool_FromLong(g_cuda_avail);\n\
+         \x20   PyObject *v_dev = PyUnicode_FromString(g_cuda_dev_name);\n\
+         \x20   PyObject *v_err = PyUnicode_FromString(g_cuda_last_err);\n\
+         \x20   PyObject *v_pb = PyLong_FromUnsignedLongLong((unsigned long long)PYR_PTX_BYTES);\n\
+         \x20   PyObject *v_sha = PyUnicode_FromString(PYR_PTX_SHA256);\n\
+         \x20   PyObject *v_disp = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_dispatches);\n\
+         \x20   PyObject *v_fb = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_cpu_fallbacks);\n\
+         \x20   PyObject *v_pins = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_pin_count);\n\
+         \x20   PyObject *v_pbytes = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_pin_bytes);\n\
+         \x20   PyObject *v_bc = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_batch_commits);\n\
+         \x20   PyObject *v_gs = PyBool_FromLong(g_cuda_graphs_supported);\n\
+         \x20   PyObject *v_gc = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_graphs_captured);\n\
+         \x20   PyObject *v_gr = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_graph_replays);\n\
+         \x20   PyObject *v_ks = PyList_New({});",
+        gpu_kernel_names.len()
+    );
+    for (idx, kn) in gpu_kernel_names.iter().enumerate() {
+        let _ = writeln!(
+            &mut out,
+            "    PyList_SetItem(v_ks, {idx}, PyUnicode_FromString(\"{kn}\"));"
+        );
+    }
+    let _ = writeln!(
+        &mut out,
+        "    PyDict_SetItemString(d, \"available\", v_av); Py_DECREF(v_av);\n\
+         \x20   PyDict_SetItemString(d, \"device\", v_dev); Py_DECREF(v_dev);\n\
+         \x20   PyDict_SetItemString(d, \"last_error\", v_err); Py_DECREF(v_err);\n\
+         \x20   PyDict_SetItemString(d, \"ptx_bytes\", v_pb); Py_DECREF(v_pb);\n\
+         \x20   PyDict_SetItemString(d, \"ptx_sha256\", v_sha); Py_DECREF(v_sha);\n\
+         \x20   PyDict_SetItemString(d, \"dispatches\", v_disp); Py_DECREF(v_disp);\n\
+         \x20   PyDict_SetItemString(d, \"cpu_fallbacks\", v_fb); Py_DECREF(v_fb);\n\
+         \x20   PyDict_SetItemString(d, \"pinned_buffers\", v_pins); Py_DECREF(v_pins);\n\
+         \x20   PyDict_SetItemString(d, \"pinned_bytes\", v_pbytes); Py_DECREF(v_pbytes);\n\
+         \x20   PyDict_SetItemString(d, \"batch_commits\", v_bc); Py_DECREF(v_bc);\n\
+         \x20   PyDict_SetItemString(d, \"graphs_supported\", v_gs); Py_DECREF(v_gs);\n\
+         \x20   PyDict_SetItemString(d, \"graphs_captured\", v_gc); Py_DECREF(v_gc);\n\
+         \x20   PyDict_SetItemString(d, \"graph_replays\", v_gr); Py_DECREF(v_gr);\n\
+         \x20   PyDict_SetItemString(d, \"gpu_kernels\", v_ks); Py_DECREF(v_ks);\n\
+         \x20   return d;\n\
+         }}\n"
+    );
+
+    out
+}

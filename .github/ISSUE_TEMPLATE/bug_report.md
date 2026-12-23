@@ -5,15 +5,15 @@ title: "[bug] "
 labels: ["bug"]
 ---
 
-### Environment (`pyrattle doctor --json`)
-Paste the output of `pyrattle doctor --json` below:
+### Environment (`nytro doctor --json`)
+Paste the output of `nytro doctor --json` below:
 ```json
 
 ```
 
 ### Minimal Reproducer
 ```python
-from pyrattle import verified, requires, Slice, f64
+from nytro import verified, requires, Slice, f64
 
 @verified
 def repro(x: Slice[f64]) -> f64:

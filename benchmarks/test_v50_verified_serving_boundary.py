@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v2.12.0 Live Verified Serving Perimeter Boundary Suite (`test_v50_verified_serving_boundary.py`).
+"""Nytro v2.12.0 Live Verified Serving Perimeter Boundary Suite (`test_v50_verified_serving_boundary.py`).
 
 Tests Priority #3: pushing the formal proof boundary outward from compute kernels into the
 live serving runtime (`GGUFReader`, `VerifiedModelBatchAdapter`, `VerifiedLLMServer`):
@@ -29,19 +29,19 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-from pyrattle.llm import (
+from nytro.llm import (
     LLaMA3Config,
     VerifiedLLaMA3Model,
     build_verified_llm_kernels,
     write_synthetic_llama3_gguf,
 )
-from pyrattle.llm.gguf_loader import GGUFReader, GGUFTokenizer
-from pyrattle.llm.runtime_guards import (
+from nytro.llm.gguf_loader import GGUFReader, GGUFTokenizer
+from nytro.llm.runtime_guards import (
     runtime_guards_status,
     verified_check_distinct_slots,
     verified_utf8_sse_split,
 )
-from pyrattle.serve import VerifiedLLMServer
+from nytro.serve import VerifiedLLMServer
 
 
 def gate_1_live_gguf_verified_perimeter(tmp: Path) -> Path:
@@ -145,8 +145,8 @@ def gate_3_utf8_sse_guard() -> None:
 
 def gate_4_live_server_attestation(gguf_path: Path) -> None:
     print("[Gate 4/4] Live `VerifiedLLMServer` `/health`, `/.well-known/oecp` & `VerifiedModelBatchAdapter` attestation...")
-    from pyrattle.llm import load_verified_gguf
-    from pyrattle.llm.engine import RequestState, ScheduledItem, VerifiedModelBatchAdapter
+    from nytro.llm import load_verified_gguf
+    from nytro.llm.engine import RequestState, ScheduledItem, VerifiedModelBatchAdapter
 
     m, tok, rdr, proof_meta = load_verified_gguf(str(gguf_path), max_seq_len=32, backend="c", verbose=False)
     try:
@@ -190,8 +190,8 @@ def gate_4_live_server_attestation(gguf_path: Path) -> None:
 
 
 def main() -> None:
-    print("=== PyRattle v2.12.0 Live Verified Serving Perimeter Boundary Suite ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v50_guards_") as td:
+    print("=== Nytro v2.12.0 Live Verified Serving Perimeter Boundary Suite ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v50_guards_") as td:
         gp = gate_1_live_gguf_verified_perimeter(Path(td))
         gate_2_distinct_slot_guard()
         gate_3_utf8_sse_guard()

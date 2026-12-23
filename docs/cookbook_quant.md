@@ -2,10 +2,10 @@
 
 **Who this guide is for:** Quantitative researchers, execution/risk engineers, FinTech ledger architects, and model-risk validation teams (SR 11-7 / MiFID II).
 
-**What PyRattle solves for you:**
+**What Nytro solves for you:**
 - Pure Python is too slow for tick-by-tick simulation, order-book matching, option chains, and Monte Carlo VaR.
 - Unchecked NumPy / C++ risks silent `i64` notional overflow, divide-by-zero, infinite matching loops, `NaN`/`Inf` poisoning into live P&L, and Apple ARM64 ↔ Linux `x86_64` FMA rounding drift — and unit tests cannot satisfy model-risk audits.
-- PyRattle gives you **C++/GPU-beating speed** with **mathematical proofs on frozen `PyVIR` (`96/96` live Z3 `unsat` on `verified_quant_suite.py`)**, **7/7 bit-exact ARM64 ↔ `x86_64` `--strict-fp` replay**, and **1-command SR 11-7 compliance dossiers**.
+- Nytro gives you **C++/GPU-beating speed** with **mathematical proofs on frozen `PyVIR` (`96/96` live Z3 `unsat` on `verified_quant_suite.py`)**, **7/7 bit-exact ARM64 ↔ `x86_64` `--strict-fp` replay**, and **1-command SR 11-7 compliance dossiers**.
 
 ---
 
@@ -13,7 +13,7 @@
 
 ### CPU Hot-Path (Apple M3 Pro, Verified C11 `.abi3.so`)
 
-| Quant Workload | Pure Python | NumPy (Unchecked) | Hand-Written `clang++ -O3` | **PyRattle `v3.0.0`** | Mathematically Proved (Frozen `PyVIR`) |
+| Quant Workload | Pure Python | NumPy (Unchecked) | Hand-Written `clang++ -O3` | **Nytro `v3.0.0`** | Mathematically Proved (Frozen `PyVIR`) |
 |---|---:|---:|---:|---:|---|
 | **100K-Tick Fixed-Point VWAP** | `13,014 µs` | `34.93 µs` (`np.dot`) | `25.12 µs` *(wrap risk)* | **`28.23 µs`** (`O(1)` attested; beats `np.dot`) | `OVERFLOW_INT` + `OVERFLOW_LOOP`, `DIV_NONZERO_INT` |
 | **1M-Tick Timestamp Binary Search** | `3.18 µs` | `1.43 µs` | `1.14 µs` | **`1.08 µs`** (`1.06×` faster than raw C++) | `WHILE_TERM` (`decreases`) + `BOUNDS_INT` |
@@ -28,7 +28,7 @@
 
 ### Live NVIDIA A100-SXM4-40GB FP64 Quant GPU (Zero CUDA SDK, PTX 8.0)
 
-| Quant GPU Workload (FP64) | PyTorch CUDA FP64 (Eager) | **PyRattle Verified PTX 8.0 (A100)** | Speedup vs PyTorch | Throughput | `ptxas -arch=sm_80` |
+| Quant GPU Workload (FP64) | PyTorch CUDA FP64 (Eager) | **Nytro Verified PTX 8.0 (A100)** | Speedup vs PyTorch | Throughput | `ptxas -arch=sm_80` |
 |---|---:|---:|---:|---:|---|
 | **1,000,000-Option Chain** (Call + Delta) | `0.350 ms` | **`0.048 ms` (`48 µs`)** | **`7.27×`** | **`20.78B options/sec`** | `38` regs, `0` spills (`err=1.27e-5`) |
 | **10,000,000-Path Deterministic Monte Carlo GBM** | `0.758 ms` | **`0.190 ms` (`190 µs`)** | **`3.99×`** | **`52.63B paths/sec`** | `31` regs, `0` spills (`err=1.39e-5`) |
@@ -39,11 +39,11 @@
 
 ## 1. Zero-Proof Level-1 Stdlib (19 Pre-Verified APIs: `finance` & `risk`)
 
-All **19** financial & risk kernels compile once with `--strict-fp` (`-ffp-contract=off`, zero `FLOAT_REASSOC_HIGHAM`), cache with `.abi3.so.sha256`, and pass `pyrattle-check` (`witnesses_bound=true`) before `dlopen`:
+All **19** financial & risk kernels compile once with `--strict-fp` (`-ffp-contract=off`, zero `FLOAT_REASSOC_HIGHAM`), cache with `.abi3.so.sha256`, and pass `nytro-check` (`witnesses_bound=true`) before `dlopen`:
 
 ```python
 import numpy as np
-from pyrattle.stdlib import finance as fin, risk
+from nytro.stdlib import finance as fin, risk
 
 returns = np.array([0.012, -0.004, 0.018, 0.007, 0.015], dtype=np.float64)
 sharpe = fin.sharpe_ratio(returns, risk_free=0.001)
@@ -82,13 +82,13 @@ n_fills, fq, fnot = fin.match_order_book(bid_px, bid_qty, ask_px, ask_qty)
 For repeated sweeps over immutable historical tick data, verify `all_in` or `finite` **once** at ingestion and skip redundant $O(N)$ scans on every call — cutting 100K-tick VWAP down to **`28.23 µs`** (beating unchecked `np.dot` while rejecting any mutable buffer with `ValueError`):
 
 ```python
-import pyrattle
+import nytro
 
-pyrattle.attest_bounds(vwap_mod, prices, 0, 10_000_000)  # marks read-only & verifies once
-pyrattle.attest_bounds(vwap_mod, qtys, 0, 100_000)
+nytro.attest_bounds(vwap_mod, prices, 0, 10_000_000)  # marks read-only & verifies once
+nytro.attest_bounds(vwap_mod, qtys, 0, 100_000)
 for _ in range(10_000):
     v = vwap_mod.fixed_point_vwap(prices, qtys)          # O(1) guard check (~28 us!)
-pyrattle.attest_clear(vwap_mod)
+nytro.attest_clear(vwap_mod)
 ```
 
 ---
@@ -100,7 +100,7 @@ Use `@verified_struct` + `Slice[Order]` / `MutSlice[Order]` to map NumPy structu
 For custom deterministic `f64` pricing kernels that must replay bit-for-bit identically between macOS ARM64 research and Linux `x86_64` production, decorate with `@verified(strict_fp=True)`:
 
 ```python
-from pyrattle import Slice, ensures, f64, finite, requires, verified
+from nytro import Slice, ensures, f64, finite, requires, verified
 
 @verified(strict_fp=True)
 def strict_dot_f64(a: Slice[f64], b: Slice[f64]) -> f64:
@@ -119,10 +119,10 @@ def strict_dot_f64(a: Slice[f64], b: Slice[f64]) -> f64:
 
 ```bash
 # Build with --strict-fp (enforces -ffp-contract=off and rejects FLOAT_REASSOC_HIGHAM)
-pyrattle build examples/verified_quant_suite.py --out-dir build --strict-fp
+nytro build examples/verified_quant_suite.py --out-dir build --strict-fp
 
 # Generate an auditor-ready Markdown or JSON compliance dossier with live Z3 replay
-pyrattle audit-report build/verified_quant_suite --smt --strict-fp --format md --out audit_dossier.md
+nytro audit-report build/verified_quant_suite --smt --strict-fp --format md --out audit_dossier.md
 
 # Run the complete 5-gate Quant/FinTech & Strict-FP verification suite
 python3 benchmarks/test_v57_quant_fintech_suite.py
@@ -133,7 +133,7 @@ python3 benchmarks/test_v57_quant_fintech_suite.py
 ## 5. Run Quant `prange` Kernels Directly on NVIDIA A100/L4/H100 (Zero CUDA SDK)
 
 ```bash
-pyrattle build examples/verified_quant_suite.py --out-dir build_cuda --backend cuda
+nytro build examples/verified_quant_suite.py --out-dir build_cuda --backend cuda
 ```
 
-Both `black_scholes_chain_prange_f64` (`20.78B options/sec` on A100) and `monte_carlo_gbm_losses_prange_f64` (`52.63B paths/sec` on A100) emit branchless FP64 PTX 8.0 (`0` register spills) and support `pyrattle.cuda_pin` + `pyrattle.cuda_batch`.
+Both `black_scholes_chain_prange_f64` (`20.78B options/sec` on A100) and `monte_carlo_gbm_losses_prange_f64` (`52.63B paths/sec` on A100) emit branchless FP64 PTX 8.0 (`0` register spills) and support `nytro.cuda_pin` + `nytro.cuda_batch`.

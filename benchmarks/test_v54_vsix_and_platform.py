@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""PyRattle v2.13.0 VS Code VSIX, `manylinux_2_28`, & Native Windows Platform Support Suite (`test_v54`).
+"""Nytro v2.13.0 VS Code VSIX, `manylinux_2_28`, & Native Windows Platform Support Suite (`test_v54`).
 
 Gates:
   1. Zero-dependency OPC-compliant VS Code `.vsix` build (`scripts/build_vsix.py`), XML manifest
-     parsing, version lockstep with `pyrattle.__version__`, and required asset verification.
+     parsing, version lockstep with `nytro.__version__`, and required asset verification.
   2. `manylinux_2_28` Docker wheel + `ldd` audit + `windows-latest` + satellite/VSIX release
      pipeline verification in `.github/workflows/release.yml` & `scripts/build_wheel.py`.
   3. Native Windows (`_WIN32`) runtime & GPU parity verification:
-     - `pyrattle_runtime.c` `SRWLOCK` + `CONDITION_VARIABLE` + `_beginthreadex` threadpool
+     - `nytro_runtime.c` `SRWLOCK` + `CONDITION_VARIABLE` + `_beginthreadex` threadpool
      - `codegen_cuda.rs` `LoadLibraryA("nvcuda.dll")` + `GetProcAddress`
      - `codegen_c_abi3.rs` MSVC-portable `pyr_mul_overflow_size`
 """
@@ -25,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 
 
 def gate_1_vsix_packager(tmp: Path) -> None:
@@ -48,8 +48,8 @@ def gate_1_vsix_packager(tmp: Path) -> None:
         ET.fromstring(zf.read("[Content_Types].xml"))
         manifest_xml = ET.fromstring(zf.read("extension.vsixmanifest"))
         pkg = json.loads(zf.read("extension/package.json").decode("utf-8"))
-        assert pkg["version"] == pyrattle.__version__, (
-            f"VS Code extension version drift: {pkg['version']} vs pyrattle {pyrattle.__version__}"
+        assert pkg["version"] == nytro.__version__, (
+            f"VS Code extension version drift: {pkg['version']} vs nytro {nytro.__version__}"
         )
         assert manifest_xml.tag.endswith("PackageManifest")
     print(f"  PASS: Built valid OPC VSIX `{vsix_p.name}` ({vsix_p.stat().st_size} B, version={pkg['version']})")
@@ -60,12 +60,12 @@ def gate_2_manylinux_and_windows_release_ci() -> None:
     rel = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     for token in (
         "quay.io/pypa/manylinux_2_28_",
-        "ldd target/release/pyrattle-check",
+        "ldd target/release/nytro-check",
         "build-windows-wheel:",
         "runs-on: windows-latest",
         "scripts/build_satellites.py",
         "scripts/build_vsix.py",
-        "pyrattle-vscode-*.vsix",
+        "nytro-vscode-*.vsix",
     ):
         assert token in rel, f"Missing `{token}` in .github/workflows/release.yml"
 
@@ -76,15 +76,15 @@ def gate_2_manylinux_and_windows_release_ci() -> None:
 
 def gate_3_windows_runtime_and_cuda_dll() -> None:
     print("[Gate 3/3] Auditing native Windows (`_WIN32`) runtime SRWLOCK, `nvcuda.dll` & MSVC guards...")
-    rt_c = (ROOT / "crates" / "pyrattle-runtime" / "csrc" / "pyrattle_runtime.c").read_text(encoding="utf-8")
+    rt_c = (ROOT / "crates" / "nytro-runtime" / "csrc" / "nytro_runtime.c").read_text(encoding="utf-8")
     for tok in ("#ifdef _WIN32", "SRWLOCK", "CONDITION_VARIABLE", "_beginthreadex", "InitOnceExecuteOnce"):
-        assert tok in rt_c, f"Missing Windows runtime primitive `{tok}` in pyrattle_runtime.c"
+        assert tok in rt_c, f"Missing Windows runtime primitive `{tok}` in nytro_runtime.c"
 
-    cu_rs = (ROOT / "crates" / "pyrattle-cli" / "src" / "codegen_cuda.rs").read_text(encoding="utf-8")
+    cu_rs = (ROOT / "crates" / "nytro-cli" / "src" / "codegen_cuda.rs").read_text(encoding="utf-8")
     for tok in ("LoadLibraryA", "GetProcAddress", "nvcuda.dll"):
         assert tok in cu_rs, f"Missing Windows CUDA driver loader `{tok}` in codegen_cuda.rs"
 
-    abi_rs = (ROOT / "crates" / "pyrattle-cli" / "src" / "codegen_c_abi3.rs").read_text(encoding="utf-8")
+    abi_rs = (ROOT / "crates" / "nytro-cli" / "src" / "codegen_c_abi3.rs").read_text(encoding="utf-8")
     assert "pyr_mul_overflow_size" in abi_rs and "_MSC_VER" in abi_rs
 
     docs_b = (ROOT / "docs" / "benchmarks.md").read_text(encoding="utf-8")
@@ -93,8 +93,8 @@ def gate_3_windows_runtime_and_cuda_dll() -> None:
 
 
 def main() -> None:
-    print("=== PyRattle v2.13.0 VS Code VSIX, manylinux_2_28 & Native Windows Platform Suite ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v54_plat_") as td:
+    print("=== Nytro v2.13.0 VS Code VSIX, manylinux_2_28 & Native Windows Platform Suite ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v54_plat_") as td:
         gate_1_vsix_packager(Path(td))
     gate_2_manylinux_and_windows_release_ci()
     gate_3_windows_runtime_and_cuda_dll()

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""PyRattle v2.6.0 Verification Suite (`test_v45_fused_qkv_swiglu_metal.py`):
+"""Nytro v2.6.0 Verification Suite (`test_v45_fused_qkv_swiglu_metal.py`):
 
 1. Builds `examples/ml_llama3_verified.py` (28 verified kernels, 305 obligations) and audits it
-   via `pyrattle-check` (`witnesses_bound=true`) + live Z3 (`69/69 unsat`).
+   via `nytro-check` (`witnesses_bound=true`) + live Z3 (`69/69 unsat`).
 2. Verifies MSL emission of all 4 fused kernels (`q4_0_gate_up_swiglu_{gemv,gemm}_f32`,
    `q4_0_qkv_{gemv,gemm}_f32`) and the `8x32` `simdgroup_float8x8` small-T GEMM (`Xs[8 * 32]`).
 3. Differential parity of fused kernels vs unfused verified kernels AND `f64` reference across
@@ -27,17 +27,17 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
-import pyrattle  # noqa: E402
-from pyrattle.llm.verified_llama import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm.verified_llama import (  # noqa: E402
     LLaMA3Config,
     VerifiedLLaMA3Model,
     dequant_q4_0_ref,
     pack_q4_0,
 )
-from pyrattle.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
+from nytro.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 Z3_BIN = shutil.which("z3") or "/opt/homebrew/bin/z3"
 
 
@@ -50,12 +50,12 @@ def _load_mod(so_path: Path, name: str):
 
 
 def test_1_build_audit_and_msl() -> None:
-    print("[1/5] Building ml_llama3_verified (28 kernels) + pyrattle-check + Z3 + MSL check...")
+    print("[1/5] Building ml_llama3_verified (28 kernels) + nytro-check + Z3 + MSL check...")
     backend = "metal" if sys.platform == "darwin" else "c"
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v45_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v45_") as td:
         out = Path(td)
         subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
+            [str(NYTRO_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
              "--out-dir", str(out), "--backend", backend],
             capture_output=True, text=True, check=True,
         )
@@ -114,12 +114,12 @@ def _run_kernel_parity(mod) -> None:
     wv_d = dequant_q4_0_ref(wv_q4, wv_s).astype(np.float64)
 
     # 1. GEMV (T=1)
-    x1 = pyrattle.aligned_empty((K,), np.float32)
+    x1 = nytro.aligned_empty((K,), np.float32)
     x1[:] = rng.standard_normal((K,)).astype(np.float32)
-    out_sw = pyrattle.aligned_empty((M_ff,), np.float32)
-    out_g = pyrattle.aligned_empty((M_ff,), np.float32)
-    out_u = pyrattle.aligned_empty((M_ff,), np.float32)
-    out_sw_unf = pyrattle.aligned_empty((M_ff,), np.float32)
+    out_sw = nytro.aligned_empty((M_ff,), np.float32)
+    out_g = nytro.aligned_empty((M_ff,), np.float32)
+    out_u = nytro.aligned_empty((M_ff,), np.float32)
+    out_sw_unf = nytro.aligned_empty((M_ff,), np.float32)
 
     mod.q4_0_gate_up_swiglu_gemv_f32(wg_q4, wg_s, wu_q4, wu_s, x1, out_sw)
     mod.q4_0_gemv_f32(wg_q4, wg_s, x1, out_g)
@@ -133,12 +133,12 @@ def _run_kernel_parity(mod) -> None:
     err_sw_f64 = float(np.max(np.abs(out_sw.astype(np.float64) - sw_ref)))
     assert err_sw_unf < 1e-5 and err_sw_f64 < 1e-5, (err_sw_unf, err_sw_f64)
 
-    oq = pyrattle.aligned_empty((M_q,), np.float32)
-    ok = pyrattle.aligned_empty((M_kv,), np.float32)
-    ov = pyrattle.aligned_empty((M_kv,), np.float32)
-    oq_u = pyrattle.aligned_empty((M_q,), np.float32)
-    ok_u = pyrattle.aligned_empty((M_kv,), np.float32)
-    ov_u = pyrattle.aligned_empty((M_kv,), np.float32)
+    oq = nytro.aligned_empty((M_q,), np.float32)
+    ok = nytro.aligned_empty((M_kv,), np.float32)
+    ov = nytro.aligned_empty((M_kv,), np.float32)
+    oq_u = nytro.aligned_empty((M_q,), np.float32)
+    ok_u = nytro.aligned_empty((M_kv,), np.float32)
+    ov_u = nytro.aligned_empty((M_kv,), np.float32)
     mod.q4_0_qkv_gemv_f32(wq_q4, wq_s, wk_q4, wk_s, wv_q4, wv_s, x1, oq, ok, ov)
     mod.q4_0_gemv_f32(wq_q4, wq_s, x1, oq_u)
     mod.q4_0_gemv_f32(wk_q4, wk_s, x1, ok_u)
@@ -152,12 +152,12 @@ def _run_kernel_parity(mod) -> None:
 
     # 2. GEMM across T = 4, 8 (8x32 smallt matrix-core) and T = 12 (32x32 prefill)
     for T in (4, 8, 12):
-        x2 = pyrattle.aligned_empty((T, K), np.float32)
+        x2 = nytro.aligned_empty((T, K), np.float32)
         x2[:] = rng.standard_normal((T, K)).astype(np.float32)
-        sw2 = pyrattle.aligned_empty((T, M_ff), np.float32)
-        g2 = pyrattle.aligned_empty((T, M_ff), np.float32)
-        u2 = pyrattle.aligned_empty((T, M_ff), np.float32)
-        sw2_u = pyrattle.aligned_empty((T, M_ff), np.float32)
+        sw2 = nytro.aligned_empty((T, M_ff), np.float32)
+        g2 = nytro.aligned_empty((T, M_ff), np.float32)
+        u2 = nytro.aligned_empty((T, M_ff), np.float32)
+        sw2_u = nytro.aligned_empty((T, M_ff), np.float32)
         mod.q4_0_gate_up_swiglu_gemm_f32(x2, wg_q4, wg_s, wu_q4, wu_s, sw2)
         mod.q4_0_gemm_f32(x2, wg_q4, wg_s, g2)
         mod.q4_0_gemm_f32(x2, wu_q4, wu_s, u2)
@@ -172,9 +172,9 @@ def _run_kernel_parity(mod) -> None:
         )
         assert e_sw < 1e-5, f"T={T} swiglu err={e_sw}"
 
-        q2 = pyrattle.aligned_empty((T, M_q), np.float32)
-        k2 = pyrattle.aligned_empty((T, M_kv), np.float32)
-        v2 = pyrattle.aligned_empty((T, M_kv), np.float32)
+        q2 = nytro.aligned_empty((T, M_q), np.float32)
+        k2 = nytro.aligned_empty((T, M_kv), np.float32)
+        v2 = nytro.aligned_empty((T, M_kv), np.float32)
         mod.q4_0_qkv_gemm_f32(x2, wq_q4, wq_s, wk_q4, wk_s, wv_q4, wv_s, q2, k2, v2)
         e_qkv = max(
             float(np.max(np.abs(q2.astype(np.float64) - x2.astype(np.float64) @ wq_d.T))),

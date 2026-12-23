@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v2.8.0 NeuralSplice-Inspired Upgrades Verification Suite (`test_v48_neuralsplice_upgrades.py`):
+"""Nytro v2.8.0 NeuralSplice-Inspired Upgrades Verification Suite (`test_v48_neuralsplice_upgrades.py`):
 
 Verifies all 3 high-leverage upgrades end-to-end:
   Gate 1 (Upgrade 1): Receipt-locked docs & hardware baseline verifier (`scripts/sync_docs_numbers.py --check`)
@@ -32,16 +32,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
-import pyrattle  # noqa: E402
-from pyrattle.llm.speculative import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm.speculative import (  # noqa: E402
     AdaptiveKController,
     AdaptiveSpeculativeDecoder,
     VerifiedSpeculativeDecoder,
 )
-from pyrattle.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
-from pyrattle.serve import VerifiedLLMServer  # noqa: E402
+from nytro.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
+from nytro.serve import VerifiedLLMServer  # noqa: E402
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
 
 
 def _load_mod(so_path: Path, name: str):
@@ -101,10 +101,10 @@ def gate_2_adaptive_k_and_near_tie() -> None:
     assert ctrl_win.select_k(4) == 4 and ctrl_win.park_rounds == 0
 
     # 2B. End-to-end AdaptiveSpeculativeDecoder parity (ngram + draft + forced near-tie replay!)
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v48_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v48_") as td:
         out = Path(td)
         subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
+            [str(NYTRO_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
              "--out-dir", str(out), "--backend", "c"],
             capture_output=True, text=True, check=True,
         )
@@ -142,10 +142,10 @@ def gate_2_adaptive_k_and_near_tie() -> None:
         srv = VerifiedLLMServer(
             m_ref,
             _DummyTokenizer(),
-            model_id="pyrattle-test-q4",
+            model_id="nytro-test-q4",
             proof_meta={
                 "cert_verified": True,
-                "pyvir_sha256": mod.__pyrattle_manifest__()["pyvir_sha256"],
+                "pyvir_sha256": mod.__nytro_manifest__()["pyvir_sha256"],
                 "backend": "c11",
                 "obligations": 438,
             },
@@ -166,7 +166,7 @@ def gate_2_adaptive_k_and_near_tie() -> None:
                 with urllib.request.urlopen(f"http://{host}:{port}/.well-known/oecp", timeout=3) as r:
                     c_http = json.loads(r.read().decode("utf-8"))
                     assert c_http["vocab_sha256"] == caps["vocab_sha256"]
-                    assert r.headers.get("X-PyRattle-Proof-SHA256") == caps["proof_sha256"]
+                    assert r.headers.get("X-Nytro-Proof-SHA256") == caps["proof_sha256"]
                 req_payload = json.dumps({
                     "messages": [{"role": "user", "content": "hello"}],
                     "max_tokens": 6,
@@ -198,13 +198,13 @@ def gate_2_adaptive_k_and_near_tie() -> None:
 
 
 def run_live_m3_before_after(draft_gguf: str, target_gguf: str) -> None:
-    from pyrattle.llm.gguf_loader import load_verified_llama3_from_gguf
+    from nytro.llm.gguf_loader import load_verified_llama3_from_gguf
 
     print("\n=== LIVE APPLE M3 PRO BEFORE vs AFTER: Adaptive-K Auto-Park & Zero-Cost N-Gram on Real Llama-3.1 8B ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v48_live_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v48_live_") as td:
         out = Path(td)
         subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
+            [str(NYTRO_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
              "--out-dir", str(out), "--backend", "metal"],
             capture_output=True, text=True, check=True,
         )
@@ -236,7 +236,7 @@ def run_live_m3_before_after(draft_gguf: str, target_gguf: str) -> None:
         )
         n_gen = 40
 
-        with pyrattle.metal_pin(mod, *pin_bufs):
+        with nytro.metal_pin(mod, *pin_bufs):
             for label, prompt in (("Workload A (Prose — low accept)", prompt_prose), ("Workload B (Code Copy — high N-gram reuse)", prompt_code)):
                 print(f"\n--- {label} (prompt={len(prompt)} toks, gen={n_gen} toks) ---")
                 # Standalone 8B ground truth
@@ -276,7 +276,7 @@ def run_live_m3_before_after(draft_gguf: str, target_gguf: str) -> None:
                     f"  AFTER  Adaptive-K N-Gram (0-RAM): {ang_st.decode_tok_s:6.2f} tok/s ({ang_st.decode_tok_s/plain_tps:4.2f}x) | "
                     f"acc={ang_st.draft_tokens_accepted}/{ang_st.draft_tokens_proposed} park={ang_st.park_rounds} near_tie={ang_st.near_tie_replays} | exact"
                 )
-            info = mod.__pyrattle_metal_info__()
+            info = mod.__nytro_metal_info__()
             print(f"\n  Metal Device: {info.get('device')} | cpu_fallbacks={info.get('cpu_fallbacks')}")
 
 

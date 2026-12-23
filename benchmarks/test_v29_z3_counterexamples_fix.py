@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""PyRattle v29: Live Z3 Concrete Counterexamples, Caret Diagnostics & Self-Healing `pyrattle fix` + MCP v2.
+"""Nytro v29: Live Z3 Concrete Counterexamples, Caret Diagnostics & Self-Healing `nytro fix` + MCP v2.
 
 Verifies across all 5 user personas:
   Gate 1: Live Z3 `(get-model)` concrete counterexamples + Rust-style caret diagnostics +
           1-line fix-it hints on 1D shape mismatch, 1D off-by-one, 2D shape mismatch,
           nonlinear modulo OOB (`QF_NIA`), `INT_OVERFLOW`, and `LOG_DOMAIN`.
-  Gate 2: MCP v2 `pyrattle_explain` tool + multi-step self-healing CEGIS repair fixing
+  Gate 2: MCP v2 `nytro_explain` tool + multi-step self-healing CEGIS repair fixing
           a 3-bug ML kernel (`Slice` -> `MutSlice` + `len(out) == len(x)` + `eps > 0.0`),
           a 2-bug 2D matrix kernel (`rows` + `cols`), and an unbounded `i64` finance kernel,
           while refusing to auto-patch vacuous specs (`ESCALATE_VACUOUS_SPEC`).
-  Gate 3: End-to-end `pyrattle fix <file.py>` (dry-run unified diff + `--apply` atomic
-          write gated by independent `pyrattle-check` + idempotent `ALREADY_VERIFIED`).
+  Gate 3: End-to-end `nytro fix <file.py>` (dry-run unified diff + `--apply` atomic
+          write gated by independent `nytro-check` + idempotent `ALREADY_VERIFIED`).
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro import (  # noqa: E402
     MutSlice,
     MutSlice2D,
     Slice,
@@ -142,17 +142,17 @@ def test_gate1_z3_counterexamples_and_carets(tmp: Path) -> None:
 
 
 def test_gate2_mcp_v2_and_multistep_cegis() -> None:
-    print("[Gate 2/3] MCP v2 `pyrattle_explain` & multi-step self-healing CEGIS repair...")
-    mcp_bin = pyrattle._bin_path("pyrattle-mcp")
+    print("[Gate 2/3] MCP v2 `nytro_explain` & multi-step self-healing CEGIS repair...")
+    mcp_bin = nytro._bin_path("nytro-mcp")
 
-    # 2a. Confirm `pyrattle_explain` is advertised in MCP tools/list
+    # 2a. Confirm `nytro_explain` is advertised in MCP tools/list
     tools_res = _mcp_rpc(mcp_bin, "tools/list", {})
     tool_names = [t["name"] for t in tools_res["tools"]]
-    assert "pyrattle_explain" in tool_names and "pyrattle_repair" in tool_names, f"Missing tools: {tool_names}"
+    assert "nytro_explain" in tool_names and "nytro_repair" in tool_names, f"Missing tools: {tool_names}"
 
     # 2b. 3-bug ML kernel: immutable `Slice`, missing `len(out) == len(x)`, AND missing `eps > 0.0`!
     three_bug_ml = (
-        "from pyrattle import verified, requires, Slice, MutSlice, f64, i64, sqrt\n\n"
+        "from nytro import verified, requires, Slice, MutSlice, f64, i64, sqrt\n\n"
         "@verified\n"
         "def norm_scale(x: Slice[f64], out: Slice[f64], eps: f64) -> i64:\n"
         "    requires(len(x) >= 1)\n"
@@ -161,19 +161,19 @@ def test_gate2_mcp_v2_and_multistep_cegis() -> None:
         "        out[i] = x[i] * inv\n"
         "    return len(x)\n"
     )
-    exp = pyrattle.explain_source(three_bug_ml, module_name="norm_scale_mod")
+    exp = nytro.explain_source(three_bug_ml, module_name="norm_scale_mod")
     assert exp["status"] == "FAIL" and exp["can_auto_fix"] is True, f"Expected auto-fixable explain: {exp}"
     assert exp["caret_diagnostic"] and "-->" in exp["caret_diagnostic"]
     assert exp["candidate_patch"] is not None
 
-    rep = pyrattle.fix_source(three_bug_ml, module_name="norm_scale_mod")
+    rep = nytro.fix_source(three_bug_ml, module_name="norm_scale_mod")
     assert rep["repaired"] is True, f"Multi-step repair failed: {rep}"
     assert len(rep["strategies_applied"]) == 3, f"Expected 3 repair steps, got {rep['strategies_applied']}"
     assert rep["post_repair_audit"]["status"] == "PASS"
 
     # 2c. 2-bug 2D matrix kernel: missing BOTH `rows(out) == rows(a)` AND `cols(out) == cols(a)`
     two_bug_2d = (
-        "from pyrattle import verified, requires, Slice2D, MutSlice2D, rows, cols, f64, i64\n\n"
+        "from nytro import verified, requires, Slice2D, MutSlice2D, rows, cols, f64, i64\n\n"
         "@verified\n"
         "def mat_scale(a: Slice2D[f64], out: MutSlice2D[f64]) -> i64:\n"
         "    requires(rows(a) >= 1)\n"
@@ -183,42 +183,42 @@ def test_gate2_mcp_v2_and_multistep_cegis() -> None:
         "            out[r, c] = a[r, c] * 2.0\n"
         "    return rows(a)\n"
     )
-    rep2d = pyrattle.fix_source(two_bug_2d, module_name="mat_scale_mod")
+    rep2d = nytro.fix_source(two_bug_2d, module_name="mat_scale_mod")
     assert rep2d["repaired"] is True and len(rep2d["strategies_applied"]) == 2, f"2D repair failed: {rep2d}"
 
     # 2d. Quant unbounded i64 multiply kernel
     quant_ovf = (
-        "from pyrattle import verified, i64\n\n"
+        "from nytro import verified, i64\n\n"
         "@verified\n"
         "def notional(price: i64, qty: i64) -> i64:\n"
         "    return price * qty\n"
     )
-    rep_q = pyrattle.fix_source(quant_ovf, module_name="notional_mod")
+    rep_q = nytro.fix_source(quant_ovf, module_name="notional_mod")
     assert rep_q["repaired"] is True and rep_q["strategy"] == "CEGIS_SYNTHESIZE_INT_BOUNDS", f"Quant repair failed: {rep_q}"
 
     # 2e. Anti-gaming: vacuous spec MUST NEVER be auto-patched!
     vacuous_src = (
-        "from pyrattle import verified, requires, i64\n\n"
+        "from nytro import verified, requires, i64\n\n"
         "@verified\n"
         "def cheat(n: i64) -> i64:\n"
         "    requires(n > 10)\n"
         "    requires(n < 5)\n"
         "    return n\n"
     )
-    rep_vac = pyrattle.fix_source(vacuous_src, module_name="vac_mod")
+    rep_vac = nytro.fix_source(vacuous_src, module_name="vac_mod")
     assert rep_vac["repaired"] is False and rep_vac["strategy"] == "ESCALATE_VACUOUS_SPEC", f"Vacuous spec patched!: {rep_vac}"
 
     print(
-        f"  PASS: MCP v2 `pyrattle_explain` + multi-step CEGIS repaired 3-bug ML ({rep['strategy']}), "
+        f"  PASS: MCP v2 `nytro_explain` + multi-step CEGIS repaired 3-bug ML ({rep['strategy']}), "
         f"2-bug 2D & Quant kernels, and blocked vacuous spec"
     )
 
 
-def test_gate3_pyrattle_fix_cli(tmp: Path) -> None:
-    print("[Gate 3/3] End-to-end `pyrattle fix <file.py>` dry-run diff & `--apply`...")
+def test_gate3_nytro_fix_cli(tmp: Path) -> None:
+    print("[Gate 3/3] End-to-end `nytro fix <file.py>` dry-run diff & `--apply`...")
     broken_file = tmp / "broken_kernel.py"
     orig_src = (
-        "from pyrattle import verified, requires, Slice, MutSlice, f64, i64\n\n"
+        "from nytro import verified, requires, Slice, MutSlice, f64, i64\n\n"
         "@verified\n"
         "def saxpy_broken(x: Slice[f64], out: MutSlice[f64], alpha: f64) -> i64:\n"
         "    requires(len(x) >= 1)\n"
@@ -231,7 +231,7 @@ def test_gate3_pyrattle_fix_cli(tmp: Path) -> None:
 
     # 3a. Dry run: returns JSON with diff & Z3 model, does NOT modify file
     r_dry = subprocess.run(
-        [sys.executable, "-m", "pyrattle.fix", str(broken_file), "--json"],
+        [sys.executable, "-m", "nytro.fix", str(broken_file), "--json"],
         env=env,
         capture_output=True,
         text=True,
@@ -245,7 +245,7 @@ def test_gate3_pyrattle_fix_cli(tmp: Path) -> None:
 
     # 3b. Apply: writes independently verified fix atomically
     r_apply = subprocess.run(
-        [sys.executable, "-m", "pyrattle.fix", str(broken_file), "--apply", "--json"],
+        [sys.executable, "-m", "nytro.fix", str(broken_file), "--apply", "--json"],
         env=env,
         capture_output=True,
         text=True,
@@ -255,9 +255,9 @@ def test_gate3_pyrattle_fix_cli(tmp: Path) -> None:
     assert app_j["status"] == "FIXED" and app_j["applied"] is True
     assert "requires(len(out) == len(x))" in broken_file.read_text(encoding="utf-8")
 
-    # 3c. Re-running `pyrattle fix` is idempotent -> ALREADY_VERIFIED
+    # 3c. Re-running `nytro fix` is idempotent -> ALREADY_VERIFIED
     r_again = subprocess.run(
-        [sys.executable, "-m", "pyrattle.fix", str(broken_file), "--json"],
+        [sys.executable, "-m", "nytro.fix", str(broken_file), "--json"],
         env=env,
         capture_output=True,
         text=True,
@@ -266,16 +266,16 @@ def test_gate3_pyrattle_fix_cli(tmp: Path) -> None:
     again_j = json.loads(r_again.stdout)
     assert again_j["status"] == "ALREADY_VERIFIED" and again_j["obligations"] >= 3
 
-    print("  PASS: `pyrattle fix` dry-run diff, `--apply` atomic verified write & idempotent re-check passed")
+    print("  PASS: `nytro fix` dry-run diff, `--apply` atomic verified write & idempotent re-check passed")
 
 
 def main() -> None:
-    print("=== PyRattle v29: Z3 Concrete Counterexamples, Caret Diagnostics & `pyrattle fix` + MCP v2 ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v29_fix_") as td:
+    print("=== Nytro v29: Z3 Concrete Counterexamples, Caret Diagnostics & `nytro fix` + MCP v2 ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v29_fix_") as td:
         tmp = Path(td)
         test_gate1_z3_counterexamples_and_carets(tmp)
         test_gate2_mcp_v2_and_multistep_cegis()
-        test_gate3_pyrattle_fix_cli(tmp)
+        test_gate3_nytro_fix_cli(tmp)
     print("\nALL v29 Z3 COUNTEREXAMPLE & SELF-HEALING FIX GATES PASSED!")
 
 

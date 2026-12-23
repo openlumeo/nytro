@@ -2,7 +2,7 @@
 """v23 Test & Benchmark Suite: Path-Sensitive `if`/`elif` + Verified `while` + `decreases(...)`.
 
 Gates:
-  1. Build `examples/verified_while_demos.py` (C11 + Rust), independent TCB `pyrattle-check`
+  1. Build `examples/verified_while_demos.py` (C11 + Rust), independent TCB `nytro-check`
      with `--pyvir` and live Z3 `--smt` (`unsat` on every VC incl. `WHILE_TERM`), plus
      exhaustive functional & adversarial fuzz tests:
      - `binary_search_i64` (edge cases + 500 random sorted arrays)
@@ -14,7 +14,7 @@ Gates:
      - Potentially negative termination measure -> `TERMINATION_NONNEG`
      - Broken invariant preservation -> `INVARIANT_PRESERVATION`
      - False entry invariant -> `INVARIANT_ENTRY`
-  3. Independent TCB (`pyrattle-check`) red-team:
+  3. Independent TCB (`nytro-check`) red-team:
      - Forged `DELTA_MAX 0` -> rejected
      - Omitted `RULE WHILE_TERM` -> rejected with `OBLIGATION_OMITTED`
   4. Live native C11 performance benchmarks vs pure Python (LZ4 GB/s, Order-Book, Binary Search).
@@ -37,10 +37,10 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "python"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 
-PYRATTLE_BIN = REPO / "target" / "release" / "pyrattle"
-CHECK_BIN = REPO / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = REPO / "target" / "release" / "nytro"
+CHECK_BIN = REPO / "target" / "release" / "nytro-check"
 DEMO_SRC = REPO / "examples" / "verified_while_demos.py"
 
 
@@ -216,7 +216,7 @@ def gate1_build_check_and_correctness(work: Path):
 
     for backend, out_dir in (("c", c_out), ("rust", r_out)):
         res = subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(DEMO_SRC), "--out-dir", str(out_dir), "--backend", backend],
+            [str(NYTRO_BIN), "build", str(DEMO_SRC), "--out-dir", str(out_dir), "--backend", backend],
             capture_output=True,
             text=True,
         )
@@ -234,7 +234,7 @@ def gate1_build_check_and_correctness(work: Path):
     if z3_bin:
         chk_cmd += ["--smt", str(smt_path), "--smt-solver", z3_bin, "--require-external"]
     chk = subprocess.run(chk_cmd, capture_output=True, text=True)
-    assert chk.returncode == 0, f"pyrattle-check failed:\n{chk.stdout}\n{chk.stderr}"
+    assert chk.returncode == 0, f"nytro-check failed:\n{chk.stdout}\n{chk.stderr}"
     print(f"  TCB + Z3: {chk.stdout.strip()} ({while_term_count} WHILE_TERM rules)")
 
     def load_so(out_dir: Path, mod_name: str):
@@ -274,7 +274,7 @@ def gate1_build_check_and_correctness(work: Path):
 
     # 1b. LZ4 block decompressor round-trip + RLE overlap + 64 hostile inputs
     payloads = [
-        b"Hello, PyRattle v1.0.0!",
+        b"Hello, Nytro v1.0.0!",
         b"A" * 5000,  # RLE offset=1, extended match length (>255*19)
         b"ABC" * 2000,  # Overlapping RLE offset=3
         bytes(range(256)) * 20,  # Long literals + repeated blocks
@@ -363,7 +363,7 @@ def gate2_compile_time_red_team(work: Path):
             "infinite_loop",
             "TERMINATION_FAIL",
             """
-from pyrattle import verified, requires, invariant, decreases, i64
+from nytro import verified, requires, invariant, decreases, i64
 
 @verified(target="c")
 def inf_loop(n: i64) -> i64:
@@ -382,7 +382,7 @@ def inf_loop(n: i64) -> i64:
             "negative_measure",
             "TERMINATION_NONNEG",
             """
-from pyrattle import verified, requires, invariant, decreases, i64
+from nytro import verified, requires, invariant, decreases, i64
 
 @verified(target="c")
 def neg_meas(n: i64) -> i64:
@@ -401,7 +401,7 @@ def neg_meas(n: i64) -> i64:
             "broken_invariant_preservation",
             "INVARIANT_PRESERVATION",
             """
-from pyrattle import verified, requires, invariant, decreases, i64
+from nytro import verified, requires, invariant, decreases, i64
 
 @verified(target="c")
 def bad_pres(n: i64) -> i64:
@@ -420,7 +420,7 @@ def bad_pres(n: i64) -> i64:
             "false_entry_invariant",
             "INVARIANT_ENTRY",
             """
-from pyrattle import verified, requires, invariant, decreases, i64
+from nytro import verified, requires, invariant, decreases, i64
 
 @verified(target="c")
 def bad_entry(n: i64) -> i64:
@@ -440,7 +440,7 @@ def bad_entry(n: i64) -> i64:
         p = work / f"red_{name}.py"
         p.write_text(src)
         res = subprocess.run(
-            [str(PYRATTLE_BIN), "verify", str(p)],
+            [str(NYTRO_BIN), "verify", str(p)],
             capture_output=True,
             text=True,
         )
@@ -451,7 +451,7 @@ def bad_entry(n: i64) -> i64:
 
 
 def gate3_tcb_red_team(work: Path, cert_path: Path, pyvir_path: Path):
-    print("[Gate 3] Independent TCB (`pyrattle-check`) red-team for WHILE_TERM...")
+    print("[Gate 3] Independent TCB (`nytro-check`) red-team for WHILE_TERM...")
     orig = cert_path.read_text()
 
     # 3a. Forge DELTA_MAX 0
@@ -492,7 +492,7 @@ def gate4_benchmarks(mod_c):
     print("[Gate 4] Live performance benchmarks (Verified Native C11 vs Pure Python)...")
     # 4a. LZ4 Block Decompression (1 MiB structured repetitive payload)
     raw = (
-        b"PyRattle formally verified LZ4 block decompression achieves native C11 speed with zero OOB! "
+        b"Nytro formally verified LZ4 block decompression achieves native C11 speed with zero OOB! "
         * 12000
     )
     comp = lz4_encode_block(raw)
@@ -514,7 +514,7 @@ def gate4_benchmarks(mod_c):
     py_mb_per_s = len(raw) / dt_py / 1e6
     print(
         f"  LZ4 Decompress ({len(raw)/1e6:.2f} MB -> {len(comp)/1e3:.1f} KB): "
-        f"PyRattle C11 = {mb_per_s:.1f} MB/s ({mb_per_s/1000:.2f} GB/s) vs Python = {py_mb_per_s:.1f} MB/s "
+        f"Nytro C11 = {mb_per_s:.1f} MB/s ({mb_per_s/1000:.2f} GB/s) vs Python = {py_mb_per_s:.1f} MB/s "
         f"({mb_per_s/py_mb_per_s:.1f}x faster!)"
     )
 
@@ -552,7 +552,7 @@ def gate4_benchmarks(mod_c):
     dt_c_ob = total_c_ob / ob_iters
     print(
         f"  Order-Book Match ({c_nf:,} fills): "
-        f"PyRattle C11 = {dt_c_ob*1e3:.3f} ms ({c_nf/dt_c_ob/1e6:.1f}M fills/s) vs "
+        f"Nytro C11 = {dt_c_ob*1e3:.3f} ms ({c_nf/dt_c_ob/1e6:.1f}M fills/s) vs "
         f"Python = {dt_py_ob*1e3:.2f} ms ({dt_py_ob/dt_c_ob:.1f}x faster!)"
     )
 
@@ -568,7 +568,7 @@ def gate4_benchmarks(mod_c):
         py_binary_search(arr, q)
     dt_bs_py = (time.perf_counter() - t0) / 500 * 1e6
     print(
-        f"  Binary Search (1M i64): PyRattle C11 = {dt_bs_c:.2f} us/query vs "
+        f"  Binary Search (1M i64): Nytro C11 = {dt_bs_c:.2f} us/query vs "
         f"Python = {dt_bs_py:.2f} us/query ({dt_bs_py/dt_bs_c:.1f}x faster!)"
     )
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""PyRattle v0.20.0 (Priority #18 / Option 1): Drop-In `pyrattle.torch_nn` & Auto-Hybrid Suite.
+"""Nytro v0.20.0 (Priority #18 / Option 1): Drop-In `nytro.torch_nn` & Auto-Hybrid Suite.
 
 Verifies:
-  Gate 1: Zero-config `pyrattle.torch_nn` layers + `get_proof_summary("auto")` cryptographic
+  Gate 1: Zero-config `nytro.torch_nn` layers + `get_proof_summary("auto")` cryptographic
           PyVIR SHA-256 identity across C11 & Metal backends.
   Gate 2: `replace_with_verified(model)` in-place hardener on a standard PyTorch model
           (`nn.RMSNorm`, `nn.GELU(approximate='tanh')`, `nn.LogSoftmax`) — forward & backward
@@ -11,7 +11,7 @@ Verifies:
           `torch.compile(model, fullgraph=True)` (0 graph breaks!) + 25-step Adam convergence.
   Gate 4: Live Auto-Hybrid (`backend="auto"`) vs Native PyTorch 2.16 benchmarks across all 5 ops
           (vectorized NEON `pyr_vec_expf`/`pyr_vec_tanhf` C11 + Metal GPU FlashAttention-2).
-  Gate 5: Clean zero-dep import of `pyrattle.torch_nn` even when PyTorch is absent.
+  Gate 5: Clean zero-dep import of `nytro.torch_nn` even when PyTorch is absent.
 """
 
 from __future__ import annotations
@@ -26,11 +26,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle.torch_nn as pnn  # noqa: E402  (must import cleanly even without torch!)
+import nytro.torch_nn as pnn  # noqa: E402  (must import cleanly even without torch!)
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify pyrattle.torch_nn drop-in PyTorch layers")
+    parser = argparse.ArgumentParser(description="Verify nytro.torch_nn drop-in PyTorch layers")
     parser.add_argument("--require-torch", action="store_true", help="Fail if PyTorch is not installed")
     parser.add_argument("--require-gpu", action="store_true", help="Require live Apple Silicon Metal GPU hybrid routing")
     parser.add_argument("--backend", default="auto", choices=["auto", "c", "metal"])
@@ -43,10 +43,10 @@ def main() -> None:
     except ImportError:
         if args.require_torch:
             raise
-        print("[SKIP] `pyrattle.torch_nn` imported cleanly without torch (pass --require-torch in .venv_torch).")
+        print("[SKIP] `nytro.torch_nn` imported cleanly without torch (pass --require-torch in .venv_torch).")
         return
 
-    from pyrattle.torch_nn import (
+    from nytro.torch_nn import (
         VerifiedFlashAttention,
         VerifiedGELU,
         VerifiedLogSoftmax,
@@ -57,14 +57,14 @@ def main() -> None:
     )
 
     print(
-        f"=== PyRattle v0.20.0 (Priority #18 / Option 1): Drop-In `pyrattle.torch_nn` "
+        f"=== Nytro v0.20.0 (Priority #18 / Option 1): Drop-In `nytro.torch_nn` "
         f"(torch {torch.__version__}, backend={args.backend}) ==="
     )
 
     # =========================================================================
     # Gate 1: Zero-Config Proof Summary & Auto-Hybrid Identity
     # =========================================================================
-    print("[Gate 1/4] Zero-config `pyrattle.torch_nn` compilation, Proof-CAS & `get_proof_summary`...")
+    print("[Gate 1/4] Zero-config `nytro.torch_nn` compilation, Proof-CAS & `get_proof_summary`...")
     summary = get_proof_summary(args.backend)
     assert len(summary["pyvir_sha256"]) == 64
     assert set(summary["ops"]) == {"flash_attn_causal", "gelu_tanh", "log_softmax_2d", "rmsnorm_2d"}
@@ -253,11 +253,11 @@ def main() -> None:
     t_pt_fab = _bench(_fa_fb_pt, warmup=2, iters=6)
 
     print(
-        f"  RMSNorm [1024,4096]:       PyRattle({summary['backend']})={t_pyr_rms:6.2f} ms vs PyTorch={t_pt_rms:6.2f} ms ({t_pt_rms/t_pyr_rms:.2f}x)\n"
-        f"  GELU    [1024,4096]:       PyRattle({summary['backend']})={t_pyr_gelu:6.2f} ms vs PyTorch={t_pt_gelu:6.2f} ms ({t_pt_gelu/t_pyr_gelu:.2f}x)\n"
-        f"  LogSoft [512,4096]:        PyRattle({summary['backend']})={t_pyr_lsm:6.2f} ms vs PyTorch={t_pt_lsm:6.2f} ms ({t_pt_lsm/t_pyr_lsm:.2f}x)\n"
-        f"  FA2 Fwd [12,512,64]:       PyRattle({summary['backend']})={t_pyr_fa:6.2f} ms vs PyTorch={t_pt_fa:6.2f} ms ({t_pt_fa/t_pyr_fa:.2f}x)\n"
-        f"  FA2 Fwd+Bwd [12,512,64]:   PyRattle({summary['backend']})={t_pyr_fab:6.2f} ms vs PyTorch={t_pt_fab:6.2f} ms ({t_pt_fab/t_pyr_fab:.2f}x)"
+        f"  RMSNorm [1024,4096]:       Nytro({summary['backend']})={t_pyr_rms:6.2f} ms vs PyTorch={t_pt_rms:6.2f} ms ({t_pt_rms/t_pyr_rms:.2f}x)\n"
+        f"  GELU    [1024,4096]:       Nytro({summary['backend']})={t_pyr_gelu:6.2f} ms vs PyTorch={t_pt_gelu:6.2f} ms ({t_pt_gelu/t_pyr_gelu:.2f}x)\n"
+        f"  LogSoft [512,4096]:        Nytro({summary['backend']})={t_pyr_lsm:6.2f} ms vs PyTorch={t_pt_lsm:6.2f} ms ({t_pt_lsm/t_pyr_lsm:.2f}x)\n"
+        f"  FA2 Fwd [12,512,64]:       Nytro({summary['backend']})={t_pyr_fa:6.2f} ms vs PyTorch={t_pt_fa:6.2f} ms ({t_pt_fa/t_pyr_fa:.2f}x)\n"
+        f"  FA2 Fwd+Bwd [12,512,64]:   Nytro({summary['backend']})={t_pyr_fab:6.2f} ms vs PyTorch={t_pt_fab:6.2f} ms ({t_pt_fab/t_pyr_fab:.2f}x)"
     )
 
     if args.require_gpu:
@@ -265,7 +265,7 @@ def main() -> None:
         assert tel.get("dispatches", 0) > 20, f"Expected live Metal dispatches on FA2, got {tel}"
         print(f"  [Hybrid GPU Telemetry] metal_dispatches={tel['dispatches']} device={tel.get('device')}")
 
-    print("ALL 4 PRIORITY #18 `pyrattle.torch_nn` GATES PASSED!")
+    print("ALL 4 PRIORITY #18 `nytro.torch_nn` GATES PASSED!")
 
 
 if __name__ == "__main__":

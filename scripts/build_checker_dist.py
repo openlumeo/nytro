@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build a standalone, auditor-pinnable `pyrattle-check` TCB release tarball.
+"""Build a standalone, auditor-pinnable `nytro-check` TCB release tarball.
 
-Security & compliance teams can download, hash-pin, and run `pyrattle-check` independently
-without installing the full PyRattle compiler or Python wheel.
+Security & compliance teams can download, hash-pin, and run `nytro-check` independently
+without installing the full Nytro compiler or Python wheel.
 """
 
 from __future__ import annotations
@@ -30,17 +30,17 @@ def build_checker_tarball(out_dir: Path | None = None) -> Path:
     dest_dir = out_dir or (ROOT / "dist")
     dest_dir.mkdir(parents=True, exist_ok=True)
 
-    checker_bin = ROOT / "target" / "release" / "pyrattle-check"
+    checker_bin = ROOT / "target" / "release" / "nytro-check"
     if not checker_bin.is_file():
         raise FileNotFoundError(f"Missing release binary {checker_bin}; run `cargo build --release` first")
 
     sys_name = platform.system().lower()
     arch = platform.machine().lower()
-    stem = f"pyrattle-check-{ver}-{sys_name}-{arch}"
+    stem = f"nytro-check-{ver}-{sys_name}-{arch}"
     tar_path = dest_dir / f"{stem}.tar.gz"
 
     threat_model = (
-        f"pyrattle-check v{ver} — Standalone Independent Foundational Proof Checker (TCB)\n"
+        f"nytro-check v{ver} — Standalone Independent Foundational Proof Checker (TCB)\n"
         "Zero external Rust crate dependencies (`std` only).\n"
         "Enforces FIPS 180-4 SHA-256 PyVIR binding, closed rule allowlist, parser size caps\n"
         "(16 MiB cert/PyVIR, 200,000 obligations), FORMAT_VERSION v1/v2, and lockstep semantic\n"
@@ -48,9 +48,9 @@ def build_checker_tarball(out_dir: Path | None = None) -> Path:
     ).encode("utf-8")
 
     with tarfile.open(tar_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
-        # 1. Executable `pyrattle-check` binary
+        # 1. Executable `nytro-check` binary
         bin_bytes = checker_bin.read_bytes()
-        ti = tarfile.TarInfo(name=f"{stem}/pyrattle-check")
+        ti = tarfile.TarInfo(name=f"{stem}/nytro-check")
         ti.size = len(bin_bytes)
         ti.mode = 0o755
         ti.mtime = 1700000000

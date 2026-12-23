@@ -1,8 +1,8 @@
 """
-PyRattle v2.7.0 — Formally Proved `FP_FINITE` Production LLM Kernel Suite (`examples/verified_llm_finite.py`).
+Nytro v2.7.0 — Formally Proved `FP_FINITE` Production LLM Kernel Suite (`examples/verified_llm_finite.py`).
 
 Proves `ensures(finite(out))` (mathematical impossibility of NaN/Inf!) on 5 real production
-Transformer kernels using lockstep `verifier.rs` + `pyrattle-checker` TCB lemmas:
+Transformer kernels using lockstep `verifier.rs` + `nytro-checker` TCB lemmas:
   1. `rmsnorm_2d_finite_f32`         — 2D RMSNorm with `eps > 0` (`rsqrt` domain + finiteness)
   2. `online_softmax_2d_finite_f32`  — Online Softmax proved via `max`-dominance (`m_new = max(m_i, s) => s - m_new <= 0`)
   3. `flash_attn_gqa_decode_finite_f32` — 3D GQA KV-Cache FlashAttention-2 proved `FP_FINITE` with ZERO clamps
@@ -10,7 +10,7 @@ Transformer kernels using lockstep `verifier.rs` + `pyrattle-checker` TCB lemmas
   5. `q4_0_gate_up_swiglu_finite_f32` — Fused 4-bit `q4_0` Gate+Up+SwiGLU with exact overflow-free `exp`
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     MutSlice2D,
     MutSlice3D,

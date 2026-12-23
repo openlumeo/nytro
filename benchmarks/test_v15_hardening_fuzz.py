@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PyRattle v0.18.0 (Priority #15) Production Hardening & Differential Soundness Suite:
+Nytro v0.18.0 (Priority #15) Production Hardening & Differential Soundness Suite:
   1. Multi-Threaded Concurrent `metal_batch` Stress Test (8 concurrent Python threads,
      mixed batched/nested-batched/unbatched chains, zero races, exact parity).
   2. Dynamic RAII `metal_pin` Stress (>1,250 buffers shattering the old 1024 cap),
@@ -31,10 +31,10 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "python"))
 sys.path.insert(0, os.path.join(REPO, "examples"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 from verified_llama import dequant_q4_0_ref, pack_q4_0  # noqa: E402
 
-PYRATTLE = os.path.join(REPO, "target", "release", "pyrattle")
+NYTRO = os.path.join(REPO, "target", "release", "nytro")
 ML_LLAMA3 = os.path.join(REPO, "examples", "ml_llama3_verified.py")
 
 ALL_15_KERNELS = [
@@ -67,7 +67,7 @@ def _load_so(so_path: str, stem: str) -> Any:
 def _build_mod(src: str, backend: str, out_dir: str) -> Any:
     os.makedirs(out_dir, exist_ok=True)
     proc = subprocess.run(
-        [PYRATTLE, "build", src, "--backend", backend, "--out-dir", out_dir],
+        [NYTRO, "build", src, "--backend", backend, "--out-dir", out_dir],
         capture_output=True,
         text=True,
     )
@@ -89,7 +89,7 @@ def test_gate1_multithreaded_metal_batch(mod_mtl: Any, require_gpu: bool) -> Non
     rng_w = np.random.default_rng(1501)
     w_q4, w_s = pack_q4_0((rng_w.standard_normal((256, 256)) * 0.1).astype(np.float32))
     w_ref = dequant_q4_0_ref(w_q4, w_s)
-    norm_w = pyrattle.aligned_empty((256,), np.float32)
+    norm_w = nytro.aligned_empty((256,), np.float32)
     norm_w[:] = 1.0 + 0.1 * rng_w.standard_normal(256).astype(np.float32)
 
     def worker(tid: int) -> None:
@@ -100,7 +100,7 @@ def test_gate1_multithreaded_metal_batch(mod_mtl: Any, require_gpu: bool) -> Non
             use_batch = (tid % 4 != 3)
 
             def mk(shape, dt):
-                return pyrattle.aligned_empty(shape, dt) if use_aligned else np.empty(shape, dt)
+                return nytro.aligned_empty(shape, dt) if use_aligned else np.empty(shape, dt)
 
             x = mk((1, 256), np.float32)
             x_norm = mk((1, 256), np.float32)
@@ -124,11 +124,11 @@ def test_gate1_multithreaded_metal_batch(mod_mtl: Any, require_gpu: bool) -> Non
                     mod_mtl.f16_to_f32_vec(y_f16, y_back)
 
                 if use_batch and use_nested:
-                    with pyrattle.metal_batch(mod_mtl):
-                        with pyrattle.metal_batch(mod_mtl):
+                    with nytro.metal_batch(mod_mtl):
+                        with nytro.metal_batch(mod_mtl):
                             chain()
                 elif use_batch:
-                    with pyrattle.metal_batch(mod_mtl):
+                    with nytro.metal_batch(mod_mtl):
                         chain()
                 else:
                     chain()
@@ -147,14 +147,14 @@ def test_gate1_multithreaded_metal_batch(mod_mtl: Any, require_gpu: bool) -> Non
             with err_mu:
                 errors.append(f"tid={tid}: {exc!r}")
 
-    info_b = mod_mtl.__pyrattle_metal_info__()
-    with pyrattle.metal_pin(mod_mtl, w_q4, w_s):
+    info_b = mod_mtl.__nytro_metal_info__()
+    with nytro.metal_pin(mod_mtl, w_q4, w_s):
         threads = [threading.Thread(target=worker, args=(t,)) for t in range(n_threads)]
         for th in threads:
             th.start()
         for th in threads:
             th.join()
-    info_a = mod_mtl.__pyrattle_metal_info__()
+    info_a = mod_mtl.__nytro_metal_info__()
 
     assert not errors, f"Concurrent metal_batch errors: {errors}"
     if require_gpu:
@@ -169,40 +169,40 @@ def test_gate1_multithreaded_metal_batch(mod_mtl: Any, require_gpu: bool) -> Non
 
 def test_gate2_dynamic_raii_metal_pin(mod_mtl: Any, require_gpu: bool) -> None:
     print("[Gate 2/5] Dynamic RAII `metal_pin` (>1,250 buffers, nested scopes & GC auto-cleanup)...")
-    info0 = mod_mtl.__pyrattle_metal_info__()
+    info0 = mod_mtl.__nytro_metal_info__()
     gpu_live = bool(info0["available"])
     assert info0["pinned_count"] == 0, f"Expected 0 initial pins, got {info0['pinned_count']}"
 
     # 2a. Blow past the old 1,024 static limit (1,250 distinct 16 KiB-aligned buffers!)
     n_many = 1250
-    many_bufs = [pyrattle.aligned_empty((4096,), np.float32) for _ in range(n_many)]
-    with pyrattle.metal_pin(mod_mtl, *many_bufs):
-        info_in = mod_mtl.__pyrattle_metal_info__()
+    many_bufs = [nytro.aligned_empty((4096,), np.float32) for _ in range(n_many)]
+    with nytro.metal_pin(mod_mtl, *many_bufs):
+        info_in = mod_mtl.__nytro_metal_info__()
         if gpu_live:
             assert info_in["pinned_count"] == n_many, f"Expected {n_many} pins, got {info_in['pinned_count']}"
-    info_out = mod_mtl.__pyrattle_metal_info__()
+    info_out = mod_mtl.__nytro_metal_info__()
     assert info_out["pinned_count"] == 0, f"Pin leak after context exit: {info_out['pinned_count']}"
 
     # 2b. Nested overlapping `metal_pin` scopes (refcount isolation!)
     a, b, c = many_bufs[0], many_bufs[1], many_bufs[2]
-    with pyrattle.metal_pin(mod_mtl, a, b):
+    with nytro.metal_pin(mod_mtl, a, b):
         if gpu_live:
-            assert mod_mtl.__pyrattle_metal_info__()["pinned_count"] == 2
-        with pyrattle.metal_pin(mod_mtl, b, c):
+            assert mod_mtl.__nytro_metal_info__()["pinned_count"] == 2
+        with nytro.metal_pin(mod_mtl, b, c):
             if gpu_live:
-                assert mod_mtl.__pyrattle_metal_info__()["pinned_count"] == 3
+                assert mod_mtl.__nytro_metal_info__()["pinned_count"] == 3
         # Inner exited: C must be released, A & B MUST remain pinned!
         if gpu_live:
-            assert mod_mtl.__pyrattle_metal_info__()["pinned_count"] == 2
-    assert mod_mtl.__pyrattle_metal_info__()["pinned_count"] == 0
+            assert mod_mtl.__nytro_metal_info__()["pinned_count"] == 2
+    assert mod_mtl.__nytro_metal_info__()["pinned_count"] == 0
 
     # 2c. Abandoned pin handle -> PyCapsule C destructor auto-cleans on GC!
-    toks = [mod_mtl.__pyrattle_metal_pin__(many_bufs[i]) for i in range(16)]
+    toks = [mod_mtl.__nytro_metal_pin__(many_bufs[i]) for i in range(16)]
     if gpu_live:
-        assert mod_mtl.__pyrattle_metal_info__()["pinned_count"] == 16
+        assert mod_mtl.__nytro_metal_info__()["pinned_count"] == 16
     del toks
     gc.collect()
-    assert mod_mtl.__pyrattle_metal_info__()["pinned_count"] == 0, "PyCapsule GC finalizer failed to release pins!"
+    assert mod_mtl.__nytro_metal_info__()["pinned_count"] == 0, "PyCapsule GC finalizer failed to release pins!"
 
     if require_gpu:
         assert gpu_live
@@ -242,7 +242,7 @@ def test_gate3_full_15_kernel_4way_fuzzer(mod_c: Any, mod_rs: Any, mod_mtl: Any,
 
     for fn in ALL_15_KERNELS:
         proc = subprocess.run(
-            [PYRATTLE, "fuzz-oracle", ML_LLAMA3, "--fn", fn, "--cases", str(cases_per_fn)],
+            [NYTRO, "fuzz-oracle", ML_LLAMA3, "--fn", fn, "--cases", str(cases_per_fn)],
             capture_output=True,
             text=True,
             check=True,
@@ -424,8 +424,8 @@ def main() -> None:
     ap.add_argument("--cases", type=int, default=25)
     args = ap.parse_args()
 
-    print("=== PyRattle v0.18.0 (Priority #15): Production Hardening & Differential Soundness ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v15_") as tmp:
+    print("=== Nytro v0.18.0 (Priority #15): Production Hardening & Differential Soundness ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v15_") as tmp:
         d_c = os.path.join(tmp, "c")
         d_rs = os.path.join(tmp, "rs")
         d_mtl = os.path.join(tmp, "mtl")

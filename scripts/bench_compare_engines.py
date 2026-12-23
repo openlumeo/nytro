@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""PyRattle Reproducible Public Engine & Op Benchmark Harness (`scripts/bench_compare_engines.py`).
+"""Nytro Reproducible Public Engine & Op Benchmark Harness (`scripts/bench_compare_engines.py`).
 
-One-command, zero-theater benchmark runner comparing PyRattle's formally verified inference engine
+One-command, zero-theater benchmark runner comparing Nytro's formally verified inference engine
 against locally installed engines (`llama.cpp` `llama-bench`, `mlx_lm`, and `PyTorch` ops) on the
 exact same hardware and GGUF checkpoint.
 
 Examples:
-  # Benchmark PyRattle (Metal on macOS / CUDA on NVIDIA / C11 on CPU) on a real GGUF:
+  # Benchmark Nytro (Metal on macOS / CUDA on NVIDIA / C11 on CPU) on a real GGUF:
   python3 scripts/bench_compare_engines.py \
-      --gguf ~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf \
+      --gguf ~/models/nytro_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf \
       --steps 16 --batch-sizes 1,4,8
 
   # Save a machine-readable JSON receipt:
   python3 scripts/bench_compare_engines.py \
-      --gguf ~/models/pyrattle_gguf/Meta-Llama-3.1-8B-Instruct.Q4_0.gguf \
+      --gguf ~/models/nytro_gguf/Meta-Llama-3.1-8B-Instruct.Q4_0.gguf \
       --steps 16 --json-out /tmp/bench_receipt.json
 """
 
@@ -36,8 +36,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle.llm import load_verified_gguf  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm import load_verified_gguf  # noqa: E402
 
 
 def _hardware_info() -> Dict[str, Any]:
@@ -45,7 +45,7 @@ def _hardware_info() -> Dict[str, Any]:
         "os": platform.platform(),
         "machine": platform.machine(),
         "python": platform.python_version(),
-        "pyrattle_version": pyrattle.__version__,
+        "nytro_version": nytro.__version__,
     }
     if sys.platform == "darwin":
         try:
@@ -58,7 +58,7 @@ def _hardware_info() -> Dict[str, Any]:
     return info
 
 
-def _benchmark_pyrattle_gguf(
+def _benchmark_nytro_gguf(
     gguf_path: Path,
     backend: str,
     steps: int,
@@ -85,7 +85,7 @@ def _benchmark_pyrattle_gguf(
     wb = model.weight_bytes()
     weight_b = int(wb[0]) if isinstance(wb, tuple) else int(wb)
     results: Dict[str, Any] = {
-        "engine": f"PyRattle v{pyrattle.__version__} ({active_backend})",
+        "engine": f"Nytro v{nytro.__version__} ({active_backend})",
         "gguf_file": gguf_path.name,
         "load_s": round(load_s, 3),
         "weight_gb": round(weight_b / 1e9, 3),
@@ -96,7 +96,7 @@ def _benchmark_pyrattle_gguf(
         "batches": {},
     }
 
-    from pyrattle.llm.engine import VerifiedModelBatchAdapter
+    from nytro.llm.engine import VerifiedModelBatchAdapter
 
     max_b = max(batch_sizes) if batch_sizes else 1
     try:
@@ -124,8 +124,8 @@ def _benchmark_pyrattle_gguf(
 
             # Timed B=1 decode
             itls_ms: List[float] = []
-            info_fn = getattr(model.mod, "__pyrattle_metal_info__", None) or getattr(
-                model.mod, "__pyrattle_cuda_info__", None
+            info_fn = getattr(model.mod, "__nytro_metal_info__", None) or getattr(
+                model.mod, "__nytro_cuda_info__", None
             )
             d0 = info_fn()["dispatches"] if info_fn else 0
             fb0 = info_fn()["cpu_fallbacks"] if info_fn else 0
@@ -221,12 +221,12 @@ def _probe_mlx_lm() -> Optional[Dict[str, Any]]:
 
 
 def _benchmark_ops_head_to_head(backend: str = "c") -> Dict[str, Any]:
-    """Run live apples-to-apples op latency comparison: PyRattle verified vs PyTorch (if installed)."""
-    from pyrattle.llm import build_verified_llm_kernels
+    """Run live apples-to-apples op latency comparison: Nytro verified vs PyTorch (if installed)."""
+    from nytro.llm import build_verified_llm_kernels
 
     built = build_verified_llm_kernels(backend=backend)
     mod = built[0]
-    mf = mod.__pyrattle_manifest__()
+    mf = mod.__nytro_manifest__()
     meta = {"backend": backend, "pyvir_sha256": mf.get("pyvir_sha256", "")}
     rng = np.random.default_rng(42)
     x2 = np.ascontiguousarray(rng.standard_normal((16, 4096)), dtype=np.float32)
@@ -253,9 +253,9 @@ def _benchmark_ops_head_to_head(backend: str = "c") -> Dict[str, Any]:
         "softcap_128256_us": _bench(lambda: mod.softcap_tanh_1d_f32(lg, lg_o, np.float32(30.0))),
     }
     res: Dict[str, Any] = {
-        "pyrattle_backend": meta["backend"],
+        "nytro_backend": meta["backend"],
         "pyvir_sha256": meta["pyvir_sha256"],
-        "pyrattle": pyr_ops,
+        "nytro": pyr_ops,
     }
     try:
         import torch  # type: ignore
@@ -315,9 +315,9 @@ def _probe_pytorch_ops() -> Optional[Dict[str, Any]]:
 
 def format_markdown(report: Dict[str, Any]) -> str:
     hw = report["hardware"]
-    pyr = report["pyrattle"]
+    pyr = report["nytro"]
     lines = [
-        f"## PyRattle Benchmark Report (`v{hw['pyrattle_version']}`)",
+        f"## Nytro Benchmark Report (`v{hw['nytro_version']}`)",
         "",
         f"- **Hardware:** `{hw.get('cpu', hw['machine'])}` · `{hw['os']}` · Python `{hw['python']}`",
         f"- **Checkpoint:** `{pyr['gguf_file']}` (`{pyr['weight_gb']} GB` weights, loaded in `{pyr['load_s']}s`)",
@@ -346,10 +346,10 @@ def format_markdown(report: Dict[str, Any]) -> str:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Reproducible PyRattle vs local engine benchmark harness")
+    ap = argparse.ArgumentParser(description="Reproducible Nytro vs local engine benchmark harness")
     ap.add_argument("--gguf", default="", help="Path to real .gguf checkpoint (omit when using --ops-only)")
     ap.add_argument("--ops-only", action="store_true", help="Run head-to-head verified op benchmark vs PyTorch")
-    ap.add_argument("--backend", default="auto", choices=["auto", "metal", "cuda", "c"], help="PyRattle backend")
+    ap.add_argument("--backend", default="auto", choices=["auto", "metal", "cuda", "c"], help="Nytro backend")
     ap.add_argument("--steps", type=int, default=16, help="Measured decode steps per batch size")
     ap.add_argument("--batch-sizes", default="1,4,8", help="Comma-separated batch sizes (e.g. 1,4,8)")
     ap.add_argument("--max-seq-len", type=int, default=256, help="KV cache max sequence length")
@@ -359,7 +359,7 @@ def main() -> int:
 
     if args.ops_only:
         be = "c" if args.backend == "auto" else args.backend
-        rep = {"schema": "pyrattle.op_comparison.v1", "hardware": _hardware_info(), "ops": _benchmark_ops_head_to_head(be)}
+        rep = {"schema": "nytro.op_comparison.v1", "hardware": _hardware_info(), "ops": _benchmark_ops_head_to_head(be)}
         print(json.dumps(rep, indent=2))
         if args.json_out:
             out_p = Path(args.json_out)
@@ -378,9 +378,9 @@ def main() -> int:
 
     batch_sizes = [int(x.strip()) for x in args.batch_sizes.split(",") if x.strip()]
     report: Dict[str, Any] = {
-        "schema": "pyrattle.engine_comparison.v1",
+        "schema": "nytro.engine_comparison.v1",
         "hardware": _hardware_info(),
-        "pyrattle": _benchmark_pyrattle_gguf(gguf_path, args.backend, args.steps, batch_sizes, args.max_seq_len),
+        "nytro": _benchmark_nytro_gguf(gguf_path, args.backend, args.steps, batch_sizes, args.max_seq_len),
         "external_engines": {},
     }
 

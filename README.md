@@ -1,12 +1,12 @@
-# `pyrattle` (`v3.0.0`) — Formally Verified Everyday Python
+# `nytro` (`v3.0.0`) — Formally Verified Everyday Python
 
-> **Native C11 / Apple Metal / Rust speed from everyday Python — mathematically proved safe on a frozen IR (`PyVIR`) and checked by a zero-dependency Trusted Computing Base (`pyrattle-check`).**
+> **Native C11 / Apple Metal / Rust speed from everyday Python — mathematically proved safe on a frozen IR (`PyVIR`) and checked by a zero-dependency Trusted Computing Base (`nytro-check`).**
 
-`pyrattle` compiles a typed `@verified` Python subset into bounds-elided, multi-core CPU (`C11`/`Rust`) and Apple Silicon Metal GPU (`--backend metal`, plus experimental `--backend cuda` PTX) `abi3` native extensions — with **zero external Rust crate dependencies**, **zero required Python runtime dependencies**, and **no `rustc` required on end-user machines** (`~2.3 MiB` self-contained PEP 427 wheel).
+`nytro` compiles a typed `@verified` Python subset into bounds-elided, multi-core CPU (`C11`/`Rust`) and Apple Silicon Metal GPU (`--backend metal`, plus experimental `--backend cuda` PTX) `abi3` native extensions — with **zero external Rust crate dependencies**, **zero required Python runtime dependencies**, and **no `rustc` required on end-user machines** (`~2.3 MiB` self-contained PEP 427 wheel).
 
-- **No proof, no run:** Every kernel ships with a SHA-256-bound `.pyrcert` certificate independently audited by `pyrattle-check` (+ optional live external Z3 `QF_NIA` SMT closure and TCB-bound `PyVIR → C11` translation validation).
+- **No proof, no run:** Every kernel ships with a SHA-256-bound `.pyrcert` certificate independently audited by `nytro-check` (+ optional live external Z3 `QF_NIA` SMT closure and TCB-bound `PyVIR → C11` translation validation).
 - **Zero-copy No-GIL safety:** Sharded `[lo, hi)` Active Borrow Registry traps buffer aliasing before CPU or GPU dispatch across PEP 3118, `array.array`, NumPy, PyTorch DLPack, and Apache Arrow C Data Interface.
-- **Full-stack verified LLM serving (optional `pyrattle[llm]`):** Built-in zero-dependency GGUF loader (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, `F32`), OpenAI-compatible `pyrattle-serve`, continuous batching, and Adaptive-K speculation.
+- **Full-stack verified LLM serving (optional `nytro[llm]`):** Built-in zero-dependency GGUF loader (`Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, `F32`), OpenAI-compatible `nytro-serve`, continuous batching, and Adaptive-K speculation.
 
 ---
 
@@ -14,9 +14,9 @@
 
 | Layer | Assurance Status | What Is Enforced |
 |---|---|---|
-| **Frozen `PyVIR` kernel semantics** (`22` proof rules) | **FORMALLY PROVED** | Bounds (`1D`/`2D`/`3D`, `LocalArray`, `DIV_BOUND`, `BOUNDS_SMT`), signed `i64` overflow, shift UB, float domains & `FP_FINITE`, `while` termination (`WHILE_TERM`), parallel/GPU write race freedom (`PAR_RACE_FREE`/`GPU_RACE_FREE`), constant-time secret flow (`CONSTANT_TIME`), postconditions — audited by `pyrattle-check` (`~7.6K` LOC, zero external deps) + optional live Z3 `QF_NIA` replay (`29/29` modules, `2,307` obligations, `1,301/1,301` VCs `unsat`). |
-| **`PyVIR → C11 / Rust / Metal / PTX` lowering** | **DIFFERENTIALLY FUZZED** (+ optional `PyVIR → C11` TV) | 4-way differential fuzzing (`PyVIR VM == C11 == Rust == Metal`), zero-warning builds, plus TCB-bound `PyVIR → C11` translation validation (`pyrattle-check --tv`). Not a CompCert-style machine-code proof. |
-| **Host seams (`abi3`, Borrow Registry, pre-`dlopen` SHA-256)** | **HARDENED & TESTED** | 64-shard `[lo, hi)` No-GIL borrow registry, pre-`dlopen` `pyrattle-check` + constant-time `.abi3.so.sha256` verification, red-team tested. |
+| **Frozen `PyVIR` kernel semantics** (`22` proof rules) | **FORMALLY PROVED** | Bounds (`1D`/`2D`/`3D`, `LocalArray`, `DIV_BOUND`, `BOUNDS_SMT`), signed `i64` overflow, shift UB, float domains & `FP_FINITE`, `while` termination (`WHILE_TERM`), parallel/GPU write race freedom (`PAR_RACE_FREE`/`GPU_RACE_FREE`), constant-time secret flow (`CONSTANT_TIME`), postconditions — audited by `nytro-check` (`~7.6K` LOC, zero external deps) + optional live Z3 `QF_NIA` replay (`29/29` modules, `2,307` obligations, `1,301/1,301` VCs `unsat`). |
+| **`PyVIR → C11 / Rust / Metal / PTX` lowering** | **DIFFERENTIALLY FUZZED** (+ optional `PyVIR → C11` TV) | 4-way differential fuzzing (`PyVIR VM == C11 == Rust == Metal`), zero-warning builds, plus TCB-bound `PyVIR → C11` translation validation (`nytro-check --tv`). Not a CompCert-style machine-code proof. |
+| **Host seams (`abi3`, Borrow Registry, pre-`dlopen` SHA-256)** | **HARDENED & TESTED** | 64-shard `[lo, hi)` No-GIL borrow registry, pre-`dlopen` `nytro-check` + constant-time `.abi3.so.sha256` verification, red-team tested. |
 | **Serving shell (HTTP/SSE, scheduler, prefix cache, tokenizer) & `--backend cuda`** | **UNVERIFIED / EXPERIMENTAL** | Property-tested & hardened, but not covered by `.pyrcert`. `--backend cuda` PTX is **experimental** (mock-ABI tested on CI; no NVIDIA GPU hardware in CI). |
 
 ---
@@ -26,8 +26,8 @@
 ### 1. Install & Check Your Host (Zero `rustc`, Zero `numpy` Required)
 
 ```bash
-pip install pyrattle          # or build locally: python3 scripts/build_wheel.py --portable
-pyrattle doctor               # checks C11/Metal/CUDA/Z3 capabilities + live self-test
+pip install nytro          # or build locally: python3 scripts/build_wheel.py --portable
+nytro doctor               # checks C11/Metal/CUDA/Z3 capabilities + live self-test
 ```
 
 ### 2. Write & Run a Formally Verified Native Kernel in Everyday Python
@@ -36,7 +36,7 @@ Save as `my_kernel.py` and run with `python3 my_kernel.py` (uses Python stdlib `
 
 ```python
 import array
-from pyrattle import verified, requires, prange, Slice, MutSlice, f32, i64, sqrt
+from nytro import verified, requires, prange, Slice, MutSlice, f32, i64, sqrt
 
 @verified(backend="c")
 def rmsnorm_vec(x: Slice[f32], w: Slice[f32], out: MutSlice[f32], eps: f32) -> i64:
@@ -63,17 +63,17 @@ if __name__ == "__main__":
 ```
 
 ```bash
-pyrattle build my_kernel.py --backend c --out-dir build         # or --backend metal on Apple Silicon
-pyrattle-check build/my_kernel.pyrcert --pyvir build/my_kernel.pyvir
-pyrattle fix my_kernel.py                                       # dry-run Z3 counterexample + CEGIS repair
+nytro build my_kernel.py --backend c --out-dir build         # or --backend metal on Apple Silicon
+nytro-check build/my_kernel.pyrcert --pyvir build/my_kernel.pyvir
+nytro fix my_kernel.py                                       # dry-run Z3 counterexample + CEGIS repair
 ```
 
-### 3. Serve Local GGUF Models on Apple Silicon (`pyrattle[llm]`)
+### 3. Serve Local GGUF Models on Apple Silicon (`nytro[llm]`)
 
 ```bash
-pip install 'pyrattle[llm]'   # installs optional NumPy dependency for GGUF serving
-pyrattle-serve Llama-3.2-1B-Instruct-Q4_0.gguf --port 8080 --slots 4 --backend auto
-# Every HTTP response carries X-PyRattle-Backend & X-PyRattle-Proof-SHA256 kernel attestation headers
+pip install 'nytro[llm]'   # installs optional NumPy dependency for GGUF serving
+nytro-serve Llama-3.2-1B-Instruct-Q4_0.gguf --port 8080 --slots 4 --backend auto
+# Every HTTP response carries X-Nytro-Backend & X-Nytro-Proof-SHA256 kernel attestation headers
 ```
 
 ---
@@ -96,11 +96,11 @@ All numbers below are pinned to raw hardware JSON receipts in [`benchmarks/basel
 
 | Persona / Domain | Workload | Measured Speed (Apple M3 Pro) | Proof Guarantee |
 |---|---|---|---|
-| **ML / PyTorch** | `pyrattle.torch_nn` + `patch_huggingface` (`scripts/bench_compare_engines.py --ops-only --backend c`) | Beats PyTorch `2.16.0` CPU on **3/4 ops** (`RMSNorm 1.21×`, `SwiGLU 1.21×`, `Logit Softcap 2.03×`; `GeGLU 0.88×`), **`0` `torch.compile` graph breaks** | `BOUNDS`, `PAR_RACE_FREE`, `FP_FINITE`, `No-Proof-No-Op` |
+| **ML / PyTorch** | `nytro.torch_nn` + `patch_huggingface` (`scripts/bench_compare_engines.py --ops-only --backend c`) | Beats PyTorch `2.16.0` CPU on **3/4 ops** (`RMSNorm 1.21×`, `SwiGLU 1.21×`, `Logit Softcap 2.03×`; `GeGLU 0.88×`), **`0` `torch.compile` graph breaks** | `BOUNDS`, `PAR_RACE_FREE`, `FP_FINITE`, `No-Proof-No-Op` |
 | **Quant / FinTech** | Order-Book Matching, 100K-Tick VWAP, Bounded-`exp` Black-Scholes | **182.4M–241.2M fills/s** (`73×` Python), `45.6 µs` 100K-tick VWAP, `Slice[Struct]` zero-copy NumPy | `OVERFLOW_INT`, `WHILE_TERM`, `FP_FINITE` |
 | **Data / Analytics** | `@verified_udf` over zero-copy Apache Arrow (`PyArrow` / `Polars` / `DuckDB`) | **57.5×** speedup on 100K-row nullable z-score UDF (`0.242 ms`) | `BOUNDS`, nullable validity + offset proofs |
 | **Security / Codecs** | Full RFC 1951 Dynamic-Huffman `zlib`/`gzip`, LZ4, RFC 3629 UTF-8, JSON, Protobuf, ChaCha20/SHA-256 | **18.16 GB/s** LZ4, **177.6 MiB/s** `zlib`/`gzip`, **2.96 GB/s** UTF-8 | `WHILE_TERM`, `LocalArray` bounds, `CONSTANT_TIME`, `66/66` zip-bombs rejected |
-| **AI Agents & IDE** | `pyrattle lsp` (VS Code) + `pyrattle-mcp` + `pyrattle fix` | Live Z3 `(get-model)` concrete counterexamples + CEGIS repair | `pyrattle-check` gate + `SpecFreeze` + default-deny `ApprovalGate` |
+| **AI Agents & IDE** | `nytro lsp` (VS Code) + `nytro-mcp` + `nytro fix` | Live Z3 `(get-model)` concrete counterexamples + CEGIS repair | `nytro-check` gate + `SpecFreeze` + default-deny `ApprovalGate` |
 
 ---
 
@@ -108,15 +108,15 @@ All numbers below are pinned to raw hardware JSON receipts in [`benchmarks/basel
 
 | Guide | What You'll Learn |
 |---|---|
-| [Quickstart](docs/quickstart.md) | Install, first `@verified` kernel, `pyrattle doctor`, and TCB audit |
-| [Verification Model](docs/verification_model.md) | Frozen `PyVIR`, 22 proof rules, `pyrattle-check` TCB, Z3 `QF_NIA`, and `PyVIR → C11` TV |
+| [Quickstart](docs/quickstart.md) | Install, first `@verified` kernel, `nytro doctor`, and TCB audit |
+| [Verification Model](docs/verification_model.md) | Frozen `PyVIR`, 22 proof rules, `nytro-check` TCB, Z3 `QF_NIA`, and `PyVIR → C11` TV |
 | [Reproducible Benchmarks](docs/benchmarks.md) | 1-command `scripts/bench_compare_engines.py` harness & SHA-256 hardware receipts |
-| [PyTorch & LLM Serving](docs/pytorch_and_llm.md) | `pyrattle.torch_nn`, `patch_huggingface`, `pyrattle.llm`, `pyrattle-serve`, Metal & CUDA PTX |
+| [PyTorch & LLM Serving](docs/pytorch_and_llm.md) | `nytro.torch_nn`, `patch_huggingface`, `nytro.llm`, `nytro-serve`, Metal & CUDA PTX |
 | [ML Cookbook](docs/cookbook_ml.md) | Custom FlashAttention-2, quantized GEMV/GEMM, and QLoRA |
 | [Quant & Finance Cookbook](docs/cookbook_quant.md) | Fixed-point `i64` VWAP, `Slice[Struct]` order books, `finite(x)` Black-Scholes |
 | [Data & Arrow UDF Cookbook](docs/cookbook_data.md) | Zero-copy `@verified_udf` for PyArrow, Polars, and DuckDB |
 | [Security & Codecs Cookbook](docs/cookbook_security.md) | `LocalArray[T, N]`, `@verified_struct`, DEFLATE/`zlib`, LZ4, UTF-8, Protobuf, Constant-Time Crypto |
-| [IDE, LSP & CI Guide](docs/ide_and_ci.md) | `pyrattle lsp`, VS Code extension, `pyrattle-mcp`, `diff-proofs`, GitHub Actions |
+| [IDE, LSP & CI Guide](docs/ide_and_ci.md) | `nytro lsp`, VS Code extension, `nytro-mcp`, `diff-proofs`, GitHub Actions |
 | [API Reference](docs/api_reference.md) | Complete Python decorator, type, runtime, and CLI reference |
 | [PRD](PRD.md) & [Changelog](CHANGELOG.md) | Full product requirements and complete `v0.16 → v3.0.0` release history |
 
@@ -124,12 +124,12 @@ All numbers below are pinned to raw hardware JSON receipts in [`benchmarks/basel
 
 ## Workspace Layout
 
-- [`crates/pyrattle-checker`](crates/pyrattle-checker) — Zero-dependency independent TCB (`pyrattle-check`, `~7.6K` LOC): FIPS 180-4 SHA-256 `PyVIR` binding, lockstep foundational witness binder across all 22 proof rules, `PyVIR → C11` translation validation (`--tv`), and optional external Z3/Lean runners.
-- [`crates/pyrattle-runtime`](crates/pyrattle-runtime) — Minimal No-GIL safety runtime: 64-shard `[lo, hi)` Active Borrow Registry + N-D strided self-aliasing guard + persistent POSIX `pthread` work-stealing pool.
-- [`crates/pyrattle-cli`](crates/pyrattle-cli) — Compiler (`frontend`, `pyvir`, certifying `aegraph`, Tier-0 Flux + Tier-1 Z3 `QF_NIA` verifier, safe `vm` oracle, C11/Rust/Metal/CUDA PTX 8.0/CPython `abi3` codegen, `pyrattle-mcp`, `pyrattle lsp`, `pyrattle fix`).
-- [`python/pyrattle`](python/pyrattle) — Zero-dep Python frontend (`@verified`, `torch_nn`, `patch_huggingface`, `arrow_udf`, `stdlib`, `llm/`, `serve.py`, `translation_validation.py`, `conformance.py`).
-- [`packages/`](packages/) — Zero-core-bloat satellite packages: [`pyrattle-vllm`](packages/pyrattle-vllm) (`No-Proof-No-Register`) and [`langchain-pyrattle`](packages/langchain-pyrattle) (`No-Proof-No-Tool`).
-- [`scripts/`](scripts/) & [`benchmarks/`](benchmarks/) — 68-stage CI runner (`scripts/run_ci.py`), permanent gate-teeth suite (`benchmarks/test_gate_teeth.py`), reproducible engine/op comparison harness (`scripts/bench_compare_engines.py`), receipt-locked docs verifier (`scripts/sync_docs_numbers.py`), AST import-boundary linter (`scripts/check_import_boundaries.py`), PEP 427 wheel / PEP 625 sdist / satellite / standalone `pyrattle-check` tarball / VS Code `.vsix` builders.
+- [`crates/nytro-checker`](crates/nytro-checker) — Zero-dependency independent TCB (`nytro-check`, `~7.6K` LOC): FIPS 180-4 SHA-256 `PyVIR` binding, lockstep foundational witness binder across all 22 proof rules, `PyVIR → C11` translation validation (`--tv`), and optional external Z3/Lean runners.
+- [`crates/nytro-runtime`](crates/nytro-runtime) — Minimal No-GIL safety runtime: 64-shard `[lo, hi)` Active Borrow Registry + N-D strided self-aliasing guard + persistent POSIX `pthread` work-stealing pool.
+- [`crates/nytro-cli`](crates/nytro-cli) — Compiler (`frontend`, `pyvir`, certifying `aegraph`, Tier-0 Flux + Tier-1 Z3 `QF_NIA` verifier, safe `vm` oracle, C11/Rust/Metal/CUDA PTX 8.0/CPython `abi3` codegen, `nytro-mcp`, `nytro lsp`, `nytro fix`).
+- [`python/nytro`](python/nytro) — Zero-dep Python frontend (`@verified`, `torch_nn`, `patch_huggingface`, `arrow_udf`, `stdlib`, `llm/`, `serve.py`, `translation_validation.py`, `conformance.py`).
+- [`packages/`](packages/) — Zero-core-bloat satellite packages: [`nytro-vllm`](packages/nytro-vllm) (`No-Proof-No-Register`) and [`langchain-nytro`](packages/langchain-nytro) (`No-Proof-No-Tool`).
+- [`scripts/`](scripts/) & [`benchmarks/`](benchmarks/) — 68-stage CI runner (`scripts/run_ci.py`), permanent gate-teeth suite (`benchmarks/test_gate_teeth.py`), reproducible engine/op comparison harness (`scripts/bench_compare_engines.py`), receipt-locked docs verifier (`scripts/sync_docs_numbers.py`), AST import-boundary linter (`scripts/check_import_boundaries.py`), PEP 427 wheel / PEP 625 sdist / satellite / standalone `nytro-check` tarball / VS Code `.vsix` builders.
 
 ---
 
@@ -143,14 +143,14 @@ python3 scripts/sync_docs_numbers.py --check             # SHA-256 hardware rece
 python3 scripts/check_import_boundaries.py               # 5-rule AST architecture boundary check
 python3 scripts/build_wheel.py --portable                # ~2.3 MiB zero-rustc platform wheel
 python3 scripts/build_sdist.py                           # deterministic PEP 625 sdist
-python3 scripts/build_checker_dist.py                    # standalone pyrattle-check auditor tarball
+python3 scripts/build_checker_dist.py                    # standalone nytro-check auditor tarball
 ```
 
 ---
 
 ## Supply Chain Security & Artifact Verification
 
-Every tagged release via [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes deterministic `macosx_arm64` + `manylinux_2_28` (`x86_64` + `aarch64`) wheels, sdist, standalone `pyrattle-check` tarball, `SHA256SUMS.txt`, CycloneDX `sbom.json`, `PROVENANCE.txt`, and PyPI PEP 740 OIDC attestations:
+Every tagged release via [`.github/workflows/release.yml`](.github/workflows/release.yml) publishes deterministic `macosx_arm64` + `manylinux_2_28` (`x86_64` + `aarch64`) wheels, sdist, standalone `nytro-check` tarball, `SHA256SUMS.txt`, CycloneDX `sbom.json`, `PROVENANCE.txt`, and PyPI PEP 740 OIDC attestations:
 
 ```bash
 sha256sum -c SHA256SUMS.txt

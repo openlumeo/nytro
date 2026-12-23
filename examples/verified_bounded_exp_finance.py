@@ -1,13 +1,13 @@
 """Formally Verified Bounded `exp(x)` `FP_FINITE` Kernels (`v2.5.0` — Priority 3A).
 
 Demonstrates the bounded `exp(x)` finiteness lemma (`finite(x) AND x <= 80.0 => finite(exp(x))`)
-proved in lockstep by both `verifier.rs` and the independent `pyrattle-check` TCB:
+proved in lockstep by both `verifier.rs` and the independent `nytro-check` TCB:
   1. `black_scholes_discount_finite`: `notional * exp(-(rate * maturity))` for `rate >= 0, maturity >= 0`.
   2. `clamped_softmax_denom_finite`:  `sum_i exp(min(x[i] - max_val, 0.0))` proved strictly positive & finite.
   3. `bounded_exp_scalar_finite`:     `exp(x)` under explicit `requires(x <= 80.0)`.
 """
 
-from pyrattle import (
+from nytro import (
     Slice,
     ensures,
     exp,

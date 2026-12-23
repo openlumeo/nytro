@@ -1,5 +1,5 @@
-"""Compatibility shim — canonical implementation now lives in `pyrattle.llm.verified_llama`."""
+"""Compatibility shim — canonical implementation now lives in `nytro.llm.verified_llama`."""
 
 from __future__ import annotations
 
-from pyrattle.llm.verified_llama import *  # noqa: F401, F403
+from nytro.llm.verified_llama import *  # noqa: F401, F403

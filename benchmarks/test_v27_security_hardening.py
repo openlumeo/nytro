@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""PyRattle v27 Security & Soundness Hardening Red-Team Suite.
+"""Nytro v27 Security & Soundness Hardening Red-Team Suite.
 
 Verifies all 4 high-severity audit fixes end-to-end:
-  Gate 1: `pyrattle-mcp` rejects path traversal (`../`) & C-identifier injection in
+  Gate 1: `nytro-mcp` rejects path traversal (`../`) & C-identifier injection in
           `module_name` and escapes error paths into strictly valid JSON.
-  Gate 2: `pyrattle-serve` enforces `--max-body-bytes` (413), validates `Content-Length`
+  Gate 2: `nytro-serve` enforces `--max-body-bytes` (413), validates `Content-Length`
           (400), enforces constant-time Bearer `--api-key` auth (401), strips URL query
           strings on `/health?probe=1`, and clamps `max_tokens` cleanly.
   Gate 3: CPython `abi3` seam blocks malicious DLPack (negative shape, NULL data,
@@ -31,8 +31,8 @@ from typing import Any, List, Sequence
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro import (  # noqa: E402
     Slice,
     Slice2D,
     VerificationError,
@@ -44,7 +44,7 @@ from pyrattle import (  # noqa: E402
     rows,
     verified,
 )
-from pyrattle.serve import VerifiedLLMServer  # noqa: E402
+from nytro.serve import VerifiedLLMServer  # noqa: E402
 
 
 def _call_mcp(mcp_bin: str, tool_name: str, arguments: dict) -> tuple[bool, dict]:
@@ -67,15 +67,15 @@ def _call_mcp(mcp_bin: str, tool_name: str, arguments: dict) -> tuple[bool, dict
 
 
 def test_gate1_mcp_hardening(tmp: Path) -> None:
-    print("[Gate 1/4] `pyrattle-mcp` module_name path-traversal & JSON escaping...")
-    mcp_bin = pyrattle._bin_path("pyrattle-mcp")
+    print("[Gate 1/4] `nytro-mcp` module_name path-traversal & JSON escaping...")
+    mcp_bin = nytro._bin_path("nytro-mcp")
     out_dir = tmp / "mcp_out"
     out_dir.mkdir()
 
     # 1a. Path traversal attack MUST fail closed without writing outside out_dir
     is_err, payload = _call_mcp(
         mcp_bin,
-        "pyrattle_build",
+        "nytro_build",
         {
             "module_name": "../escaped_pwn",
             "source": "@verified\ndef f(x: i64) -> i64:\n    return x\n",
@@ -88,7 +88,7 @@ def test_gate1_mcp_hardening(tmp: Path) -> None:
     # 1b. C-identifier injection attack
     is_err2, payload2 = _call_mcp(
         mcp_bin,
-        "pyrattle_verify",
+        "nytro_verify",
         {
             "module_name": "ok;system(0);//",
             "source": "@verified\ndef f(x: i64) -> i64:\n    return x\n",
@@ -99,14 +99,14 @@ def test_gate1_mcp_hardening(tmp: Path) -> None:
     # 1c. Quote-containing cert_path MUST still produce valid escaped JSON
     is_err3, payload3 = _call_mcp(
         mcp_bin,
-        "pyrattle_check_cert",
+        "nytro_check_cert",
         {
             "cert_path": '/nonexistent/quote"test\\path.pyrcert',
             "pyvir_path": "/nonexistent/x.pyvir",
         },
     )
     assert is_err3 and payload3["status"] == "ERROR" and 'quote"test' in payload3["message"]
-    print("  PASS: `pyrattle-mcp` blocked path traversal + C injection + escaped error paths cleanly")
+    print("  PASS: `nytro-mcp` blocked path traversal + C injection + escaped error paths cleanly")
 
 
 class _MockCfg:
@@ -187,7 +187,7 @@ def _dispatch_handler_in_memory(handler_cls: Any, method: str, path: str, header
 
 
 def test_gate2_serve_hardening() -> None:
-    print("[Gate 2/4] `pyrattle-serve` max_body_bytes (413), auth (401), query stripping & clamping...")
+    print("[Gate 2/4] `nytro-serve` max_body_bytes (413), auth (401), query stripping & clamping...")
     srv = VerifiedLLMServer(
         _MockModel(),
         _MockTok(),
@@ -200,7 +200,7 @@ def test_gate2_serve_hardening() -> None:
         max_tokens_limit=5,
         api_key="pyr-secret-key-123",
     )
-    os.environ["PYRATTLE_SERVE_QUIET"] = "1"
+    os.environ["NYTRO_SERVE_QUIET"] = "1"
     handler_cls = srv._make_handler()
 
     # Try live TCP socket first; cleanly fall back to in-memory Handler dispatch in no-socket sandboxes
@@ -280,7 +280,7 @@ def test_gate2_serve_hardening() -> None:
     finally:
         srv.stop()
     mode = "live-TCP" if use_live_tcp else "in-memory-handler"
-    print(f"  PASS: `pyrattle-serve` ({mode}) enforced 401 auth, 413 OOM guard, 400 header check, query strip & max_tokens clamp")
+    print(f"  PASS: `nytro-serve` ({mode}) enforced 401 auth, 413 OOM guard, 400 header check, query strip & max_tokens clamp")
 
 
 class DLDevice(ctypes.Structure):
@@ -440,7 +440,7 @@ def test_gate4_cached_so_integrity(tmp: Path) -> None:
 
     fn1 = _compile()
     assert fn1(20) == 41
-    meta = pyrattle.manifest(fn1)
+    meta = nytro.manifest(fn1)
     so_path = meta["so_path"]
     sha_path = f"{so_path}.sha256"
     assert os.path.isfile(sha_path), f"Missing binary integrity sidecar: {sha_path}"
@@ -471,14 +471,14 @@ def test_gate4_cached_so_integrity(tmp: Path) -> None:
     # 4b. `@verified` gracefully recovers by refusing tampered cache and recompiling from source
     fn2 = _compile()
     assert fn2(20) == 41
-    assert pyrattle.manifest(fn2)["cache_hit"] is False
+    assert nytro.manifest(fn2)["cache_hit"] is False
     assert Path(sha_path).read_text(encoding="utf-8").strip() == hashlib.sha256(Path(so_path).read_bytes()).hexdigest()
     print("  PASS: Tampered cached `.abi3.so` blocked BEFORE `dlopen` (`BINARY_TAMPERED`) & safely rebuilt")
 
 
 def main() -> None:
-    print("=== PyRattle v27: Security & Soundness Hardening Red-Team Suite ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v27_sec_") as td:
+    print("=== Nytro v27: Security & Soundness Hardening Red-Team Suite ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v27_sec_") as td:
         tmp = Path(td)
         test_gate1_mcp_hardening(tmp)
         test_gate2_serve_hardening()

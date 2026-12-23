@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""PyRattle v2.7.0 Track-B Verification Suite (`test_v47_track_b_spec_q8kv_batched.py`):
+"""Nytro v2.7.0 Track-B Verification Suite (`test_v47_track_b_spec_q8kv_batched.py`):
 
 Covers Priority #4 (Verified Fused Multi-Token & Tree Speculative Decoding) and Priority #5
 (Verified `q8_0` 4x-Compressed KV-Cache + 1-Dispatch Batched Multi-Slot Metal Attention):
   Gate 1: Builds `examples/ml_llama3_verified.py` (33 verified kernels, 438 obligations) +
-          `pyrattle-check` (`witnesses_bound=true`) + live Z3 (`108/108 unsat`) + MSL check.
+          `nytro-check` (`witnesses_bound=true`) + live Z3 (`108/108 unsat`) + MSL check.
   Gate 2: Verified `q8_0` KV-cache (`kv_cache_append_q8_0_3d` + `flash_attn_gqa_decode_q8_0_f32`):
           `~3.76x` KV RAM compression, exact dequant parity (`max_err < 2e-2`), and end-to-end
           `VerifiedLLaMA3Model.enable_q8_kv_cache()` decode parity vs `f32` KV-cache.
@@ -33,13 +33,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
-import pyrattle  # noqa: E402
-from pyrattle.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
-from pyrattle.llm.speculative import VerifiedSpeculativeDecoder, VerifiedTreeSpeculativeDecoder  # noqa: E402
-from pyrattle.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
+from nytro.llm.speculative import VerifiedSpeculativeDecoder, VerifiedTreeSpeculativeDecoder  # noqa: E402
+from nytro.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 Z3_BIN = shutil.which("z3") or "/opt/homebrew/bin/z3"
 
 
@@ -54,10 +54,10 @@ def _load_mod(so_path: Path, name: str):
 def run_offline_gates() -> None:
     print("=== Gate 1: 33-Kernel `ml_llama3_verified` Audit (TCB + 108/108 Z3 + 5 New MSL Shaders) ===")
     backend = "metal" if sys.platform == "darwin" else "c"
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v47_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v47_") as td:
         out = Path(td)
         subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
+            [str(NYTRO_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
              "--out-dir", str(out), "--backend", backend],
             capture_output=True, text=True, check=True,
         )
@@ -168,13 +168,13 @@ def run_offline_gates() -> None:
 
 
 def run_real_gguf_live(draft_gguf: str, target_gguf: str) -> None:
-    from pyrattle.llm.gguf_loader import load_verified_llama3_from_gguf
+    from nytro.llm.gguf_loader import load_verified_llama3_from_gguf
 
     print("\n=== Live Apple M3 Pro Real-GGUF Benchmark: 1B->8B Fused Linear & Tree Speculation + q8_0 KV ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v47_live_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v47_live_") as td:
         out = Path(td)
         subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
+            [str(NYTRO_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"),
              "--out-dir", str(out), "--backend", "metal"],
             capture_output=True, text=True, check=True,
         )
@@ -195,7 +195,7 @@ def run_real_gguf_live(draft_gguf: str, target_gguf: str) -> None:
             + target.gpu_pinnable_buffers()
             + target.pinnable_verify_buffers(lengths=(2, 3, 4, 5, 6, 7))
         )
-        with pyrattle.metal_pin(mod, *pin_bufs):
+        with nytro.metal_pin(mod, *pin_bufs):
             # 1. Standalone 8B baseline (greedy ground truth)
             t0 = time.perf_counter()
             lg0 = target.prefill(prompt, last_only=True, use_batch=True)
@@ -216,7 +216,7 @@ def run_real_gguf_live(draft_gguf: str, target_gguf: str) -> None:
             tree_toks, tree_st = tree_dec.generate(prompt, max_new_tokens=n_gen)
             assert tree_toks == gt, "Tree spec diverged from standalone 8B!"
 
-            info = mod.__pyrattle_metal_info__()
+            info = mod.__nytro_metal_info__()
             print(f"  Device: {info.get('device')} | cpu_fallbacks={info.get('cpu_fallbacks')}")
             print(f"  Standalone 8B B=1:          {base_tok_s:6.2f} tok/s (ground truth: {len(gt)} tokens)")
             print(
@@ -232,7 +232,7 @@ def run_real_gguf_live(draft_gguf: str, target_gguf: str) -> None:
 
         # 4. q8_0 KV-cache compression on real 8B!
         q8_b, f32_b = target.enable_q8_kv_cache()
-        with pyrattle.metal_pin(mod, *target.gpu_pinnable_buffers()):
+        with nytro.metal_pin(mod, *target.gpu_pinnable_buffers()):
             lg0_q8 = target.prefill(prompt, last_only=True, use_batch=True)
             q8_toks = [int(np.argmax(lg0_q8))]
             t_q0 = time.perf_counter()
@@ -244,7 +244,7 @@ def run_real_gguf_live(draft_gguf: str, target_gguf: str) -> None:
             print(
                 f"  Real 8B q8_0 KV-Cache:      {q8_tok_s:6.2f} tok/s | "
                 f"{f32_b/q8_b:.2f}x smaller ({q8_b/1e6:.1f} MB vs {f32_b/1e6:.1f} MB) | "
-                f"greedy agreement={agree}/16 | cpu_fallbacks={mod.__pyrattle_metal_info__().get('cpu_fallbacks')}"
+                f"greedy agreement={agree}/16 | cpu_fallbacks={mod.__nytro_metal_info__().get('cpu_fallbacks')}"
             )
 
 

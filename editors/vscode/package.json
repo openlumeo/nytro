@@ -1,9 +1,9 @@
 {
-  "name": "pyrattle-vscode",
-  "displayName": "PyRattle Formal Verification",
-  "description": "Real-time formal verification, Z3 concrete counterexamples, TCB proof badges, and 1-click Quick Fix for @verified Python kernels via `pyrattle lsp`.",
+  "name": "nytro-vscode",
+  "displayName": "Nytro Formal Verification",
+  "description": "Real-time formal verification, Z3 concrete counterexamples, TCB proof badges, and 1-click Quick Fix for @verified Python kernels via `nytro lsp`.",
   "version": "3.0.0",
-  "publisher": "pyrattle",
+  "publisher": "nytro",
   "license": "Apache-2.0 OR MIT",
   "engines": {
     "vscode": "^1.85.0"
@@ -19,14 +19,14 @@
   "main": "./extension.js",
   "contributes": {
     "configuration": {
-      "title": "PyRattle",
+      "title": "Nytro",
       "properties": {
-        "pyrattle.executable": {
+        "nytro.executable": {
           "type": "string",
-          "default": "pyrattle",
-          "description": "Path to the `pyrattle` CLI binary (launched with `lsp` subcommand)."
+          "default": "nytro",
+          "description": "Path to the `nytro` CLI binary (launched with `lsp` subcommand)."
         },
-        "pyrattle.enableCodeLens": {
+        "nytro.enableCodeLens": {
           "type": "boolean",
           "default": true,
           "description": "Show inline verification badges above `@verified` Python functions."
@@ -35,8 +35,8 @@
     },
     "commands": [
       {
-        "command": "pyrattle.noop",
-        "title": "PyRattle Proof Status"
+        "command": "nytro.noop",
+        "title": "Nytro Proof Status"
       }
     ]
   },

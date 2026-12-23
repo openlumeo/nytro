@@ -1,6 +1,6 @@
 """Formally Verified GGUF Model-File Parser, BPE Merge Loop & UTF-8 SSE Delta Guard (`v2.3.0` — Phase 3A).
 
-Hardens the untrusted model-file and tokenizer perimeter in `pyrattle-serve`:
+Hardens the untrusted model-file and tokenizer perimeter in `nytro-serve`:
   1. `parse_gguf_header_verified`: Validates GGUF v2/v3 magic, version, tensor_count & kv_count
      with zero OOB reads and zero `i64` overflow (`Tuple[i64, i64, i64]`).
   2. `validate_gguf_tensor_table`: Proves every tensor `[data_start + off, data_start + off + size)`
@@ -10,7 +10,7 @@ Hardens the untrusted model-file and tokenizer perimeter in `pyrattle-serve`:
                                    never emit torn multi-byte UTF-8 sequences.
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     Slice,
     Tuple,

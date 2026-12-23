@@ -6,13 +6,13 @@ const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
 let client;
 
 /**
- * Activates the PyRattle Language Server (`pyrattle lsp`) for Python files.
+ * Activates the Nytro Language Server (`nytro lsp`) for Python files.
  * Provides live Z3 concrete counterexamples, TCB-certified Hover/CodeLens badges,
  * and 1-click CEGIS Quick Fixes directly inside VS Code and Cursor.
  */
 function activate(context) {
-  const cfg = vscode.workspace.getConfiguration("pyrattle");
-  const cmd = cfg.get("executable", "pyrattle");
+  const cfg = vscode.workspace.getConfiguration("nytro");
+  const cmd = cfg.get("executable", "nytro");
 
   const serverOptions = {
     command: cmd,
@@ -28,12 +28,12 @@ function activate(context) {
   };
 
   context.subscriptions.push(
-    vscode.commands.registerCommand("pyrattle.noop", () => {})
+    vscode.commands.registerCommand("nytro.noop", () => {})
   );
 
   client = new LanguageClient(
-    "pyrattle",
-    "PyRattle Formal Verification",
+    "nytro",
+    "Nytro Formal Verification",
     serverOptions,
     clientOptions
   );

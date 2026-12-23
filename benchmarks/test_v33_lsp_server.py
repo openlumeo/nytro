@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""PyRattle v33 (Priority #2 — IDE DX): Built-in `pyrattle lsp` Language Server Suite.
+"""Nytro v33 (Priority #2 — IDE DX): Built-in `nytro lsp` Language Server Suite.
 
-Verifies the zero-dependency LSP 3.17 stdio server (`pyrattle lsp`) end-to-end:
+Verifies the zero-dependency LSP 3.17 stdio server (`nytro lsp`) end-to-end:
   Gate 1: `initialize` / `initialized` handshake & advertised capabilities.
   Gate 2: Non-`@verified` Python file publishes zero false diagnostics (`[]`).
   Gate 3: Buggy `@verified` kernels publish exact LSP diagnostics with live Z3 concrete
           counterexamples, failing CodeLens, and Markdown Hover cards.
   Gate 4: `textDocument/codeAction` returns a preferred 1-click `quickfix` `WorkspaceEdit`
-          (TCB-certified by `pyrattle-check`); applying it via `didChange` clears diagnostics
-          to `[]` and updates CodeLens & Hover to `✓ PyRattle Verified` (`witnesses_bound=true`).
+          (TCB-certified by `nytro-check`); applying it via `didChange` clears diagnostics
+          to `[]` and updates CodeLens & Hover to `✓ Nytro Verified` (`witnesses_bound=true`).
   Gate 5: `didClose` clears diagnostics, `shutdown`/`exit` returns exit code 0, and
           `editors/vscode/package.json` manifest is valid.
 """
@@ -79,8 +79,8 @@ class LspClient:
 
 
 def main() -> None:
-    print("=== PyRattle v33 (Priority #2 / IDE DX): Built-in `pyrattle lsp` Server ===")
-    cli = ROOT / "target" / "release" / "pyrattle"
+    print("=== Nytro v33 (Priority #2 / IDE DX): Built-in `nytro lsp` Server ===")
+    cli = ROOT / "target" / "release" / "nytro"
     assert cli.is_file(), f"Missing {cli}; run `cargo build --release`"
 
     lsp = LspClient(cli)
@@ -90,13 +90,13 @@ def main() -> None:
     init = lsp.request("initialize", {"processId": None, "rootUri": None, "capabilities": {}})
     caps = init["result"]["capabilities"]
     info = init["result"]["serverInfo"]
-    assert info["name"] == "pyrattle-lsp", info
+    assert info["name"] == "nytro-lsp", info
     assert caps["textDocumentSync"] == 1
     assert caps["hoverProvider"] is True
     assert caps["codeActionProvider"]["codeActionKinds"] == ["quickfix"]
     assert "codeLensProvider" in caps
     lsp.notify("initialized", {})
-    print(f"  PASS: `pyrattle-lsp` v{info['version']} initialized (hover, codeLens, quickfix)")
+    print(f"  PASS: `nytro-lsp` v{info['version']} initialized (hover, codeLens, quickfix)")
 
     # Gate 2: Non-@verified regular Python file produces zero noise
     print("[Gate 2/5] Regular Python file (no `@verified`) produces empty diagnostics...")
@@ -122,7 +122,7 @@ def main() -> None:
     print("[Gate 3/5] Buggy `@verified` kernel -> Z3 counterexample diagnostic, CodeLens & Hover...")
     buggy_uri = "file:///tmp/buggy_ml_kernel.py"
     buggy_src = (
-        "from pyrattle import Slice, MutSlice, f64, sqrt, requires, verified\n\n"
+        "from nytro import Slice, MutSlice, f64, sqrt, requires, verified\n\n"
         "@verified\n"
         "def scale_norm(x: Slice[f64], out: Slice[f64], eps: f64) -> None:\n"
         "    requires(len(x) >= 1)\n"
@@ -150,13 +150,13 @@ def main() -> None:
     diags = diag_bug["params"]["diagnostics"]
     assert len(diags) == 1, diags
     d0 = diags[0]
-    assert d0["severity"] == 1 and d0["source"] == "pyrattle"
+    assert d0["severity"] == 1 and d0["source"] == "nytro"
     assert d0["code"] in ("SQRT_DOMAIN", "IMMUTABLE_WRITE", "OUT_OF_BOUNDS"), d0
 
     # Also test an OOB file that triggers a concrete Z3 `(get-model)` counterexample
     oob_uri = "file:///tmp/oob_demo.py"
     oob_src = (
-        "from pyrattle import Slice, MutSlice, f64, requires, verified\n\n"
+        "from nytro import Slice, MutSlice, f64, requires, verified\n\n"
         "@verified\n"
         "def copy_oob(a: Slice[f64], out: MutSlice[f64]) -> None:\n"
         "    requires(len(a) >= 1)\n"
@@ -182,7 +182,7 @@ def main() -> None:
 
     lenses_fail = lsp.request("textDocument/codeLens", {"textDocument": {"uri": buggy_uri}})["result"]
     assert len(lenses_fail) == 1
-    assert "✗ PyRattle" in lenses_fail[0]["command"]["title"]
+    assert "✗ Nytro" in lenses_fail[0]["command"]["title"]
     assert "Quick Fix available" in lenses_fail[0]["command"]["title"]
 
     hover_fail = lsp.request(
@@ -226,14 +226,14 @@ def main() -> None:
 
     lenses_ok = lsp.request("textDocument/codeLens", {"textDocument": {"uri": buggy_uri}})["result"]
     assert len(lenses_ok) == 1
-    assert "✓ PyRattle Verified" in lenses_ok[0]["command"]["title"]
+    assert "✓ Nytro Verified" in lenses_ok[0]["command"]["title"]
     assert "TCB bound" in lenses_ok[0]["command"]["title"]
 
     hover_ok = lsp.request(
         "textDocument/hover",
         {"textDocument": {"uri": buggy_uri}, "position": {"line": 4, "character": 8}},
     )["result"]
-    assert "✓ PyRattle Verified" in hover_ok["contents"]["value"]
+    assert "✓ Nytro Verified" in hover_ok["contents"]["value"]
     assert "witnesses_bound=true" in hover_ok["contents"]["value"]
     assert "SHA-256" in hover_ok["contents"]["value"]
     print(f"  PASS: 3-bug kernel fixed in 1 click -> `{lenses_ok[0]['command']['title']}`")
@@ -248,10 +248,10 @@ def main() -> None:
     assert rc == 0, f"Expected exit code 0, got {rc}"
 
     pkg_json = json.loads((ROOT / "editors" / "vscode" / "package.json").read_text(encoding="utf-8"))
-    assert pkg_json["name"] == "pyrattle-vscode"
+    assert pkg_json["name"] == "nytro-vscode"
     assert (ROOT / "editors" / "vscode" / "extension.js").is_file()
-    print("  PASS: `didClose` cleared diagnostics, `pyrattle lsp` exited 0, VS Code manifest valid")
-    print("\nALL v33 BUILT-IN `pyrattle lsp` & VS CODE EXTENSION GATES PASSED!")
+    print("  PASS: `didClose` cleared diagnostics, `nytro lsp` exited 0, VS Code manifest valid")
+    print("\nALL v33 BUILT-IN `nytro lsp` & VS CODE EXTENSION GATES PASSED!")
 
 
 if __name__ == "__main__":

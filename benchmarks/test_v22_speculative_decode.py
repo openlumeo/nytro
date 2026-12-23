@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v1.0.0 (Priority #22 / Option 3): 100% Formally-Verified Lossless Speculative Decoding.
+"""Nytro v1.0.0 (Priority #22 / Option 3): 100% Formally-Verified Lossless Speculative Decoding.
 
 Verifies:
   Gate 1: Multi-token KV-offset `verify_tokens_at_pos(tokens, start_pos)` exact parity (`<2e-5`)
@@ -24,7 +24,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-from pyrattle.llm import (  # noqa: E402
+from nytro.llm import (  # noqa: E402
     LLaMA3Config,
     VerifiedLLaMA3Model,
     VerifiedSpeculativeDecoder,
@@ -34,7 +34,7 @@ from pyrattle.llm import (  # noqa: E402
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify lossless speculative decoding on verified PyRattle kernels")
+    parser = argparse.ArgumentParser(description="Verify lossless speculative decoding on verified Nytro kernels")
     parser.add_argument("--require-gpu", action="store_true", help="Require live Apple Silicon Metal GPU")
     parser.add_argument("--draft-gguf", default=None, help="Real draft GGUF (e.g. Llama-3.2-1B-Instruct-Q4_0.gguf)")
     parser.add_argument("--target-gguf", default=None, help="Real target GGUF (e.g. Meta-Llama-3.1-8B-Instruct.Q4_0.gguf)")
@@ -42,12 +42,12 @@ def main() -> None:
     parser.add_argument("--max-tokens", type=int, default=48, help="Tokens to generate in live benchmark")
     args = parser.parse_args()
 
-    print("=== PyRattle v1.0.0 (Priority #22 / Option 3): 100% Verified Lossless Speculative Decoding ===")
+    print("=== Nytro v1.0.0 (Priority #22 / Option 3): 100% Verified Lossless Speculative Decoding ===")
 
     mod, _cert, _pyvir, proof_meta = build_verified_llm_kernels()
     assert proof_meta["cert_verified"] is True
     if args.require_gpu:
-        assert mod.__pyrattle_metal_info__().get("available", False), "Metal GPU unavailable"
+        assert mod.__nytro_metal_info__().get("available", False), "Metal GPU unavailable"
 
     # =========================================================================
     # Gate 1: `verify_tokens_at_pos(tokens, start_pos)` Exact KV-Offset Parity

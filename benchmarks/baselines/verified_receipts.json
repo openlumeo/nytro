@@ -1,10 +1,10 @@
 {
-  "schema": "pyrattle.verified_receipts.v1",
+  "schema": "nytro.verified_receipts.v1",
   "latest_baseline": "m3_pro_v270_baseline.json",
   "receipts": {
     "m3_pro_v250_baseline.json": {
-      "sha256": "83fdeb3262d746d06b1a75e508df37a949a3ac2bf69b9e2405e420e91d54e1af",
-      "size_bytes": 4450,
+      "sha256": "36cbde734eed536e2a953fb5ad082166d7f3edac402e3ae3cf22c39dd6c22d8c",
+      "size_bytes": 4444,
       "semver": [
         2,
         5,
@@ -13,7 +13,7 @@
       "models": {
         "Llama-3.2-1B-Instruct-Q4_0.gguf": {
           "device": "Apple M3 Pro",
-          "pyrattle_version": "2.5.0",
+          "nytro_version": "2.5.0",
           "weight_gb": 0.777,
           "b4_vs_b1_max_logit_err": 6.199e-06,
           "batches": {
@@ -39,7 +39,7 @@
         },
         "Meta-Llama-3.1-8B-Instruct.Q4_0.gguf": {
           "device": "Apple M3 Pro",
-          "pyrattle_version": "2.5.0",
+          "nytro_version": "2.5.0",
           "weight_gb": 4.386,
           "b4_vs_b1_max_logit_err": 5.245e-06,
           "batches": {
@@ -66,8 +66,8 @@
       }
     },
     "m3_pro_v260_baseline.json": {
-      "sha256": "a6a2cfa79d167f113a115221d84e0dd04c6e335f4eae2ad577e85ff4ece32310",
-      "size_bytes": 4450,
+      "sha256": "cfb81b7665734edf17f0bac31ab1136637db198d34b534552b0fc099e11f991f",
+      "size_bytes": 4444,
       "semver": [
         2,
         6,
@@ -76,7 +76,7 @@
       "models": {
         "Llama-3.2-1B-Instruct-Q4_0.gguf": {
           "device": "Apple M3 Pro",
-          "pyrattle_version": "2.5.0",
+          "nytro_version": "2.5.0",
           "weight_gb": 0.777,
           "b4_vs_b1_max_logit_err": 3.076e-05,
           "batches": {
@@ -102,7 +102,7 @@
         },
         "Meta-Llama-3.1-8B-Instruct.Q4_0.gguf": {
           "device": "Apple M3 Pro",
-          "pyrattle_version": "2.5.0",
+          "nytro_version": "2.5.0",
           "weight_gb": 4.386,
           "b4_vs_b1_max_logit_err": 4.005e-05,
           "batches": {
@@ -129,8 +129,8 @@
       }
     },
     "m3_pro_v270_baseline.json": {
-      "sha256": "d601e129cb76141798482d6b0b46fc833c66682927d6d03056eef5d5d693d459",
-      "size_bytes": 4449,
+      "sha256": "4bfc5067e1e43ed90e4e7c4978d82eb958f5a95093b1cc9ee0e74136c18429c3",
+      "size_bytes": 4443,
       "semver": [
         2,
         7,
@@ -139,7 +139,7 @@
       "models": {
         "Llama-3.2-1B-Instruct-Q4_0.gguf": {
           "device": "Apple M3 Pro",
-          "pyrattle_version": "2.6.0",
+          "nytro_version": "2.6.0",
           "weight_gb": 0.777,
           "b4_vs_b1_max_logit_err": 3.064e-05,
           "batches": {
@@ -165,7 +165,7 @@
         },
         "Meta-Llama-3.1-8B-Instruct.Q4_0.gguf": {
           "device": "Apple M3 Pro",
-          "pyrattle_version": "2.6.0",
+          "nytro_version": "2.6.0",
           "weight_gb": 4.386,
           "b4_vs_b1_max_logit_err": 4.292e-05,
           "batches": {
@@ -194,8 +194,8 @@
   },
   "nvidia_receipts": {
     "nvidia_l4_v290_baseline.json": {
-      "sha256": "be669d5f6bfaa40faa48dc98fab8fc829d8396355d0f37a4032cabbc3609e106",
-      "size_bytes": 2736,
+      "sha256": "737879f3077b9f9e155f882b90245c4fbae002652111eed7ddf4eb8c9e540412",
+      "size_bytes": 2733,
       "semver": [
         2,
         9,
@@ -207,8 +207,8 @@
       "provenance_verified_on_ci": false
     },
     "nvidia_l4_v2100_baseline.json": {
-      "sha256": "4b9e16c9e7a49f524b3f10f3645a453775e4123ac4d517476c5e33e7d7f52450",
-      "size_bytes": 2510,
+      "sha256": "a5dd5356c477d1104e4668f243dd0065cc0a382ff6437b37774855d9ecf28041",
+      "size_bytes": 2507,
       "semver": [
         2,
         10,
@@ -220,8 +220,8 @@
       "provenance_verified_on_ci": false
     },
     "nvidia_l4_v2110_baseline.json": {
-      "sha256": "e9e0b28561ab9370ed058b8ad2c86c7d22909abbcad429613bbab424f448c299",
-      "size_bytes": 3240,
+      "sha256": "941c0ee516750b5417de0ba7c3398dc16e7ceb4903ea0dfaa76aaad4d1760d32",
+      "size_bytes": 3237,
       "semver": [
         2,
         11,
@@ -233,8 +233,8 @@
       "provenance_verified_on_ci": false
     },
     "nvidia_l4_v2120_baseline.json": {
-      "sha256": "a5b99864c81717cdfc59dd6b21e42c2e3cff987b05cee4bbd3788aad16e9b03d",
-      "size_bytes": 4622,
+      "sha256": "9acf1374042b168b5d6c014eda6055dca745a7277b23895c8d27adeb9e3bc633",
+      "size_bytes": 4619,
       "semver": [
         2,
         12,
@@ -246,8 +246,8 @@
       "provenance_verified_on_ci": false
     },
     "nvidia_l4_v300_baseline.json": {
-      "sha256": "f355e31a04db6f08b2dffcb806163c29e5d01a9564c72899fb6586834ab5f681",
-      "size_bytes": 3446,
+      "sha256": "0aae33331fef60469c27c798fd96f6551636c9fa0576dbe1dd830ca302105180",
+      "size_bytes": 3443,
       "semver": [
         3,
         0,

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""PyRattle v2.5.0 CI Gate (v43 — Priority 2: Batched Q6_K/Q8_0 LM-Head & Zero-SRAM Small-T Metal GEMM):
+"""Nytro v2.5.0 CI Gate (v43 — Priority 2: Batched Q6_K/Q8_0 LM-Head & Zero-SRAM Small-T Metal GEMM):
   Gate 1: `ml_llama3_verified.py` (24 verified kernels) emits zero-SRAM `pyr_mtl_q4_0_gemm_f32_smallt`,
-          `pyr_mtl_q6_k_gemm_f32`, and `pyr_mtl_q8_0_gemm_f32` shaders and passes `pyrattle-check` + 46/46 Z3 `unsat`.
+          `pyr_mtl_q6_k_gemm_f32`, and `pyr_mtl_q8_0_gemm_f32` shaders and passes `nytro-check` + 46/46 Z3 `unsat`.
   Gate 2: Numerical parity of `q6_k_gemm_f32` and `q8_0_gemm_f32` across `T = 1, 4, 8, 12` vs `f64` reference.
   Gate 3: End-to-end `VerifiedLLaMA3Model.decode_batch_step(B=4)` with BOTH `lm_head_mode="q6_k"` and `"q8_0"`
           matches sequential `decode_step` bit-for-bit on greedy tokens (`max_logit_err < 1e-4`).
@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
-from pyrattle.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
-from pyrattle.llm.verified_llama import (  # noqa: E402
+from nytro.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
+from nytro.llm.verified_llama import (  # noqa: E402
     LLaMA3Config,
     VerifiedLLaMA3Model,
     dequant_q6_k_ref,
@@ -31,20 +31,20 @@ from pyrattle.llm.verified_llama import (  # noqa: E402
     pack_q8_0,
 )
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 Z3_BIN = shutil.which("z3") or "/opt/homebrew/bin/z3"
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v43_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v43_") as td:
         out_dir = Path(td)
         be = "metal" if sys.platform == "darwin" else "c"
         src = ROOT / "examples" / "ml_llama3_verified.py"
 
         print("=== Gate 1: 24-Kernel `ml_llama3_verified` Zero-SRAM Small-T & Batched Q6_K/Q8_0 GEMM ===")
         subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(src), "--out-dir", str(out_dir), "--backend", be],
+            [str(NYTRO_BIN), "build", str(src), "--out-dir", str(out_dir), "--backend", be],
             check=True,
             capture_output=True,
             text=True,

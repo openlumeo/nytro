@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """
-PyRattle v0.19.0 — Live Formally Verified QLoRA Fine-Tuning on Real Meta Llama-3.2 1B GGUF!
+Nytro v0.19.0 — Live Formally Verified QLoRA Fine-Tuning on Real Meta Llama-3.2 1B GGUF!
 
 Demonstrates real end-to-end QLoRA fine-tuning of a 1.24-billion-parameter Meta Llama-3.2 1B
-checkpoint on Apple Silicon Metal GPU using 100% formally verified PyRattle kernels:
+checkpoint on Apple Silicon Metal GPU using 100% formally verified Nytro kernels:
   1. Loads real `Llama-3.2-1B-Instruct-Q4_0.gguf` (16 layers, D=2048, V=128,256) and computes
      the SHA-256 of ALL 16 layers of frozen 4-bit `q4_0` weights.
   2. Prompts the base model with an unseen private fact ("What is the secret codename of the
-     PyRattle compiler?") — showing the base model cannot know it.
+     Nytro compiler?") — showing the base model cannot know it.
   3. Trains a rank-8 verified LoRA adapter `(A [2048, 8], B [8, 128256])` (`0.084%` trainable
      params; `99.916%` frozen!) using verified `matmul_f32` (`simdgroup_float8x8`), verified
      `log_softmax_2d_f32`, and verified `log_softmax_2d_bwd_f32` (`ml_autograd`).
@@ -34,11 +34,11 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "python"))
 sys.path.insert(0, os.path.join(REPO, "examples"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 from gguf_loader import load_verified_llama3_from_gguf  # noqa: E402
 
-PYRATTLE = os.path.join(REPO, "target", "release", "pyrattle")
-CHECKER = os.path.join(REPO, "target", "release", "pyrattle-check")
+NYTRO = os.path.join(REPO, "target", "release", "nytro")
+CHECKER = os.path.join(REPO, "target", "release", "nytro-check")
 ML_LLAMA3 = os.path.join(REPO, "examples", "ml_llama3_verified.py")
 ML_AUTOGRAD = os.path.join(REPO, "examples", "ml_autograd.py")
 ML_FA = os.path.join(REPO, "examples", "ml_flash_attention.py")
@@ -48,7 +48,7 @@ def _build_and_verify(src: str, backend: str, out_dir: str) -> Any:
     os.makedirs(out_dir, exist_ok=True)
     stem = os.path.splitext(os.path.basename(src))[0]
     subprocess.run(
-        [PYRATTLE, "build", src, "--backend", backend, "--out-dir", out_dir],
+        [NYTRO, "build", src, "--backend", backend, "--out-dir", out_dir],
         capture_output=True,
         text=True,
         check=True,
@@ -142,7 +142,7 @@ def run_real_qlora_experiment(
     model, tok, reader = load_verified_llama3_from_gguf(gguf_path, mod_llama, max_seq_len=256, verbose=True)
     try:
         sha_before = hash_frozen_base_weights(model)
-        user_q = "What is the secret codename of the PyRattle compiler? Answer in 4 words."
+        user_q = "What is the secret codename of the Nytro compiler? Answer in 4 words."
         target_ans = "Titanium-Falcon verified engine."
 
         prompt_ids = tok.format_llama3_chat(user_q)
@@ -254,7 +254,7 @@ def main() -> None:
     ap.add_argument(
         "gguf",
         nargs="?",
-        default=os.path.expanduser("~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf"),
+        default=os.path.expanduser("~/models/nytro_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf"),
     )
     ap.add_argument("--steps", type=int, default=25)
     ap.add_argument("--rank", type=int, default=8)

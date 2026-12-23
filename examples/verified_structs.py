@@ -11,7 +11,7 @@ marshalling:
   4. `AggAcc` / `AggStats` / `nullable_agg_struct`: Nullable columnar aggregation returning a struct.
 """
 
-from pyrattle import (
+from nytro import (
     Slice,
     all_in,
     decreases,

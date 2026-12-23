@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v2.3.0 CI Gate (v39 — Phase 3):
+"""Nytro v2.3.0 CI Gate (v39 — Phase 3):
   Gate 1: Formally verified GGUF v2/v3 header & tensor-table parser + BPE merge loop + UTF-8 SSE
           boundary detector (`examples/verified_gguf_bpe.py`, hostile-input rejection + live Z3).
   Gate 2: Formally verified NVFP4 (E2M1) GEMV, MXFP8 (E4M3) GEMV & Fused Top-K MoE SwiGLU
@@ -7,7 +7,7 @@
   Gate 3: Formally verified Structured-Output Token Mask & `RULE BATCH_INVARIANT` 2D RMSNorm
           (`examples/verified_struct_mask_batch.py`, bit-identical batch=1 vs batch=8 + live Z3).
   Gate 4: Adversarial red-team for `RULE BATCH_INVARIANT` (compiler rejects `rows(...)` / cross-row
-          leakage with `BATCH_INVARIANCE_VIOLATION`, and `pyrattle-check` TCB rejects omitted rule).
+          leakage with `BATCH_INVARIANCE_VIOLATION`, and `nytro-check` TCB rejects omitted rule).
 """
 
 from __future__ import annotations
@@ -26,15 +26,15 @@ sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 Z3_BIN = shutil.which("z3") or "/opt/homebrew/bin/z3"
 
 
 def _build_and_load(example_name: str, out_dir: Path):
     src = ROOT / "examples" / f"{example_name}.py"
     cp = subprocess.run(
-        [str(PYRATTLE_BIN), "build", str(src), "--out-dir", str(out_dir), "--backend", "c"],
+        [str(NYTRO_BIN), "build", str(src), "--out-dir", str(out_dir), "--backend", "c"],
         capture_output=True,
         text=True,
         check=True,
@@ -231,7 +231,7 @@ def gate4_redteam_batch_invariant(tmp: Path) -> None:
     # 4a. Compiler must REJECT kernel that leaks `rows(x)` into per-row math
     bad_src = tmp / "bad_batch_leak.py"
     bad_src.write_text(
-        """from pyrattle import Slice2D, MutSlice2D, f32, i64, rows, cols, requires, ensures, batch_invariant, verified
+        """from nytro import Slice2D, MutSlice2D, f32, i64, rows, cols, requires, ensures, batch_invariant, verified
 
 @verified
 def leaky_norm(x: Slice2D[f32], out: MutSlice2D[f32]) -> None:
@@ -248,7 +248,7 @@ def leaky_norm(x: Slice2D[f32], out: MutSlice2D[f32]) -> None:
 """
     )
     cp = subprocess.run(
-        [str(PYRATTLE_BIN), "build", str(bad_src), "--out-dir", str(tmp), "--backend", "c"],
+        [str(NYTRO_BIN), "build", str(bad_src), "--out-dir", str(tmp), "--backend", "c"],
         capture_output=True,
         text=True,
     )
@@ -259,7 +259,7 @@ def leaky_norm(x: Slice2D[f32], out: MutSlice2D[f32]) -> None:
     # 4b. Compiler must REJECT cross-row read `x[0, c]`
     bad_cross = tmp / "bad_cross_row.py"
     bad_cross.write_text(
-        """from pyrattle import Slice2D, MutSlice2D, f32, i64, rows, cols, requires, ensures, batch_invariant, verified
+        """from nytro import Slice2D, MutSlice2D, f32, i64, rows, cols, requires, ensures, batch_invariant, verified
 
 @verified
 def cross_row_norm(x: Slice2D[f32], out: MutSlice2D[f32]) -> None:
@@ -276,7 +276,7 @@ def cross_row_norm(x: Slice2D[f32], out: MutSlice2D[f32]) -> None:
 """
     )
     cp2 = subprocess.run(
-        [str(PYRATTLE_BIN), "build", str(bad_cross), "--out-dir", str(tmp), "--backend", "c"],
+        [str(NYTRO_BIN), "build", str(bad_cross), "--out-dir", str(tmp), "--backend", "c"],
         capture_output=True,
         text=True,
     )
@@ -284,7 +284,7 @@ def cross_row_norm(x: Slice2D[f32], out: MutSlice2D[f32]) -> None:
         f"expected BATCH_INVARIANCE_VIOLATION for cross-row read, got rc={cp2.returncode}"
     )
 
-    # 4c. TCB `pyrattle-check` must REJECT certificate with omitted `RULE BATCH_INVARIANT`
+    # 4c. TCB `nytro-check` must REJECT certificate with omitted `RULE BATCH_INVARIANT`
     cert_path = tmp / "verified_struct_mask_batch.pyrcert"
     pyvir_path = tmp / "verified_struct_mask_batch.pyvir"
     tampered_lines = []
@@ -310,7 +310,7 @@ def cross_row_norm(x: Slice2D[f32], out: MutSlice2D[f32]) -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v39_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v39_") as td:
         tmp = Path(td)
         gate1_gguf_bpe_utf8(tmp)
         gate2_nvfp4_mxfp8_moe(tmp)

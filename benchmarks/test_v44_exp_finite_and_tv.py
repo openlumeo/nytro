@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""PyRattle v2.5.0 CI Gate (v44 — Priority 3: Bounded `exp(x)` `FP_FINITE` Lemma & Certified `PyVIR -> C11` TV):
+"""Nytro v2.5.0 CI Gate (v44 — Priority 3: Bounded `exp(x)` `FP_FINITE` Lemma & Certified `PyVIR -> C11` TV):
   Gate 1: Bounded `exp(x)` kernels (`examples/verified_bounded_exp_finance.py`: Black-Scholes discount,
-          clamped Softmax denominator, explicit `x <= 80.0`) prove `RULE FP_FINITE`, pass `pyrattle-check`
+          clamped Softmax denominator, explicit `x <= 80.0`) prove `RULE FP_FINITE`, pass `nytro-check`
           (`witnesses_bound=true`) + live Z3 `unsat`, and match `math.exp` numerically.
   Gate 2: Red-team confirms unbounded `exp(x)` AND `exp(x)` with `x <= 100.0` (> 80.0) are STILL REJECTED
           with `FP_NON_FINITE`!
-  Gate 3: Certified `PyVIR -> C11` Translation Validation (`pyrattle.translation_validation`) proves
+  Gate 3: Certified `PyVIR -> C11` Translation Validation (`nytro.translation_validation`) proves
           bit-exact symbolic lowering equivalence via live Z3 across real verified modules, AND rejects
           a 1-character tampered C11 lowering with `TRANSLATION_MISMATCH`!
 """
@@ -25,13 +25,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
-from pyrattle.translation_validation import (  # noqa: E402
+from nytro.translation_validation import (  # noqa: E402
     TranslationValidationError,
     validate_pyvir_to_c11,
 )
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 Z3_BIN = shutil.which("z3") or "/opt/homebrew/bin/z3"
 
 
@@ -39,7 +39,7 @@ def gate1_bounded_exp_fp_finite(tmp: Path) -> None:
     print("=== Gate 1: Bounded `exp(x)` `FP_FINITE` Lemma (Black-Scholes & Clamped Softmax) ===")
     src = ROOT / "examples" / "verified_bounded_exp_finance.py"
     subprocess.run(
-        [str(PYRATTLE_BIN), "build", str(src), "--out-dir", str(tmp), "--backend", "c"],
+        [str(NYTRO_BIN), "build", str(src), "--out-dir", str(tmp), "--backend", "c"],
         check=True,
         capture_output=True,
         text=True,
@@ -81,7 +81,7 @@ def gate2_redteam_unbounded_exp(tmp: Path) -> None:
     ]:
         p = tmp / name
         p.write_text(
-            f"from pyrattle import f64, finite, exp, requires, ensures, verified\n\n"
+            f"from nytro import f64, finite, exp, requires, ensures, verified\n\n"
             f"@verified\n"
             f"def f(x: f64) -> f64:\n"
             f"    requires(finite(x))\n"
@@ -91,7 +91,7 @@ def gate2_redteam_unbounded_exp(tmp: Path) -> None:
             encoding="utf-8",
         )
         cp = subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(p), "--out-dir", str(tmp), "--backend", "c"],
+            [str(NYTRO_BIN), "build", str(p), "--out-dir", str(tmp), "--backend", "c"],
             capture_output=True,
             text=True,
         )
@@ -109,7 +109,7 @@ def gate3_certified_pyvir_to_c11_tv(tmp: Path) -> None:
         src = ROOT / "examples" / f"{ex_name}.py"
         if not (tmp / f"{ex_name}.pyvir").exists():
             subprocess.run(
-                [str(PYRATTLE_BIN), "build", str(src), "--out-dir", str(tmp), "--backend", "c"],
+                [str(NYTRO_BIN), "build", str(src), "--out-dir", str(tmp), "--backend", "c"],
                 check=True,
                 capture_output=True,
                 text=True,
@@ -143,7 +143,7 @@ def gate3_certified_pyvir_to_c11_tv(tmp: Path) -> None:
 
 
 def main() -> int:
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v44_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v44_") as td:
         tmp = Path(td)
         gate1_bounded_exp_fp_finite(tmp)
         gate2_redteam_unbounded_exp(tmp)

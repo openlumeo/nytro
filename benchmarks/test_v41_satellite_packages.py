@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""PyRattle v2.4.0 CI Gate (v41 — Priority 2: Satellite Wheels & Standalone TCB Artifact):
-  Gate 1: `pyrattle-vllm` OOT plugin (`No-Proof-No-Register`, CUDA-graph safety refusal, live verified op execution).
-  Gate 2: `langchain-pyrattle` (`No-Proof-No-Tool`, schema derivation, rejects unverified functions).
-  Gate 3: Standalone `pyrattle-check` auditor release tarball (`scripts/build_checker_dist.py`)
+"""Nytro v2.4.0 CI Gate (v41 — Priority 2: Satellite Wheels & Standalone TCB Artifact):
+  Gate 1: `nytro-vllm` OOT plugin (`No-Proof-No-Register`, CUDA-graph safety refusal, live verified op execution).
+  Gate 2: `langchain-nytro` (`No-Proof-No-Tool`, schema derivation, rejects unverified functions).
+  Gate 3: Standalone `nytro-check` auditor release tarball (`scripts/build_checker_dist.py`)
           extracted into clean `/tmp` dir with zero compiler/Python wheel deps and verified live!
 """
 
@@ -20,35 +20,35 @@ ROOT = Path(__file__).resolve().parent.parent
 INSTALLED_MODE = "--installed" in sys.argv
 if not INSTALLED_MODE:
     sys.path.insert(0, str(ROOT / "python"))
-    sys.path.insert(0, str(ROOT / "packages" / "pyrattle-vllm"))
-    sys.path.insert(0, str(ROOT / "packages" / "langchain-pyrattle"))
+    sys.path.insert(0, str(ROOT / "packages" / "nytro-vllm"))
+    sys.path.insert(0, str(ROOT / "packages" / "langchain-nytro"))
 
 import numpy as np  # noqa: E402
-import pyrattle  # noqa: E402
-import pyrattle_vllm  # noqa: E402
-import langchain_pyrattle  # noqa: E402
+import nytro  # noqa: E402
+import nytro_vllm  # noqa: E402
+import langchain_nytro  # noqa: E402
 
 if INSTALLED_MODE:
-    for _mod in (pyrattle, pyrattle_vllm, langchain_pyrattle):
+    for _mod in (nytro, nytro_vllm, langchain_nytro):
         _p = str(Path(_mod.__file__).resolve())
         assert str(ROOT / "packages") not in _p and str(ROOT / "python") not in _p, (
             f"--installed expected installed site-packages wheel, got source tree: {_p}"
         )
 
 
-def gate1_pyrattle_vllm() -> None:
-    print("=== Gate 1: `pyrattle-vllm` Out-of-Tree CustomOp Plugin (No-Proof-No-Register) ===")
+def gate1_nytro_vllm() -> None:
+    print("=== Gate 1: `nytro-vllm` Out-of-Tree CustomOp Plugin (No-Proof-No-Register) ===")
     # 1a. Refuses unsafe CUDA-graph replay by default
     blocked = False
     try:
-        pyrattle_vllm.register(cudagraph_mode="FULL")
+        nytro_vllm.register(cudagraph_mode="FULL")
     except RuntimeError as exc:
         blocked = "CUDA-graph replay" in str(exc)
-    assert blocked, "pyrattle-vllm failed to block unsafe cudagraph_mode='FULL'!"
+    assert blocked, "nytro-vllm failed to block unsafe cudagraph_mode='FULL'!"
 
     # 1b. Registers verified ops cleanly under cudagraph_mode='NONE'
-    reg = pyrattle_vllm.VerifiedOOTRegistry()
-    ops = pyrattle_vllm.register(backend="c", cudagraph_mode="NONE", registry=reg)
+    reg = nytro_vllm.VerifiedOOTRegistry()
+    ops = nytro_vllm.register(backend="c", cudagraph_mode="NONE", registry=reg)
     assert "rms_norm" in ops and "softmax" in ops
     assert ops["rms_norm"].obligations > 0 and len(ops["rms_norm"].pyvir_sha256) == 64
 
@@ -61,14 +61,14 @@ def gate1_pyrattle_vllm() -> None:
     assert np.max(np.abs(out - x / rms)) < 1e-6
 
     # 1d. Entry point metadata exists in pyproject.toml
-    pp = (ROOT / "packages" / "pyrattle-vllm" / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'vllm.general_plugins' in pp and 'pyrattle_vllm:register' in pp
-    print(f"  [PASS] pyrattle-vllm registered {len(ops)} verified ops + blocked unsafe CUDA-graph replay")
+    pp = (ROOT / "packages" / "nytro-vllm" / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'vllm.general_plugins' in pp and 'nytro_vllm:register' in pp
+    print(f"  [PASS] nytro-vllm registered {len(ops)} verified ops + blocked unsafe CUDA-graph replay")
 
 
-def gate2_langchain_pyrattle() -> None:
-    print("=== Gate 2: `langchain-pyrattle` Verified Tools (No-Proof-No-Tool) ===")
-    from pyrattle.stdlib import finance as std_fin
+def gate2_langchain_nytro() -> None:
+    print("=== Gate 2: `langchain-nytro` Verified Tools (No-Proof-No-Tool) ===")
+    from nytro.stdlib import finance as std_fin
 
     # 2a. Unverified plain Python function MUST be rejected!
     def unsafe_py(x):
@@ -76,30 +76,30 @@ def gate2_langchain_pyrattle() -> None:
 
     rejected = False
     try:
-        langchain_pyrattle.verified_tool(unsafe_py)
-    except langchain_pyrattle.ToolProofError:
+        langchain_nytro.verified_tool(unsafe_py)
+    except langchain_nytro.ToolProofError:
         rejected = True
-    assert rejected, "langchain-pyrattle failed to reject unverified Python function!"
+    assert rejected, "langchain-nytro failed to reject unverified Python function!"
 
-    # 2b. Verified PyRattle stdlib kernel wraps cleanly with contract schema & SHA-256
-    tool = langchain_pyrattle.verified_tool(std_fin.get_vwap(), name="verified_vwap")
+    # 2b. Verified Nytro stdlib kernel wraps cleanly with contract schema & SHA-256
+    tool = langchain_nytro.verified_tool(std_fin.get_vwap(), name="verified_vwap")
     assert tool.name == "verified_vwap"
     assert tool.obligations > 0 and len(tool.pyvir_sha256) == 64
-    assert tool.args_schema["x-pyrattle-pyvir-sha256"] == tool.pyvir_sha256
+    assert tool.args_schema["x-nytro-pyvir-sha256"] == tool.pyvir_sha256
 
     prices = np.array([100, 102, 104], dtype=np.int64)
     vols = np.array([10, 20, 10], dtype=np.int64)
     res = tool.run(prices, vols)
     assert res == 102
-    print(f"  [PASS] langchain-pyrattle tool `{tool.name}` verified (obs={tool.obligations}, vwap={res:.1f}) + unverified rejected")
+    print(f"  [PASS] langchain-nytro tool `{tool.name}` verified (obs={tool.obligations}, vwap={res:.1f}) + unverified rejected")
 
 
 def gate3_standalone_checker_tarball() -> None:
-    print("=== Gate 3: Standalone `pyrattle-check` Auditor Tarball (Zero Compiler / Zero Wheel) ===")
+    print("=== Gate 3: Standalone `nytro-check` Auditor Tarball (Zero Compiler / Zero Wheel) ===")
     sys.path.insert(0, str(ROOT / "scripts"))
     import build_checker_dist  # noqa: E402
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v41_tcb_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v41_tcb_") as td:
         tmp = Path(td)
         tar_path = build_checker_dist.build_checker_tarball(out_dir=tmp)
         sha_file = tmp / f"{tar_path.name}.sha256"
@@ -114,14 +114,14 @@ def gate3_standalone_checker_tarball() -> None:
         with tarfile.open(tar_path, "r:gz") as tf:
             tf.extractall(extract_dir)
             names = tf.getnames()
-        assert any(n.endswith("/pyrattle-check") for n in names)
+        assert any(n.endswith("/nytro-check") for n in names)
         assert any(n.endswith("/THREAT_MODEL.txt") for n in names)
 
-        standalone_bin = next(extract_dir.rglob("pyrattle-check"))
+        standalone_bin = next(extract_dir.rglob("nytro-check"))
         # Build one real example certificate and verify it with the extracted standalone TCB binary!
         build_dir = tmp / "cert_test"
         build_dir.mkdir()
-        cli = str(ROOT / "target" / "release" / "pyrattle")
+        cli = str(ROOT / "target" / "release" / "nytro")
         subprocess.run(
             [cli, "build", str(ROOT / "examples" / "ml_kernels.py"), "--out-dir", str(build_dir), "--backend", "c"],
             check=True,
@@ -142,8 +142,8 @@ def gate3_standalone_checker_tarball() -> None:
 
 
 def main() -> int:
-    gate1_pyrattle_vllm()
-    gate2_langchain_pyrattle()
+    gate1_nytro_vllm()
+    gate2_langchain_nytro()
     gate3_standalone_checker_tarball()
     print("\nALL 3/3 v41 PRIORITY 2 SATELLITE PACKAGES & STANDALONE TCB GATES PASSED!")
     return 0

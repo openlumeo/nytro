@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Local & CI Verification Gate for PyRattle (`v3.0.0`).
+"""Unified Local & CI Verification Gate for Nytro (`v3.0.0`).
 
 Runs the complete end-to-end verification pipeline from a clean checkout:
   1. `cargo test --workspace` (Rust TCB, AEgraph, VM, Borrow Registry unit tests)
@@ -11,9 +11,9 @@ Runs the complete end-to-end verification pipeline from a clean checkout:
      wheel, cross-backend equivalence, multi-core `prange` scaling, 3D FlashAttention-2 /
      GQA / KV-cache, Apple Silicon Metal GPU (`--backend metal`), Verified Autograd
      Backward + PyTorch `torch.library` / `torch.compile` bridge, Verified `f16` / `i8` /
-     `q4_0` / `q4_k` / `q6_k` Quantized LLM + Tiled Metal FA2 Backward, `pyrattle doctor`,
+     `q4_0` / `q4_k` / `q6_k` Quantized LLM + Tiled Metal FA2 Backward, `nytro doctor`,
      Multi-Value `Tuple` Returns + Tier-1 Z3 SMT Escalation, `patch_huggingface`,
-     Multi-Slot `pyrattle-serve` + `/metrics`, 2D/LLM CUDA PTX, and benchmark suites.
+     Multi-Slot `nytro-serve` + `/metrics`, 2D/LLM CUDA PTX, and benchmark suites.
 """
 
 from __future__ import annotations
@@ -46,8 +46,8 @@ def run_step(name: str, cmd: List[str], env: dict[str, str] | None = None) -> fl
 
 def build_core_examples(py_inc: str) -> float:
     t0 = time.perf_counter()
-    cli = str(ROOT / "target" / "release" / "pyrattle")
-    rt = str(ROOT / "target" / "release" / "libpyrattle_runtime.a")
+    cli = str(ROOT / "target" / "release" / "nytro")
+    rt = str(ROOT / "target" / "release" / "libnytro_runtime.a")
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     GPU_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -78,7 +78,7 @@ def build_core_examples(py_inc: str) -> float:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run full PyRattle CI verification pipeline")
+    parser = argparse.ArgumentParser(description="Run full Nytro CI verification pipeline")
     parser.add_argument("--skip-build", action="store_true", help="Skip cargo build and example rebuilds")
     parser.add_argument("--skip-benchmarks", action="store_true", help="Skip benchmarks/run_all.py")
     parser.add_argument("--python", default=sys.executable, help="Python interpreter for test suites")
@@ -89,7 +89,7 @@ def main() -> None:
     py_inc = raw_inc if os.path.isfile(os.path.join(raw_inc, "Python.h")) else ""
     env = os.environ.copy()
     if py_inc:
-        env["PYRATTLE_PYTHON_INCLUDE"] = py_inc
+        env["NYTRO_PYTHON_INCLUDE"] = py_inc
 
     results: List[Tuple[str, float]] = []
     t_all = time.perf_counter()
@@ -112,8 +112,8 @@ def main() -> None:
 
     suites = [
         ("2/41 Foundational TCB & Completeness (32 attacks)", "benchmarks/test_tcb_completeness.py"),
-        ("3/41 Live Developer Experience (`import pyrattle`)", "examples/live_user_demo.py"),
-        ("4/41 Agent Loop (`pyrattle-mcp` + PEP 740)", "benchmarks/test_agent_loop.py"),
+        ("3/41 Live Developer Experience (`import nytro`)", "examples/live_user_demo.py"),
+        ("4/41 Agent Loop (`nytro-mcp` + PEP 740)", "benchmarks/test_agent_loop.py"),
         ("5/41 v1 Frontier (DLPack, Arrow, AEgraph, VM, CAS)", "benchmarks/test_v1_frontier.py"),
         ("6/41 v2 Track 3 (GPU Metal/PTX/Lean 4 + 2D GEMM)", "benchmarks/test_v2_track3.py"),
         ("7/41 v3 Expressiveness (`f32`/`i32` + Helpers + Fuzz)", "benchmarks/test_v3_expressiveness.py"),
@@ -131,22 +131,22 @@ def main() -> None:
         ("19/41 v15 Production Hardening & 4-Way Diff Fuzzer", "benchmarks/test_v15_hardening_fuzz.py"),
         ("20/41 v16 Tiled q4_0 Prefill GEMM + q8_0 LM-Head", "benchmarks/test_v16_prefill_q8_qlora.py"),
         ("21/41 v17 Live PyTorch 2.x torch.compile + gradcheck", "benchmarks/test_v17_pytorch_live.py"),
-        ("22/41 v18 Drop-In pyrattle.torch_nn + Auto-Hybrid", "benchmarks/test_v18_torch_nn.py"),
+        ("22/41 v18 Drop-In nytro.torch_nn + Auto-Hybrid", "benchmarks/test_v18_torch_nn.py"),
         ("23/41 v19 Live Z3 SMT Closure + Dynamic libcuda PTX", "benchmarks/test_v19_smt_cuda.py"),
-        ("24/41 v20 Native Q4_K/Q6_K + Qwen2.5 + pyrattle serve", "benchmarks/test_v20_q4k_qwen_serve.py"),
-        ("25/41 v21 Standalone pyrattle.llm + Fused q4_k GEMM", "benchmarks/test_v21_standalone_qwen25.py"),
+        ("24/41 v20 Native Q4_K/Q6_K + Qwen2.5 + nytro serve", "benchmarks/test_v20_q4k_qwen_serve.py"),
+        ("25/41 v21 Standalone nytro.llm + Fused q4_k GEMM", "benchmarks/test_v21_standalone_qwen25.py"),
         ("26/41 v22 Verified Lossless Speculative Decoding", "benchmarks/test_v22_speculative_decode.py"),
         ("27/41 v23 Verified while + decreases (LZ4 & Order-Book)", "benchmarks/test_v23_while_termination.py"),
-        ("28/41 v24 pyrattle doctor, Portable Build & Hygiene", "benchmarks/test_v24_doctor_and_packaging.py"),
+        ("28/41 v24 nytro doctor, Portable Build & Hygiene", "benchmarks/test_v24_doctor_and_packaging.py"),
         ("29/41 v25 Multi-Value Tuple Returns & Tier-1 Z3 SMT", "benchmarks/test_v25_tuples_smt_escalation.py"),
         ("30/41 v26 patch_huggingface, Multi-Slot Serve & CUDA 2D", "benchmarks/test_v26_hf_serve_cuda2d.py"),
         ("31/41 v27 Security & Soundness Hardening Red-Team", "benchmarks/test_v27_security_hardening.py"),
         ("32/41 v28 PyPI sdist, diff-proofs & GitHub CI Audit", "benchmarks/test_v28_github_pypi_ci.py"),
-        ("33/41 v29 Z3 Counterexamples, Carets & `pyrattle fix`", "benchmarks/test_v29_z3_counterexamples_fix.py"),
+        ("33/41 v29 Z3 Counterexamples, Carets & `nytro fix`", "benchmarks/test_v29_z3_counterexamples_fix.py"),
         ("34/41 v30 Zero-Copy Arrow/Polars/DuckDB `@verified_udf`", "benchmarks/test_v30_arrow_udf.py"),
         ("35/41 v31 LocalArray, Bit-Ops, CRC-32/JSON/DEFLATE/Protobuf", "benchmarks/test_v31_localarray_codecs.py"),
-        ("36/41 v32 `finite(x)` RULE FP_FINITE & `pyrattle.stdlib`", "benchmarks/test_v32_finite_and_stdlib.py"),
-        ("37/41 v33 Built-in `pyrattle lsp` & VS Code Extension", "benchmarks/test_v33_lsp_server.py"),
+        ("36/41 v32 `finite(x)` RULE FP_FINITE & `nytro.stdlib`", "benchmarks/test_v32_finite_and_stdlib.py"),
+        ("37/41 v33 Built-in `nytro lsp` & VS Code Extension", "benchmarks/test_v33_lsp_server.py"),
         ("38/41 v34 `@verified_struct` & Chunked/Live Data Integration", "benchmarks/test_v34_structs_and_live_data.py"),
         ("39/41 v35 Full Dynamic-Huffman DEFLATE / zlib / gzip", "benchmarks/test_v35_deflate_zlib_full.py"),
         ("40/44 v36 `Slice[Struct]`, Field Postconditions & 5-Persona Docs", "benchmarks/test_v36_struct_slices_docs.py"),
@@ -154,7 +154,7 @@ def main() -> None:
         ("42/44 v38 Phase 2: Paged-KV, Continuous Batching & Concurrency", "benchmarks/test_v38_phase2_serving_throughput.py"),
         ("43/47 v39 Phase 3: GGUF/BPE, NVFP4/MXFP8/MoE & BATCH_INVARIANT", "benchmarks/test_v39_phase3_gguf_moe_mask.py"),
         ("44/47 v40 Live Metal Batched GGUF Continuous-Batching Serving", "benchmarks/test_v40_live_batched_metal_serving.py"),
-        ("45/47 v41 Satellite Packages (`pyrattle-vllm`, `langchain-pyrattle`, TCB)", "benchmarks/test_v41_satellite_packages.py"),
+        ("45/47 v41 Satellite Packages (`nytro-vllm`, `langchain-nytro`, TCB)", "benchmarks/test_v41_satellite_packages.py"),
         ("46/49 v42 Repair Hooks, JSONL Proof Events & Conformance Kit", "benchmarks/test_v42_hooks_events_conformance.py"),
         ("47/49 v43 Zero-SRAM Small-T & Batched Q6_K/Q8_0 LM-Head Metal GEMM", "benchmarks/test_v43_batched_lmhead_metal.py"),
         ("48/50 v44 Bounded `exp(x)` `FP_FINITE` & Certified `PyVIR->C11` TV", "benchmarks/test_v44_exp_finite_and_tv.py"),
@@ -187,7 +187,7 @@ def main() -> None:
 
     total_dt = time.perf_counter() - t_all
     print(f"\n{'=' * 78}")
-    print(f"PYRATTLE CI SUMMARY — ALL {len(results)} STAGES PASSED IN {total_dt:.2f}s")
+    print(f"NYTRO CI SUMMARY — ALL {len(results)} STAGES PASSED IN {total_dt:.2f}s")
     print(f"{'=' * 78}")
     for label, dt in results:
         print(f"  [PASS] {label:<56} {dt:6.2f}s")

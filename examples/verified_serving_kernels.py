@@ -1,7 +1,7 @@
 """Formally Verified Local LLM Serving Runtime Kernels (`v2.2.0` — Phase 2A).
 
 Pushes formal verification outward from pure math kernels into the serving runtime's
-hottest & highest-risk memory/control paths (all audited by `pyrattle-check` + Z3 `unsat`):
+hottest & highest-risk memory/control paths (all audited by `nytro-check` + Z3 `unsat`):
   1. `paged_kv_write_f32`:       Paged KV-cache writer over `block_table[req, pos // BS]`.
   2. `paged_kv_write_q8_0`:      `q8_0`-quantized paged KV writer (4x smaller than f32).
   3. `paged_attention_decode_f32`: Verified GQA (`H_q != H_kv`) paged FlashAttention decode
@@ -11,7 +11,7 @@ hottest & highest-risk memory/control paths (all audited by `pyrattle-check` + Z
   6. `verify_distinct_slots_i32`: O(B) distinct-slot disjointness guard before batched KV write.
 """
 
-from pyrattle import (
+from nytro import (
     LocalArray,
     MutSlice,
     MutSlice3D,

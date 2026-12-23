@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
-"""PyRattle v1.0.0 (Priority #21 / Option 1): Standalone `pyrattle.llm`, Fused `simdgroup_float8x8`
+"""Nytro v1.0.0 (Priority #21 / Option 1): Standalone `nytro.llm`, Fused `simdgroup_float8x8`
 `q4_k_gemm_f32` Prefill, & Real Qwen2.5-1.5B-Instruct `Q4_K_M` Validation.
 
 Verifies:
   Gate 1: Fused-dequant `32x32` `simdgroup_float8x8` Metal `q4_k_gemm_f32` exact parity across
           5 prime/large shapes (`<2e-4`) + `[128,4096]x[4096,4096]` TFLOP/s benchmark.
-  Gate 2: Standalone `pyrattle.llm.build_verified_llm_kernels()` (Proof-CAS + `pyrattle-check`
+  Gate 2: Standalone `nytro.llm.build_verified_llm_kernels()` (Proof-CAS + `nytro-check`
           20 funcs / 185 obligations) + Qwen2.5 `q4_k` tiled `prefill()` vs `numpy_reference_forward`.
   Gate 3: Release docs (`docs/quickstart.md`, `docs/verification_model.md`, `docs/pytorch_and_llm.md`,
           `CHANGELOG.md`) hygiene check.
   Gate 4: Optional `--gguf <path>` live real Qwen2.5-1.5B-Instruct `Q4_K_M` end-to-end prefill,
-          streaming decode, and live `pyrattle-serve` smoke test!
+          streaming decode, and live `nytro-serve` smoke test!
 """
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle.llm import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm import (  # noqa: E402
     LLaMA3Config,
     VerifiedLLaMA3Model,
     build_verified_llm_kernels,
@@ -39,43 +39,43 @@ from pyrattle.llm import (  # noqa: E402
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify standalone pyrattle.llm, q4_k_gemm_f32, and real Qwen2.5 Q4_K_M")
+    parser = argparse.ArgumentParser(description="Verify standalone nytro.llm, q4_k_gemm_f32, and real Qwen2.5 Q4_K_M")
     parser.add_argument("--require-gpu", action="store_true", help="Require live Apple Silicon Metal GPU execution")
     parser.add_argument("--gguf", default=None, help="Optional real Qwen2.5-1.5B-Instruct-Q4_K_M.gguf path")
     args = parser.parse_args()
 
-    print("=== PyRattle v1.0.0 (Priority #21 / Option 1): Standalone `pyrattle.llm` & `q4_k_gemm_f32` ===")
+    print("=== Nytro v1.0.0 (Priority #21 / Option 1): Standalone `nytro.llm` & `q4_k_gemm_f32` ===")
 
     # =========================================================================
-    # Gate 1: Standalone `pyrattle.llm` Build + `q4_k_gemm_f32` 5-Shape + TFLOP/s
+    # Gate 1: Standalone `nytro.llm` Build + `q4_k_gemm_f32` 5-Shape + TFLOP/s
     # =========================================================================
-    print("[Gate 1/4] Standalone `pyrattle.llm` + Fused `simdgroup_float8x8` `q4_k_gemm_f32`...")
+    print("[Gate 1/4] Standalone `nytro.llm` + Fused `simdgroup_float8x8` `q4_k_gemm_f32`...")
     mod, _cert, _pyvir, proof_meta = build_verified_llm_kernels()
     assert proof_meta["cert_verified"] is True and proof_meta["obligations"] >= 180
     if args.require_gpu:
-        tel = mod.__pyrattle_metal_info__()
+        tel = mod.__nytro_metal_info__()
         assert tel.get("available", False), f"Metal unavailable: {tel}"
         assert "q4_k_gemm_f32" in tel["gpu_kernels"], f"q4_k_gemm_f32 missing from gpu_kernels: {tel['gpu_kernels']}"
 
     rng = np.random.default_rng(2101)
     for t_len, m_dim, k_dim in [(1, 33, 64), (7, 45, 96), (31, 65, 128), (33, 129, 256), (64, 256, 512)]:
-        x = pyrattle.aligned_empty((t_len, k_dim), np.float32)
+        x = nytro.aligned_empty((t_len, k_dim), np.float32)
         x[:] = rng.standard_normal((t_len, k_dim)).astype(np.float32) * 0.5
         w_f32 = (rng.standard_normal((m_dim, k_dim)) * 0.3 + 0.2).astype(np.float32)
         wq, ws, wm = pack_q4_k(w_f32)
-        out = pyrattle.aligned_empty((t_len, m_dim), np.float32)
+        out = nytro.aligned_empty((t_len, m_dim), np.float32)
         mod.q4_k_gemm_f32(x, wq, ws, wm, out)
         ref = x @ dequant_q4_k_ref(wq, ws, wm).T
         err = float(np.max(np.abs(out - ref)))
         assert err < 2e-4, f"q4_k_gemm_f32 shape={(t_len, m_dim, k_dim)} err={err}"
 
     # Benchmark `[128, 4096] x [4096, 4096]`
-    bx = pyrattle.aligned_empty((128, 4096), np.float32)
+    bx = nytro.aligned_empty((128, 4096), np.float32)
     bx[:] = rng.standard_normal((128, 4096)).astype(np.float32) * 0.2
     bw = (rng.standard_normal((4096, 4096)) * 0.2 + 0.1).astype(np.float32)
     bwq, bws, bwm = pack_q4_k(bw)
-    bout = pyrattle.aligned_empty((128, 4096), np.float32)
-    with pyrattle.metal_pin(mod, bx, bwq, bws, bwm, bout):
+    bout = nytro.aligned_empty((128, 4096), np.float32)
+    with nytro.metal_pin(mod, bx, bwq, bws, bwm, bout):
         mod.q4_k_gemm_f32(bx, bwq, bws, bwm, bout)
         iters = 8 if args.require_gpu else 2
         t0 = time.perf_counter()
@@ -97,9 +97,9 @@ def main() -> None:
         for name in ("wq", "wk", "wv", "wo", "wgate", "wup", "wdown"):
             w_ref = dequant_q4_0_ref(ly.pop(f"{name}_q4"), ly.pop(f"{name}_s"))
             ly[f"{name}_q4"], ly[f"{name}_s"], ly[f"{name}_m"] = pack_q4_k(w_ref)
-        ly["bq"] = pyrattle.aligned_empty((cfg.dim,), np.float32)
-        ly["bk"] = pyrattle.aligned_empty((cfg.kv_dim,), np.float32)
-        ly["bv"] = pyrattle.aligned_empty((cfg.kv_dim,), np.float32)
+        ly["bq"] = nytro.aligned_empty((cfg.dim,), np.float32)
+        ly["bk"] = nytro.aligned_empty((cfg.kv_dim,), np.float32)
+        ly["bv"] = nytro.aligned_empty((cfg.kv_dim,), np.float32)
         ly["bq"][:] = rng.standard_normal(cfg.dim).astype(np.float32) * 0.25
         ly["bk"][:] = rng.standard_normal(cfg.kv_dim).astype(np.float32) * 0.25
         ly["bv"][:] = rng.standard_normal(cfg.kv_dim).astype(np.float32) * 0.25
@@ -194,7 +194,7 @@ def main() -> None:
     else:
         print("[Gate 4/4] Real Qwen2.5 GGUF live check skipped (pass --gguf <path> to run).")
 
-    print("ALL PRIORITY #21 STANDALONE `pyrattle.llm` & `q4_k_gemm_f32` GATES PASSED!")
+    print("ALL PRIORITY #21 STANDALONE `nytro.llm` & `q4_k_gemm_f32` GATES PASSED!")
 
 
 if __name__ == "__main__":

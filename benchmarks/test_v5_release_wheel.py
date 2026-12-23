@@ -3,19 +3,19 @@
 
 Proves:
 1. `scripts/build_wheel.py` builds a PEP 427 self-contained platform wheel containing
-   `pyrattle`, `pyrattle-check`, `pyrattle-mcp`, and `libpyrattle_runtime.a` plus valid
+   `nytro`, `nytro-check`, `nytro-mcp`, and `libnytro_runtime.a` plus valid
    `METADATA`, `WHEEL`, `entry_points.txt`, `RECORD` SHA-256 hashes, POSIX `+x` modes,
    and `dist/SHA256SUMS.txt`.
 2. Installing that wheel offline (`pip install --no-deps --no-index`) into a brand-new
    isolated virtual environment in `/tmp` works with ZERO access to the repo checkout,
-   ZERO `sys.path` repo entries, and ZERO `PYRATTLE_*` overrides.
+   ZERO `sys.path` repo entries, and ZERO `NYTRO_*` overrides.
 3. From `cwd=/tmp`, the installed wheel:
-   - resolves all 3 Rust binaries + `libpyrattle_runtime.a` strictly from `site-packages/pyrattle/_bin/`,
+   - resolves all 3 Rust binaries + `libnytro_runtime.a` strictly from `site-packages/nytro/_bin/`,
    - compiles & executes `@verified` `f32` kernels with auto-discovered `@verified` helpers,
    - compiles & executes `@verified` native 2D `Slice2D[f64]`/`MutSlice2D[f64]` kernels over
      zero-copy 2D DLPack capsules (including Active Borrow Registry aliasing trap!),
    - rejects buggy OOB `@verified` functions with `VerificationError`,
-   - runs all 3 installed console entrypoints (`pyrattle`, `pyrattle-check`, `pyrattle-mcp`)
+   - runs all 3 installed console entrypoints (`nytro`, `nytro-check`, `nytro-mcp`)
      directly from `<venv>/bin/` with zero manual `--runtime-lib` / `--python-include` flags!
 """
 
@@ -84,42 +84,42 @@ def verify_wheel_archive(wheel_path: Path) -> None:
         assert "Tag: py3-none-" in wheel_meta
 
         ep_text = zf.read(f"{dist_info}/entry_points.txt").decode("utf-8")
-        for script in ("pyrattle =", "pyrattle-check =", "pyrattle-mcp =", "pyrattle-serve ="):
+        for script in ("nytro =", "nytro-check =", "nytro-mcp =", "nytro-serve ="):
             assert script in ep_text, f"Missing console script {script}"
 
         # Check all bundled native binaries and executable modes
-        for exe in ("pyrattle/_bin/pyrattle", "pyrattle/_bin/pyrattle-check", "pyrattle/_bin/pyrattle-mcp"):
+        for exe in ("nytro/_bin/nytro", "nytro/_bin/nytro-check", "nytro/_bin/nytro-mcp"):
             assert exe in names, f"Missing bundled binary {exe}"
             info = zf.getinfo(exe)
             mode = (info.external_attr >> 16) & 0o777
             assert mode & 0o111 == 0o111, f"{exe} missing executable bits: {oct(mode)}"
-        assert "pyrattle/_bin/libpyrattle_runtime.a" in names
-        assert "pyrattle/arrow_udf.py" in names
-        assert "pyrattle/autograd.py" in names
-        assert "pyrattle/ci_tools.py" in names
-        assert "pyrattle/doctor.py" in names
-        assert "pyrattle/fix.py" in names
-        assert "pyrattle/hf_patch.py" in names
-        assert "pyrattle/kernel_table.py" in names
-        assert "pyrattle/repair_hooks.py" in names
-        assert "pyrattle/proof_events.py" in names
-        assert "pyrattle/conformance.py" in names
-        assert "pyrattle/translation_validation.py" in names
-        assert "pyrattle/stdlib/__init__.py" in names
-        assert "pyrattle/stdlib/ml.py" in names
-        assert "pyrattle/stdlib/finance.py" in names
-        assert "pyrattle/stdlib/codecs.py" in names
-        assert "pyrattle/stdlib/data.py" in names
+        assert "nytro/_bin/libnytro_runtime.a" in names
+        assert "nytro/arrow_udf.py" in names
+        assert "nytro/autograd.py" in names
+        assert "nytro/ci_tools.py" in names
+        assert "nytro/doctor.py" in names
+        assert "nytro/fix.py" in names
+        assert "nytro/hf_patch.py" in names
+        assert "nytro/kernel_table.py" in names
+        assert "nytro/repair_hooks.py" in names
+        assert "nytro/proof_events.py" in names
+        assert "nytro/conformance.py" in names
+        assert "nytro/translation_validation.py" in names
+        assert "nytro/stdlib/__init__.py" in names
+        assert "nytro/stdlib/ml.py" in names
+        assert "nytro/stdlib/finance.py" in names
+        assert "nytro/stdlib/codecs.py" in names
+        assert "nytro/stdlib/data.py" in names
         assert f"{dist_info}/licenses/LICENSE" in names
-        assert "pyrattle/torch_bridge.py" in names
-        assert "pyrattle/torch_nn.py" in names
-        assert "pyrattle/serve.py" in names
-        assert "pyrattle/llm/__init__.py" in names
-        assert "pyrattle/llm/verified_llama.py" in names
-        assert "pyrattle/llm/gguf_loader.py" in names
-        assert "pyrattle/llm/speculative.py" in names
-        assert "pyrattle/llm/ml_llama3_verified.py" in names
-        assert "pyrattle/llm/engine.py" in names
+        assert "nytro/torch_bridge.py" in names
+        assert "nytro/torch_nn.py" in names
+        assert "nytro/serve.py" in names
+        assert "nytro/llm/__init__.py" in names
+        assert "nytro/llm/verified_llama.py" in names
+        assert "nytro/llm/gguf_loader.py" in names
+        assert "nytro/llm/speculative.py" in names
+        assert "nytro/llm/ml_llama3_verified.py" in names
+        assert "nytro/llm/engine.py" in names
 
         # Independently verify every SHA-256 entry in PEP 427 RECORD
         rec_lines = [ln for ln in zf.read(record_name).decode("utf-8").splitlines() if ln.strip()]
@@ -137,7 +137,7 @@ def verify_wheel_archive(wheel_path: Path) -> None:
         assert seen_in_record == names, "RECORD file list does not match archive entries!"
         print(
             f"  [PASS] All {len(names)} archive entries verified against PEP 427 RECORD "
-            f"(3 executable Rust bins + libpyrattle_runtime.a + console_scripts)"
+            f"(3 executable Rust bins + libnytro_runtime.a + console_scripts)"
         )
 
 
@@ -164,8 +164,8 @@ for p in sys.path:
     if p and os.path.abspath(p).startswith(os.path.abspath(repo_root)):
         raise AssertionError(f"Repo path leaked onto sys.path: {p}")
 
-import pyrattle
-from pyrattle import (
+import nytro
+from nytro import (
     MutSlice,
     MutSlice2D,
     Slice,
@@ -182,15 +182,15 @@ from pyrattle import (
     verified,
 )
 
-pkg_file = os.path.realpath(pyrattle.__file__)
+pkg_file = os.path.realpath(nytro.__file__)
 venv_real = os.path.realpath(venv_root)
-assert pkg_file.startswith(venv_real), f"pyrattle imported outside venv: {pkg_file}"
-assert pyrattle.__version__ == "3.0.0"
-assert pyrattle.STABILITY_TIERS.get("kernel_table") == "stable"
-assert pyrattle.STABILITY_TIERS.get("repair_hooks") == "stable"
-assert callable(pyrattle.batch_invariant)
-assert callable(pyrattle.compute_jit_cache_key)
-from pyrattle import (
+assert pkg_file.startswith(venv_real), f"nytro imported outside venv: {pkg_file}"
+assert nytro.__version__ == "3.0.0"
+assert nytro.STABILITY_TIERS.get("kernel_table") == "stable"
+assert nytro.STABILITY_TIERS.get("repair_hooks") == "stable"
+assert callable(nytro.batch_invariant)
+assert callable(nytro.compute_jit_cache_key)
+from nytro import (
     f16, i8, sin, cos, invariant, decreases, Tuple, doctor, patch_huggingface,
     explain_source, fix_source, verified_udf, verified_struct, LocalArray, local_array, u32, ushr,
     popcount, ctz, bitrev, finite,
@@ -198,30 +198,30 @@ from pyrattle import (
 assert callable(f16) and callable(i8) and callable(sin) and callable(cos) and callable(invariant) and callable(decreases)
 assert callable(doctor) and callable(patch_huggingface) and callable(explain_source) and callable(fix_source) and Tuple is not None
 assert callable(verified_udf) and callable(verified_struct) and callable(local_array) and callable(u32) and callable(ushr) and callable(popcount) and callable(ctz) and callable(bitrev) and callable(finite) and LocalArray is not None
-import pyrattle.arrow_udf as _audf
+import nytro.arrow_udf as _audf
 assert os.path.realpath(_audf.__file__).startswith(venv_real), f"arrow_udf outside venv: {_audf.__file__}"
-import pyrattle.stdlib as _pstd
+import nytro.stdlib as _pstd
 assert os.path.realpath(_pstd.__file__).startswith(venv_real), f"stdlib outside venv: {_pstd.__file__}"
-assert set(_pstd.catalog().keys()) == {"ml", "finance", "codecs", "data"}
-import pyrattle.torch_bridge as _tb
+assert set(_pstd.catalog().keys()) == {"ml", "finance", "risk", "codecs", "data"}
+import nytro.torch_bridge as _tb
 assert os.path.realpath(_tb.__file__).startswith(venv_real), f"torch_bridge outside venv: {_tb.__file__}"
-import pyrattle.llm as _pllm
-assert os.path.realpath(_pllm.__file__).startswith(venv_real), f"pyrattle.llm outside venv: {_pllm.__file__}"
+import nytro.llm as _pllm
+assert os.path.realpath(_pllm.__file__).startswith(venv_real), f"nytro.llm outside venv: {_pllm.__file__}"
 assert (Path(_pllm.__file__).parent / "ml_llama3_verified.py").is_file()
-assert callable(pyrattle.metal_batch) and callable(pyrattle.metal_pin) and callable(pyrattle.aligned_empty)
+assert callable(nytro.metal_batch) and callable(nytro.metal_pin) and callable(nytro.aligned_empty)
 try:
     import numpy as _np
-    _a = pyrattle.aligned_empty((3, 5), "float32")
+    _a = nytro.aligned_empty((3, 5), "float32")
     assert _a.shape == (3, 5) and _a.ctypes.data % 16384 == 0
-    with pyrattle.metal_batch():
+    with nytro.metal_batch():
         pass
 except ImportError:
     pass
 
-for bname in ("pyrattle", "pyrattle-check", "pyrattle-mcp"):
-    bp = os.path.realpath(pyrattle._bin_path(bname))
+for bname in ("nytro", "nytro-check", "nytro-mcp"):
+    bp = os.path.realpath(nytro._bin_path(bname))
     assert bp.startswith(venv_real) and os.access(bp, os.X_OK), f"Bad bundled bin {bname}: {bp}"
-rt = os.path.realpath(pyrattle._runtime_lib_path())
+rt = os.path.realpath(nytro._runtime_lib_path())
 assert rt.startswith(venv_real) and os.path.isfile(rt), f"Bad bundled runtime: {rt}"
 print(f"  [PASS] Standalone import resolved inside venv site-packages: {pkg_file}")
 
@@ -247,8 +247,8 @@ o_arr = array.array("f", [0.0, 0.0, 0.0, 0.0])
 cnt = scale_relu_f32(x_arr, o_arr, 2.5)
 assert cnt == 4, f"unexpected cnt={cnt}"
 assert [round(v, 3) for v in o_arr] == [0.0, 0.0, 5.0, 10.0], f"unexpected out={list(o_arr)}"
-assert pyrattle.manifest(scale_relu_f32)["backend"] == "c11"
-chk = pyrattle.verify_certificate(scale_relu_f32)
+assert nytro.manifest(scale_relu_f32)["backend"] == "c11"
+chk = nytro.verify_certificate(scale_relu_f32)
 assert "witnesses_bound=true" in chk and "completeness_audited=true" in chk
 print(f"  [PASS] Standalone zero-rustc `@verified` [c11] + auto-helper f32 kernel ran: {chk}")
 
@@ -346,7 +346,7 @@ except VerificationError as e:
     assert "out-of-bounds" in str(e).lower(), f"unexpected VerificationError: {e}"
     print(f"  [PASS] Standalone buggy kernel rejected cold: [{e.code}] {e}")
 
-# 5. Installed console scripts (`<venv>/bin/pyrattle`, `pyrattle-check`, `pyrattle-mcp`)
+# 5. Installed console scripts (`<venv>/bin/nytro`, `nytro-check`, `nytro-mcp`)
 venv_bin = Path(venv_root) / "bin"
 cli_src = tmp_dir / "standalone_cli_mod.py"
 cli_src.write_text(
@@ -363,7 +363,7 @@ cli_src.write_text(
 cli_out = tmp_dir / "cli_out"
 # Notice: NO `--runtime-lib` and NO `--python-include` passed! Auto-discovered from wheel `_bin/`!
 r_build = subprocess.run(
-    [str(venv_bin / "pyrattle"), "build", str(cli_src), "--out-dir", str(cli_out)],
+    [str(venv_bin / "nytro"), "build", str(cli_src), "--out-dir", str(cli_out)],
     cwd=str(tmp_dir),
     capture_output=True,
     text=True,
@@ -372,7 +372,7 @@ r_build = subprocess.run(
 assert (cli_out / "standalone_cli_mod.abi3.so").is_file()
 r_chk = subprocess.run(
     [
-        str(venv_bin / "pyrattle-check"),
+        str(venv_bin / "nytro-check"),
         str(cli_out / "standalone_cli_mod.pyrcert"),
         "--pyvir",
         str(cli_out / "standalone_cli_mod.pyvir"),
@@ -386,7 +386,7 @@ assert "witnesses_bound=true" in r_chk.stdout
 
 mcp_req = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
 r_mcp = subprocess.run(
-    [str(venv_bin / "pyrattle-mcp")],
+    [str(venv_bin / "nytro-mcp")],
     input=mcp_req,
     cwd=str(tmp_dir),
     capture_output=True,
@@ -394,9 +394,9 @@ r_mcp = subprocess.run(
     check=True,
 )
 mcp_info = json.loads(r_mcp.stdout.strip())["result"]["serverInfo"]
-assert mcp_info["name"] == "pyrattle-mcp" and mcp_info["version"] == "3.0.0"
+assert mcp_info["name"] == "nytro-mcp" and mcp_info["version"] == "3.0.0"
 r_doc = subprocess.run(
-    [str(venv_bin / "pyrattle"), "doctor", "--no-self-test", "--json"],
+    [str(venv_bin / "nytro"), "doctor", "--no-self-test", "--json"],
     cwd=str(tmp_dir),
     capture_output=True,
     text=True,
@@ -405,7 +405,7 @@ r_doc = subprocess.run(
 doc_info = json.loads(r_doc.stdout)
 assert doc_info["healthy"] is True and doc_info["version"] == "3.0.0", f"Unexpected doctor output: {doc_info}"
 r_srv = subprocess.run(
-    [str(venv_bin / "pyrattle-serve"), "--help"],
+    [str(venv_bin / "nytro-serve"), "--help"],
     cwd=str(tmp_dir),
     capture_output=True,
     text=True,
@@ -414,8 +414,8 @@ r_srv = subprocess.run(
 assert "--port" in r_srv.stdout and "--slots" in r_srv.stdout
 print(
     f"  [PASS] Installed console scripts verified from /tmp (zero rustc): "
-    f"`pyrattle build` (zero flags), `pyrattle doctor` (HEALTHY), `pyrattle-check` (bound), "
-    f"`pyrattle-mcp` (v{mcp_info['version']}), `pyrattle-serve --help`"
+    f"`nytro build` (zero flags), `nytro doctor` (HEALTHY), `nytro-check` (bound), "
+    f"`nytro-mcp` (v{mcp_info['version']}), `nytro-serve --help`"
 )
 '''
 
@@ -427,7 +427,7 @@ def main() -> None:
         check=True,
     )
     import re as _re
-    wheels = sorted(DIST_DIR.glob("pyrattle-*.whl"), key=lambda p: [int(x) for x in _re.findall(r"\d+", p.name)])
+    wheels = sorted(DIST_DIR.glob("nytro-*.whl"), key=lambda p: [int(x) for x in _re.findall(r"\d+", p.name)])
     assert wheels, f"No wheel produced in {DIST_DIR}"
     wheel_path = wheels[-1]
 
@@ -436,7 +436,7 @@ def main() -> None:
     # 2. Install into brand-new isolated `/tmp` venv & execute standalone
     print("\n=== 2. Isolated `/tmp` Venv Install & 100% Standalone Verification ===")
     venv_py_host = pick_venv_python()
-    with tempfile.TemporaryDirectory(prefix="pyrattle_wheel_test_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_wheel_test_") as td:
         tmp_path = Path(td)
         venv_dir = tmp_path / "venv"
         print(f"  Creating isolated venv with {venv_py_host} at {venv_dir}")
@@ -469,7 +469,7 @@ def main() -> None:
         clean_env = {
             "PATH": os.pathsep.join([str(venv_dir / "bin"), *no_rust_path]),
             "HOME": str(tmp_path),
-            "PYRATTLE_CACHE_DIR": str(tmp_path / "jit_cache"),
+            "NYTRO_CACHE_DIR": str(tmp_path / "jit_cache"),
             "FORBIDDEN_REPO_ROOT": str(ROOT),
             "EXPECTED_VENV_ROOT": str(venv_dir),
             "STANDALONE_TMP_DIR": str(tmp_path),

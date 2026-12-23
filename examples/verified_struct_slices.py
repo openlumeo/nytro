@@ -3,14 +3,14 @@
 Demonstrates:
   1. `Slice[Order]` (uniform `i64` fields -> zero-copy NumPy structured array `np.dtype([('price','<i8'),('qty','<i8')])`)
      with field-level return postconditions `ensures(result.filled_qty >= 0)`, `ensures(result.notional >= 0)`,
-     and `ensures(result.remaining >= 0)` audited by `pyrattle-check` & Z3 `unsat`!
+     and `ensures(result.remaining >= 0)` audited by `nytro-check` & Z3 `unsat`!
   2. `MutSlice[Order]` in-place structured array mutation (`out[i].qty -= ...` and `out[i] = Order(p, q)`).
   3. `Slice[Quote]` zero-copy structured float array with `requires(finite(quotes))` + `ensures(finite(result))`.
   4. `Slice[Tick]` mixed-type SoA struct (`ts: i64, px: f64, side: u8`) with `ensures(result.buy_count >= 0)`
      and `ensures(finite(result.buy_notional))`.
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     Slice,
     all_in,

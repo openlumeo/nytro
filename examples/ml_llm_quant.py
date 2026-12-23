@@ -1,9 +1,9 @@
 """
-PyRattle v0.15.0 — Formally Verified Mixed-Precision `f16`, Quantized `i8` / `q4_0`,
+Nytro v0.15.0 — Formally Verified Mixed-Precision `f16`, Quantized `i8` / `q4_0`,
 RoPE & SwiGLU LLM Kernel Suite.
 
 Every kernel below compiles cleanly across ALL 3 backends (`c11`, `rust`, `metal`) with
-identical frozen `PyVIR` SHA-256 and foundational `pyrattle-check` (`witnesses_bound=true`):
+identical frozen `PyVIR` SHA-256 and foundational `nytro-check` (`witnesses_bound=true`):
   1. `matmul_f16_f32acc_f16`: Mixed-precision `f16 x f16 -> f32 acc -> f16` GEMM
      (lowers to Apple Silicon `simdgroup_half8x8 -> simdgroup_float8x8` 64x64 matrix cores
      on Metal GPU and 12-core 4x8 NEON `f16->f32` GEMM on CPU!).
@@ -20,7 +20,7 @@ identical frozen `PyVIR` SHA-256 and foundational `pyrattle-check` (`witnesses_b
      `k // 32 < cols(scales)` (`RULE DIV_BOUND`) plus shift-UB freedom (`shift in [0, 4]`).
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     MutSlice2D,
     MutSlice3D,

@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/pyrattle-runtime",
-    "crates/pyrattle-checker",
-    "crates/pyrattle-cli",
+    "crates/nytro-runtime",
+    "crates/nytro-checker",
+    "crates/nytro-cli",
 ]
 
 [workspace.package]

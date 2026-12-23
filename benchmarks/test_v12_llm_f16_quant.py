@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """
-PyRattle v0.15.0 (Priority #12) — Formally Verified Mixed-Precision `f16`,
+Nytro v0.15.0 (Priority #12) — Formally Verified Mixed-Precision `f16`,
 Quantized `int8` / `q4_0`, RoPE / SwiGLU & Tiled Metal FlashAttention-2 Backward Suite.
 
 Validates:
   1. Multi-backend build (`c`, `rust`, `metal`) of `examples/ml_llm_quant.py` (7 kernels) +
      `examples/ml_autograd.py` (Tiled Metal FlashAttention-2 Backward `_dkv` + `_dq`),
-     identical `PyVIR` SHA-256 across all 3 backends, independent `pyrattle-check --pyvir`
+     identical `PyVIR` SHA-256 across all 3 backends, independent `nytro-check --pyvir`
      (`witnesses_bound=true`), and `simdgroup_half8x8` / `_dkv` / `_dq` Metal shader checks.
   2. Cross-backend numerical parity (`C11 == Rust == Metal GPU`) on tricky prime/tail shapes
      across ALL 7 LLM/quantized kernels AND Tiled FlashAttention-2 Backward (`D=5, 8, 64, 80`)!
@@ -41,10 +41,10 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "python"))
 
-from pyrattle.autograd import gradcheck, verified_flash_attn_causal  # noqa: E402
+from nytro.autograd import gradcheck, verified_flash_attn_causal  # noqa: E402
 
-PYRATTLE = os.path.join(ROOT, "target", "release", "pyrattle")
-CHECKER = os.path.join(ROOT, "target", "release", "pyrattle-check")
+NYTRO = os.path.join(ROOT, "target", "release", "nytro")
+CHECKER = os.path.join(ROOT, "target", "release", "nytro-check")
 ML_LLM = os.path.join(ROOT, "examples", "ml_llm_quant.py")
 ML_AG = os.path.join(ROOT, "examples", "ml_autograd.py")
 OUT_ROOT = os.path.join(ROOT, "build", "v12_llm_quant")
@@ -61,7 +61,7 @@ def _load_so(mod_name: str, so_path: str) -> Any:
 def _build(src_py: str, out_dir: str, backend: str) -> Tuple[str, str, str]:
     os.makedirs(out_dir, exist_ok=True)
     res = subprocess.run(
-        [PYRATTLE, "build", src_py, "--out-dir", out_dir, "--backend", backend],
+        [NYTRO, "build", src_py, "--out-dir", out_dir, "--backend", backend],
         capture_output=True,
         text=True,
     )
@@ -161,9 +161,9 @@ def stage1_build_and_audit(require_gpu: bool) -> Tuple[Any, Any, Any, Any, Any]:
     ag_c = _load_so("ml_autograd", ag_c_so)
     ag_mt = _load_so("ml_autograd", ag_mt_so)
 
-    sha_c = mod_c.__pyrattle_manifest__()["pyvir_sha256"]
-    sha_rs = mod_rs.__pyrattle_manifest__()["pyvir_sha256"]
-    sha_mt = mod_mt.__pyrattle_manifest__()["pyvir_sha256"]
+    sha_c = mod_c.__nytro_manifest__()["pyvir_sha256"]
+    sha_rs = mod_rs.__nytro_manifest__()["pyvir_sha256"]
+    sha_mt = mod_mt.__nytro_manifest__()["pyvir_sha256"]
     assert sha_c == sha_rs == sha_mt
     print(f"  ✓ Identical PyVIR SHA-256 across C11 / Rust / Metal: {sha_c[:16]}..{sha_c[-8:]}")
     print("  ✓ Verified `simdgroup_half8x8` f16 Metal GEMM & 2-pass SRAM Metal FA2 Backward emitted!")
@@ -280,8 +280,8 @@ def stage2_cross_backend_parity(
             fa_bwd_max = max(fa_bwd_max, err)
             assert err < 5e-4, f"Tiled Metal FA2 Bwd mismatch on {nm} shape=({H},{T},{D}): {err}"
 
-    info_llm = mod_mt.__pyrattle_metal_info__()
-    info_ag = ag_mt.__pyrattle_metal_info__()
+    info_llm = mod_mt.__nytro_metal_info__()
+    info_ag = ag_mt.__nytro_metal_info__()
     if require_gpu:
         assert info_llm["available"] and info_llm["dispatches"] >= 7, f"Expected live Metal LLM dispatches: {info_llm}"
         assert info_ag["available"] and info_ag["dispatches"] >= 3, f"Expected live Metal FA2 Bwd dispatches: {info_ag}"
@@ -355,7 +355,7 @@ def stage4_vm_oracle_fuzz(mod_c: Any) -> None:
 
     for fn in fns:
         proc = subprocess.run(
-            [PYRATTLE, "fuzz-oracle", ML_LLM, "--fn", fn, "--cases", "20"],
+            [NYTRO, "fuzz-oracle", ML_LLM, "--fn", fn, "--cases", "20"],
             capture_output=True,
             text=True,
             check=True,
@@ -387,7 +387,7 @@ def stage5_red_team_attacks() -> None:
         (
             "q4_0_wrong_block_divisor",
             """
-from pyrattle import verified, Slice, Slice2D, MutSlice, requires, rows, cols, prange, f16, f32, i64, u8
+from nytro import verified, Slice, Slice2D, MutSlice, requires, rows, cols, prange, f16, f32, i64, u8
 
 @verified
 def bad_q4_blocks(w_q4: Slice2D[u8], scales: Slice2D[f16], x: Slice[f32], out: MutSlice[f32]) -> i64:
@@ -413,7 +413,7 @@ def bad_q4_blocks(w_q4: Slice2D[u8], scales: Slice2D[f16], x: Slice[f32], out: M
         (
             "rope_missing_half_contract",
             """
-from pyrattle import verified, Slice2D, Slice3D, MutSlice3D, requires, dim0, dim1, dim2, rows, cols, prange, f32, i64
+from nytro import verified, Slice2D, Slice3D, MutSlice3D, requires, dim0, dim1, dim2, rows, cols, prange, f32, i64
 
 @verified
 def bad_rope(q: Slice3D[f32], cos_t: Slice2D[f32], out: MutSlice3D[f32]) -> i64:
@@ -437,7 +437,7 @@ def bad_rope(q: Slice3D[f32], cos_t: Slice2D[f32], out: MutSlice3D[f32]) -> i64:
         (
             "f16_rmsnorm_eps_zero",
             """
-from pyrattle import verified, Slice, Slice2D, MutSlice2D, requires, rows, cols, prange, sqrt, f16, f32, i64
+from nytro import verified, Slice, Slice2D, MutSlice2D, requires, rows, cols, prange, sqrt, f16, f32, i64
 
 @verified
 def bad_rn_f16(x: Slice2D[f16], w: Slice[f16], out: MutSlice2D[f16], eps: f32) -> i64:
@@ -464,7 +464,7 @@ def bad_rn_f16(x: Slice2D[f16], w: Slice[f16], out: MutSlice2D[f16], eps: f32) -
         (
             "q4_0_shift_ub_64",
             """
-from pyrattle import verified, Slice, MutSlice, requires, prange, i64, u8
+from nytro import verified, Slice, MutSlice, requires, prange, i64, u8
 
 @verified
 def bad_shift(a: Slice[u8], out: MutSlice[i64]) -> i64:
@@ -482,7 +482,7 @@ def bad_shift(a: Slice[u8], out: MutSlice[i64]) -> i64:
         for name, code, keywords in attacks:
             p = os.path.join(td, f"{name}.py")
             open(p, "w", encoding="utf-8").write(code)
-            res = subprocess.run([PYRATTLE, "verify", p], capture_output=True, text=True)
+            res = subprocess.run([NYTRO, "verify", p], capture_output=True, text=True)
             assert res.returncode != 0, f"Red-team attack `{name}` unexpectedly verified!"
             comb = (res.stdout + res.stderr).lower()
             assert any(kw.lower() in comb for kw in keywords), f"Unexpected error for {name}: {res.stderr}"
@@ -624,8 +624,8 @@ def stage6_benchmarks(mod_c: Any, mod_mt: Any, ag_c: Any, ag_mt: Any, require_gp
     )
 
     if require_gpu:
-        im = mod_mt.__pyrattle_metal_info__()
-        ia = ag_mt.__pyrattle_metal_info__()
+        im = mod_mt.__nytro_metal_info__()
+        ia = ag_mt.__nytro_metal_info__()
         print(
             f"  ✓ Live Apple Silicon Metal Telemetry: device={im['device']}, "
             f"llm_dispatches={im['dispatches']} (zero_copy={im['zero_copy_binds']}, fallbacks={im['cpu_fallbacks']}), "
@@ -639,7 +639,7 @@ def main() -> None:
     args = ap.parse_args()
 
     print("=" * 78)
-    print("PyRattle v0.15.0 — Priority #12 Verified f16, Quantized i8/q4_0 & Metal FA2 Bwd")
+    print("Nytro v0.15.0 — Priority #12 Verified f16, Quantized i8/q4_0 & Metal FA2 Bwd")
     print("=" * 78)
     mod_c, mod_rs, mod_mt, ag_c, ag_mt = stage1_build_and_audit(args.require_gpu)
     stage2_cross_backend_parity(mod_c, mod_rs, mod_mt, ag_c, ag_mt, args.require_gpu)

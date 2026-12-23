@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""PyRattle v35 (Option A Flagship): Full RFC 1951 Dynamic-Huffman DEFLATE + RFC 1950 zlib +
+"""Nytro v35 (Option A Flagship): Full RFC 1951 Dynamic-Huffman DEFLATE + RFC 1950 zlib +
 RFC 1952 gzip Verified Decompressor Suite.
 
 Verifies:
   Gate 1: Compile `examples/verified_deflate_full.py` on C11, audit with independent
-          `pyrattle-check` (`witnesses_bound=true`), and prove ALL VCs `unsat` live in Z3!
+          `nytro-check` (`witnesses_bound=true`), and prove ALL VCs `unsat` live in Z3!
   Gate 2: RFC 1950 `adler32_verified` bit-exact vs `zlib.adler32` across 30+ payloads.
   Gate 3: Real-world Dynamic-Huffman (`BTYPE=10`), Fixed-Huffman (`BTYPE=01`), Stored (`BTYPE=00`),
           and multi-block `BFINAL` streams via `zlib_decompress_verified` & `gzip_decompress_verified`
@@ -42,18 +42,18 @@ def load_so(path: Path, mod_name: str):
 
 
 def main() -> None:
-    print("=== PyRattle v35 (Option A Flagship): Full Dynamic-Huffman DEFLATE / zlib / gzip ===")
-    cli = str(ROOT / "target" / "release" / "pyrattle")
-    checker = str(ROOT / "target" / "release" / "pyrattle-check")
+    print("=== Nytro v35 (Option A Flagship): Full Dynamic-Huffman DEFLATE / zlib / gzip ===")
+    cli = str(ROOT / "target" / "release" / "nytro")
+    checker = str(ROOT / "target" / "release" / "nytro-check")
     z3 = shutil.which("z3")
     src = ROOT / "examples" / "verified_deflate_full.py"
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v35_deflate_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v35_deflate_") as td:
         out_dir = Path(td) / "c11"
         out_dir.mkdir()
 
         # Gate 1: Build + TCB + Live Z3 unsat
-        print("[Gate 1/5] Compile, `pyrattle-check` & live Z3 `unsat` on `verified_deflate_full.py`...")
+        print("[Gate 1/5] Compile, `nytro-check` & live Z3 `unsat` on `verified_deflate_full.py`...")
         subprocess.run(
             [cli, "build", str(src), "--out-dir", str(out_dir), "--backend", "c"],
             check=True,
@@ -98,7 +98,7 @@ def main() -> None:
             ("PRD.md", (ROOT / "PRD.md").read_bytes()),
             ("README.md", (ROOT / "README.md").read_bytes()),
             ("verified_deflate_full.py", src.read_bytes()),
-            ("short_fixed", b"Hello PyRattle Dynamic Huffman!"),
+            ("short_fixed", b"Hello Nytro Dynamic Huffman!"),
             ("rle_repeat", b"ABCDE" * 5000 + b"XYZ" * 3000),
             ("random_incompressible", bytes(rng.getrandbits(8) for _ in range(8192))),
             ("multi_block_150k", ((ROOT / "PRD.md").read_bytes() + (ROOT / "CHANGELOG.md").read_bytes()) * 4),

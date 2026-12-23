@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""PyRattle v2.4.0 CI Gate (v42 — Priority 3: Repair Hooks, JSONL Proof Events & Conformance Kit):
+"""Nytro v2.4.0 CI Gate (v42 — Priority 3: Repair Hooks, JSONL Proof Events & Conformance Kit):
   Gate 1: Repair-loop governance hooks (`RepairBudget`, `SpecFreeze`, `ApprovalGate`, `SolverCache`,
           unwrappable TCB verification gate).
-  Gate 2: Versioned JSONL Proof Event Stream (`pyrattle.proof_event.v1`), parent/child spans,
+  Gate 2: Versioned JSONL Proof Event Stream (`nytro.proof_event.v1`), parent/child spans,
           and isolated read-only sink fault tolerance (`sink_errors` never alters verdict).
   Gate 3: Reusable `BackendConformance` & `ArrowUDFConformance` suites + staleness-proof
           versioned JIT cache key (`compute_jit_cache_key`).
@@ -19,10 +19,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle.conformance import ArrowUDFConformance, BackendConformance  # noqa: E402
-from pyrattle.proof_events import ProofEventStream, SCHEMA_VERSION, trace_build_and_check  # noqa: E402
-from pyrattle.repair_hooks import (  # noqa: E402
+import nytro  # noqa: E402
+from nytro.conformance import ArrowUDFConformance, BackendConformance  # noqa: E402
+from nytro.proof_events import ProofEventStream, SCHEMA_VERSION, trace_build_and_check  # noqa: E402
+from nytro.repair_hooks import (  # noqa: E402
     ApprovalGate,
     RepairBudget,
     RepairPolicyViolation,
@@ -114,7 +114,7 @@ def gate1_repair_hooks() -> None:
 
 def gate2_proof_event_stream() -> None:
     print("=== Gate 2: Versioned JSONL Proof Event Stream & Sink Fault Isolation ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v42_ev_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v42_ev_") as td:
         tmp = Path(td)
         jsonl_file = tmp / "proof_events.jsonl"
 
@@ -156,12 +156,12 @@ def gate3_conformance_and_cache_key() -> None:
     result = runner.run(suite)
     assert result.wasSuccessful(), f"Conformance suite failed: {result.failures} {result.errors}"
 
-    # Verify versioned JIT cache key changes across version, backend, arch & PYRATTLE_PORTABLE
-    k_base = pyrattle.compute_jit_cache_key("def f(): pass", "c", version="2.4.0", arch="arm64", portable="0")
-    k_ver = pyrattle.compute_jit_cache_key("def f(): pass", "c", version="2.5.0", arch="arm64", portable="0")
-    k_be = pyrattle.compute_jit_cache_key("def f(): pass", "metal", version="2.4.0", arch="arm64", portable="0")
-    k_arch = pyrattle.compute_jit_cache_key("def f(): pass", "c", version="2.4.0", arch="x86_64", portable="0")
-    k_port = pyrattle.compute_jit_cache_key("def f(): pass", "c", version="2.4.0", arch="arm64", portable="1")
+    # Verify versioned JIT cache key changes across version, backend, arch & NYTRO_PORTABLE
+    k_base = nytro.compute_jit_cache_key("def f(): pass", "c", version="2.4.0", arch="arm64", portable="0")
+    k_ver = nytro.compute_jit_cache_key("def f(): pass", "c", version="2.5.0", arch="arm64", portable="0")
+    k_be = nytro.compute_jit_cache_key("def f(): pass", "metal", version="2.4.0", arch="arm64", portable="0")
+    k_arch = nytro.compute_jit_cache_key("def f(): pass", "c", version="2.4.0", arch="x86_64", portable="0")
+    k_port = nytro.compute_jit_cache_key("def f(): pass", "c", version="2.4.0", arch="arm64", portable="1")
     assert len({k_base, k_ver, k_be, k_arch, k_port}) == 5, "JIT cache key collision across config dimensions!"
     print(f"  [PASS] Conformance ({result.testsRun}/{result.testsRun} passed) + 5/5 distinct JIT cache keys verified")
 

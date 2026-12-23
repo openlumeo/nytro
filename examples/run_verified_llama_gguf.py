@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-PyRattle v0.17.0 — Formally Verified Real LLaMA-3 GGUF Inference CLI Runner.
+Nytro v0.17.0 — Formally Verified Real LLaMA-3 GGUF Inference CLI Runner.
 
 Loads ANY real Meta Llama-3 / Llama-3.1 / Llama-3.2 `Q4_0` `.gguf` file with zero external
 ML dependencies (no PyTorch, no llama.cpp, no transformers, no tiktoken), compiles & verifies
-`examples/ml_llama3_verified.py` (15 kernels, 132 obligations, `pyrattle-check` verified),
+`examples/ml_llama3_verified.py` (15 kernels, 132 obligations, `nytro-check` verified),
 pins all weights + KV-caches to Apple Silicon Metal unified memory, and streams live English
 tokens through 100% formally verified GPU kernels (`batch_commits == 1` per token!).
 
 Usage:
-    python3 examples/run_verified_llama_gguf.py ~/models/pyrattle_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf \
+    python3 examples/run_verified_llama_gguf.py ~/models/nytro_gguf/Llama-3.2-1B-Instruct-Q4_0.gguf \
         --prompt "Explain why formal verification matters for AI compilers in 2 sentences." \
         --max-tokens 64 --chat
 """
@@ -33,8 +33,8 @@ sys.path.insert(0, os.path.join(REPO, "examples"))
 
 from gguf_loader import load_verified_llama3_from_gguf  # noqa: E402
 
-PYRATTLE = os.path.join(REPO, "target", "release", "pyrattle")
-CHECKER = os.path.join(REPO, "target", "release", "pyrattle-check")
+NYTRO = os.path.join(REPO, "target", "release", "nytro")
+CHECKER = os.path.join(REPO, "target", "release", "nytro-check")
 ML_LLAMA3 = os.path.join(REPO, "examples", "ml_llama3_verified.py")
 
 
@@ -47,7 +47,7 @@ def build_verified_llama3_module(backend: str = "metal", cache_dir: str = "") ->
     pyvir_path = os.path.join(cache_dir, "ml_llama3_verified.pyvir")
 
     proc = subprocess.run(
-        [PYRATTLE, "build", ML_LLAMA3, "--backend", backend, "--out-dir", cache_dir],
+        [NYTRO, "build", ML_LLAMA3, "--backend", backend, "--out-dir", cache_dir],
         capture_output=True,
         text=True,
         check=True,
@@ -59,7 +59,7 @@ def build_verified_llama3_module(backend: str = "metal", cache_dir: str = "") ->
         check=True,
     )
     assert "VERIFIED OK" in chk.stdout and "witnesses_bound=true" in chk.stdout, chk.stdout
-    print(f"[PyRattle] {chk.stdout.strip()}")
+    print(f"[Nytro] {chk.stdout.strip()}")
 
     spec = importlib.util.spec_from_file_location("ml_llama3_verified", so_path)
     assert spec is not None and spec.loader is not None
@@ -86,7 +86,7 @@ def sample_next_token(logits: np.ndarray, temperature: float = 0.0, top_p: float
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Run real LLaMA-3 GGUF inference on PyRattle verified kernels")
+    ap = argparse.ArgumentParser(description="Run real LLaMA-3 GGUF inference on Nytro verified kernels")
     ap.add_argument("gguf", help="Path to a real Llama-3/3.1/3.2 GGUF file")
     ap.add_argument("--prompt", default="Explain formal verification in 2 concise sentences.")
     ap.add_argument("--system", default="You are a concise, helpful AI assistant.")
@@ -101,7 +101,7 @@ def main() -> None:
 
     t_init = time.perf_counter()
     mod = build_verified_llama3_module(args.backend)
-    info0 = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {"available": False, "device": "cpu"}
+    info0 = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {"available": False, "device": "cpu"}
     print(f"[Runtime] Backend={args.backend} | Device={info0.get('device')} (GPU={info0.get('available')})")
 
     model, tok, reader = load_verified_llama3_from_gguf(
@@ -117,7 +117,7 @@ def main() -> None:
     gen_ids: List[int] = []
 
     with model.pinned_gpu():
-        info_pre_b = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+        info_pre_b = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
         t_pre = time.perf_counter()
         logits = model.prefill(prompt_ids, use_batch=True, last_only=True)
         pre_s = time.perf_counter() - t_pre
@@ -129,7 +129,7 @@ def main() -> None:
             sys.stdout.write(tok.decode_token(next_tok))
             sys.stdout.flush()
 
-        info_dec_b = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+        info_dec_b = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
         t_dec = time.perf_counter()
         pos = len(prompt_ids)
         dec_steps = 0
@@ -144,7 +144,7 @@ def main() -> None:
             sys.stdout.write(tok.decode_token(next_tok))
             sys.stdout.flush()
         dec_s = time.perf_counter() - t_dec
-        info_dec_a = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+        info_dec_a = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
 
     print("\n--- End Output ---")
     w_act, _ = model.weight_bytes()

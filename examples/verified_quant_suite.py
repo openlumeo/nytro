@@ -1,7 +1,7 @@
-"""PyRattle v3.0.0 Formally Verified Quant, Risk, Options & Fixed-Point Ledger Suite.
+"""Nytro v3.0.0 Formally Verified Quant, Risk, Options & Fixed-Point Ledger Suite.
 
 All 17 production financial kernels (+ 1 helper) are formally proved on frozen `PyVIR` and
-independently audited by `pyrattle-check` + live Z3 `QF_NIA` SMT (`unsat`) with zero
+independently audited by `nytro-check` + live Z3 `QF_NIA` SMT (`unsat`) with zero
 `FLOAT_REASSOC_HIGHAM` reductions (100% `--strict-fp` compliant for ARM64 <-> x86_64 replay):
   1. `ewma_volatility_f64`:           RiskMetrics EWMA volatility series (`FP_FINITE` + `SQRT_DOMAIN`).
   2. `max_drawdown_f64`:              Single-pass peak-to-trough max drawdown (`FP_FINITE` + `POST_F64`).
@@ -22,7 +22,7 @@ independently audited by `pyrattle-check` + live Z3 `QF_NIA` SMT (`unsat`) with 
  17. `match_order_book_i64`:          Price-time order-book matching engine (`WHILE_TERM` + `OVERFLOW_INT`).
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     Slice,
     Tuple,

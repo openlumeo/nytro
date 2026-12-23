@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""v24 Test Suite: `pyrattle doctor`, `PYRATTLE_PORTABLE=1`, Cross-Platform & Release Hygiene.
+"""v24 Test Suite: `nytro doctor`, `NYTRO_PORTABLE=1`, Cross-Platform & Release Hygiene.
 
 Verifies:
-  Gate 1: `pyrattle.doctor()` API + `python3 -m pyrattle.doctor` (human & `--json`),
+  Gate 1: `nytro.doctor()` API + `python3 -m nytro.doctor` (human & `--json`),
           confirming compiler, Python.h, bundled Rust binaries, and live compile+check self-test.
-  Gate 2: `PYRATTLE_PORTABLE=1` portable C11 build (no `-mcpu=native`/`-march=native`) works
+  Gate 2: `NYTRO_PORTABLE=1` portable C11 build (no `-mcpu=native`/`-march=native`) works
           and matches native build output bit-for-bit.
   Gate 3: Linux/macOS wheel builder platform-tag logic + repo release hygiene
           (`LICENSE`, `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `.gitignore`, `docs/`).
@@ -24,15 +24,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 
 
 def main() -> None:
-    print("=== PyRattle v24 (Option 1): `pyrattle doctor`, Portable Builds & Release Hygiene ===")
+    print("=== Nytro v24 (Option 1): `nytro doctor`, Portable Builds & Release Hygiene ===")
 
-    # Gate 1: `pyrattle doctor` API & CLI (--json + human)
-    print("[Gate 1/3] `pyrattle doctor` diagnostics & live self-test...")
-    rep = pyrattle.doctor(run_self_test=True)
+    # Gate 1: `nytro doctor` API & CLI (--json + human)
+    print("[Gate 1/3] `nytro doctor` diagnostics & live self-test...")
+    rep = nytro.doctor(run_self_test=True)
     assert rep["healthy"] is True, f"doctor reported unhealthy: {rep}"
     assert rep["self_test"]["ok"] is True and rep["self_test"]["result"] == 42
     assert "witnesses_bound=true" in rep["self_test"]["checker"]
@@ -40,7 +40,7 @@ def main() -> None:
     env = os.environ.copy()
     env["PYTHONPATH"] = str(ROOT / "python")
     r_json = subprocess.run(
-        [sys.executable, "-m", "pyrattle.doctor", "--json"],
+        [sys.executable, "-m", "nytro.doctor", "--json"],
         capture_output=True,
         text=True,
         env=env,
@@ -50,7 +50,7 @@ def main() -> None:
     assert parsed["healthy"] is True and parsed["self_test"]["ok"] is True
 
     r_txt = subprocess.run(
-        [sys.executable, "-m", "pyrattle.doctor", "--no-self-test"],
+        [sys.executable, "-m", "nytro.doctor", "--no-self-test"],
         capture_output=True,
         text=True,
         env=env,
@@ -59,12 +59,12 @@ def main() -> None:
     assert "HEALTHY" in r_txt.stdout and "C11 CC:" in r_txt.stdout
     print(f"  PASS: doctor HEALTHY (self-test {rep['self_test']['elapsed_ms']} ms, default_backend={rep['gpu']['default_backend']})")
 
-    # Gate 2: `PYRATTLE_PORTABLE=1` portable C11 build
-    print("[Gate 2/3] `PYRATTLE_PORTABLE=1` reproducible portable C11 build...")
+    # Gate 2: `NYTRO_PORTABLE=1` portable C11 build
+    print("[Gate 2/3] `NYTRO_PORTABLE=1` reproducible portable C11 build...")
     with tempfile.TemporaryDirectory(prefix="pyr_portable_") as td:
         p_env = os.environ.copy()
-        p_env["PYRATTLE_PORTABLE"] = "1"
-        cli = pyrattle._bin_path("pyrattle")
+        p_env["NYTRO_PORTABLE"] = "1"
+        cli = nytro._bin_path("nytro")
         out_dir = Path(td) / "out"
         cmd = [cli, "build", str(ROOT / "examples" / "ml_kernels.py"), "--out-dir", str(out_dir), "--backend", "c"]
         if rep["python_headers"]["include_dir"]:
@@ -81,7 +81,7 @@ def main() -> None:
         out = array.array("d", [0.0, 0.0])
         mod.rmsnorm(x, w, out, 1e-12)
         assert abs(out[0] - 3.0 / ((12.5) ** 0.5)) < 1e-6
-    print("  PASS: `PYRATTLE_PORTABLE=1` built & verified ml_kernels.rmsnorm bit-accurately")
+    print("  PASS: `NYTRO_PORTABLE=1` built & verified ml_kernels.rmsnorm bit-accurately")
 
     # Gate 3: Cross-platform wheel builder + release docs hygiene
     print("[Gate 3/3] Release hygiene & cross-platform packaging files...")

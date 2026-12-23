@@ -1,6 +1,6 @@
 """Flagship formally verified `while` + `decreases(...)` + `invariant(...)` algorithms.
 
-Demonstrates PyRattle v1.0.0 path-sensitive `if`/`elif`/`else`, inductive loop invariants,
+Demonstrates Nytro v1.0.0 path-sensitive `if`/`elif`/`else`, inductive loop invariants,
 well-founded termination proofs (`RULE WHILE_TERM` + Z3 `QF_NIA` VCs), zero out-of-bounds
 accesses, and zero integer overflows across 3 real systems & finance algorithms:
 
@@ -11,7 +11,7 @@ accesses, and zero integer overflows across 3 real systems & finance algorithms:
                              (`decreases((n_bids - bid_i) + (n_asks - ask_j))`)
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     Slice,
     all_in,

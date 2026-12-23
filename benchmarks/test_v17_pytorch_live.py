@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""PyRattle v0.19.0 (Priority #17 / Option 3): Live PyTorch 2.x Integration Suite.
+"""Nytro v0.19.0 (Priority #17 / Option 3): Live PyTorch 2.x Integration Suite.
 
-Verifies `pyrattle.torch_bridge` against a REAL PyTorch 2.x installation:
-  Gate 1: `torch.library.custom_op` + `pyrattle-check` No-Proof-No-Op + `torch.library.opcheck`
+Verifies `nytro.torch_bridge` against a REAL PyTorch 2.x installation:
+  Gate 1: `torch.library.custom_op` + `nytro-check` No-Proof-No-Op + `torch.library.opcheck`
           on all 4 formally-verified forward+backward Transformer ops (RMSNorm, GELU, LogSoftmax,
           Causal FlashAttention-2) with zero-copy DLPack interop.
   Gate 2: Official `torch.autograd.gradcheck` on all 4 verified autograd ops (including 2-pass
@@ -10,7 +10,7 @@ Verifies `pyrattle.torch_bridge` against a REAL PyTorch 2.x installation:
   Gate 3: Real `torch.compile(model, fullgraph=True)` (ZERO graph breaks in forward & backward!)
           + live 30-step `torch.optim.Adam` Transformer training loop (loss drop >90%, 100% acc).
   Gate 4: Live No-Proof-No-Op rejection of unverified modules & forged `.pyrcert` certificates.
-  Gate 5: Live PyRattle Verified (Metal GPU / C11) vs Native PyTorch benchmarks.
+  Gate 5: Live Nytro Verified (Metal GPU / C11) vs Native PyTorch benchmarks.
 
 Run with:
   .venv_torch/bin/python benchmarks/test_v17_pytorch_live.py --require-torch [--require-gpu]
@@ -37,10 +37,10 @@ sys.path.insert(0, str(ROOT / "python"))
 def _build_verified_module(
     src_py: Path, out_dir: str, backend: str
 ) -> Tuple[Any, str, str]:
-    import pyrattle
+    import nytro
 
-    cli = pyrattle._bin_path("pyrattle")
-    rt = pyrattle._runtime_lib_path()
+    cli = nytro._bin_path("nytro")
+    rt = nytro._runtime_lib_path()
     cmd = [cli, "build", str(src_py), "--out-dir", out_dir, "--backend", backend, "--runtime-lib", rt]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
@@ -62,10 +62,10 @@ def _build_verified_module(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Live PyTorch 2.x verification for pyrattle.torch_bridge")
+    parser = argparse.ArgumentParser(description="Live PyTorch 2.x verification for nytro.torch_bridge")
     parser.add_argument("--require-torch", action="store_true", help="Fail if PyTorch is not installed")
     parser.add_argument("--require-gpu", action="store_true", help="Require live Apple Silicon Metal GPU execution")
-    parser.add_argument("--backend", default=None, choices=["c", "metal"], help="Override PyRattle backend")
+    parser.add_argument("--backend", default=None, choices=["c", "metal"], help="Override Nytro backend")
     args = parser.parse_args()
 
     try:
@@ -78,8 +78,8 @@ def main() -> None:
         print("[SKIP] PyTorch not installed in this Python interpreter (pass --require-torch in .venv_torch).")
         return
 
-    import pyrattle
-    from pyrattle.torch_bridge import register_custom_op, register_transformer_ops
+    import nytro
+    from nytro.torch_bridge import register_custom_op, register_transformer_ops
 
     # Pick Metal on Apple Silicon macOS unless explicitly overridden
     backend = args.backend
@@ -87,11 +87,11 @@ def main() -> None:
         backend = "metal" if (platform.system() == "Darwin" and platform.machine() == "arm64") else "c"
 
     print(
-        f"=== PyRattle v0.19.0 (Priority #17 / Option 3): Live PyTorch {torch.__version__} Integration "
+        f"=== Nytro v0.19.0 (Priority #17 / Option 3): Live PyTorch {torch.__version__} Integration "
         f"(backend={backend}) ==="
     )
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v17_torch_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="nytro_v17_torch_") as tmp:
         ag_dir = os.path.join(tmp, "ag")
         fw_dir = os.path.join(tmp, "fw")
         os.makedirs(ag_dir, exist_ok=True)
@@ -107,19 +107,19 @@ def main() -> None:
         # Verify Metal availability if --require-gpu
         if args.require_gpu:
             assert backend == "metal", "--require-gpu requires --backend metal"
-            assert hasattr(ag_mod, "__pyrattle_metal_info__"), "Missing __pyrattle_metal_info__"
-            info = ag_mod.__pyrattle_metal_info__()
+            assert hasattr(ag_mod, "__nytro_metal_info__"), "Missing __nytro_metal_info__"
+            info = ag_mod.__nytro_metal_info__()
             assert info.get("available", False), f"Metal GPU unavailable: {info}"
             print(f"  [GPU] Live Apple Metal device: {info.get('device')} ({len(info.get('gpu_kernels', []))} autograd GPU kernels)")
 
         # =====================================================================
         # Gate 1: Register all 4 verified ops + `torch.library.opcheck` + Parity
         # =====================================================================
-        print("[Gate 1/5] `torch.library.custom_op` + `pyrattle-check` + `torch.library.opcheck`...")
+        print("[Gate 1/5] `torch.library.custom_op` + `nytro-check` + `torch.library.opcheck`...")
         specs = register_transformer_ops(
             ag_mod,
             fw_mod,
-            namespace="pyrattle_v17",
+            namespace="nytro_v17",
             torch_mod=torch,
             cert_paths={"autograd": (ag_cert, ag_pyvir), "fwd": (fw_cert, fw_pyvir)},
         )
@@ -132,18 +132,18 @@ def main() -> None:
         w1d = torch.randn(64, dtype=torch.float32, requires_grad=True)
 
         # 1a. Forward parity vs native PyTorch
-        rn_out, rn_rstd = torch.ops.pyrattle_v17.rmsnorm_2d(x2d, w1d, 1e-5)
+        rn_out, rn_rstd = torch.ops.nytro_v17.rmsnorm_2d(x2d, w1d, 1e-5)
         ref_rstd = torch.rsqrt((x2d.detach() ** 2).mean(dim=-1) + 1e-5)
         ref_rn = x2d.detach() * ref_rstd.unsqueeze(-1) * w1d.detach()
         err_rn = float((rn_out.detach() - ref_rn).abs().max().item())
         assert err_rn < 1e-4, f"rmsnorm parity err={err_rn}"
 
-        gelu_out = torch.ops.pyrattle_v17.gelu_tanh(x2d)
+        gelu_out = torch.ops.nytro_v17.gelu_tanh(x2d)
         ref_gelu = F.gelu(x2d.detach(), approximate="tanh")
         err_gelu = float((gelu_out.detach() - ref_gelu).abs().max().item())
         assert err_gelu < 1e-4, f"gelu parity err={err_gelu}"
 
-        lsm_out = torch.ops.pyrattle_v17.log_softmax_2d(x2d)
+        lsm_out = torch.ops.nytro_v17.log_softmax_2d(x2d)
         ref_lsm = F.log_softmax(x2d.detach(), dim=-1)
         err_lsm = float((lsm_out.detach() - ref_lsm).abs().max().item())
         assert err_lsm < 1e-4, f"log_softmax parity err={err_lsm}"
@@ -152,7 +152,7 @@ def main() -> None:
         k = (torch.randn(4, 32, 32, dtype=torch.float32) * 0.5).requires_grad_(True)
         v = (torch.randn(4, 32, 32, dtype=torch.float32) * 0.5).requires_grad_(True)
         scale = 1.0 / math.sqrt(32)
-        fa_out, _fa_lse = torch.ops.pyrattle_v17.flash_attn_causal(q, k, v, scale)
+        fa_out, _fa_lse = torch.ops.nytro_v17.flash_attn_causal(q, k, v, scale)
         ref_fa = F.scaled_dot_product_attention(
             q.detach().unsqueeze(0), k.detach().unsqueeze(0), v.detach().unsqueeze(0), is_causal=True, scale=scale
         ).squeeze(0)
@@ -168,10 +168,10 @@ def main() -> None:
             "test_aot_dispatch_static",
             "test_aot_dispatch_dynamic",
         )
-        torch.library.opcheck(torch.ops.pyrattle_v17.rmsnorm_2d, (x2d, w1d, 1e-5), test_utils=opcheck_tests)
-        torch.library.opcheck(torch.ops.pyrattle_v17.gelu_tanh, (x2d,), test_utils=opcheck_tests)
-        torch.library.opcheck(torch.ops.pyrattle_v17.log_softmax_2d, (x2d,), test_utils=opcheck_tests)
-        torch.library.opcheck(torch.ops.pyrattle_v17.flash_attn_causal, (q, k, v, scale), test_utils=opcheck_tests)
+        torch.library.opcheck(torch.ops.nytro_v17.rmsnorm_2d, (x2d, w1d, 1e-5), test_utils=opcheck_tests)
+        torch.library.opcheck(torch.ops.nytro_v17.gelu_tanh, (x2d,), test_utils=opcheck_tests)
+        torch.library.opcheck(torch.ops.nytro_v17.log_softmax_2d, (x2d,), test_utils=opcheck_tests)
+        torch.library.opcheck(torch.ops.nytro_v17.flash_attn_causal, (q, k, v, scale), test_utils=opcheck_tests)
 
         print(
             f"  PASS: 4/4 ops passed `torch.library.opcheck` (5 checks each) | "
@@ -189,7 +189,7 @@ def main() -> None:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Input #.*not a double precision")
             assert torch.autograd.gradcheck(
-                lambda a, b: torch.ops.pyrattle_v17.rmsnorm_2d(a, b, 1e-5)[0],
+                lambda a, b: torch.ops.nytro_v17.rmsnorm_2d(a, b, 1e-5)[0],
                 (gx, gw),
                 eps=2e-3,
                 atol=1e-2,
@@ -199,7 +199,7 @@ def main() -> None:
             ), "gradcheck failed on rmsnorm_2d"
 
             assert torch.autograd.gradcheck(
-                lambda a: torch.ops.pyrattle_v17.gelu_tanh(a),
+                lambda a: torch.ops.nytro_v17.gelu_tanh(a),
                 (gx,),
                 eps=2e-3,
                 atol=1e-2,
@@ -209,7 +209,7 @@ def main() -> None:
             ), "gradcheck failed on gelu_tanh"
 
             assert torch.autograd.gradcheck(
-                lambda a: torch.ops.pyrattle_v17.log_softmax_2d(a),
+                lambda a: torch.ops.nytro_v17.log_softmax_2d(a),
                 (gx,),
                 eps=2e-3,
                 atol=1e-2,
@@ -223,7 +223,7 @@ def main() -> None:
             gv = (torch.randn(2, 6, 8, dtype=torch.float32) * 0.5).requires_grad_(True)
             gscale = 1.0 / math.sqrt(8)
             assert torch.autograd.gradcheck(
-                lambda qq, kk, vv: torch.ops.pyrattle_v17.flash_attn_causal(qq, kk, vv, gscale)[0],
+                lambda qq, kk, vv: torch.ops.nytro_v17.flash_attn_causal(qq, kk, vv, gscale)[0],
                 (gq, gk, gv),
                 eps=2e-3,
                 atol=1e-2,
@@ -237,7 +237,7 @@ def main() -> None:
         k2 = k.detach().clone().requires_grad_(True)
         v2 = v.detach().clone().requires_grad_(True)
         do = torch.randn_like(q2)
-        fa_o2, _ = torch.ops.pyrattle_v17.flash_attn_causal(q2, k2, v2, scale)
+        fa_o2, _ = torch.ops.nytro_v17.flash_attn_causal(q2, k2, v2, scale)
         fa_o2.backward(do)
 
         q3 = q.detach().clone().requires_grad_(True)
@@ -285,18 +285,18 @@ def main() -> None:
             def forward(self, idx: torch.Tensor) -> torch.Tensor:
                 t_len = idx.shape[0]
                 x = self.emb(idx)  # [T, D]
-                h, _ = torch.ops.pyrattle_v17.rmsnorm_2d(x, self.norm1_w, 1e-5)
+                h, _ = torch.ops.nytro_v17.rmsnorm_2d(x, self.norm1_w, 1e-5)
                 q_h = self.wq(h).view(t_len, self.n_heads, self.head_dim).transpose(0, 1).contiguous()
                 k_h = self.wk(h).view(t_len, self.n_heads, self.head_dim).transpose(0, 1).contiguous()
                 v_h = self.wv(h).view(t_len, self.n_heads, self.head_dim).transpose(0, 1).contiguous()
-                attn, _ = torch.ops.pyrattle_v17.flash_attn_causal(q_h, k_h, v_h, self.scale)
+                attn, _ = torch.ops.nytro_v17.flash_attn_causal(q_h, k_h, v_h, self.scale)
                 attn_2d = attn.transpose(0, 1).contiguous().view(t_len, self.d_model)
                 x = x + self.wo(attn_2d)
-                h2, _ = torch.ops.pyrattle_v17.rmsnorm_2d(x, self.norm2_w, 1e-5)
-                ff = self.w2(torch.ops.pyrattle_v17.gelu_tanh(self.w1(h2)))
+                h2, _ = torch.ops.nytro_v17.rmsnorm_2d(x, self.norm2_w, 1e-5)
+                ff = self.w2(torch.ops.nytro_v17.gelu_tanh(self.w1(h2)))
                 x = x + ff
                 logits = self.lm_head(x)
-                return torch.ops.pyrattle_v17.log_softmax_2d(logits)
+                return torch.ops.nytro_v17.log_softmax_2d(logits)
 
         torch.manual_seed(1703)
         model = VerifiedPyTorchTransformer(vocab=32, d_model=32, n_heads=4)
@@ -353,14 +353,14 @@ def main() -> None:
         rejected_unverified = False
         try:
             register_custom_op(
-                "pyrattle_v17::unverified_op",
+                "nytro_v17::unverified_op",
                 _UnverifiedModule(),
                 lambda x: x,
                 schema="(Tensor x) -> Tensor",
                 torch_mod=torch,
             )
         except ValueError as e:
-            rejected_unverified = "__pyrattle_manifest__" in str(e)
+            rejected_unverified = "__nytro_manifest__" in str(e)
         assert rejected_unverified, "Failed to reject unverified module"
 
         forged_cert = os.path.join(tmp, "forged.pyrcert")
@@ -369,7 +369,7 @@ def main() -> None:
         rejected_forged = False
         try:
             register_custom_op(
-                "pyrattle_v17::forged_op",
+                "nytro_v17::forged_op",
                 ag_mod,
                 lambda x: x,
                 schema="(Tensor x) -> Tensor",
@@ -378,14 +378,14 @@ def main() -> None:
                 torch_mod=torch,
             )
         except ValueError as e:
-            rejected_forged = "pyrattle-check" in str(e) or "SHA-256" in str(e)
+            rejected_forged = "nytro-check" in str(e) or "SHA-256" in str(e)
         assert rejected_forged, "Failed to reject tampered certificate"
         print("  PASS: Unverified module AND forged `.pyrcert` blocked before `torch.library` registration")
 
         # =====================================================================
-        # Gate 5: Live Benchmark — PyRattle Verified vs Native PyTorch
+        # Gate 5: Live Benchmark — Nytro Verified vs Native PyTorch
         # =====================================================================
-        print(f"[Gate 5/5] Live Benchmark: PyRattle Verified ({backend}) vs Native PyTorch CPU...")
+        print(f"[Gate 5/5] Live Benchmark: Nytro Verified ({backend}) vs Native PyTorch CPU...")
 
         def _bench(fn, warmup: int = 3, iters: int = 10) -> float:
             for _ in range(warmup):
@@ -397,21 +397,21 @@ def main() -> None:
 
         bx = torch.randn(1024, 4096, dtype=torch.float32)
         bw = torch.randn(4096, dtype=torch.float32)
-        t_pyr_rms = _bench(lambda: torch.ops.pyrattle_v17.rmsnorm_2d(bx, bw, 1e-5))
+        t_pyr_rms = _bench(lambda: torch.ops.nytro_v17.rmsnorm_2d(bx, bw, 1e-5))
         t_pt_rms = _bench(lambda: bx * torch.rsqrt((bx * bx).mean(dim=-1, keepdim=True) + 1e-5) * bw)
 
-        t_pyr_gelu = _bench(lambda: torch.ops.pyrattle_v17.gelu_tanh(bx))
+        t_pyr_gelu = _bench(lambda: torch.ops.nytro_v17.gelu_tanh(bx))
         t_pt_gelu = _bench(lambda: F.gelu(bx, approximate="tanh"))
 
         blx = torch.randn(512, 4096, dtype=torch.float32)
-        t_pyr_lsm = _bench(lambda: torch.ops.pyrattle_v17.log_softmax_2d(blx))
+        t_pyr_lsm = _bench(lambda: torch.ops.nytro_v17.log_softmax_2d(blx))
         t_pt_lsm = _bench(lambda: F.log_softmax(blx, dim=-1))
 
         bq = torch.randn(12, 512, 64, dtype=torch.float32)
         bk = torch.randn(12, 512, 64, dtype=torch.float32)
         bv = torch.randn(12, 512, 64, dtype=torch.float32)
         bsc = 1.0 / math.sqrt(64)
-        t_pyr_fa = _bench(lambda: torch.ops.pyrattle_v17.flash_attn_causal(bq, bk, bv, bsc), warmup=2, iters=6)
+        t_pyr_fa = _bench(lambda: torch.ops.nytro_v17.flash_attn_causal(bq, bk, bv, bsc), warmup=2, iters=6)
         t_pt_fa = _bench(
             lambda: F.scaled_dot_product_attention(
                 bq.unsqueeze(0), bk.unsqueeze(0), bv.unsqueeze(0), is_causal=True, scale=bsc
@@ -425,7 +425,7 @@ def main() -> None:
             qq = bq.detach().clone().requires_grad_(True)
             kk = bk.detach().clone().requires_grad_(True)
             vv = bv.detach().clone().requires_grad_(True)
-            o, _ = torch.ops.pyrattle_v17.flash_attn_causal(qq, kk, vv, bsc)
+            o, _ = torch.ops.nytro_v17.flash_attn_causal(qq, kk, vv, bsc)
             o.sum().backward()
 
         def _fa_fwd_bwd_pt():
@@ -441,15 +441,15 @@ def main() -> None:
         t_pt_fab = _bench(_fa_fwd_bwd_pt, warmup=2, iters=5)
 
         print(
-            f"  RMSNorm [1024,4096]:       PyRattle({backend})={t_pyr_rms:6.2f} ms vs PyTorch CPU={t_pt_rms:6.2f} ms ({t_pt_rms/t_pyr_rms:.2f}x)\n"
-            f"  GELU    [1024,4096]:       PyRattle({backend})={t_pyr_gelu:6.2f} ms vs PyTorch CPU={t_pt_gelu:6.2f} ms ({t_pt_gelu/t_pyr_gelu:.2f}x)\n"
-            f"  LogSoft [512,4096]:        PyRattle({backend})={t_pyr_lsm:6.2f} ms vs PyTorch CPU={t_pt_lsm:6.2f} ms ({t_pt_lsm/t_pyr_lsm:.2f}x)\n"
-            f"  FA2 Fwd [12,512,64]:       PyRattle({backend})={t_pyr_fa:6.2f} ms vs PyTorch CPU={t_pt_fa:6.2f} ms ({t_pt_fa/t_pyr_fa:.2f}x)\n"
-            f"  FA2 Fwd+Bwd [12,512,64]:   PyRattle({backend})={t_pyr_fab:6.2f} ms vs PyTorch CPU={t_pt_fab:6.2f} ms ({t_pt_fab/t_pyr_fab:.2f}x)"
+            f"  RMSNorm [1024,4096]:       Nytro({backend})={t_pyr_rms:6.2f} ms vs PyTorch CPU={t_pt_rms:6.2f} ms ({t_pt_rms/t_pyr_rms:.2f}x)\n"
+            f"  GELU    [1024,4096]:       Nytro({backend})={t_pyr_gelu:6.2f} ms vs PyTorch CPU={t_pt_gelu:6.2f} ms ({t_pt_gelu/t_pyr_gelu:.2f}x)\n"
+            f"  LogSoft [512,4096]:        Nytro({backend})={t_pyr_lsm:6.2f} ms vs PyTorch CPU={t_pt_lsm:6.2f} ms ({t_pt_lsm/t_pyr_lsm:.2f}x)\n"
+            f"  FA2 Fwd [12,512,64]:       Nytro({backend})={t_pyr_fa:6.2f} ms vs PyTorch CPU={t_pt_fa:6.2f} ms ({t_pt_fa/t_pyr_fa:.2f}x)\n"
+            f"  FA2 Fwd+Bwd [12,512,64]:   Nytro({backend})={t_pyr_fab:6.2f} ms vs PyTorch CPU={t_pt_fab:6.2f} ms ({t_pt_fab/t_pyr_fab:.2f}x)"
         )
         if args.require_gpu:
-            ag_tel = ag_mod.__pyrattle_metal_info__()
-            fw_tel = fw_mod.__pyrattle_metal_info__()
+            ag_tel = ag_mod.__nytro_metal_info__()
+            fw_tel = fw_mod.__nytro_metal_info__()
             total_disp = ag_tel["dispatches"] + fw_tel["dispatches"]
             assert total_disp > 50, f"Expected live Metal GPU dispatches, got {total_disp}"
             print(

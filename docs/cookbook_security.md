@@ -2,30 +2,30 @@
 
 **Who this guide is for:** Backend systems engineers, security architects, parser/codec authors, and cryptographic/supply-chain teams.
 
-**What PyRattle solves for you:**
+**What Nytro solves for you:**
 - Parsing untrusted bytes (DEFLATE/zlib/gzip, LZ4, JSON, Protobuf, UTF-8) in C/C++ is the #1 source of buffer-overflow CVEs, heap corruption, and zip-bomb DoS loops — while pure Python is `50×–200×` too slow.
-- PyRattle lets you write parsers and crypto primitives in everyday Python with stack-allocated `LocalArray[T, N]`, unsigned bit-ops (`^`, `u32`, `ushr`, `popcount`, `ctz`, `bitrev`), `while + decreases(...)` termination proofs, and **`RULE CONSTANT_TIME`** (proving zero secret-dependent branches or memory accesses).
+- Nytro lets you write parsers and crypto primitives in everyday Python with stack-allocated `LocalArray[T, N]`, unsigned bit-ops (`^`, `u32`, `ushr`, `popcount`, `ctz`, `bitrev`), `while + decreases(...)` termination proofs, and **`RULE CONSTANT_TIME`** (proving zero secret-dependent branches or memory accesses).
 
 ---
 
 ## Live-Measured Security & Codec Performance (Apple M3 Pro)
 
-| Security / Codec Workload | Pure Python | CPython C / Unverified C | **PyRattle `v3.0.0` (Verified C11)** | Mathematically Proved (Frozen `PyVIR`) |
+| Security / Codec Workload | Pure Python | CPython C / Unverified C | **Nytro `v3.0.0` (Verified C11)** | Mathematically Proved (Frozen `PyVIR`) |
 |---|---:|---:|---:|---|
 | **Full Dynamic-Huffman DEFLATE / `zlib` / `gzip`** (`examples/verified_deflate_full.py`) | ~`1–2 MiB/s` | C `zlib` (CVE history) | **`177.6 MiB/s`** (bit-exact vs `zlib` L0/L1/L6/L9 + `gzip`) | **393 obligations, 380/380 Z3 `unsat` (28 ms)**, zero heap allocs, `WHILE_TERM` zip-bomb proof |
 | **LZ4 Block Decompression** (`examples/verified_while_demos.py`) | Slow | C `lz4` (unproved) | **`18–26 GB/s`** | `WHILE_TERM` + `BOUNDS_INT` (zero OOB back-ref copy) |
-| **UTF-8 Validation** (`pyrattle.stdlib.codecs.validate_utf8`) | Slow | CPython C | **`2.96 GB/s`** | `BOUNDS_INT`, zero overlong/surrogate OOB reads |
-| **IEEE CRC-32** (`pyrattle.stdlib.codecs.crc32`) | Slow | `zlib.crc32` | **Stack-LUT C11 (`LocalArray[i64, 256]`)** | `BOUNDS_INT`, `OVERFLOW_INT`, unsigned `u32`/`ushr` |
+| **UTF-8 Validation** (`nytro.stdlib.codecs.validate_utf8`) | Slow | CPython C | **`2.96 GB/s`** | `BOUNDS_INT`, zero overlong/surrogate OOB reads |
+| **IEEE CRC-32** (`nytro.stdlib.codecs.crc32`) | Slow | `zlib.crc32` | **Stack-LUT C11 (`LocalArray[i64, 256]`)** | `BOUNDS_INT`, `OVERFLOW_INT`, unsigned `u32`/`ushr` |
 | **Constant-Time Crypto (`ChaCha20` / `SHA-256` / HMAC)** | Timing-leaky | OpenSSL (large TCB) | **Verified C11 (`RULE CONSTANT_TIME`)** | **Zero secret-dependent branches or secret-indexed loads** |
-| **Standalone TCB & Supply-Chain Audit (`pyrattle-check`)** | None | None | **`384 KiB` standalone binary (`~130 µs` cert)** | Zero external Rust crates; 1-bit flip in `.abi3.so`/`.pyvir` rejected |
+| **Standalone TCB & Supply-Chain Audit (`nytro-check`)** | None | None | **`384 KiB` standalone binary (`~130 µs` cert)** | Zero external Rust crates; 1-bit flip in `.abi3.so`/`.pyvir` rejected |
 
 ---
 
-## 1. Zero-Proof Level-1 Codecs (`pyrattle.stdlib.codecs`)
+## 1. Zero-Proof Level-1 Codecs (`nytro.stdlib.codecs`)
 
 ```python
 import numpy as np
-from pyrattle.stdlib import codecs
+from nytro.stdlib import codecs
 
 buf = np.frombuffer(b'{"order": 42, "ok": true}', dtype=np.uint8)
 crc = codecs.crc32(buf)
@@ -39,8 +39,8 @@ valid_utf8, codepoints = codecs.validate_utf8(buf)
 `examples/verified_deflate_full.py` proves **393 obligations** (**380/380 live Z3 `unsat` in `28 ms`**) with **zero heap allocations** and bit-exact parity against CPython `zlib` (L0/L1/L6/L9, Stored + Fixed + Dynamic-Huffman multi-block) and `gzip` (`177.6 MiB/s` on Apple M3 Pro):
 
 ```bash
-pyrattle build examples/verified_deflate_full.py --out-dir build
-pyrattle-check build/verified_deflate_full.pyrcert \
+nytro build examples/verified_deflate_full.py --out-dir build
+nytro-check build/verified_deflate_full.pyrcert \
   --pyvir build/verified_deflate_full.pyvir \
   --smt build/verified_deflate_full.smt2 \
   --require-external
@@ -62,7 +62,7 @@ n = vdef.deflate_decompress_verified(np.frombuffer(compressed, dtype=np.uint8), 
 ## 3. Zero-Heap Stack-LUT Parser (`LocalArray[T, N]`)
 
 ```python
-from pyrattle import Slice, LocalArray, local_array, i64, u8, u32, ushr, requires, ensures, verified
+from nytro import Slice, LocalArray, local_array, i64, u8, u32, ushr, requires, ensures, verified
 
 @verified
 def crc32_ieee(src: Slice[u8]) -> i64:
@@ -84,13 +84,13 @@ def crc32_ieee(src: Slice[u8]) -> i64:
 
 ## 4. Constant-Time Cryptography (`RULE CONSTANT_TIME`) & Independent TCB Auditing
 
-Mark secret keys/tags with `secret(...)` and PyRattle rejects any secret-dependent branch (`if secret_byte == ...`) or secret-indexed lookup (`table[secret_byte]`) at compile time (see `examples/verified_crypto_ct.py` and `benchmarks/test_v56_constant_time_crypto.py`).
+Mark secret keys/tags with `secret(...)` and Nytro rejects any secret-dependent branch (`if secret_byte == ...`) or secret-indexed lookup (`table[secret_byte]`) at compile time (see `examples/verified_crypto_ct.py` and `benchmarks/test_v56_constant_time_crypto.py`).
 
-Security teams can pin and verify production binaries independently using the standalone `384 KiB` `pyrattle-check` artifact (zero Python, zero external Rust crates):
+Security teams can pin and verify production binaries independently using the standalone `384 KiB` `nytro-check` artifact (zero Python, zero external Rust crates):
 
 ```bash
 # Audit bundle integrity & generate Markdown/JSON security dossier
-pyrattle bundle build/verified_deflate_full
-pyrattle-check --bundle build/verified_deflate_full.bundle.json
-pyrattle audit-report build/verified_deflate_full --smt --format json --out security_dossier.json
+nytro bundle build/verified_deflate_full
+nytro-check --bundle build/verified_deflate_full.bundle.json
+nytro audit-report build/verified_deflate_full --smt --format json --out security_dossier.json
 ```

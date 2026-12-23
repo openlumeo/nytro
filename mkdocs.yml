@@ -1,8 +1,8 @@
-site_name: PyRattle — Formally Verified Everyday Python
-site_description: Proof-carrying, bounds-elided native Python kernels with zero-rustc C11/LLVM & Apple Metal backends, independent pyrattle-check TCB, live Z3 SMT closure, and No-GIL Active Borrow Registry.
-site_url: https://pyrattle.github.io/pyrattle/
-repo_url: https://github.com/pyrattle/pyrattle
-repo_name: pyrattle/pyrattle
+site_name: Nytro — Formally Verified Everyday Python
+site_description: Proof-carrying, bounds-elided native Python kernels with zero-rustc C11/LLVM & Apple Metal backends, independent nytro-check TCB, live Z3 SMT closure, and No-GIL Active Borrow Registry.
+site_url: https://nytro-lang.github.io/nytro/
+repo_url: https://github.com/nytro-lang/nytro
+repo_name: nytro-lang/nytro
 
 theme:
   name: material

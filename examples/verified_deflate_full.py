@@ -14,7 +14,7 @@ Zero-heap, bounds-elided, termination-proved, Z3-closed decompressor written in 
                       + IEEE CRC-32 & ISIZE verification).
 """
 
-from pyrattle import (
+from nytro import (
     LocalArray,
     MutSlice,
     Slice,

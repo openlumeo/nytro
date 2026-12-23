@@ -1,7 +1,7 @@
-"""Zero-dependency PEP 517 build backend for PyRattle (`scripts/_build_backend.py`).
+"""Zero-dependency PEP 517 build backend for Nytro (`scripts/_build_backend.py`).
 
-Enables `pip install pyrattle-<version>.tar.gz` (sdist source builds) to compile the
-native Rust (`pyrattle`, `pyrattle-check`, `pyrattle-mcp`) and C11 (`libpyrattle_runtime.a`)
+Enables `pip install nytro-<version>.tar.gz` (sdist source builds) to compile the
+native Rust (`nytro`, `nytro-check`, `nytro-mcp`) and C11 (`libnytro_runtime.a`)
 artifacts via `scripts/build_wheel.py` with zero external Python build dependencies.
 """
 
@@ -32,7 +32,7 @@ def build_wheel(
 ) -> str:
     if shutil.which("cargo") is None:
         raise RuntimeError(
-            "Building PyRattle from source (sdist) requires Rust/Cargo (`cargo` not found on PATH) "
+            "Building Nytro from source (sdist) requires Rust/Cargo (`cargo` not found on PATH) "
             "and a C11 compiler (`cc`/`clang`). Install a prebuilt platform wheel or install Rust "
             "from https://rustup.rs."
         )

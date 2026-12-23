@@ -1,6 +1,6 @@
 # Contributor Covenant Code of Conduct
 
-We are committed to providing a welcoming, respectful, and harassment-free experience for everyone contributing to PyRattle, regardless of background or experience level.
+We are committed to providing a welcoming, respectful, and harassment-free experience for everyone contributing to Nytro, regardless of background or experience level.
 
 ## Expected Behavior
 - Be constructive, evidence-driven, and respectful in code reviews, soundness audits, and discussions.

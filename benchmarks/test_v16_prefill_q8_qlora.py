@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PyRattle v0.19.0 (Priority #16 / Option 2) Verification & Benchmark Suite:
+Nytro v0.19.0 (Priority #16 / Option 2) Verification & Benchmark Suite:
   1. Fused-Dequant `32x32` `simdgroup_float8x8` Metal `q4_0_gemm_f32` Prefill GEMM:
      shader inspection, prime & large prefill shapes (`T=1, 7, 32, 65, 97`), 3-way parity
      (`C11 == Rust == Metal`), and live TFLOP/s benchmark.
@@ -26,7 +26,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "python"))
 sys.path.insert(0, os.path.join(REPO, "examples"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 from gguf_loader import load_verified_llama3_from_gguf, write_synthetic_llama3_gguf  # noqa: E402
 from verified_llama import (  # noqa: E402
     LLaMA3Config,
@@ -36,15 +36,15 @@ from verified_llama import (  # noqa: E402
     pack_q8_0,
 )
 
-PYRATTLE = os.path.join(REPO, "target", "release", "pyrattle")
-CHECKER = os.path.join(REPO, "target", "release", "pyrattle-check")
+NYTRO = os.path.join(REPO, "target", "release", "nytro")
+CHECKER = os.path.join(REPO, "target", "release", "nytro-check")
 ML_LLAMA3 = os.path.join(REPO, "examples", "ml_llama3_verified.py")
 
 
 def _build_mod(src: str, backend: str, out_dir: str) -> Any:
     os.makedirs(out_dir, exist_ok=True)
     subprocess.run(
-        [PYRATTLE, "build", src, "--backend", backend, "--out-dir", out_dir],
+        [NYTRO, "build", src, "--backend", backend, "--out-dir", out_dir],
         capture_output=True,
         text=True,
         check=True,
@@ -68,7 +68,7 @@ def test_gate1_fused_q4_0_gemm_prefill(d_mtl: str, mod_c: Any, mod_rs: Any, mod_
 
     rng = np.random.default_rng(1601)
     for (T, M, K) in [(1, 32, 64), (7, 19, 64), (32, 64, 128), (65, 97, 128), (97, 128, 256)]:
-        x = pyrattle.aligned_empty((T, K), np.float32)
+        x = nytro.aligned_empty((T, K), np.float32)
         x[:] = rng.standard_normal((T, K)).astype(np.float32) * 0.25
         wq, ws = pack_q4_0((rng.standard_normal((M, K)) * 0.1).astype(np.float32))
         ref = x @ dequant_q4_0_ref(wq, ws).T
@@ -80,19 +80,19 @@ def test_gate1_fused_q4_0_gemm_prefill(d_mtl: str, mod_c: Any, mod_rs: Any, mod_
             assert err < 2e-4, f"q4_0_gemm_f32 [{bname}] {(T,M,K)} err={err}"
 
     # Benchmark LLaMA-3 prefill projection `[128, 4096] x [4096, 4096]`
-    info = mod_mtl.__pyrattle_metal_info__()
+    info = mod_mtl.__nytro_metal_info__()
     if require_gpu:
         assert info["available"]
     T, M, K = 128, 4096, 4096
-    x = pyrattle.aligned_empty((T, K), np.float32)
+    x = nytro.aligned_empty((T, K), np.float32)
     x[:] = rng.standard_normal((T, K)).astype(np.float32) * 0.1
     wq, ws = pack_q4_0((rng.standard_normal((M, K)) * 0.02).astype(np.float32))
-    out = pyrattle.aligned_empty((T, M), np.float32)
-    with pyrattle.metal_pin(mod_mtl, wq, ws, x, out):
+    out = nytro.aligned_empty((T, M), np.float32)
+    with nytro.metal_pin(mod_mtl, wq, ws, x, out):
         mod_mtl.q4_0_gemm_f32(x, wq, ws, out)
         iters = 8 if info["available"] else 1
         t0 = time.perf_counter()
-        with pyrattle.metal_batch(mod_mtl):
+        with nytro.metal_batch(mod_mtl):
             for _ in range(iters):
                 mod_mtl.q4_0_gemm_f32(x, wq, ws, out)
         dt_ms = (time.perf_counter() - t0) * 1e3 / iters
@@ -104,7 +104,7 @@ def test_gate2_verified_q8_0_gemv_and_red_team(tmp: str, mod_c: Any, mod_rs: Any
     print("[Gate 2/4] Verified `q8_0_gemv_f32` 4-Way Fuzzing & Adversarial Scale-OOB Red-Team...")
     # 2a. 20-case VM Oracle 4-way differential fuzz
     proc = subprocess.run(
-        [PYRATTLE, "fuzz-oracle", ML_LLAMA3, "--fn", "q8_0_gemv_f32", "--cases", "20"],
+        [NYTRO, "fuzz-oracle", ML_LLAMA3, "--fn", "q8_0_gemv_f32", "--cases", "20"],
         capture_output=True,
         text=True,
         check=True,
@@ -136,7 +136,7 @@ def test_gate2_verified_q8_0_gemv_and_red_team(tmp: str, mod_c: Any, mod_rs: Any
 
     # 2b. Adversarial `q8_0` scale OOB (`cols(x) == cols(scales) * 64` -> `k // 32` 2x OOB!)
     bad_src = """
-from pyrattle import MutSlice, Slice, Slice2D, cols, f16, f32, i64, i8, prange, requires, rows, verified
+from nytro import MutSlice, Slice, Slice2D, cols, f16, f32, i64, i8, prange, requires, rows, verified
 
 @verified
 def q8_0_bad_scales(w_q8: Slice2D[i8], scales: Slice2D[f16], x: Slice[f32], out: MutSlice[f32]) -> i64:
@@ -159,7 +159,7 @@ def q8_0_bad_scales(w_q8: Slice2D[i8], scales: Slice2D[f16], x: Slice[f32], out:
 """
     bp = os.path.join(tmp, "q8_0_bad.py")
     open(bp, "w", encoding="utf-8").write(bad_src)
-    rej = subprocess.run([PYRATTLE, "verify", bp], capture_output=True, text=True)
+    rej = subprocess.run([NYTRO, "verify", bp], capture_output=True, text=True)
     assert rej.returncode != 0 and "OUT_OF_BOUNDS" in (rej.stdout + rej.stderr)
 
     # 2c. High-precision `q8_0` vs `q4_0` accuracy check
@@ -202,7 +202,7 @@ def test_gate3_prefill_last_only_and_q8_lm_head(tmp: str, mod_mtl: Any) -> None:
 
 
 def test_gate4_checker_16_kernels(d_mtl: str) -> None:
-    print("[Gate 4/4] Independent `pyrattle-check` on 16-Kernel `ml_llama3_verified`...")
+    print("[Gate 4/4] Independent `nytro-check` on 16-Kernel `ml_llama3_verified`...")
     chk = subprocess.run(
         [
             CHECKER,
@@ -223,8 +223,8 @@ def main() -> None:
     ap.add_argument("--require-gpu", action="store_true")
     args = ap.parse_args()
 
-    print("=== PyRattle v0.19.0 (Priority #16 / Option 2): Fused q4_0 Prefill GEMM & q8_0 LM-Head ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v16_") as tmp:
+    print("=== Nytro v0.19.0 (Priority #16 / Option 2): Fused q4_0 Prefill GEMM & q8_0 LM-Head ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v16_") as tmp:
         d_c = os.path.join(tmp, "c")
         d_rs = os.path.join(tmp, "rs")
         d_mtl = os.path.join(tmp, "mtl")

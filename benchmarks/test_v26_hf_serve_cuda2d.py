@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""v26 Test Suite (Option 3): `pyrattle.patch_huggingface`, Multi-Slot `pyrattle-serve` + `/metrics`,
+"""v26 Test Suite (Option 3): `nytro.patch_huggingface`, Multi-Slot `nytro-serve` + `/metrics`,
 and 2D/LLM `--backend cuda` PTX (`rmsnorm_2d_f32`, `q4_0_gemv_f32`, `add_bias_2d_f32`).
 
 Gates:
-  1. `pyrattle.patch_huggingface(model)` (No-Proof-No-Patch): swaps HF `LlamaRMSNorm`,
+  1. `nytro.patch_huggingface(model)` (No-Proof-No-Patch): swaps HF `LlamaRMSNorm`,
      `LlamaMLP` (SwiGLU), and `GELU(tanh)` in-place with bit-accurate forward & backward parity.
   2. Multi-Slot KV-Cache Pool (`num_slots=3`), Speculative Decode, & Prometheus `/metrics`
-     in `pyrattle.serve.VerifiedLLMServer` (interleaved User A / User B prefix cache isolation!).
+     in `nytro.serve.VerifiedLLMServer` (interleaved User A / User B prefix cache isolation!).
   3. Full 2D/LLM `--backend cuda` PTX 8.0 (`sm_80`) compilation of `ml_llama3_verified.py`
      (`shfl.sync.bfly.b32`, `cvt.f32.f16`, `rsqrt.approx.f32`) + live `dlopen` Mock CUDA Driver ABI
      execution of `rmsnorm_2d_f32`, `add_bias_2d_f32`, and `q4_0_gemv_f32` (`dispatches=3, fallbacks=0`).
@@ -30,11 +30,11 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle.llm import LLaMA3Config, VerifiedLLaMA3Model, build_verified_llm_kernels, pack_q4_0  # noqa: E402
-from pyrattle.serve import VerifiedLLMServer  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm import LLaMA3Config, VerifiedLLaMA3Model, build_verified_llm_kernels, pack_q4_0  # noqa: E402
+from nytro.serve import VerifiedLLMServer  # noqa: E402
 
-PYRATTLE_BIN = REPO / "target" / "release" / "pyrattle"
+NYTRO_BIN = REPO / "target" / "release" / "nytro"
 
 
 class _TinyTokenizer:
@@ -96,7 +96,7 @@ CUresult cuInit(unsigned int flags) { (void)flags; return 0; }
 CUresult cuDeviceGet(CUdevice *dev, int ord) { *dev = ord; return 0; }
 CUresult cuDeviceGetName(char *name, int len, CUdevice dev) {
     (void)dev;
-    const char *s = "PyRattle Mock NVIDIA H100 2D/LLM PTX";
+    const char *s = "Nytro Mock NVIDIA H100 2D/LLM PTX";
     size_t n = strlen(s);
     if ((int)n >= len) n = (size_t)(len - 1);
     memcpy(name, s, n);
@@ -203,15 +203,15 @@ CUresult cuLaunchKernel(
 
 
 def gate1_patch_huggingface(require_torch: bool) -> None:
-    print("[Gate 1/3] 1-line `pyrattle.patch_huggingface(model)` drop-in hardener...")
+    print("[Gate 1/3] 1-line `nytro.patch_huggingface(model)` drop-in hardener...")
     try:
         import torch
         import torch.nn as nn
     except ImportError:
         if require_torch:
             raise
-        assert callable(pyrattle.patch_huggingface)
-        print("  SKIP (torch not installed in this venv; `pyrattle.patch_huggingface` export verified)")
+        assert callable(nytro.patch_huggingface)
+        print("  SKIP (torch not installed in this venv; `nytro.patch_huggingface` export verified)")
         return
 
     torch.manual_seed(42)
@@ -258,14 +258,14 @@ def gate1_patch_huggingface(require_torch: bool) -> None:
     patched = MiniHFLlama()
     patched.load_state_dict(ref.state_dict())
 
-    report = pyrattle.patch_huggingface(patched, backend="c")
+    report = nytro.patch_huggingface(patched, backend="c")
     assert report.replaced_rmsnorm == 3, report
     assert report.replaced_mlp == 2, report
     assert report.replaced_gelu == 1, report
     assert report.total_replaced == 6, report
     assert len(report.torch_nn_proof_sha256) == 64
     assert len(report.llm_swiglu_proof_sha256) == 64
-    assert patched._pyrattle_proof_report is report
+    assert patched._nytro_proof_report is report
 
     # Inference (no_grad -> exercises verified C11 SwiGLU + VerifiedRMSNorm + VerifiedGELU)
     x_eval = torch.randn(2, 12, 64)
@@ -317,10 +317,10 @@ def gate2_multislot_serve_and_metrics() -> None:
     assert r3 >= p1, f"Expected User A turn 2 to reuse >= {p1} cached prefix tokens, got {r3}"
 
     prom = srv.format_prometheus_metrics()
-    assert "pyrattle_proof_verified{" in prom
-    assert "pyrattle_kv_slots_configured 3" in prom
-    assert "pyrattle_requests_total 3" in prom
-    assert f"pyrattle_prefix_cached_tokens_total {r1 + r2 + r3}" in prom
+    assert "nytro_proof_verified{" in prom
+    assert "nytro_kv_slots_configured 3" in prom
+    assert "nytro_requests_total 3" in prom
+    assert f"nytro_prefix_cached_tokens_total {r1 + r2 + r3}" in prom
 
     # Speculative server mode (same model as draft -> 100% accept!)
     draft = VerifiedLLaMA3Model(cfg, mod, mode="q4_0", seed=7)
@@ -345,7 +345,7 @@ def gate3_cuda_2d_llm_ptx() -> None:
         out_dir = work / "cuda_llm"
         res = subprocess.run(
             [
-                str(PYRATTLE_BIN),
+                str(NYTRO_BIN),
                 "build",
                 str(REPO / "examples" / "ml_llama3_verified.py"),
                 "--out-dir",
@@ -382,7 +382,7 @@ def gate3_cuda_2d_llm_ptx() -> None:
         runner = f"""
 import importlib.util, numpy as np, sys
 sys.path.insert(0, {str(REPO / "python")!r})
-from pyrattle.llm import pack_q4_0, dequant_q4_0_ref
+from nytro.llm import pack_q4_0, dequant_q4_0_ref
 
 spec = importlib.util.spec_from_file_location("ml_llama3_verified", {str(out_dir / "ml_llama3_verified.abi3.so")!r})
 m = importlib.util.module_from_spec(spec)
@@ -410,12 +410,12 @@ m.q4_0_gemv_f32(w_q4, w_s, xv, yv)
 ref_y = dequant_q4_0_ref(w_q4, w_s) @ xv
 assert float(np.max(np.abs(yv - ref_y))) < 1e-4
 
-info = m.__pyrattle_cuda_info__()
+info = m.__nytro_cuda_info__()
 assert info["available"] is True and info["dispatches"] == 3 and info["cpu_fallbacks"] == 0, info
 print(f"CUDA_2D_LLM_OK device={{info['device']}} ptx_bytes={{info['ptx_bytes']}} kernels={{len(info['gpu_kernels'])}} dispatches={{info['dispatches']}} fallbacks={{info['cpu_fallbacks']}}")
 """
         env = os.environ.copy()
-        env["PYRATTLE_CUDA_LIB"] = str(mock_so)
+        env["NYTRO_CUDA_LIB"] = str(mock_so)
         r = subprocess.run([sys.executable, "-c", runner], env=env, capture_output=True, text=True)
         assert r.returncode == 0, f"Mock CUDA 2D LLM dispatch failed:\n{r.stdout}\n{r.stderr}"
         print(f"  PASS: {r.stdout.strip()}")
@@ -425,7 +425,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--require-torch", action="store_true")
     args = parser.parse_args()
-    print("=== PyRattle v26 (Option 3): `patch_huggingface`, Multi-Slot `serve` & 2D/LLM CUDA PTX ===")
+    print("=== Nytro v26 (Option 3): `patch_huggingface`, Multi-Slot `serve` & 2D/LLM CUDA PTX ===")
     gate1_patch_huggingface(require_torch=args.require_torch)
     gate2_multislot_serve_and_metrics()
     gate3_cuda_2d_llm_ptx()

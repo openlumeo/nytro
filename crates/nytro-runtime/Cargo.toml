@@ -1,0 +1,9 @@
+[package]
+name = "nytro-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal zero-dependency runtime TCB for Nytro: sharded [lo, hi) Active Borrow Interval Registry and strided self-aliasing guard."
+
+[lib]
+crate-type = ["rlib", "staticlib"]

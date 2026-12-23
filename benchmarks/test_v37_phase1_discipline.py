@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v37 (Phase 1 Discipline — SGLang/LangChain/vLLM Lessons #1, #2, #3, #14, #15):
+"""Nytro v37 (Phase 1 Discipline — SGLang/LangChain/vLLM Lessons #1, #2, #3, #14, #15):
   Gate 1 (#1): Automated 6-Layer Lockstep Rule Parity, TCB Isolation & CI Test Registration Gate.
   Gate 2 (#2): Explicit Attested Kernel Selection Table — No Silent Fallback (`--allow-fallback`).
   Gate 3 (#3): Model-Accuracy & Logit-KL Gate (quantized/Metal/C11 kernels vs `f64` reference).
@@ -21,34 +21,34 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle.kernel_table import KernelTable  # noqa: E402
+import nytro  # noqa: E402
+from nytro.kernel_table import KernelTable  # noqa: E402
 
 
 def main() -> None:
-    print("=== PyRattle v37 (Phase 1 Discipline): Lockstep Parity, No-Silent-Fallback & Accuracy Gate ===")
-    cli = str(ROOT / "target" / "release" / "pyrattle")
-    checker = str(ROOT / "target" / "release" / "pyrattle-check")
+    print("=== Nytro v37 (Phase 1 Discipline): Lockstep Parity, No-Silent-Fallback & Accuracy Gate ===")
+    cli = str(ROOT / "target" / "release" / "nytro")
+    checker = str(ROOT / "target" / "release" / "nytro-check")
 
     # -------------------------------------------------------------------------
     # Gate 1: Automated 6-Layer Lockstep Parity, TCB Isolation & Test Registration
     # -------------------------------------------------------------------------
     print("[Gate 1/4] Automated 6-layer lockstep rule parity, TCB isolation & CI test registration...")
-    verifier_src = (ROOT / "crates" / "pyrattle-cli" / "src" / "verifier.rs").read_text(encoding="utf-8")
-    checker_lib = (ROOT / "crates" / "pyrattle-checker" / "src" / "lib.rs").read_text(encoding="utf-8")
-    checker_audit = (ROOT / "crates" / "pyrattle-checker" / "src" / "pyvir_audit.rs").read_text(encoding="utf-8")
+    verifier_src = (ROOT / "crates" / "nytro-cli" / "src" / "verifier.rs").read_text(encoding="utf-8")
+    checker_lib = (ROOT / "crates" / "nytro-checker" / "src" / "lib.rs").read_text(encoding="utf-8")
+    checker_audit = (ROOT / "crates" / "nytro-checker" / "src" / "pyvir_audit.rs").read_text(encoding="utf-8")
     api_docs = (ROOT / "docs" / "api_reference.md").read_text(encoding="utf-8")
-    checker_cargo = (ROOT / "crates" / "pyrattle-checker" / "Cargo.toml").read_text(encoding="utf-8")
+    checker_cargo = (ROOT / "crates" / "nytro-checker" / "Cargo.toml").read_text(encoding="utf-8")
 
-    # TCB isolation: `pyrattle-checker` MUST NEVER depend on `pyrattle-cli`
-    assert "pyrattle-cli" not in checker_cargo, "TCB VIOLATION: pyrattle-checker depends on pyrattle-cli!"
+    # TCB isolation: `nytro-checker` MUST NEVER depend on `nytro-cli`
+    assert "nytro-cli" not in checker_cargo, "TCB VIOLATION: nytro-checker depends on nytro-cli!"
 
     # Extract every `RULE <NAME>` emitted by verifier.rs (excluding comments/docs)
     emitted_rules = set(re.findall(r'"RULE ([A-Z0-9_]+)\b', verifier_src))
     assert len(emitted_rules) >= 15, f"Expected >= 15 rules in verifier.rs, found {emitted_rules}"
     for r in sorted(emitted_rules):
-        assert f'"{r}"' in checker_lib, f"LOCKSTEP VIOLATION: RULE `{r}` missing from pyrattle-checker/src/lib.rs"
-        assert f'"{r}"' in checker_audit, f"LOCKSTEP VIOLATION: RULE `{r}` missing from pyrattle-checker/src/pyvir_audit.rs"
+        assert f'"{r}"' in checker_lib, f"LOCKSTEP VIOLATION: RULE `{r}` missing from nytro-checker/src/lib.rs"
+        assert f'"{r}"' in checker_audit, f"LOCKSTEP VIOLATION: RULE `{r}` missing from nytro-checker/src/pyvir_audit.rs"
         assert r in api_docs, f"LOCKSTEP VIOLATION: RULE `{r}` missing from docs/api_reference.md"
 
     # Every `benchmarks/test_v*.py` file MUST be registered in `scripts/run_ci.py`
@@ -64,7 +64,7 @@ def main() -> None:
     # Gate 2: Explicit Kernel Selection Table — No Silent Fallback
     # -------------------------------------------------------------------------
     print("[Gate 2/4] Explicit attested kernel selection table (No-Proof-No-Select & no silent fallback)...")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v37_kt_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v37_kt_") as td:
         out_dir = Path(td)
         subprocess.run(
             [cli, "build", str(ROOT / "examples" / "ml_kernels.py"), "--out-dir", str(out_dir), "--backend", "c"],
@@ -78,7 +78,7 @@ def main() -> None:
         assert spec and spec.loader
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
-        sha = mod.__pyrattle_manifest__()["pyvir_sha256"]
+        sha = mod.__nytro_manifest__()["pyvir_sha256"]
 
         # Simulate headless host (no Metal GPU) to test fail-closed vs explicit `--allow-fallback`
         kt = KernelTable(host_has_metal=False, host_has_cuda=False)
@@ -101,11 +101,11 @@ def main() -> None:
 
         # 2c. Forged cert rejected by `No-Proof-No-Select`
         bad_cert = out_dir / "bad.pyrcert"
-        bad_cert.write_text("PYRATTLE_CERT v1\nMODULE ml_kernels\n", encoding="utf-8")
+        bad_cert.write_text("NYTRO_CERT v1\nMODULE ml_kernels\n", encoding="utf-8")
         try:
             kt.register("bad_op", "c11", mod.rmsnorm, pyvir_sha256=sha, cert_path=str(bad_cert), pyvir_path=vir_p)
             raise AssertionError("Expected forged cert rejection!")
-        except pyrattle.VerificationError as e:
+        except nytro.VerificationError as e:
             assert e.code == "KERNEL_ATTESTATION_FAILED"
             assert kt.attestation_failures_total == 1
         print("  PASS: Silent fallback blocked, explicit fallback audited, forged cert rejected")
@@ -114,7 +114,7 @@ def main() -> None:
     # Gate 3: Model-Accuracy & Logit-KL Gate (Verified Transformer Pass vs `f64` Reference)
     # -------------------------------------------------------------------------
     print("[Gate 3/4] Model-accuracy & Logit-KL gate (verified `ml_llama3_verified` vs `f64` reference)...")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v37_acc_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v37_acc_") as td:
         out_dir = Path(td)
         subprocess.run(
             [cli, "build", str(ROOT / "examples" / "ml_llama3_verified.py"), "--out-dir", str(out_dir), "--backend", "c"],
@@ -133,7 +133,7 @@ def main() -> None:
         w_norm = rng.uniform(0.8, 1.2, size=(D,)).astype(np.float32)
         w_lm = rng.normal(0.0, 0.2, size=(V, D)).astype(np.float32)
 
-        # Verified PyRattle RMSNorm + SwiGLU + q8_0 LM-Head vs pure `f64` reference
+        # Verified Nytro RMSNorm + SwiGLU + q8_0 LM-Head vs pure `f64` reference
         x_norm = np.zeros_like(x)
         lmod.rmsnorm_2d_f32(x, w_norm, x_norm, 1e-5)
 
@@ -177,7 +177,7 @@ def main() -> None:
     # Gate 4: Certificate `FORMAT_VERSION` (v1/v2 vs v99/unknown), Stability Tiers & Governance
     # -------------------------------------------------------------------------
     print("[Gate 4/4] Certificate `FORMAT_VERSION`, unknown-rule rejection, `STABILITY_TIERS` & governance...")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v37_ver_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v37_ver_") as td:
         out_dir = Path(td)
         subprocess.run(
             [cli, "verify", str(ROOT / "examples" / "data_pipelines.py"), "--out-dir", str(out_dir)],
@@ -190,13 +190,13 @@ def main() -> None:
 
         # v2 accepted identically by v2 checker
         c2 = out_dir / "v2.pyrcert"
-        c2.write_text(c1_txt.replace("PYRATTLE_CERT v1", "PYRATTLE_CERT v2", 1), encoding="utf-8")
+        c2.write_text(c1_txt.replace("NYTRO_CERT v1", "NYTRO_CERT v2", 1), encoding="utf-8")
         r_v2 = subprocess.run([checker, str(c2), "--pyvir", v_path], capture_output=True, text=True)
         assert r_v2.returncode == 0 and "VERIFIED OK" in r_v2.stdout, r_v2.stderr
 
         # v99 rejected fail-closed
         c99 = out_dir / "v99.pyrcert"
-        c99.write_text(c1_txt.replace("PYRATTLE_CERT v1", "PYRATTLE_CERT v99", 1), encoding="utf-8")
+        c99.write_text(c1_txt.replace("NYTRO_CERT v1", "NYTRO_CERT v99", 1), encoding="utf-8")
         r_v99 = subprocess.run([checker, str(c99), "--pyvir", v_path], capture_output=True, text=True)
         assert r_v99.returncode != 0 and "unsupported certificate version" in r_v99.stderr
 
@@ -206,11 +206,11 @@ def main() -> None:
         r_unk = subprocess.run([checker, str(c_unk), "--pyvir", v_path], capture_output=True, text=True)
         assert r_unk.returncode != 0
 
-    assert pyrattle.STABILITY_TIERS["verified"] == "stable"
-    assert pyrattle.STABILITY_TIERS["backend:cuda"] == "experimental"
+    assert nytro.STABILITY_TIERS["verified"] == "stable"
+    assert nytro.STABILITY_TIERS["backend:cuda"] == "experimental"
     assert (ROOT / "AGENTS.md").is_file()
     assert (ROOT / ".github" / "CODEOWNERS").is_file()
-    print("  PASS: `PYRATTLE_CERT v1/v2` accepted, `v99`/unknown rule rejected, `STABILITY_TIERS` & `AGENTS.md`/`CODEOWNERS` verified")
+    print("  PASS: `NYTRO_CERT v1/v2` accepted, `v99`/unknown rule rejected, `STABILITY_TIERS` & `AGENTS.md`/`CODEOWNERS` verified")
     print("\nALL v37 PHASE 1 DISCIPLINE, LOCKSTEP, NO-SILENT-FALLBACK & ACCURACY GATES PASSED!")
 
 

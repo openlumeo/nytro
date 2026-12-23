@@ -1,5 +1,5 @@
 {
-  "schema": "pyrattle.nvidia_hardware_receipt.v1",
+  "schema": "nytro.nvidia_hardware_receipt.v1",
   "version": "2.10.0",
   "hardware": {
     "gpu": "NVIDIA L4",

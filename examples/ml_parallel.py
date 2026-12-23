@@ -1,8 +1,8 @@
-"""PyRattle v0.10.0 Verified Multi-Core CPU Parallel ML Kernels (`prange`).
+"""Nytro v0.10.0 Verified Multi-Core CPU Parallel ML Kernels (`prange`).
 
 Every `prange(...)` loop below is mathematically proved data-race-free (zero WAW,
 WAR, RAW, and outer-scalar races) by BOTH Tier-0 Flux AND the standalone
-foundational `pyrattle-check` TCB (`RULE PAR_RACE_FREE <buf> AXIS <1d|row|col>`),
+foundational `nytro-check` TCB (`RULE PAR_RACE_FREE <buf> AXIS <1d|row|col>`),
 with Lean 4 thread-disjointness theorems exported automatically!
 """
 

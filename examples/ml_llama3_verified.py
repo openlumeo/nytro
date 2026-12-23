@@ -1,11 +1,11 @@
 """
-PyRattle v0.16.0 — Unified Formally-Verified LLaMA-3 Inference & QLoRA Kernel Suite.
+Nytro v0.16.0 — Unified Formally-Verified LLaMA-3 Inference & QLoRA Kernel Suite.
 
 Every kernel in this single compilation unit is pure `f32`/`f16`/`u8`/`i64` (zero `f64`),
-statically verified on frozen `PyVIR` by Tier-0 Flux + independent foundational `pyrattle-check`
+statically verified on frozen `PyVIR` by Tier-0 Flux + independent foundational `nytro-check`
 (`witnesses_bound=true`), and compiled into a single `.abi3.so` + `.pyrcert` so an entire
 multi-layer LLaMA-3 autoregressive decode step executes inside ONE `MTLCommandBuffer` via
-`with pyrattle.metal_batch(mod):` with zero intermediate CPU/GPU syncs:
+`with nytro.metal_batch(mod):` with zero intermediate CPU/GPU syncs:
 
   1. `rmsnorm_2d_f32`          — 2D RMSNorm (`[T, D]` prefill & `[1, D]` decode, `eps > 0`)
   2. `q4_0_gemv_f32`           — Coalesced `uchar4`/`float4` 4-bit `q4_0` decode GEMV
@@ -23,7 +23,7 @@ multi-layer LLaMA-3 autoregressive decode step executes inside ONE `MTLCommandBu
  14. `f32_to_f16_vec` / `f16_to_f32_vec` — In-batch zero-copy precision casts
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice,
     MutSlice2D,
     MutSlice3D,

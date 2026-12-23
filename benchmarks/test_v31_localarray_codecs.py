@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""PyRattle v31 (Step 2 / Backend & Security Persona): `LocalArray[T, N]`, Bit-Ops, JSON, DEFLATE & Protobuf.
+"""Nytro v31 (Step 2 / Backend & Security Persona): `LocalArray[T, N]`, Bit-Ops, JSON, DEFLATE & Protobuf.
 
 Verifies:
   Gate 1: `examples/verified_systems_codecs.py` builds on BOTH C11 & Rust backends, passes
-          independent `pyrattle-check` (`witnesses_bound=true`) AND live Z3 `unsat` closure!
+          independent `nytro-check` (`witnesses_bound=true`) AND live Z3 `unsat` closure!
   Gate 2: Verified IEEE CRC-32 (`LocalArray[i64, 256]` + `^` + `u32` + `ushr`) bit-exact vs
           `zlib.crc32` across 32 random payloads + live throughput benchmark!
   Gate 3: Verified RFC 8259 JSON Tokenizer (`LocalArray[u8, 256]`) parses nested JSON + escapes
@@ -32,8 +32,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle import VerificationError, i64, local_array, verified  # noqa: E402
+import nytro  # noqa: E402
+from nytro import VerificationError, i64, local_array, verified  # noqa: E402
 
 
 def _find_z3() -> str | None:
@@ -66,18 +66,18 @@ def _encode_varint(v: int) -> bytes:
 
 
 def main() -> None:
-    print("=== PyRattle v31 (Step 2 / Backend & Security): LocalArray, CRC-32, JSON, DEFLATE & Protobuf ===")
-    cli = pyrattle._bin_path("pyrattle")
-    checker = pyrattle._bin_path("pyrattle-check")
+    print("=== Nytro v31 (Step 2 / Backend & Security): LocalArray, CRC-32, JSON, DEFLATE & Protobuf ===")
+    cli = nytro._bin_path("nytro")
+    checker = nytro._bin_path("nytro-check")
     src = ROOT / "examples" / "verified_systems_codecs.py"
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v31_codecs_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v31_codecs_") as td:
         tmp = Path(td)
         c_dir = tmp / "c11"
         c_dir.mkdir()
 
-        # Gate 1: Build C11 + independent pyrattle-check + live Z3 unsat
-        print("[Gate 1/5] Compile, `pyrattle-check` & live Z3 `unsat` on `verified_systems_codecs.py`...")
+        # Gate 1: Build C11 + independent nytro-check + live Z3 unsat
+        print("[Gate 1/5] Compile, `nytro-check` & live Z3 `unsat` on `verified_systems_codecs.py`...")
         subprocess.run([cli, "build", str(src), "--out-dir", str(c_dir), "--backend", "c"], check=True, capture_output=True, text=True)
         cert = c_dir / "verified_systems_codecs.pyrcert"
         pyvir = c_dir / "verified_systems_codecs.pyvir"
@@ -131,7 +131,7 @@ def main() -> None:
         # Gate 4: RFC 1951 DEFLATE Fixed-Huffman + Stored Decoder vs stdlib zlib
         print("[Gate 4/5] Verified RFC 1951 DEFLATE Decoder (`LocalArray[i32, 512]` + `bitrev`)...")
         # 4a. Fixed-Huffman (`Z_FIXED`) with heavy LZ77 repetition!
-        orig_txt = b"PyRattle verified DEFLATE! " * 25 + b"0123456789abcdef" * 8
+        orig_txt = b"Nytro verified DEFLATE! " * 25 + b"0123456789abcdef" * 8
         comp_fixed = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15, strategy=zlib.Z_FIXED)
         raw_deflate = comp_fixed.compress(orig_txt) + comp_fixed.flush()
         src_d = np.frombuffer(raw_deflate, dtype=np.uint8)
@@ -157,10 +157,10 @@ def main() -> None:
 
         # Gate 5: Protobuf Wire Scanner, Hamming `popcount(a ^ b)` & `LocalArray` OOB Red-Team
         print("[Gate 5/5] Verified Protobuf Wire Scanner, Hamming `popcount(^)` & `LocalArray` OOB red-team...")
-        # Field 1 (varint=150), Field 2 (len-delim b"pyrattle"), Field 3 (fixed32), Field 4 (fixed64)
+        # Field 1 (varint=150), Field 2 (len-delim b"nytro"), Field 3 (fixed32), Field 4 (fixed64)
         pb = (
             _encode_varint((1 << 3) | 0) + _encode_varint(150)
-            + _encode_varint((2 << 3) | 2) + _encode_varint(8) + b"pyrattle"
+            + _encode_varint((2 << 3) | 2) + _encode_varint(5) + b"nytro"
             + _encode_varint((3 << 3) | 5) + b"\x01\x02\x03\x04"
             + _encode_varint((4 << 3) | 1) + b"\x00\x01\x02\x03\x04\x05\x06\x07"
         )

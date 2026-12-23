@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""PyRattle v2.13.0 Fused `Q4_K` Kernels & Modern Open-Weight Model Architectures Suite (`test_v52`).
+"""Nytro v2.13.0 Fused `Q4_K` Kernels & Modern Open-Weight Model Architectures Suite (`test_v52`).
 
 Gates:
   1. Compiles all 40 verified LLM kernels in `examples/ml_llama3_verified.py` (including fused
      `q4_k_qkv_gemv/gemm`, `q4_k_gate_up_swiglu_gemv/gemm`, `rmsnorm_per_head_3d_f32`,
-     `geglu_f32`, and `softcap_tanh_1d_f32`), audits via `pyrattle-check` + Z3, and confirms
+     `geglu_f32`, and `softcap_tanh_1d_f32`), audits via `nytro-check` + Z3, and confirms
      30/30 strict-ASCII CUDA PTX 8.0 kernels emitted.
   2. Numerical parity audit (`max_err < 1e-4`) of all 4 fused `Q4_K` kernels against unfused
      `q4_k_gemv_f32`/`q4_k_gemm_f32` + NumPy f64 reference, plus live fused `Q4_K` dispatch
@@ -29,7 +29,7 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-from pyrattle.llm import (
+from nytro.llm import (
     ARCH_REGISTRY,
     LLaMA3Config,
     VerifiedLLaMA3Model,
@@ -37,8 +37,8 @@ from pyrattle.llm import (
     resolve_arch_spec,
 )
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 
 
 def _load_mod(so_path: Path, name: str):
@@ -58,14 +58,14 @@ def gate_1_build_40_kernels_and_30_ptx(tmp: Path):
     cu_dir.mkdir()
     src = ROOT / "examples" / "ml_llama3_verified.py"
 
-    subprocess.run([str(PYRATTLE_BIN), "build", str(src), "--backend", "c", "--out-dir", str(c_dir)], check=True, capture_output=True, text=True)
+    subprocess.run([str(NYTRO_BIN), "build", str(src), "--backend", "c", "--out-dir", str(c_dir)], check=True, capture_output=True, text=True)
     chk = subprocess.run(
         [str(CHECK_BIN), str(c_dir / "ml_llama3_verified.pyrcert"), "--pyvir", str(c_dir / "ml_llama3_verified.pyvir")],
         check=True, capture_output=True, text=True,
     )
     assert "VERIFIED OK" in chk.stdout and "funcs=40" in chk.stdout, chk.stdout
 
-    subprocess.run([str(PYRATTLE_BIN), "build", str(src), "--backend", "cuda", "--out-dir", str(cu_dir)], check=True, capture_output=True, text=True)
+    subprocess.run([str(NYTRO_BIN), "build", str(src), "--backend", "cuda", "--out-dir", str(cu_dir)], check=True, capture_output=True, text=True)
     ptx = (cu_dir / "ml_llama3_verified.ptx").read_text(encoding="utf-8")
     assert ptx.isascii(), "PTX must be strict 7-bit ASCII!"
     for fn in (
@@ -203,8 +203,8 @@ def gate_3_modern_open_weight_architectures(mod) -> None:
 
 
 def main() -> None:
-    print("=== PyRattle v2.13.0 Fused Q4_K Kernels & Modern Open-Weight Architectures Suite ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v52_q4k_arch_") as td:
+    print("=== Nytro v2.13.0 Fused Q4_K Kernels & Modern Open-Weight Architectures Suite ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v52_q4k_arch_") as td:
         mod = gate_1_build_40_kernels_and_30_ptx(Path(td))
         gate_2_fused_q4k_parity(mod)
         gate_3_modern_open_weight_architectures(mod)

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""PyRattle v36 (Option B + Option C): Zero-Copy `Slice[Struct]` / `MutSlice[Struct]`,
+"""Nytro v36 (Option B + Option C): Zero-Copy `Slice[Struct]` / `MutSlice[Struct]`,
 Struct Field Postconditions (`ensures(result.<field>)`), & 5-Persona Docs Site Audit.
 
 Verifies:
   Gate 1: `examples/verified_struct_slices.py` compiles cleanly on C11, passes independent
-          `pyrattle-check` (`witnesses_bound=true`), and proves ALL VCs `unsat` live in Z3!
+          `nytro-check` (`witnesses_bound=true`), and proves ALL VCs `unsat` live in Z3!
   Gate 2: Live zero-copy NumPy structured arrays (`Order.numpy_dtype()`, `QuoteRec.numpy_dtype()`),
           in-place `MutSlice[Order]` mutation visible directly in original structured ndarray,
           Active Borrow Registry aliasing trap on identical structured array, & mixed-type SoA `Slice[Tick]`.
@@ -12,7 +12,7 @@ Verifies:
           - Failing `ensures(result.filled >= 0)` rejected with `POSTCONDITION`
           - Failing `ensures(finite(result.val))` rejected with `FP_NON_FINITE`
           - Writing to read-only `Slice[Order]` rejected with `IMMUTABLE_WRITE`
-          - Omitted `RULE POST_INT` on struct return rejected by independent `pyrattle-check` TCB!
+          - Omitted `RULE POST_INT` on struct return rejected by independent `nytro-check` TCB!
   Gate 4: Option C Docs Site & 5-Persona Cookbook integrity audit (`mkdocs.yml`, all referenced
           `docs/*.md` files, and `.github/workflows/docs.yml`).
 """
@@ -32,21 +32,21 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 
 
 def main() -> None:
-    print("=== PyRattle v36 (Option B + C): `Slice[Struct]`, Field Postconditions & 5-Persona Docs ===")
-    cli = str(ROOT / "target" / "release" / "pyrattle")
-    checker = str(ROOT / "target" / "release" / "pyrattle-check")
+    print("=== Nytro v36 (Option B + C): `Slice[Struct]`, Field Postconditions & 5-Persona Docs ===")
+    cli = str(ROOT / "target" / "release" / "nytro")
+    checker = str(ROOT / "target" / "release" / "nytro-check")
     z3 = shutil.which("z3")
     src = ROOT / "examples" / "verified_struct_slices.py"
 
     # -------------------------------------------------------------------------
-    # Gate 1: Compile, `pyrattle-check` & live Z3 `unsat` on `verified_struct_slices.py`
+    # Gate 1: Compile, `nytro-check` & live Z3 `unsat` on `verified_struct_slices.py`
     # -------------------------------------------------------------------------
-    print("[Gate 1/4] Compile, `pyrattle-check` & live Z3 `unsat` on `verified_struct_slices.py`...")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v36_struct_slices_") as td:
+    print("[Gate 1/4] Compile, `nytro-check` & live Z3 `unsat` on `verified_struct_slices.py`...")
+    with tempfile.TemporaryDirectory(prefix="nytro_v36_struct_slices_") as td:
         c_dir = Path(td) / "c11"
         c_dir.mkdir()
         subprocess.run([cli, "build", str(src), "--out-dir", str(c_dir), "--backend", "c"], check=True, capture_output=True, text=True)
@@ -133,7 +133,7 @@ def main() -> None:
         "    ensures(result.a >= 0)\n"
         "    return Pair(x, 0)\n"
     )
-    e1 = pyrattle.explain_source(bad_post_int, "bad_post_int")
+    e1 = nytro.explain_source(bad_post_int, "bad_post_int")
     assert e1["status"] == "FAIL" and e1["error"]["code"] == "POSTCONDITION", e1
 
     bad_post_fin = (
@@ -142,7 +142,7 @@ def main() -> None:
         "    ensures(finite(result.a))\n"
         "    return FPair(x, 0.0)\n"
     )
-    e2 = pyrattle.explain_source(bad_post_fin, "bad_post_fin")
+    e2 = nytro.explain_source(bad_post_fin, "bad_post_fin")
     assert e2["status"] == "FAIL" and e2["error"]["code"] == "FP_NON_FINITE", e2
 
     bad_imm = (
@@ -151,7 +151,7 @@ def main() -> None:
         "    requires(len(a) >= 1)\n"
         "    a[0].qty = 5\n"
     )
-    e3 = pyrattle.explain_source(bad_imm, "bad_imm_struct_slice")
+    e3 = nytro.explain_source(bad_imm, "bad_imm_struct_slice")
     assert e3["status"] == "FAIL" and e3["error"]["code"] == "IMMUTABLE_WRITE", e3
     print("  PASS: 3/3 red-team attacks blocked (`POSTCONDITION`, `FP_NON_FINITE`, `IMMUTABLE_WRITE`)")
 

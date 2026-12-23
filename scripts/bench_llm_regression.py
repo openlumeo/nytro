@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""PyRattle Speed-Regression Harness & Per-Phase Metal GPU Profiler (`scripts/bench_llm_regression.py`).
+"""Nytro Speed-Regression Harness & Per-Phase Metal GPU Profiler (`scripts/bench_llm_regression.py`).
 
 The "ruler" before any kernel optimization:
-  1. Independently audits `ml_llama3_verified` via `pyrattle-check` (`witnesses_bound=true`) + Z3.
+  1. Independently audits `ml_llama3_verified` via `nytro-check` (`witnesses_bound=true`) + Z3.
   2. Verifies `B=4` batched decode numerical parity against sequential `B=1` on the real model.
   3. Measures repeatable `B=1 / B=4 / B=8` decode tok/s, step ms, effective GB/s, and Metal telemetry
      (`cpu_fallbacks == 0`, `batch_commits`, `dispatches/step`, `zero_copy_binds`).
@@ -32,13 +32,13 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
-import pyrattle  # noqa: E402
-from pyrattle.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
-from pyrattle.llm.gguf_loader import load_verified_llama3_from_gguf  # noqa: E402
-from pyrattle.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm.engine import VerifiedModelBatchAdapter  # noqa: E402
+from nytro.llm.gguf_loader import load_verified_llama3_from_gguf  # noqa: E402
+from nytro.llm.verified_llama import LLaMA3Config, VerifiedLLaMA3Model  # noqa: E402
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 Z3_BIN = shutil.which("z3") or "/opt/homebrew/bin/z3"
 
 
@@ -50,7 +50,7 @@ def _git_rev() -> str:
 def _build_and_audit_module(out_dir: Path, backend: str) -> Tuple[Any, Dict[str, Any]]:
     src = ROOT / "examples" / "ml_llama3_verified.py"
     subprocess.run(
-        [str(PYRATTLE_BIN), "build", str(src), "--out-dir", str(out_dir), "--backend", backend],
+        [str(NYTRO_BIN), "build", str(src), "--out-dir", str(out_dir), "--backend", backend],
         capture_output=True,
         text=True,
         check=True,
@@ -68,7 +68,7 @@ def _build_and_audit_module(out_dir: Path, backend: str) -> Tuple[Any, Dict[str,
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    mf = mod.__pyrattle_manifest__()
+    mf = mod.__nytro_manifest__()
     return mod, {
         "pyvir_sha256": mf["pyvir_sha256"],
         "backend": backend,
@@ -85,12 +85,12 @@ def _profile_phases_b1(model: Any, pos: int, iters: int = 12) -> Dict[str, float
     def _time_phase(fn) -> float:
         # Warmup 2 iterations
         for _ in range(2):
-            with pyrattle.metal_batch(m):
+            with nytro.metal_batch(m):
                 fn()
         times = []
         for _ in range(iters):
             t0 = time.perf_counter()
-            with pyrattle.metal_batch(m):
+            with nytro.metal_batch(m):
                 fn()
             times.append((time.perf_counter() - t0) * 1000.0)
         return float(np.median(times))
@@ -200,12 +200,12 @@ def _profile_phases_batched(model: Any, adapter: VerifiedModelBatchAdapter, B: i
 
     def _time_phase(fn) -> float:
         for _ in range(2):
-            with pyrattle.metal_batch(m):
+            with nytro.metal_batch(m):
                 fn()
         times = []
         for _ in range(iters):
             t0 = time.perf_counter()
-            with pyrattle.metal_batch(m):
+            with nytro.metal_batch(m):
                 fn()
             times.append((time.perf_counter() - t0) * 1000.0)
         return float(np.median(times))
@@ -324,7 +324,7 @@ def benchmark_model(
     run_profile: bool = True,
 ) -> Dict[str, Any]:
     be = "metal" if sys.platform == "darwin" else "c"
-    with tempfile.TemporaryDirectory(prefix="pyrattle_ruler_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_ruler_") as td:
         mod, audit = _build_and_audit_module(Path(td), be)
         model, tok, _meta = load_verified_llama3_from_gguf(gguf_path, mod, max_seq_len=256)
 
@@ -353,7 +353,7 @@ def benchmark_model(
         results: Dict[str, Any] = {
             "model_file": Path(gguf_path).name,
             "git_rev": _git_rev(),
-            "pyrattle_version": pyrattle.__version__,
+            "nytro_version": nytro.__version__,
             "machine": platform.machine(),
             "weight_gb": round(total_weight_gb, 3),
             "lm_head_mode": lm_mode,
@@ -362,8 +362,8 @@ def benchmark_model(
             "phase_profiles": {},
         }
 
-        with pyrattle.metal_pin(mod, *pin_bufs):
-            mtl_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+        with nytro.metal_pin(mod, *pin_bufs):
+            mtl_info = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
             results["device"] = mtl_info.get("device", "cpu")
             results["pinned_count"] = mtl_info.get("pinned_count", 0)
 
@@ -411,7 +411,7 @@ def benchmark_model(
                         cur_toks[i] = int(np.argmax(lg2d[i]))
                         positions[i] += 1
 
-                before_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+                before_info = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
                 step_times_ms: List[float] = []
                 t_all = time.perf_counter()
                 for _ in range(steps):
@@ -426,7 +426,7 @@ def benchmark_model(
                         cur_toks[i] = int(np.argmax(lg2d[i]))
                         positions[i] += 1
                 total_s = time.perf_counter() - t_all
-                after_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+                after_info = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
 
                 d_disp = after_info.get("dispatches", 0) - before_info.get("dispatches", 0)
                 d_commits = after_info.get("batch_commits", 0) - before_info.get("batch_commits", 0)
@@ -549,7 +549,7 @@ def _run_loaded_model_benchmark(
     results: Dict[str, Any] = {
         "model_file": model_name,
         "git_rev": _git_rev(),
-        "pyrattle_version": pyrattle.__version__,
+        "nytro_version": nytro.__version__,
         "machine": platform.machine(),
         "weight_gb": round(total_weight_gb, 5),
         "lm_head_mode": lm_mode,
@@ -558,8 +558,8 @@ def _run_loaded_model_benchmark(
         "phase_profiles": {},
     }
 
-    with pyrattle.metal_pin(mod, *pin_bufs):
-        mtl_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+    with nytro.metal_pin(mod, *pin_bufs):
+        mtl_info = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
         results["device"] = mtl_info.get("device", "cpu") if mtl_info.get("available", False) else "cpu-c11"
         results["metal_available"] = bool(mtl_info.get("available", False))
         results["pinned_count"] = mtl_info.get("pinned_count", 0)
@@ -606,7 +606,7 @@ def _run_loaded_model_benchmark(
                     cur_toks[i] = int(np.argmax(lg2d[i]))
                     positions[i] += 1
 
-            before_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+            before_info = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
             step_times_ms: List[float] = []
             t_all = time.perf_counter()
             for _ in range(steps):
@@ -621,7 +621,7 @@ def _run_loaded_model_benchmark(
                     cur_toks[i] = int(np.argmax(lg2d[i]))
                     positions[i] += 1
             total_s = time.perf_counter() - t_all
-            after_info = mod.__pyrattle_metal_info__() if hasattr(mod, "__pyrattle_metal_info__") else {}
+            after_info = mod.__nytro_metal_info__() if hasattr(mod, "__nytro_metal_info__") else {}
 
             d_disp = after_info.get("dispatches", 0) - before_info.get("dispatches", 0)
             d_commits = after_info.get("batch_commits", 0) - before_info.get("batch_commits", 0)
@@ -669,7 +669,7 @@ def benchmark_synthetic(
 ) -> Dict[str, Any]:
     """Live zero-download CI speed-regression benchmark on a real compiled `ml_llama3_verified` model."""
     be = backend or ("metal" if sys.platform == "darwin" else "c")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_live_ci_ruler_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_live_ci_ruler_") as td:
         mod, audit = _build_and_audit_module(Path(td), be)
         cfg = LLaMA3Config(
             vocab_size=vocab_size,
@@ -697,7 +697,7 @@ def benchmark_synthetic(
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="PyRattle Speed-Regression Harness & Per-Phase Metal GPU Profiler")
+    ap = argparse.ArgumentParser(description="Nytro Speed-Regression Harness & Per-Phase Metal GPU Profiler")
     ap.add_argument("--gguf", action="append", default=[], help="Path(s) to GGUF checkpoint(s)")
     ap.add_argument("--live-ci", action="store_true", help="Run live zero-download CI speed & parity regression gate")
     ap.add_argument("--backend", default="", help="Override backend ('metal' or 'c')")

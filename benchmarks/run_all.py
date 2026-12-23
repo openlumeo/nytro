@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Live end-to-end verification, safety torture, and benchmark suite for PyRattle v0.
+"""Live end-to-end verification, safety torture, and benchmark suite for Nytro v0.
 
 Tests:
-1. Cryptographic binary-to-certificate binding (`__pyrattle_manifest__()` vs `pyrattle-check`).
+1. Cryptographic binary-to-certificate binding (`__nytro_manifest__()` vs `nytro-check`).
 2. Runtime Active Borrow Registry & Strided Guard safety (aliasing views, partial slices,
    broadcast views, disjoint slices, shared reads, precondition violations, malformed payloads,
    and concurrent multi-threaded GIL-released aliasing!).
@@ -18,7 +18,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD_DIR = os.path.join(ROOT, "build")
-CHECKER_BIN = os.path.join(ROOT, "target", "release", "pyrattle-check")
+CHECKER_BIN = os.path.join(ROOT, "target", "release", "nytro-check")
 sys.path.insert(0, BUILD_DIR)
 
 import numpy as np
@@ -38,9 +38,9 @@ def assert_raises_value_error(fn, label):
 
 
 def verify_manifests():
-    print("\n=== 1. Cryptographic Binary <-> Certificate Binding (`pyrattle-check`) ===")
+    print("\n=== 1. Cryptographic Binary <-> Certificate Binding (`nytro-check`) ===")
     for mod in (ml_kernels, data_pipelines, finance_engine, parser_codecs):
-        m = mod.__pyrattle_manifest__()
+        m = mod.__nytro_manifest__()
         cert_path = os.path.join(BUILD_DIR, m["cert_file"])
         pyvir_path = os.path.join(BUILD_DIR, f"{m['module']}.pyvir")
         res = subprocess.run(
@@ -162,7 +162,7 @@ def bench(fn, iters):
 
 
 def run_benchmarks():
-    print("\n=== 3. Live Seam Overhead & 4-Vertical Benchmarks (PyRattle .abi3.so vs NumPy 2.0.2 vs Python) ===")
+    print("\n=== 3. Live Seam Overhead & 4-Vertical Benchmarks (Nytro .abi3.so vs NumPy 2.0.2 vs Python) ===")
     rng = np.random.default_rng(2026)
 
     # --- 3a. Micro-call Seam Latency (16-element buffer: measures real Python->C->BorrowRegistry->Rust->Python) ---
@@ -175,7 +175,7 @@ def run_benchmarks():
         20_000,
     )
     print(f"\n[Seam Micro-Call: 16-elem RMSNorm (incl. Active Borrow Registry + Strided Guard)]")
-    print(f"  PyRattle (.abi3.so): {seam_ns:7.1f} ns/call  |  NumPy 2.0.2: {np_tiny_ns:8.1f} ns/call  ({np_tiny_ns / seam_ns:.1f}x faster!)")
+    print(f"  Nytro (.abi3.so): {seam_ns:7.1f} ns/call  |  NumPy 2.0.2: {np_tiny_ns:8.1f} ns/call  ({np_tiny_ns / seam_ns:.1f}x faster!)")
 
     # --- 3b. Vertical 1: ML Kernels (65,536 f64) ---
     n_ml = 65_536
@@ -203,8 +203,8 @@ def run_benchmarks():
     t_np_sm = bench(np_softmax, 500)
 
     print(f"\n[Vertical 1 — ML Kernels (N={n_ml:,} f64)]")
-    print(f"  RMSNorm  | PyRattle: {t_pr_rms/1e3:7.2f} us | NumPy: {t_np_rms/1e3:7.2f} us | Speedup vs NumPy: {t_np_rms/t_pr_rms:.2f}x")
-    print(f"  Softmax  | PyRattle: {t_pr_sm/1e3:7.2f} us | NumPy: {t_np_sm/1e3:7.2f} us | Speedup vs NumPy: {t_np_sm/t_pr_sm:.2f}x")
+    print(f"  RMSNorm  | Nytro: {t_pr_rms/1e3:7.2f} us | NumPy: {t_np_rms/1e3:7.2f} us | Speedup vs NumPy: {t_np_rms/t_pr_rms:.2f}x")
+    print(f"  Softmax  | Nytro: {t_pr_sm/1e3:7.2f} us | NumPy: {t_np_sm/1e3:7.2f} us | Speedup vs NumPy: {t_np_sm/t_pr_sm:.2f}x")
 
     # --- 3c. Vertical 2: Data Pipelines (100,000 f64 + u8 null mask) ---
     n_data = 100_000
@@ -233,8 +233,8 @@ def run_benchmarks():
     t_np_mw = bench(np_masked_wsum, 1_000)
 
     print(f"\n[Vertical 2 — Data Pipelines (N={n_data:,} columnar f64 + u8 validity mask)]")
-    print(f"  Masked Prefix Sum   | PyRattle: {t_pr_mp/1e3:7.2f} us | NumPy: {t_np_mp/1e3:7.2f} us | Speedup vs NumPy: {t_np_mp/t_pr_mp:.2f}x")
-    print(f"  Masked Weighted Sum | PyRattle: {t_pr_mw/1e3:7.2f} us | NumPy: {t_np_mw/1e3:7.2f} us | Speedup vs NumPy: {t_np_mw/t_pr_mw:.2f}x")
+    print(f"  Masked Prefix Sum   | Nytro: {t_pr_mp/1e3:7.2f} us | NumPy: {t_np_mp/1e3:7.2f} us | Speedup vs NumPy: {t_np_mp/t_pr_mp:.2f}x")
+    print(f"  Masked Weighted Sum | Nytro: {t_pr_mw/1e3:7.2f} us | NumPy: {t_np_mw/1e3:7.2f} us | Speedup vs NumPy: {t_np_mw/t_pr_mw:.2f}x")
 
     # --- 3d. Vertical 3: Financial Engines (100,000 fixed-point i64 fills) ---
     n_fin = 100_000
@@ -262,7 +262,7 @@ def run_benchmarks():
 
     print(f"\n[Vertical 3 — Financial Engines (N={n_fin:,} exact i64 fills, overflow-proved)]")
     print(
-        f"  Fixed-Point VWAP | PyRattle (incl. all_in guard): {t_pr_vwap/1e3:6.2f} us | "
+        f"  Fixed-Point VWAP | Nytro (incl. all_in guard): {t_pr_vwap/1e3:6.2f} us | "
         f"NumPy (unchecked): {t_np_vwap/1e3:6.2f} us ({t_np_vwap/t_pr_vwap:.2f}x) | "
         f"Pure Python: {t_py_vwap/1e3:7.1f} us ({t_py_vwap/t_pr_vwap:.0f}x faster!)"
     )
@@ -324,12 +324,12 @@ def run_benchmarks():
     t_py_rle = bench(lambda: py_decode_rle(rle_bytes), 50)
 
     print(f"\n[Vertical 4 — Parsers & Security Codecs (50K Varints & 100 KB RLE Block)]")
-    print(f"  LEB128 Varint Decode | PyRattle: {t_pr_var/1e3:6.2f} us | Pure Python: {t_py_var/1e3:7.1f} us | Speedup: {t_py_var/t_pr_var:.0f}x faster!")
-    print(f"  RLE Block Decompress | PyRattle: {t_pr_rle/1e3:6.2f} us ({(len(expected_rle)/(t_pr_rle/1e9))/1e9:.2f} GB/s) | Pure Python: {t_py_rle/1e3:6.1f} us | Speedup: {t_py_rle/t_pr_rle:.0f}x faster!")
+    print(f"  LEB128 Varint Decode | Nytro: {t_pr_var/1e3:6.2f} us | Pure Python: {t_py_var/1e3:7.1f} us | Speedup: {t_py_var/t_pr_var:.0f}x faster!")
+    print(f"  RLE Block Decompress | Nytro: {t_pr_rle/1e3:6.2f} us ({(len(expected_rle)/(t_pr_rle/1e9))/1e9:.2f} GB/s) | Pure Python: {t_py_rle/1e3:6.1f} us | Speedup: {t_py_rle/t_pr_rle:.0f}x faster!")
 
 
 if __name__ == "__main__":
-    print(f"Running PyRattle v0 live suite on Python {sys.version.split()[0]} + NumPy {np.__version__}")
+    print(f"Running Nytro v0 live suite on Python {sys.version.split()[0]} + NumPy {np.__version__}")
     verify_manifests()
     test_runtime_safety_and_borrow_registry()
     run_benchmarks()

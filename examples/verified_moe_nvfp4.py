@@ -10,7 +10,7 @@ Qwen3-MoE, Mixtral) on Apple Silicon:
                         in 1 single verified kernel (`12x` fewer dispatches per layer vs unfused!).
 """
 
-from pyrattle import (
+from nytro import (
     LocalArray,
     MutSlice,
     Slice,

@@ -4,7 +4,7 @@ Uses Flux liquid element refinements (`all_in`) to formally prove:
 1. `price * qty` NEVER overflows `i64` (exact `i128` interval proof).
 2. Loop accumulators `notional` and `total_vol` NEVER overflow `i64` across up to 1,000,000 fills.
 3. Division by `total_vol` is provably safe (guarded `total_vol > 0`).
-4. Postcondition `ensures(result >= 0)` is formally verified and re-checked by `pyrattle-check`.
+4. Postcondition `ensures(result >= 0)` is formally verified and re-checked by `nytro-check`.
 """
 
 

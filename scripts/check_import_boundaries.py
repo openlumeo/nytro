@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""PyRattle Strict AST Import & Package Boundary Linter (`scripts/check_import_boundaries.py`).
+"""Nytro Strict AST Import & Package Boundary Linter (`scripts/check_import_boundaries.py`).
 
 Inspired by NeuralSplice's `tools/boundaries.py` and LangChain's `lint_imports.sh`:
-Parses every Python file across `python/pyrattle/` and `packages/` via Python's `ast` module
+Parses every Python file across `python/nytro/` and `packages/` via Python's `ast` module
 (rejecting dynamic `importlib.import_module` / `__import__` smuggling of banned modules!) and
-checks Rust TCB isolation in `crates/pyrattle-checker/`:
+checks Rust TCB isolation in `crates/nytro-checker/`:
 
-  1. TCB Isolation: `crates/pyrattle-checker/` MUST have zero external crates and zero
-     references to `pyrattle_cli` / `pyrattle-cli`.
-  2. Zero-Bloat Core Entrypoint: `python/pyrattle/__init__.py` MUST NOT eagerly import heavy
+  1. TCB Isolation: `crates/nytro-checker/` MUST have zero external crates and zero
+     references to `nytro_cli` / `nytro-cli`.
+  2. Zero-Bloat Core Entrypoint: `python/nytro/__init__.py` MUST NOT eagerly import heavy
      optional dependencies (`torch`, `pyarrow`, `polars`, `duckdb`, `transformers`, `vllm`,
      `langchain`, `langchain_core`) at module top level.
-  3. Dependency-Free LLM & Serve Layer: `python/pyrattle/llm/**` and `python/pyrattle/serve.py`
+  3. Dependency-Free LLM & Serve Layer: `python/nytro/llm/**` and `python/nytro/serve.py`
      MUST NOT import `torch`, `pyarrow`, `transformers`, `vllm`, or `langchain`.
-  4. Satellite Lane Isolation: `packages/pyrattle-vllm/` and `packages/langchain-pyrattle/`
-     MUST NOT import sibling satellite packages or private `pyrattle._*` internals.
+  4. Satellite Lane Isolation: `packages/nytro-vllm/` and `packages/langchain-nytro/`
+     MUST NOT import sibling satellite packages or private `nytro._*` internals.
   5. Security Invariant (No Unsafe Deserialization): Zero `pickle`, `marshal`, or `shelve`
-     imports anywhere in `python/pyrattle/` or `packages/`.
+     imports anywhere in `python/nytro/` or `packages/`.
 """
 
 from __future__ import annotations
@@ -115,8 +115,8 @@ def _root_pkg(mod: str) -> str:
 def check_boundaries() -> List[str]:
     violations: List[str] = []
 
-    # Rule 1: Rust TCB Isolation (`crates/pyrattle-checker`)
-    checker_dir = ROOT / "crates" / "pyrattle-checker"
+    # Rule 1: Rust TCB Isolation (`crates/nytro-checker`)
+    checker_dir = ROOT / "crates" / "nytro-checker"
     cargo_toml = (checker_dir / "Cargo.toml").read_text(encoding="utf-8")
     in_deps = False
     for raw in cargo_toml.splitlines():
@@ -127,20 +127,20 @@ def check_boundaries() -> List[str]:
             )
             continue
         if in_deps and s and not s.startswith("#"):
-            violations.append(f"TCB violation: `crates/pyrattle-checker/Cargo.toml` has external dep `{s}`")
+            violations.append(f"TCB violation: `crates/nytro-checker/Cargo.toml` has external dep `{s}`")
     for rs_file in sorted((checker_dir / "src").glob("*.rs")):
         txt = rs_file.read_text(encoding="utf-8")
-        if "pyrattle_cli" in txt or "pyrattle-cli" in txt:
-            violations.append(f"TCB violation: `{rs_file.relative_to(ROOT)}` references `pyrattle-cli`")
+        if "nytro_cli" in txt or "nytro-cli" in txt:
+            violations.append(f"TCB violation: `{rs_file.relative_to(ROOT)}` references `nytro-cli`")
 
-    # Rule 2: Zero-bloat top-level `python/pyrattle/__init__.py`
-    init_py = ROOT / "python" / "pyrattle" / "__init__.py"
+    # Rule 2: Zero-bloat top-level `python/nytro/__init__.py`
+    init_py = ROOT / "python" / "nytro" / "__init__.py"
     for ln, mod in _collect_imports(init_py, top_level_only=True):
         if _root_pkg(mod) in HEAVY_OPTIONAL_ECOSYSTEM:
-            violations.append(f"Core entrypoint bloat: `python/pyrattle/__init__.py:{ln}` eagerly imports `{mod}`")
+            violations.append(f"Core entrypoint bloat: `python/nytro/__init__.py:{ln}` eagerly imports `{mod}`")
 
     # Rule 3: Core `llm/**` and `serve.py` stay dependency-free of heavy ML/data frameworks
-    llm_files = list((ROOT / "python" / "pyrattle" / "llm").rglob("*.py")) + [ROOT / "python" / "pyrattle" / "serve.py"]
+    llm_files = list((ROOT / "python" / "nytro" / "llm").rglob("*.py")) + [ROOT / "python" / "nytro" / "serve.py"]
     for pf in sorted(llm_files):
         for ln, mod in _collect_imports(pf, top_level_only=False):
             if _root_pkg(mod) in HEAVY_OPTIONAL_ECOSYSTEM:
@@ -150,8 +150,8 @@ def check_boundaries() -> List[str]:
     pkg_dir = ROOT / "packages"
     if pkg_dir.is_dir():
         lanes = {
-            "pyrattle-vllm": {"langchain_pyrattle", "langchain", "langchain_core"},
-            "langchain-pyrattle": {"pyrattle_vllm", "vllm"},
+            "nytro-vllm": {"langchain_nytro", "langchain", "langchain_core"},
+            "langchain-nytro": {"nytro_vllm", "vllm"},
         }
         for lane_name, banned_roots in lanes.items():
             lane_path = pkg_dir / lane_name
@@ -163,13 +163,13 @@ def check_boundaries() -> List[str]:
                         violations.append(
                             f"Cross-satellite violation: `{pf.relative_to(ROOT)}:{ln}` imports `{mod}`"
                         )
-                    if mod.startswith("pyrattle._"):
+                    if mod.startswith("nytro._"):
                         violations.append(
                             f"Private API violation: `{pf.relative_to(ROOT)}:{ln}` imports private `{mod}`"
                         )
 
-    # Rule 5: Zero `pickle` / `marshal` / `shelve` anywhere in `python/pyrattle/` or `packages/`
-    all_py: List[Path] = list((ROOT / "python" / "pyrattle").rglob("*.py"))
+    # Rule 5: Zero `pickle` / `marshal` / `shelve` anywhere in `python/nytro/` or `packages/`
+    all_py: List[Path] = list((ROOT / "python" / "nytro").rglob("*.py"))
     if pkg_dir.is_dir():
         all_py.extend(pkg_dir.rglob("*.py"))
     checked_files = 0

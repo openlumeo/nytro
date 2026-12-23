@@ -2,11 +2,11 @@
 """
 End-to-End Adversarial TCB Completeness & External Prover Test Suite (Priority #1).
 
-Proves against the real release `pyrattle-check` binary and real compiled modules:
-1. All 6 production modules pass `pyrattle-check` with `completeness_audited=true`.
+Proves against the real release `nytro-check` binary and real compiled modules:
+1. All 6 production modules pass `nytro-check` with `completeness_audited=true`.
 2. 9 distinct omitted-obligation tamper attacks (each preserving valid `PYVIR_SHA256`
    AND rewriting `OBLIGATIONS <N-1>` to look internally consistent!) are ALL rejected
-   cold by `pyrattle-checker` with `OBLIGATION_OMITTED`.
+   cold by `nytro-checker` with `OBLIGATION_OMITTED`.
 3. External SMT (`--smt` / `--smt-solver`) and Lean 4 (`--lean` / `--lean-bin`)
    runners behave cleanly in skip mode, fail-closed (`--require-external`), valid
    replay (`unsat` count matching), `sat` rejection, truncated-output rejection,
@@ -23,7 +23,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CHECKER = ROOT / "target" / "release" / "pyrattle-check"
+CHECKER = ROOT / "target" / "release" / "nytro-check"
 BUILD = ROOT / "build"
 
 
@@ -307,7 +307,7 @@ def test_fabricated_witness_and_swapping_attacks():
     # 1. OOB x[999] disguised with valid-looking BOUNDS_INT [0, 0] < 1
     p1 = "pyvir v1 module a1\nfn bad(x: Slice[f64]) -> f64 {\n  requires (len(x) >= 1);\n  return x[999];\n}\n"
     c1 = (
-        f"PYRATTLE_CERT v1\nMODULE a1\nPYVIR_SHA256 {sha256_hex(p1)}\n"
+        f"NYTRO_CERT v1\nMODULE a1\nPYVIR_SHA256 {sha256_hex(p1)}\n"
         "FUNC bad OBLIGATIONS 2\n"
         "RULE NON_VACUOUS WITNESS len_x=1 CHECKS len_x>=1\n"
         "RULE BOUNDS_INT x LO 0 HI 0 LEN_MIN 1\n"
@@ -321,7 +321,7 @@ def test_fabricated_witness_and_swapping_attacks():
         "  for i in range(0, n) {\n    s += x[(i + 1)];\n  }\n  return s;\n}\n"
     )
     c2 = (
-        f"PYRATTLE_CERT v1\nMODULE a2\nPYVIR_SHA256 {sha256_hex(p2)}\n"
+        f"NYTRO_CERT v1\nMODULE a2\nPYVIR_SHA256 {sha256_hex(p2)}\n"
         "FUNC bad OBLIGATIONS 3\n"
         "RULE NON_VACUOUS WITNESS len_x=1 CHECKS len_x>=1\n"
         "RULE OVERFLOW_INT add A 0 999999999 B 1 1 TARGET -9223372036854775808 9223372036854775807\n"
@@ -337,7 +337,7 @@ def test_fabricated_witness_and_swapping_attacks():
         "      c[((i * n) + j)] = 0.00000000000000000e0;\n    }\n  }\n  return 0;\n}\n"
     )
     c3 = (
-        f"PYRATTLE_CERT v1\nMODULE a3\nPYVIR_SHA256 {sha256_hex(p3)}\n"
+        f"NYTRO_CERT v1\nMODULE a3\nPYVIR_SHA256 {sha256_hex(p3)}\n"
         "FUNC bad2d OBLIGATIONS 4\n"
         "RULE NON_VACUOUS WITNESS len_c=0,m=1,n=1 CHECKS m>=1;m<=10;n>=1;n<=10\n"
         "RULE OVERFLOW_INT mul A 0 9 B 1 10 TARGET -9223372036854775808 9223372036854775807\n"
@@ -352,7 +352,7 @@ def test_fabricated_witness_and_swapping_attacks():
         "  requires (len(a) >= 1);\n  requires (len(b) == len(a));\n  return (a[0] * b[0]);\n}\n"
     )
     c4 = (
-        f"PYRATTLE_CERT v1\nMODULE a4\nPYVIR_SHA256 {sha256_hex(p4)}\n"
+        f"NYTRO_CERT v1\nMODULE a4\nPYVIR_SHA256 {sha256_hex(p4)}\n"
         "FUNC bad_mul OBLIGATIONS 4\n"
         "RULE NON_VACUOUS WITNESS len_a=1,len_b=1 CHECKS len_a>=1;len_b==len_a\n"
         "RULE BOUNDS_INT a LO 0 HI 0 LEN_MIN 1\n"
@@ -367,7 +367,7 @@ def test_fabricated_witness_and_swapping_attacks():
     # 6. Fabricated DIV_NONZERO_INT on possibly-zero divisor `b`
     p6 = "pyvir v1 module a6\nfn bad_div(a: i64, b: i64) -> i64 {\n  requires (a >= 0);\n  requires (b >= 0);\n  return (a // b);\n}\n"
     c6 = (
-        f"PYRATTLE_CERT v1\nMODULE a6\nPYVIR_SHA256 {sha256_hex(p6)}\n"
+        f"NYTRO_CERT v1\nMODULE a6\nPYVIR_SHA256 {sha256_hex(p6)}\n"
         "FUNC bad_div OBLIGATIONS 2\n"
         "RULE NON_VACUOUS WITNESS a=0,b=0 CHECKS a>=0;b>=0\n"
         "RULE DIV_NONZERO_INT LO 1 HI 10\n"
@@ -377,7 +377,7 @@ def test_fabricated_witness_and_swapping_attacks():
     # 7. Fabricated DIV_NONZERO_F64 on unguarded `1.0 / eps`
     p7 = "pyvir v1 module a7\nfn bad_fdiv(eps: f64) -> f64 {\n  return (1.00000000000000000e0 / eps);\n}\n"
     c7 = (
-        f"PYRATTLE_CERT v1\nMODULE a7\nPYVIR_SHA256 {sha256_hex(p7)}\n"
+        f"NYTRO_CERT v1\nMODULE a7\nPYVIR_SHA256 {sha256_hex(p7)}\n"
         "FUNC bad_fdiv OBLIGATIONS 2\n"
         "RULE NON_VACUOUS WITNESS EMPTY CHECKS NONE\n"
         "RULE DIV_NONZERO_F64 SIGN STRICT_POS\n"
@@ -387,7 +387,7 @@ def test_fabricated_witness_and_swapping_attacks():
     # 8. Fabricated POST_INT lying about ensures (result >= 100)
     p8 = "pyvir v1 module a8\nfn bad_post(n: i64) -> i64 {\n  requires (n >= 0);\n  ensures (result >= 100);\n  return 0;\n}\n"
     c8 = (
-        f"PYRATTLE_CERT v1\nMODULE a8\nPYVIR_SHA256 {sha256_hex(p8)}\n"
+        f"NYTRO_CERT v1\nMODULE a8\nPYVIR_SHA256 {sha256_hex(p8)}\n"
         "FUNC bad_post OBLIGATIONS 2\n"
         "RULE NON_VACUOUS WITNESS n=0 CHECKS n>=0\n"
         "RULE POST_INT OP ge BOUND 0 RET 0 0\n"
@@ -404,7 +404,7 @@ def test_fabricated_witness_and_swapping_attacks():
         "  let n: i64 = len(x);\n  for tid in range(0, n) {\n    out[0] = x[tid];\n  }\n  return n;\n}\n"
     )
     c10 = (
-        f"PYRATTLE_CERT v1\nMODULE a10\nPYVIR_SHA256 {sha256_hex(p10)}\n"
+        f"NYTRO_CERT v1\nMODULE a10\nPYVIR_SHA256 {sha256_hex(p10)}\n"
         "FUNC bad_gpu OBLIGATIONS 4\n"
         "RULE NON_VACUOUS WITNESS len_out=1,len_x=1 CHECKS len_x>=1;len_out==len_x\n"
         "RULE BOUNDS_INT out LO 0 HI 0 LEN_MIN 1\n"
@@ -423,7 +423,7 @@ def test_fabricated_witness_and_swapping_attacks():
     # 12. Hidden shift UB (`x << 99`) smuggled in PyVIR with valid SHA-256
     p12 = "pyvir v1 module a12\nfn bad_shift(x: i64) -> i64 {\n  requires (x >= 0);\n  return (x << 99);\n}\n"
     c12 = (
-        f"PYRATTLE_CERT v1\nMODULE a12\nPYVIR_SHA256 {sha256_hex(p12)}\n"
+        f"NYTRO_CERT v1\nMODULE a12\nPYVIR_SHA256 {sha256_hex(p12)}\n"
         "FUNC bad_shift OBLIGATIONS 1\n"
         "RULE NON_VACUOUS WITNESS x=0 CHECKS x>=0\n"
         "END_FUNC\n"

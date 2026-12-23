@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""PyRattle v0.20.0 (Priority #20 / Option 2): Verified `Q4_K`/`Q6_K`, Qwen2.5 Biases,
-Verified Sampling, Multi-Turn KV-Cache Prefix Reuse & OpenAI-Compatible `pyrattle serve`.
+"""Nytro v0.20.0 (Priority #20 / Option 2): Verified `Q4_K`/`Q6_K`, Qwen2.5 Biases,
+Verified Sampling, Multi-Turn KV-Cache Prefix Reuse & OpenAI-Compatible `nytro serve`.
 
 Verifies all 4 gates:
   Gate 1: Native verified `q4_k_gemv_f32` (asymmetric 4-bit, 5.0 bpp) & `q6_k_gemv_f32`
@@ -10,8 +10,8 @@ Verifies all 4 gates:
           and `vec_add_scaled_f32`) + native `q4_k` layers + `q6_k` LM-head + ChatML formatting.
   Gate 3: Verified deterministic sampling (`temperature`, `top_k`, `top_p`, `repetition_penalty`)
           & multi-turn KV-cache prefix reuse (`prefill_with_prefix_cache` exact logit parity).
-  Gate 4: Live OpenAI-compatible `pyrattle.serve` HTTP server (`/health`, `/v1/models`,
-          non-streaming & SSE `stream=true` `/v1/chat/completions`, `X-PyRattle-Proof-SHA256`
+  Gate 4: Live OpenAI-compatible `nytro.serve` HTTP server (`/health`, `/v1/models`,
+          non-streaming & SSE `stream=true` `/v1/chat/completions`, `X-Nytro-Proof-SHA256`
           cryptographic headers, multi-turn prefix caching, and No-Proof-No-Serve rejection).
 """
 
@@ -38,16 +38,16 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(ROOT / "examples"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 from gguf_loader import (  # noqa: E402
     GGML_TYPE_Q4_K,
     GGML_TYPE_Q6_K,
     GGUFTokenizer,
-    convert_tensor_to_pyrattle_q4_k,
-    convert_tensor_to_pyrattle_q6_k,
+    convert_tensor_to_nytro_q4_k,
+    convert_tensor_to_nytro_q6_k,
     dequant_ggml_rows,
 )
-from pyrattle.serve import VerifiedLLMServer, audit_proof_certificate  # noqa: E402
+from nytro.serve import VerifiedLLMServer, audit_proof_certificate  # noqa: E402
 from verified_llama import (  # noqa: E402
     LLaMA3Config,
     VerifiedLLaMA3Model,
@@ -62,8 +62,8 @@ from verified_llama import (  # noqa: E402
 
 
 def _build_mod(src_py: Path, out_dir: str, backend: str) -> Any:
-    cli = pyrattle._bin_path("pyrattle")
-    rt = pyrattle._runtime_lib_path()
+    cli = nytro._bin_path("nytro")
+    rt = nytro._runtime_lib_path()
     os.makedirs(out_dir, exist_ok=True)
     proc = subprocess.run(
         [cli, "build", str(src_py), "--out-dir", out_dir, "--backend", backend, "--runtime-lib", rt],
@@ -93,19 +93,19 @@ def _parse_vm_arg(item: Dict[str, Any]) -> Any:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Verify Q4_K/Q6_K, Qwen2.5, sampling, prefix cache, and pyrattle serve")
+    parser = argparse.ArgumentParser(description="Verify Q4_K/Q6_K, Qwen2.5, sampling, prefix cache, and nytro serve")
     parser.add_argument("--require-gpu", action="store_true", help="Require live Apple Silicon Metal GPU execution")
     parser.add_argument("--require-http", action="store_true", help="Require live TCP localhost HTTP socket")
     args = parser.parse_args()
 
-    cli = pyrattle._bin_path("pyrattle")
+    cli = nytro._bin_path("nytro")
     src_py = ROOT / "examples" / "ml_llama3_verified.py"
     is_apple_arm = platform.system() == "Darwin" and platform.machine() == "arm64"
     live_backend = "metal" if is_apple_arm else "c"
 
-    print(f"=== PyRattle v0.20.0 (Priority #20 / Option 2): Q4_K/Q6_K, Qwen2.5 & `pyrattle serve` ({live_backend}) ===")
+    print(f"=== Nytro v0.20.0 (Priority #20 / Option 2): Q4_K/Q6_K, Qwen2.5 & `nytro serve` ({live_backend}) ===")
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v20_q4k_serve_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="nytro_v20_q4k_serve_") as tmp:
         c_dir = os.path.join(tmp, "c11")
         rs_dir = os.path.join(tmp, "rust")
         mtl_dir = os.path.join(tmp, "metal")
@@ -115,7 +115,7 @@ def main() -> None:
         live_dir = mtl_dir if live_backend == "metal" else c_dir
 
         if args.require_gpu:
-            tel = mod_live.__pyrattle_metal_info__()
+            tel = mod_live.__nytro_metal_info__()
             assert tel.get("available", False), f"Metal GPU unavailable: {tel}"
             assert "q4_k_gemv_f32" in tel["gpu_kernels"] and "q6_k_gemv_f32" in tel["gpu_kernels"]
 
@@ -152,9 +152,9 @@ def main() -> None:
         raw_q4k[:, :, 2:4] = np.array([0.02], dtype=np.float16).view(np.uint8)
         raw_q4k_flat = raw_q4k.reshape(-1)
         ref_q4k = dequant_ggml_rows(raw_q4k_flat, GGML_TYPE_Q4_K, m_t, k_t)
-        wq4k, ws4k, wm4k = convert_tensor_to_pyrattle_q4_k(raw_q4k_flat, GGML_TYPE_Q4_K, m_t, k_t)
+        wq4k, ws4k, wm4k = convert_tensor_to_nytro_q4_k(raw_q4k_flat, GGML_TYPE_Q4_K, m_t, k_t)
         x_t = rng.standard_normal(k_t).astype(np.float32)
-        out_q4k = pyrattle.aligned_empty((m_t,), np.float32)
+        out_q4k = nytro.aligned_empty((m_t,), np.float32)
         mod_live.q4_k_gemv_f32(wq4k, ws4k, wm4k, x_t, out_q4k)
         ref_dot_q4k = ref_q4k @ x_t
         err_ggml_q4k = float(np.max(np.abs(out_q4k - ref_dot_q4k) / np.maximum(1.0, np.abs(ref_dot_q4k))))
@@ -168,8 +168,8 @@ def main() -> None:
         raw_q6k[:, :, 208:210] = np.array([0.03], dtype=np.float16).view(np.uint8)
         raw_q6k_flat = raw_q6k.reshape(-1)
         ref_q6k = dequant_ggml_rows(raw_q6k_flat, GGML_TYPE_Q6_K, m_t, k_t)
-        wql, wqh, ws6k = convert_tensor_to_pyrattle_q6_k(raw_q6k_flat, GGML_TYPE_Q6_K, m_t, k_t)
-        out_q6k = pyrattle.aligned_empty((m_t,), np.float32)
+        wql, wqh, ws6k = convert_tensor_to_nytro_q6_k(raw_q6k_flat, GGML_TYPE_Q6_K, m_t, k_t)
+        out_q6k = nytro.aligned_empty((m_t,), np.float32)
         mod_live.q6_k_gemv_f32(wql, wqh, ws6k, x_t, out_q6k)
         ref_dot_q6k = ref_q6k @ x_t
         err_ggml_q6k = float(np.max(np.abs(out_q6k - ref_dot_q6k) / np.maximum(1.0, np.abs(ref_dot_q6k))))
@@ -188,12 +188,12 @@ def main() -> None:
 
         # Benchmark `[4096, 4096]` q4_k and q6_k on live backend
         bw_raw = rng.standard_normal((4096, 4096)).astype(np.float32)
-        bx = pyrattle.aligned_empty((4096,), np.float32)
+        bx = nytro.aligned_empty((4096,), np.float32)
         bx[:] = rng.standard_normal(4096).astype(np.float32)
-        by = pyrattle.aligned_empty((4096,), np.float32)
+        by = nytro.aligned_empty((4096,), np.float32)
         b_q4k = pack_q4_k(bw_raw)
         b_q6k = pack_q6_k(bw_raw)
-        with pyrattle.metal_pin(mod_live, *b_q4k, *b_q6k, bx, by):
+        with nytro.metal_pin(mod_live, *b_q4k, *b_q6k, bx, by):
             for _ in range(3):
                 mod_live.q4_k_gemv_f32(*b_q4k, bx, by)
                 mod_live.q6_k_gemv_f32(*b_q6k, bx, by)
@@ -224,9 +224,9 @@ def main() -> None:
             for name in ("wq", "wk", "wv", "wo", "wgate", "wup", "wdown"):
                 w_ref = dequant_q4_0_ref(ly.pop(f"{name}_q4"), ly.pop(f"{name}_s"))
                 ly[f"{name}_q4"], ly[f"{name}_s"], ly[f"{name}_m"] = pack_q4_k(w_ref)
-            ly["bq"] = pyrattle.aligned_empty((cfg.dim,), np.float32)
-            ly["bk"] = pyrattle.aligned_empty((cfg.kv_dim,), np.float32)
-            ly["bv"] = pyrattle.aligned_empty((cfg.kv_dim,), np.float32)
+            ly["bq"] = nytro.aligned_empty((cfg.dim,), np.float32)
+            ly["bk"] = nytro.aligned_empty((cfg.kv_dim,), np.float32)
+            ly["bv"] = nytro.aligned_empty((cfg.kv_dim,), np.float32)
             ly["bq"][:] = rng.standard_normal(cfg.dim).astype(np.float32) * 0.25
             ly["bk"][:] = rng.standard_normal(cfg.kv_dim).astype(np.float32) * 0.25
             ly["bv"][:] = rng.standard_normal(cfg.kv_dim).astype(np.float32) * 0.25
@@ -243,9 +243,9 @@ def main() -> None:
         # Also test Qwen2.5 biases inside `prefill()` 2D path (`add_bias_2d_f32`) on a `q4_0`+bias model!
         qwen_b = VerifiedLLaMA3Model(cfg, mod_live, mode="q4_0", seed=2003)
         for ly in qwen_b.layers:
-            ly["bq"] = pyrattle.aligned_empty((cfg.dim,), np.float32)
-            ly["bk"] = pyrattle.aligned_empty((cfg.kv_dim,), np.float32)
-            ly["bv"] = pyrattle.aligned_empty((cfg.kv_dim,), np.float32)
+            ly["bq"] = nytro.aligned_empty((cfg.dim,), np.float32)
+            ly["bk"] = nytro.aligned_empty((cfg.kv_dim,), np.float32)
+            ly["bv"] = nytro.aligned_empty((cfg.kv_dim,), np.float32)
             ly["bq"][:] = rng.standard_normal(cfg.dim).astype(np.float32) * 0.3
             ly["bk"][:] = rng.standard_normal(cfg.kv_dim).astype(np.float32) * 0.3
             ly["bv"][:] = rng.standard_normal(cfg.kv_dim).astype(np.float32) * 0.3
@@ -302,9 +302,9 @@ def main() -> None:
         )
 
         # =====================================================================
-        # Gate 4: Live OpenAI-Compatible `pyrattle.serve` HTTP Server + Proofs
+        # Gate 4: Live OpenAI-Compatible `nytro.serve` HTTP Server + Proofs
         # =====================================================================
-        print("[Gate 4/4] Live OpenAI-compatible `pyrattle.serve` (JSON + SSE + proof headers + No-Proof-No-Serve)...")
+        print("[Gate 4/4] Live OpenAI-compatible `nytro.serve` (JSON + SSE + proof headers + No-Proof-No-Serve)...")
         cert_path = os.path.join(live_dir, "ml_llama3_verified.pyrcert")
         pyvir_path = os.path.join(live_dir, "ml_llama3_verified.pyvir")
         proof_meta = audit_proof_certificate(cert_path, pyvir_path, mod_live)
@@ -322,7 +322,7 @@ def main() -> None:
             rejected_serve = True
         assert rejected_serve, "No-Proof-No-Serve failed to reject forged certificate!"
 
-        os.environ["PYRATTLE_SERVE_QUIET"] = "1"
+        os.environ["NYTRO_SERVE_QUIET"] = "1"
         qwen_b.reset_kv_cache()
         srv = VerifiedLLMServer(
             qwen_b,
@@ -368,8 +368,8 @@ def main() -> None:
         def _check_endpoints(mode_fn: Any) -> Any:
             st, hd, bd = mode_fn("GET", "/health", b"")
             assert st == 200
-            assert hd["X-PyRattle-Proof-SHA256"] == proof_meta["pyvir_sha256"]
-            assert hd["X-PyRattle-Cert-Verified"] == "true"
+            assert hd["X-Nytro-Proof-SHA256"] == proof_meta["pyvir_sha256"]
+            assert hd["X-Nytro-Cert-Verified"] == "true"
             health = json.loads(bd.decode("utf-8"))
             assert health["status"] == "ok" and health["obligations"] == proof_meta["obligations"]
 
@@ -388,10 +388,10 @@ def main() -> None:
                 }
             ).encode("utf-8")
             st, hd, bd = mode_fn("POST", "/v1/chat/completions", payload1)
-            assert st == 200 and hd["X-PyRattle-Proof-SHA256"] == proof_meta["pyvir_sha256"]
+            assert st == 200 and hd["X-Nytro-Proof-SHA256"] == proof_meta["pyvir_sha256"]
             body1 = json.loads(bd.decode("utf-8"))
             assert body1["object"] == "chat.completion" and body1["usage"]["completion_tokens"] >= 1
-            assert body1["pyrattle_proof"]["pyvir_sha256"] == proof_meta["pyvir_sha256"]
+            assert body1["nytro_proof"]["pyvir_sha256"] == proof_meta["pyvir_sha256"]
 
             payload2 = json.dumps(
                 {
@@ -409,13 +409,13 @@ def main() -> None:
             ).encode("utf-8")
             st, hd, bd = mode_fn("POST", "/v1/chat/completions", payload2)
             assert st == 200 and "text/event-stream" in hd["Content-Type"]
-            assert hd["X-PyRattle-Proof-SHA256"] == proof_meta["pyvir_sha256"]
+            assert hd["X-Nytro-Proof-SHA256"] == proof_meta["pyvir_sha256"]
             sse_text = bd.decode("utf-8")
             data_lines = [ln[6:] for ln in sse_text.splitlines() if ln.startswith("data: ")]
             assert data_lines[-1] == "[DONE]"
             final_evt = json.loads(data_lines[-2])
             assert final_evt["usage"]["prefix_cached_tokens"] > 0
-            assert final_evt["pyrattle_proof"]["cert_verified"] is True
+            assert final_evt["nytro_proof"]["cert_verified"] is True
             return len(data_lines) - 1, final_evt["usage"]["prefix_cached_tokens"]
 
         http_mode = "tcp"
@@ -446,10 +446,10 @@ def main() -> None:
 
         print(
             f"  PASS: Live HTTP ({http_mode}) `/health`, `/v1/models`, JSON + SSE streaming ({n_chunks} events, "
-            f"prefix_cached={cached_n} toks), `X-PyRattle-Proof-SHA256` verified, forged cert refused"
+            f"prefix_cached={cached_n} toks), `X-Nytro-Proof-SHA256` verified, forged cert refused"
         )
 
-    print("ALL 4 PRIORITY #20 Q4_K/Q6_K, QWEN2.5 & `pyrattle serve` GATES PASSED!")
+    print("ALL 4 PRIORITY #20 Q4_K/Q6_K, QWEN2.5 & `nytro serve` GATES PASSED!")
 
 
 if __name__ == "__main__":

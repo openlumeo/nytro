@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Zero-dependency PEP 427 wheel & PEP 625 sdist builder for PyRattle satellite packages.
+"""Zero-dependency PEP 427 wheel & PEP 625 sdist builder for Nytro satellite packages.
 
 Builds reproducible pure-Python `py3-none-any` wheels and `.tar.gz` sdists for:
-  - `packages/pyrattle-vllm` (`pyrattle_vllm`)
-  - `packages/langchain-pyrattle` (`langchain_pyrattle`)
+  - `packages/nytro-vllm` (`nytro_vllm`)
+  - `packages/langchain-nytro` (`langchain_nytro`)
 
 Outputs into `dist/` and updates `dist/SHA256SUMS.txt`.
 """
@@ -26,15 +26,15 @@ FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
 
 SATELLITES = [
     {
-        "dir": ROOT / "packages" / "pyrattle-vllm",
-        "dist_name": "pyrattle-vllm",
-        "pkg_name": "pyrattle_vllm",
-        "entry_points": "[vllm.general_plugins]\npyrattle_verified_ops = pyrattle_vllm:register\n",
+        "dir": ROOT / "packages" / "nytro-vllm",
+        "dist_name": "nytro-vllm",
+        "pkg_name": "nytro_vllm",
+        "entry_points": "[vllm.general_plugins]\nnytro_verified_ops = nytro_vllm:register\n",
     },
     {
-        "dir": ROOT / "packages" / "langchain-pyrattle",
-        "dist_name": "langchain-pyrattle",
-        "pkg_name": "langchain_pyrattle",
+        "dir": ROOT / "packages" / "langchain-nytro",
+        "dist_name": "langchain-nytro",
+        "pkg_name": "langchain_nytro",
         "entry_points": "",
     },
 ]
@@ -105,7 +105,7 @@ def build_satellite(spec: Dict[str, object], out_dir: Path) -> Tuple[Path, Path]
         records.append(_zip_write(zf, f"{dist_info}/METADATA", metadata_bytes))
         wheel_meta = (
             "Wheel-Version: 1.0\n"
-            "Generator: pyrattle-build-satellites\n"
+            "Generator: nytro-build-satellites\n"
             "Root-Is-Purelib: true\n"
             "Tag: py3-none-any\n"
         ).encode("utf-8")

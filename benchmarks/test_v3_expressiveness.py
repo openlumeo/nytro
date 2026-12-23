@@ -10,9 +10,9 @@ Verifies end-to-end:
    Active Borrow Registry aliasing trap on `f32`/`i32` + scalar `i32` overflow rejection.
 3. Zero-copy DLPack `float32`/`int32` + Apache Arrow `'f'`/`'i'` PyCapsules.
 4. Automated 150-case Safe `PyVIR` VM Oracle differential fuzzing on `f32` & `i32` kernels.
-5. Native `import pyrattle` `@verified` auto-discovery of referenced `@verified` helper functions.
+5. Native `import nytro` `@verified` auto-discovery of referenced `@verified` helper functions.
 6. Soundness rejections: recursive helpers (`RECURSIVE_CALL`) and div-by-zero inside helpers.
-7. Clean packaging & console script entrypoints (`pyproject.toml`, `pyrattle._cli`).
+7. Clean packaging & console script entrypoints (`pyproject.toml`, `nytro._cli`).
 """
 
 import ctypes
@@ -28,9 +28,9 @@ from pathlib import Path
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "target" / "release" / "pyrattle"
-CHECKER = ROOT / "target" / "release" / "pyrattle-check"
-RUNTIME = ROOT / "target" / "release" / "libpyrattle_runtime.a"
+CLI = ROOT / "target" / "release" / "nytro"
+CHECKER = ROOT / "target" / "release" / "nytro-check"
+RUNTIME = ROOT / "target" / "release" / "libnytro_runtime.a"
 BUILD = ROOT / "build"
 
 sys.path.insert(0, str(ROOT / "python"))
@@ -206,7 +206,7 @@ def test_live_f32_and_i32_execution():
         _ = x * r_inv * w
     t_np = (time.perf_counter() - t0) * 1e6 / iters
     print(
-        f"  [PASS] rmsnorm_f32 (N=65,536 f32, Higham f64 SIMD): PyRattle={t_pyr:.2f} us | "
+        f"  [PASS] rmsnorm_f32 (N=65,536 f32, Higham f64 SIMD): Nytro={t_pyr:.2f} us | "
         f"NumPy={t_np:.2f} us ({t_np / t_pyr:.2f}x)"
     )
 
@@ -334,9 +334,9 @@ def test_vm_differential_fuzzing():
 
 
 def test_python_decorator_auto_helpers_and_negative_cases():
-    print("\n=== 5. Native `import pyrattle` Auto-Helper Discovery & Negative Soundness Checks ===")
-    import pyrattle
-    from pyrattle import MutSlice, Slice, VerificationError, ensures, exp, f32, i64, requires, verified
+    print("\n=== 5. Native `import nytro` Auto-Helper Discovery & Negative Soundness Checks ===")
+    import nytro
+    from nytro import MutSlice, Slice, VerificationError, ensures, exp, f32, i64, requires, verified
 
     @verified
     def my_silu(x: f32) -> f32:
@@ -368,7 +368,7 @@ def test_python_decorator_auto_helpers_and_negative_cases():
     assert cnt == 4
     ref = np.clip(arr / (np.float32(1.0) + np.exp(-arr)), np.float32(-1.5), np.float32(1.5))
     assert np.allclose(out, ref, rtol=1e-5)
-    chk = pyrattle.verify_certificate(fused_act_f32)
+    chk = nytro.verify_certificate(fused_act_f32)
     assert "witnesses_bound=true" in chk
     print(f"  [PASS] `@verified` auto-discovered & inlined `my_silu` + `my_clip` -> {chk}")
 
@@ -399,16 +399,16 @@ def test_python_decorator_auto_helpers_and_negative_cases():
         print("  [PASS] Unsafe division inside inlined helper caught (`DIV_BY_ZERO`)")
 
     # Packaging & CLI entrypoint check
-    print("\n=== 6. Packaging (`pyproject.toml` + `pyrattle._cli`) Check ===")
-    import pyrattle._cli as cli_mod
+    print("\n=== 6. Packaging (`pyproject.toml` + `nytro._cli`) Check ===")
+    import nytro._cli as cli_mod
 
-    assert tuple(int(x) for x in pyrattle.__version__.split(".")) >= (0, 6, 0)
-    assert Path(pyrattle._bin_path("pyrattle")).is_file()
-    assert Path(pyrattle._bin_path("pyrattle-check")).is_file()
-    assert Path(pyrattle._bin_path("pyrattle-mcp")).is_file()
-    assert Path(pyrattle._runtime_lib_path()).is_file()
+    assert tuple(int(x) for x in nytro.__version__.split(".")) >= (0, 6, 0)
+    assert Path(nytro._bin_path("nytro")).is_file()
+    assert Path(nytro._bin_path("nytro-check")).is_file()
+    assert Path(nytro._bin_path("nytro-mcp")).is_file()
+    assert Path(nytro._runtime_lib_path()).is_file()
     assert callable(cli_mod.main_cli) and callable(cli_mod.main_check) and callable(cli_mod.main_mcp)
-    print(f"  [PASS] pyrattle v{pyrattle.__version__} package, binaries & CLI entrypoints verified")
+    print(f"  [PASS] nytro v{nytro.__version__} package, binaries & CLI entrypoints verified")
 
 
 if __name__ == "__main__":

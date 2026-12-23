@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Live Track 3 (`v2`) Verification & Benchmark Suite:
 1. Multi-Target Verified GPU Compilation (`gpu_ml_kernels.py` -> `.metal`, `.ptx` sm_90,
-   `.lean`, `.pyrcert`, macOS `Metal.framework` host binary) + independent `pyrattle-check`!
+   `.lean`, `.pyrcert`, macOS `Metal.framework` host binary) + independent `nytro-check`!
 2. Adversarial GPU Data Race Rejection (`bad_gpu_race.py` -> `GPU_WRITE_RACE` rejected cold!).
 3. Verified 2D Matrix-Multiply (`ml_matmul_exo.py` via `BOUNDS_2D`) exactness vs NumPy `@` +
    live performance benchmark vs pure Python + `PyVIR` VM differential check + Lean 4 export!
@@ -17,23 +17,23 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD_DIR = os.path.join(ROOT, "build")
 GPU_DIR = os.path.join(BUILD_DIR, "gpu")
-PYRATTLE_BIN = os.path.join(ROOT, "target", "release", "pyrattle")
-CHECKER_BIN = os.path.join(ROOT, "target", "release", "pyrattle-check")
-RUNTIME_LIB = os.path.join(ROOT, "target", "release", "libpyrattle_runtime.a")
+NYTRO_BIN = os.path.join(ROOT, "target", "release", "nytro")
+CHECKER_BIN = os.path.join(ROOT, "target", "release", "nytro-check")
+RUNTIME_LIB = os.path.join(ROOT, "target", "release", "libnytro_runtime.a")
 sys.path.insert(0, BUILD_DIR)
 
 
 def main():
     print("=== 1. Track 3 Multi-Target Verified GPU Compiler (Apple Metal + NVIDIA Hopper PTX + Lean 4) ===")
     res = subprocess.run(
-        [PYRATTLE_BIN, "gpu-build", os.path.join(ROOT, "examples/gpu_ml_kernels.py"), "--out-dir", GPU_DIR],
+        [NYTRO_BIN, "gpu-build", os.path.join(ROOT, "examples/gpu_ml_kernels.py"), "--out-dir", GPU_DIR],
         capture_output=True,
         text=True,
         check=True,
     )
     print(res.stdout.strip())
 
-    # Independently check the GPU `.pyrcert` (including `RULE GPU_RACE_FREE`) via `pyrattle-check`!
+    # Independently check the GPU `.pyrcert` (including `RULE GPU_RACE_FREE`) via `nytro-check`!
     chk = subprocess.run(
         [
             CHECKER_BIN,
@@ -68,7 +68,7 @@ def main():
     # Also build & test the CPU `.abi3.so` for `gpu_ml_kernels.py` against NumPy!
     subprocess.run(
         [
-            PYRATTLE_BIN,
+            NYTRO_BIN,
             "build",
             os.path.join(ROOT, "examples/gpu_ml_kernels.py"),
             "--out-dir",
@@ -98,13 +98,13 @@ def main():
         _ = (g / (1.0 + np.exp(-g))) * u
     t_np = (time.perf_counter_ns() - t0) / 500
     print(
-        f"  [PASS] SwiGLU CPU `.abi3.so` exact vs NumPy: PyRattle={t_pr/1e3:.2f} us | "
+        f"  [PASS] SwiGLU CPU `.abi3.so` exact vs NumPy: Nytro={t_pr/1e3:.2f} us | "
         f"NumPy={t_np/1e3:.2f} us ({t_np/t_pr:.2f}x faster!)"
     )
 
     print("\n=== 2. Adversarial GPU Data-Race Rejection (`bad_gpu_race.py`) ===")
     bad = subprocess.run(
-        [PYRATTLE_BIN, "gpu-build", os.path.join(ROOT, "examples/negative/bad_gpu_race.py"), "--out-dir", GPU_DIR],
+        [NYTRO_BIN, "gpu-build", os.path.join(ROOT, "examples/negative/bad_gpu_race.py"), "--out-dir", GPU_DIR],
         capture_output=True,
         text=True,
     )
@@ -115,7 +115,7 @@ def main():
     print("\n=== 3. Verified 2D Cache-Blocked Matrix-Multiply (`ml_matmul_exo.py` via `BOUNDS_2D`) ===")
     mm_build = subprocess.run(
         [
-            PYRATTLE_BIN,
+            NYTRO_BIN,
             "build",
             os.path.join(ROOT, "examples/ml_matmul_exo.py"),
             "--out-dir",

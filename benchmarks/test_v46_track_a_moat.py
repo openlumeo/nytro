@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v2.7.0 Track-A Moat Verification Suite (`test_v46_track_a_moat.py`):
+"""Nytro v2.7.0 Track-A Moat Verification Suite (`test_v46_track_a_moat.py`):
 
 Covers Priority #2 (Production LLM `FP_FINITE` closure) and Priority #3 (TCB-bound
 Certified `PyVIR -> C11` Translation Validation over 2D/3D strides, bit-ops & loops):
@@ -10,7 +10,7 @@ Certified `PyVIR -> C11` Translation Validation over 2D/3D strides, bit-ops & lo
   Gate 2: Certified `PyVIR -> C11` TV (`validate_pyvir_to_c11(..., out_tv_json=...)`) across
           `verified_llm_finite` (5 funcs, 62 VCs) and full `ml_llama3_verified` (28+ funcs, 297+ VCs:
           189+ expressions including 2D/3D strides & q4_0 bit-ops + 108+ loop bounds), independently
-          re-verified inside the zero-dependency Rust `pyrattle-check --tv --c-src` TCB.
+          re-verified inside the zero-dependency Rust `nytro-check --tv --c-src` TCB.
   Gate 3: Adversarial tamper red-team: 1-byte tamper of `_abi3.c` rejected with `TV_C11_TAMPERED`,
           and 1-byte tamper of `.tv.smt2` rejected with `TV_SMT2_TAMPERED`.
 """
@@ -29,12 +29,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import numpy as np  # noqa: E402
-import pyrattle  # noqa: E402
-from pyrattle.llm.verified_llama import dequant_q4_0_ref, pack_q4_0  # noqa: E402
-from pyrattle.translation_validation import validate_pyvir_to_c11  # noqa: E402
+import nytro  # noqa: E402
+from nytro.llm.verified_llama import dequant_q4_0_ref, pack_q4_0  # noqa: E402
+from nytro.translation_validation import validate_pyvir_to_c11  # noqa: E402
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 Z3_BIN = shutil.which("z3") or "/opt/homebrew/bin/z3"
 
 
@@ -48,10 +48,10 @@ def _load_mod(so_path: Path, name: str):
 
 def gate_1_production_llm_fp_finite() -> None:
     print("=== Gate 1: Production LLM `FP_FINITE` Proofs (max-dominance + stable SiLU) ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v46_g1_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v46_g1_") as td:
         out = Path(td)
         subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(ROOT / "examples" / "verified_llm_finite.py"),
+            [str(NYTRO_BIN), "build", str(ROOT / "examples" / "verified_llm_finite.py"),
              "--out-dir", str(out), "--backend", "c"],
             capture_output=True, text=True, check=True,
         )
@@ -114,7 +114,7 @@ def gate_1_production_llm_fp_finite() -> None:
         # 6. Red-team: swapped sign `exp(m_new - s)` MUST be rejected with FP_NON_FINITE!
         bad_src = out / "bad_exp.py"
         bad_src.write_text(
-            "from pyrattle import verified, requires, ensures, finite, Slice, MutSlice, f32, i64, exp\n"
+            "from nytro import verified, requires, ensures, finite, Slice, MutSlice, f32, i64, exp\n"
             "@verified\n"
             "def bad_softmax(x: Slice[f32], out: MutSlice[f32]) -> i64:\n"
             "    requires(len(x) >= 1)\n"
@@ -130,7 +130,7 @@ def gate_1_production_llm_fp_finite() -> None:
             encoding="utf-8",
         )
         r = subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(bad_src), "--out-dir", str(out / "bad_out"), "--backend", "c"],
+            [str(NYTRO_BIN), "build", str(bad_src), "--out-dir", str(out / "bad_out"), "--backend", "c"],
             capture_output=True, text=True,
         )
         assert r.returncode != 0 and "FP_NON_FINITE" in (r.stdout + r.stderr), r.stdout + r.stderr
@@ -142,7 +142,7 @@ def gate_2_and_3_tcb_bound_tv_and_tamper() -> None:
     if not os.path.exists(Z3_BIN):
         print("  [SKIP] z3 not found")
         return
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v46_tv_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v46_tv_") as td:
         out = Path(td)
         for mod_name, rel_path, min_exprs, min_loops in (
             ("verified_llm_finite", "examples/verified_llm_finite.py", 40, 16),
@@ -150,7 +150,7 @@ def gate_2_and_3_tcb_bound_tv_and_tamper() -> None:
         ):
             sub = out / mod_name
             subprocess.run(
-                [str(PYRATTLE_BIN), "build", str(ROOT / rel_path), "--out-dir", str(sub), "--backend", "c"],
+                [str(NYTRO_BIN), "build", str(ROOT / rel_path), "--out-dir", str(sub), "--backend", "c"],
                 capture_output=True, text=True, check=True,
             )
             tv_json = sub / f"{mod_name}.tv.json"
@@ -162,7 +162,7 @@ def gate_2_and_3_tcb_bound_tv_and_tamper() -> None:
             assert rep.expressions_proved_unsat >= min_exprs, rep
             assert rep.loop_bounds_proved_unsat >= min_loops, rep
 
-            # Independently verify inside zero-dependency Rust `pyrattle-check --tv`!
+            # Independently verify inside zero-dependency Rust `nytro-check --tv`!
             chk = subprocess.run(
                 [
                     str(CHECK_BIN),

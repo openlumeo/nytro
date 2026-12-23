@@ -6,7 +6,7 @@ Proves:
    GQA + KV-Cache Chunked Prefill / Speculative Decode, Pre-Allocated KV-Cache Decode) compile on
    BOTH `--backend c` (4x64 NEON block-tiled FlashAttention-2 + LPT work-stealing) AND
    `--backend rust` (direct un-tiled verified reference), pass independent foundational
-   `pyrattle-check` (`obligations=51`, `witnesses_bound=true`), and emit `RULE DIV_BOUND` +
+   `nytro-check` (`obligations=51`, `witnesses_bound=true`), and emit `RULE DIV_BOUND` +
    Lean 4 `Nat.div_lt_of_lt_mul` theorems!
 2. Numerical exactness vs `f64` NumPy reference across LLaMA-3 8B GQA (`32Q/8KV`), MQA (`4Q/1KV`),
    `D=300` (>256 stack fallback), KV-cache chunked prefill (`past_len > 0`, `T_kv > past_len + T_q`),
@@ -38,13 +38,13 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build"
-CLI = ROOT / "target" / "release" / "pyrattle"
-CHECKER = ROOT / "target" / "release" / "pyrattle-check"
-RT_RUST = ROOT / "target" / "release" / "libpyrattle_runtime.a"
+CLI = ROOT / "target" / "release" / "nytro"
+CHECKER = ROOT / "target" / "release" / "nytro-check"
+RT_RUST = ROOT / "target" / "release" / "libnytro_runtime.a"
 sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(BUILD_DIR))
 
-import pyrattle
+import nytro
 
 
 def load_mod(name: str, so_path: Path):
@@ -91,7 +91,7 @@ def ref_gqa_attention(
 
 def test_build_tcb_and_lean4(tmp: Path):
     print("=== 1. Build `examples/ml_flash_attention_v2.py` (C11 Tiled FA2 & Rust) + TCB + Lean 4 ===")
-    py_inc = pyrattle._python_include_dir()
+    py_inc = nytro._python_include_dir()
     c_cmd = [
         str(CLI),
         "build",
@@ -150,9 +150,9 @@ def test_build_tcb_and_lean4(tmp: Path):
 
     mc = load_mod("ml_flash_attention_v2", BUILD_DIR / "ml_flash_attention_v2.abi3.so")
     mr = load_mod("ml_flash_attention_v2", r_dir / "ml_flash_attention_v2.abi3.so")
-    assert mc.__pyrattle_manifest__()["backend"] == "c11"
-    assert mr.__pyrattle_manifest__()["backend"] == "rust"
-    assert mc.__pyrattle_manifest__()["pyvir_sha256"] == mr.__pyrattle_manifest__()["pyvir_sha256"]
+    assert mc.__nytro_manifest__()["backend"] == "c11"
+    assert mr.__nytro_manifest__()["backend"] == "rust"
+    assert mc.__nytro_manifest__()["pyvir_sha256"] == mr.__nytro_manifest__()["pyvir_sha256"]
     print(
         f"  [PASS] Cross-backend build: C11 FA2={(BUILD_DIR / 'ml_flash_attention_v2.abi3.so').stat().st_size/1024:.1f} KiB "
         f"vs Rust={(r_dir / 'ml_flash_attention_v2.abi3.so').stat().st_size/1024:.1f} KiB"
@@ -324,7 +324,7 @@ def test_adversarial_red_team(tmp: Path):
             "gqa_missing_mul_contract",
             "OUT_OF_BOUNDS",
             """
-from pyrattle import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
+from nytro import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
 @verified
 def bad_gqa_no_mul(q: Slice3D[f32], k: Slice3D[f32], kv_groups: i64) -> f32:
     requires(dim0(q) >= 1)
@@ -345,7 +345,7 @@ def bad_gqa_no_mul(q: Slice3D[f32], k: Slice3D[f32], kv_groups: i64) -> f32:
             "gqa_wrong_divisor_too_small",
             "OUT_OF_BOUNDS",
             """
-from pyrattle import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
+from nytro import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
 @verified
 def bad_gqa_div2(q: Slice3D[f32], k: Slice3D[f32]) -> f32:
     requires(dim0(q) >= 1)
@@ -366,7 +366,7 @@ def bad_gqa_div2(q: Slice3D[f32], k: Slice3D[f32]) -> f32:
             "vacuous_gqa_nonlinear_spec",
             "SPEC_VACUOUS",
             """
-from pyrattle import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
+from nytro import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
 @verified
 def vacuous_gqa(q: Slice3D[f32], k: Slice3D[f32], kv_groups: i64) -> f32:
     requires(dim0(q) == 5)
@@ -384,7 +384,7 @@ def vacuous_gqa(q: Slice3D[f32], k: Slice3D[f32], kv_groups: i64) -> f32:
             "kvcache_causal_off_by_one",
             "OUT_OF_BOUNDS",
             """
-from pyrattle import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
+from nytro import verified, requires, Slice3D, f32, i64, dim0, dim1, dim2
 @verified
 def bad_kv_offset(q: Slice3D[f32], k: Slice3D[f32], past_len: i64) -> f32:
     requires(dim0(q) >= 1)
@@ -406,7 +406,7 @@ def bad_kv_offset(q: Slice3D[f32], k: Slice3D[f32], past_len: i64) -> f32:
             "gqa_kv_head_parallel_write_race",
             "PAR_WRITE_RACE",
             """
-from pyrattle import verified, requires, Slice3D, MutSlice3D, f32, i64, dim0, dim1, dim2, prange
+from nytro import verified, requires, Slice3D, MutSlice3D, f32, i64, dim0, dim1, dim2, prange
 @verified
 def racy_gqa_write(q: Slice3D[f32], dk: MutSlice3D[f32], kv_groups: i64) -> i64:
     requires(dim0(q) >= 1)
@@ -502,7 +502,7 @@ def test_benchmarks(mc):
     score_mib = (Hq * T * T * 4) / (1024 * 1024)
     print(
         f"  LLaMA-3 GQA Prefill [32Q/8KV x 1024 x 64]: "
-        f"PyRattle={t_pyr:.2f} ms ({gflops:.1f} GFLOP/s, 0.0 MiB O(T^2)) "
+        f"Nytro={t_pyr:.2f} ms ({gflops:.1f} GFLOP/s, 0.0 MiB O(T^2)) "
         f"vs NumPy={t_np:.2f} ms ({score_mib:.1f} MiB O(T^2)) -> {t_np / t_pyr:.2f}x"
     )
     assert gflops >= 80.0, f"Expected >= 80 GFLOP/s on 12-core Apple Silicon FA2, got {gflops:.1f}"
@@ -532,7 +532,7 @@ def test_benchmarks(mc):
     gflops_c = (Hq * pairs_c * 4.0 * D) / (t_pyr_c * 1e-3) / 1e9
     print(
         f"  LLaMA-3 KV-Cache Chunk [32Q/8KV, past=1024, Tq=128]: "
-        f"PyRattle={t_pyr_c:.2f} ms ({gflops_c:.1f} GFLOP/s) vs NumPy={t_np_c:.2f} ms -> {t_np_c / t_pyr_c:.2f}x"
+        f"Nytro={t_pyr_c:.2f} ms ({gflops_c:.1f} GFLOP/s) vs NumPy={t_np_c:.2f} ms -> {t_np_c / t_pyr_c:.2f}x"
     )
 
     # 3. LLaMA-3 8B Pre-Allocated KV-Cache Autoregressive Decode: Tq=1, cache_len=2048 inside [8, 4096, 64]
@@ -554,12 +554,12 @@ def test_benchmarks(mc):
     t_np_d = bench_ms(np_gqa_decode, 15)
     print(
         f"  LLaMA-3 KV-Cache Decode [32Q/8KV, Tq=1, cache=2048/4096]: "
-        f"PyRattle={t_pyr_d:.2f} ms (zero-copy) vs NumPy={t_np_d:.2f} ms -> {t_np_d / t_pyr_d:.2f}x"
+        f"Nytro={t_pyr_d:.2f} ms (zero-copy) vs NumPy={t_np_d:.2f} ms -> {t_np_d / t_pyr_d:.2f}x"
     )
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v9_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v9_") as td:
         tmp = Path(td)
         mc, mr = test_build_tcb_and_lean4(tmp)
         test_exactness_gqa_kvcache_and_parity(mc, mr)

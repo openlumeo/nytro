@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-PyRattle v0.16.0 (Priority #13) Verification & Benchmark Suite:
+Nytro v0.16.0 (Priority #13) Verification & Benchmark Suite:
   1. Unified `ml_llama3_verified.py` multi-backend certification (`c`, `rust`, `metal`),
-     identical frozen `PyVIR` SHA-256, foundational `pyrattle-check` (`witnesses_bound=true`),
+     identical frozen `PyVIR` SHA-256, foundational `nytro-check` (`witnesses_bound=true`),
      Metal shader inspection (`uchar4` `q4_0`, `simdgroup_half8x8`, `simdgroup_float8x8`,
      SRAM GQA FlashAttention-2), and 3-way numerical parity (`C11 == Rust == Metal`).
-  2. Metal Command-Buffer Batching (`pyrattle.metal_batch`): zero-copy aligned & unaligned
+  2. Metal Command-Buffer Batching (`nytro.metal_batch`): zero-copy aligned & unaligned
      multi-kernel chains, automatic coherent flush on partial-overlap sub-slices, and
      `batch_commits == 1` telemetry for an entire multi-layer decode step.
   3. End-to-End Multi-Layer Verified LLaMA-3 Inference (`q4_0` & `f16` Prefill + Streaming
@@ -33,8 +33,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "python"))
 sys.path.insert(0, os.path.join(REPO, "examples"))
 
-import pyrattle  # noqa: E402
-from pyrattle.autograd import Tensor, gradcheck  # noqa: E402
+import nytro  # noqa: E402
+from nytro.autograd import Tensor, gradcheck  # noqa: E402
 from verified_llama import (  # noqa: E402
     LLaMA3Config,
     VerifiedLLaMA3Model,
@@ -45,8 +45,8 @@ from verified_llama import (  # noqa: E402
     precompute_rope_freqs,
 )
 
-PYRATTLE = os.path.join(REPO, "target", "release", "pyrattle")
-CHECKER = os.path.join(REPO, "target", "release", "pyrattle-check")
+NYTRO = os.path.join(REPO, "target", "release", "nytro")
+CHECKER = os.path.join(REPO, "target", "release", "nytro-check")
 ML_LLAMA3 = os.path.join(REPO, "examples", "ml_llama3_verified.py")
 ML_AUTOGRAD = os.path.join(REPO, "examples", "ml_autograd.py")
 ML_KERNELS = os.path.join(REPO, "examples", "ml_flash_attention.py")
@@ -63,12 +63,12 @@ def _load_so(so_path: str, mod_name: str) -> Any:
 def _build_mod(src: str, backend: str, out_dir: str) -> Any:
     os.makedirs(out_dir, exist_ok=True)
     proc = subprocess.run(
-        [PYRATTLE, "build", src, "--backend", backend, "--out-dir", out_dir],
+        [NYTRO, "build", src, "--backend", backend, "--out-dir", out_dir],
         capture_output=True,
         text=True,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"pyrattle build ({backend}) failed:\n{proc.stdout}\n{proc.stderr}")
+        raise RuntimeError(f"nytro build ({backend}) failed:\n{proc.stdout}\n{proc.stderr}")
     stem = os.path.splitext(os.path.basename(src))[0]
     so_path = os.path.join(out_dir, f"{stem}.abi3.so")
     return _load_so(so_path, stem)
@@ -126,7 +126,7 @@ def test_gate1_multi_backend_and_parity(tmp: str, require_gpu: bool) -> Any:
     ]:
         assert needle in msl, f"Missing expected Metal lowering `{needle}`!"
 
-    info = mod_mtl.__pyrattle_metal_info__()
+    info = mod_mtl.__nytro_metal_info__()
     assert len(info["gpu_kernels"]) >= 15, f"Expected >=15 GPU kernels, got {info['gpu_kernels']}"
     if require_gpu:
         assert info["available"], f"--require-gpu set, but Metal unavailable: {info}"
@@ -136,9 +136,9 @@ def test_gate1_multi_backend_and_parity(tmp: str, require_gpu: bool) -> Any:
     w_raw = rng.standard_normal((64, 128)).astype(np.float32) * 0.25
     wq, ws = pack_q4_0(w_raw)
     w_ref = dequant_q4_0_ref(wq, ws)
-    x1 = pyrattle.aligned_empty((128,), np.float32)
+    x1 = nytro.aligned_empty((128,), np.float32)
     x1[:] = rng.standard_normal((128,)).astype(np.float32)
-    x2 = pyrattle.aligned_empty((5, 128), np.float32)
+    x2 = nytro.aligned_empty((5, 128), np.float32)
     x2[:] = rng.standard_normal((5, 128)).astype(np.float32)
 
     out_v_c, out_v_rs, out_v_mtl = np.empty(64, np.float32), np.empty(64, np.float32), np.empty(64, np.float32)
@@ -198,10 +198,10 @@ def test_gate2_metal_batch_coherence(mod_c: Any, mod_mtl: Any, require_gpu: bool
     # 2a. Zero-copy page-aligned AND unaligned chained execution inside 1 batch
     for aligned in (True, False):
         if aligned:
-            a = pyrattle.aligned_empty((4096,), np.float32)
-            b = pyrattle.aligned_empty((4096,), np.float32)
-            c = pyrattle.aligned_empty((4096,), np.float32)
-            d = pyrattle.aligned_empty((4096,), np.float32)
+            a = nytro.aligned_empty((4096,), np.float32)
+            b = nytro.aligned_empty((4096,), np.float32)
+            c = nytro.aligned_empty((4096,), np.float32)
+            d = nytro.aligned_empty((4096,), np.float32)
         else:
             a = np.empty((127,), np.float32)
             b = np.empty((127,), np.float32)
@@ -210,12 +210,12 @@ def test_gate2_metal_batch_coherence(mod_c: Any, mod_mtl: Any, require_gpu: bool
         a[:] = rng.standard_normal(a.shape).astype(np.float32)
         b[:] = rng.standard_normal(b.shape).astype(np.float32)
 
-        info_before = mod_mtl.__pyrattle_metal_info__()
-        with pyrattle.metal_batch(mod_mtl):
+        info_before = mod_mtl.__nytro_metal_info__()
+        with nytro.metal_batch(mod_mtl):
             mod_mtl.vec_add_scaled_f32(a, b, c, np.float32(0.5))
             mod_mtl.swiglu_f32(c, b, d)
             mod_mtl.vec_add_scaled_f32(d, a, c, np.float32(-0.25))
-        info_after = mod_mtl.__pyrattle_metal_info__()
+        info_after = mod_mtl.__nytro_metal_info__()
 
         ref_c = a + np.float32(0.5) * b
         ref_d = (ref_c / (np.float32(1.0) + np.exp(-ref_c))) * b
@@ -234,7 +234,7 @@ def test_gate2_metal_batch_coherence(mod_c: Any, mod_mtl: Any, require_gpu: bool
     sub_out = np.zeros((32,), np.float32)
     ones32 = np.ones((32,), np.float32)
 
-    with pyrattle.metal_batch(mod_mtl):
+    with nytro.metal_batch(mod_mtl):
         mod_mtl.vec_add_scaled_f32(src_a, src_b, parent, np.float32(2.0))
         # Read a sub-slice [16:48] whose (host_ptr, byte_len) partially overlaps `parent`!
         mod_mtl.vec_add_scaled_f32(parent[16:48], ones32, sub_out, np.float32(3.0))
@@ -243,7 +243,7 @@ def test_gate2_metal_batch_coherence(mod_c: Any, mod_mtl: Any, require_gpu: bool
     sub_err = float(np.max(np.abs(sub_out - expected_sub)))
     assert sub_err < 1e-4, f"Partial-overlap sub-slice flush failed! err={sub_err}"
 
-    info_end = mod_mtl.__pyrattle_metal_info__()
+    info_end = mod_mtl.__nytro_metal_info__()
     if require_gpu:
         assert info_end["available"] and info_end["zero_copy_binds"] > 0
     print(
@@ -262,9 +262,9 @@ def test_gate3_end_to_end_llama3_inference(mod_c: Any, mod_mtl: Any, require_gpu
         model_mtl = VerifiedLLaMA3Model(cfg, mod_mtl, mode=mode, seed=1303)
         model_c = VerifiedLLaMA3Model(cfg, mod_c, mode=mode, seed=1303)
 
-        info_b = mod_mtl.__pyrattle_metal_info__()
+        info_b = mod_mtl.__nytro_metal_info__()
         toks_mtl, logits_mtl = model_mtl.generate(prompt, max_new_tokens=n_gen, use_batch=True)
-        info_a = mod_mtl.__pyrattle_metal_info__()
+        info_a = mod_mtl.__nytro_metal_info__()
         toks_c, logits_c = model_c.generate(prompt, max_new_tokens=n_gen, use_batch=False)
 
         # Compare EVERY generated step against textbook NumPy full-sequence forward!
@@ -347,7 +347,7 @@ def test_gate4_verified_qlora_finetuning(tmp: str, mod_mtl: Any, require_gpu: bo
     assert loss_drop > 0.85, f"QLoRA loss did not converge strongly: {res['initial_loss']:.4f} -> {res['final_loss']:.4f}"
     assert res["accuracy"] == 1.0, f"Expected 100% accuracy, got {res['accuracy']*100:.1f}%"
 
-    ag_info = mod_ag.__pyrattle_metal_info__()
+    ag_info = mod_ag.__nytro_metal_info__()
     if require_gpu:
         assert ag_info["available"] and ag_info["dispatches"] > 0 and ag_info["cpu_fallbacks"] == 0
     print(
@@ -365,7 +365,7 @@ def test_gate5_adversarial_red_team(tmp: str) -> None:
         (
             "kv_cache_append_oob",
             """
-from pyrattle import MutSlice3D, Slice3D, dim0, dim1, dim2, f32, i64, prange, requires, verified
+from nytro import MutSlice3D, Slice3D, dim0, dim1, dim2, f32, i64, prange, requires, verified
 
 @verified
 def kv_cache_append_oob(src: Slice3D[f32], cache: MutSlice3D[f32], past_len: i64) -> i64:
@@ -392,7 +392,7 @@ def kv_cache_append_oob(src: Slice3D[f32], cache: MutSlice3D[f32], past_len: i64
         (
             "rope_neg_past",
             """
-from pyrattle import MutSlice3D, Slice2D, Slice3D, cols, dim0, dim1, dim2, f32, i64, prange, requires, rows, verified
+from nytro import MutSlice3D, Slice2D, Slice3D, cols, dim0, dim1, dim2, f32, i64, prange, requires, rows, verified
 
 @verified
 def rope_neg_past(q: Slice3D[f32], cos_t: Slice2D[f32], sin_t: Slice2D[f32], out: MutSlice3D[f32], past_len: i64) -> i64:
@@ -426,7 +426,7 @@ def rope_neg_past(q: Slice3D[f32], cos_t: Slice2D[f32], sin_t: Slice2D[f32], out
         (
             "q4_0_gemm_bad_scales",
             """
-from pyrattle import MutSlice2D, Slice2D, cols, f16, f32, i64, prange, requires, rows, u8, verified
+from nytro import MutSlice2D, Slice2D, cols, f16, f32, i64, prange, requires, rows, u8, verified
 
 @verified
 def q4_0_gemm_bad_scales(x: Slice2D[f32], w_q4: Slice2D[u8], scales: Slice2D[f16], out: MutSlice2D[f32]) -> i64:
@@ -463,7 +463,7 @@ def q4_0_gemm_bad_scales(x: Slice2D[f32], w_q4: Slice2D[u8], scales: Slice2D[f16
         p = os.path.join(tmp, f"{name}.py")
         with open(p, "w", encoding="utf-8") as f:
             f.write(src)
-        proc = subprocess.run([PYRATTLE, "verify", p], capture_output=True, text=True)
+        proc = subprocess.run([NYTRO, "verify", p], capture_output=True, text=True)
         assert proc.returncode != 0, f"Attack `{name}` was NOT rejected!"
         combined = proc.stdout + proc.stderr
         assert expected_code in combined, f"Attack `{name}` missing `{expected_code}`:\n{combined}"
@@ -473,14 +473,14 @@ def q4_0_gemm_bad_scales(x: Slice2D[f32], w_q4: Slice2D[u8], scales: Slice2D[f16
 def test_gate6_benchmarks(mod_c: Any, mod_mtl: Any, require_gpu: bool) -> None:
     print("[Gate 6/6] Performance Benchmarks (CPU vs Unbatched Metal vs Batched Metal)...")
     rng = np.random.default_rng(1306)
-    gpu_live = mod_mtl.__pyrattle_metal_info__()["available"]
+    gpu_live = mod_mtl.__nytro_metal_info__()["available"]
 
     # 6a. `q4_0` 4096x4096 Projection Bandwidth (7.11x compressed: 9.0 MiB vs 64.0 MiB f32)
     M, K = 4096, 4096
     w_q4, scales = pack_q4_0((rng.standard_normal((M, K)) * 0.02).astype(np.float32))
-    x = pyrattle.aligned_empty((K,), np.float32)
+    x = nytro.aligned_empty((K,), np.float32)
     x[:] = rng.standard_normal((K,)).astype(np.float32)
-    y = pyrattle.aligned_empty((M,), np.float32)
+    y = nytro.aligned_empty((M,), np.float32)
     bytes_read = w_q4.nbytes + scales.nbytes + x.nbytes + y.nbytes  # ~9.47 MB
 
     # Warmup
@@ -501,7 +501,7 @@ def test_gate6_benchmarks(mod_c: Any, mod_mtl: Any, require_gpu: bool) -> None:
 
     n_chain = 32
     t0 = time.perf_counter()
-    with pyrattle.metal_batch(mod_mtl):
+    with nytro.metal_batch(mod_mtl):
         for _ in range(n_chain):
             mod_mtl.q4_0_gemv_f32(w_q4, scales, x, y)
     bat_ms = (time.perf_counter() - t0) * 1e3 / n_chain
@@ -538,13 +538,13 @@ def test_gate6_benchmarks(mod_c: Any, mod_mtl: Any, require_gpu: bool) -> None:
         m8_mtl.decode_step((i + 6) % cfg8.vocab_size, pos=5 + i, use_batch=False)
     unb8_ms = (time.perf_counter() - t0) * 1e3 / n_toks
 
-    info_b = mod_mtl.__pyrattle_metal_info__()
+    info_b = mod_mtl.__nytro_metal_info__()
     with m8_mtl.pinned_gpu():
         t0 = time.perf_counter()
         for i in range(n_toks):
             m8_mtl.decode_step((i + 6) % cfg8.vocab_size, pos=5 + i, use_batch=True)
         bat8_ms = (time.perf_counter() - t0) * 1e3 / n_toks
-    info_a = mod_mtl.__pyrattle_metal_info__()
+    info_a = mod_mtl.__nytro_metal_info__()
 
     if gpu_live:
         assert info_a["batch_commits"] - info_b["batch_commits"] == n_toks
@@ -565,12 +565,12 @@ def test_gate6_benchmarks(mod_c: Any, mod_mtl: Any, require_gpu: bool) -> None:
         # Populate a few KV positions and warm up
         for p in range(4):
             m8b.decode_step(p + 1, pos=p, use_batch=True, compute_logits=False)
-        info_b = mod_mtl.__pyrattle_metal_info__()
+        info_b = mod_mtl.__nytro_metal_info__()
         t0 = time.perf_counter()
         for i in range(n_8b):
             m8b.decode_step(i + 5, pos=4 + i, use_batch=True, compute_logits=False)
         l8b_ms = (time.perf_counter() - t0) * 1e3 / n_8b
-        info_a = mod_mtl.__pyrattle_metal_info__()
+        info_a = mod_mtl.__nytro_metal_info__()
 
     if gpu_live:
         assert info_a["batch_commits"] - info_b["batch_commits"] == n_8b
@@ -595,8 +595,8 @@ def main() -> None:
     ap.add_argument("--require-gpu", action="store_true", help="Fail if Apple Silicon Metal GPU is unavailable")
     args = ap.parse_args()
 
-    print("=== PyRattle v0.16.0 (Priority #13): Batched Metal LLaMA-3 Inference & Verified QLoRA ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v13_") as tmp:
+    print("=== Nytro v0.16.0 (Priority #13): Batched Metal LLaMA-3 Inference & Verified QLoRA ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v13_") as tmp:
         mod_c, mod_mtl = test_gate1_multi_backend_and_parity(tmp, args.require_gpu)
         test_gate2_metal_batch_coherence(mod_c, mod_mtl, args.require_gpu)
         test_gate3_end_to_end_llama3_inference(mod_c, mod_mtl, args.require_gpu)

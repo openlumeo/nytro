@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PyRattle v0.17.0 (Priority #14) Verification Suite:
+Nytro v0.17.0 (Priority #14) Verification Suite:
   Zero-Dependency GGUF v2/v3 Loader, Exact `Q4_0` Repacker, Interleaved->NeoX RoPE
   Un-Permutation, Multi-Quant (`Q8_0`/`Q4_1`/`Q6_K`/`Q4_K`/`F16`) Dequantizers,
   Embedded Llama-3 BPE Tokenizer, and End-to-End GGUF -> Verified Metal/CPU Parity.
@@ -33,19 +33,19 @@ from gguf_loader import (  # noqa: E402
     GGUFReader,
     dequant_ggml_rows,
     load_verified_llama3_from_gguf,
-    repack_gguf_q4_0_to_pyrattle,
+    repack_gguf_q4_0_to_nytro,
     write_synthetic_llama3_gguf,
 )
 from verified_llama import LLaMA3Config, dequant_q4_0_ref  # noqa: E402
 
-PYRATTLE = os.path.join(REPO, "target", "release", "pyrattle")
+NYTRO = os.path.join(REPO, "target", "release", "nytro")
 ML_LLAMA3 = os.path.join(REPO, "examples", "ml_llama3_verified.py")
 
 
 def _build_llama3(tmp: str, backend: str = "metal") -> Any:
     out_dir = os.path.join(tmp, f"ml_llama3_{backend}")
     subprocess.run(
-        [PYRATTLE, "build", ML_LLAMA3, "--backend", backend, "--out-dir", out_dir],
+        [NYTRO, "build", ML_LLAMA3, "--backend", backend, "--out-dir", out_dir],
         capture_output=True,
         text=True,
         check=True,
@@ -64,7 +64,7 @@ def test_gate1_ggml_repack_and_dequant_exactness() -> None:
     M, K = 64, 128
     nb = K // 32
 
-    # 1a. Bit-exact GGUF Q4_0 -> PyRattle q4_0 repack (zero re-quantization loss!)
+    # 1a. Bit-exact GGUF Q4_0 -> Nytro q4_0 repack (zero re-quantization loss!)
     d_f16 = (0.01 + 0.1 * rng.random((M, nb))).astype(np.float16)
     qs = rng.integers(0, 256, size=(M, nb, 16), dtype=np.uint8)
     raw_q4 = np.empty((M, nb, 18), dtype=np.uint8)
@@ -73,13 +73,13 @@ def test_gate1_ggml_repack_and_dequant_exactness() -> None:
     raw_flat = raw_q4.reshape(-1)
 
     ref_f32 = dequant_ggml_rows(raw_flat, GGML_TYPE_Q4_0, M, K)
-    wq, ws = repack_gguf_q4_0_to_pyrattle(raw_flat, M, K)
+    wq, ws = repack_gguf_q4_0_to_nytro(raw_flat, M, K)
     pyr_f32 = dequant_q4_0_ref(wq, ws)
     assert np.array_equal(ref_f32, pyr_f32), f"Zero-loss Q4_0 repack mismatch: max={np.max(np.abs(ref_f32 - pyr_f32))}"
 
     # 1b. Exact GGUF interleaved-RoPE -> NeoX row un-permutation (`H=4, D_h=16`)
     H, D_h = 4, 16
-    wq_unp, ws_unp = repack_gguf_q4_0_to_pyrattle(raw_flat, M, K, unpermute_heads=H)
+    wq_unp, ws_unp = repack_gguf_q4_0_to_nytro(raw_flat, M, K, unpermute_heads=H)
     pyr_unp = dequant_q4_0_ref(wq_unp, ws_unp)
     # Reference: row (h, 2*p) -> (h, p) and row (h, 2*p+1) -> (h, p + D_h/2)
     ref_unp = ref_f32.reshape(H, D_h // 2, 2, K).transpose(0, 2, 1, 3).reshape(M, K)
@@ -185,7 +185,7 @@ def test_gate2_synthetic_gguf_roundtrip_and_parity(tmp: str, mod: Any) -> None:
 
 
 def test_gate3_rope_scaling_and_interleaved_equivalence(tmp: str) -> None:
-    print("[Gate 3/4] Exact Interleaved-GGUF vs NeoX-PyRattle RoPE Mathematical Equivalence...")
+    print("[Gate 3/4] Exact Interleaved-GGUF vs NeoX-Nytro RoPE Mathematical Equivalence...")
     rng = np.random.default_rng(1403)
     H, D_h, K = 4, 32, 64
     half = D_h // 2
@@ -202,7 +202,7 @@ def test_gate3_rope_scaling_and_interleaved_equivalence(tmp: str) -> None:
     q_gguf_r1 = q_gguf[:, :, 0] * sn + q_gguf[:, :, 1] * cs
     q_gguf_rot = np.concatenate([q_gguf_r0, q_gguf_r1], axis=-1)
 
-    # Path B: Un-permute GGUF rows back to NeoX -> NeoX half-split RoPE (what PyRattle executes!)
+    # Path B: Un-permute GGUF rows back to NeoX -> NeoX half-split RoPE (what Nytro executes!)
     w_unp = w_gguf.reshape(H, half, 2, K).transpose(0, 2, 1, 3).reshape(H * D_h, K)
     q_pyr = (w_unp @ x).reshape(H, D_h)
     q_pyr_rot = np.concatenate(
@@ -211,7 +211,7 @@ def test_gate3_rope_scaling_and_interleaved_equivalence(tmp: str) -> None:
     )
     err = float(np.max(np.abs(q_gguf_rot - q_pyr_rot)))
     assert err < 1e-6, f"RoPE equivalence error: {err}"
-    print(f"  PASS: GGUF interleaved-RoPE == PyRattle un-permuted NeoX-RoPE (max_err={err:.2e})")
+    print(f"  PASS: GGUF interleaved-RoPE == Nytro un-permuted NeoX-RoPE (max_err={err:.2e})")
 
 
 def test_gate4_optional_real_gguf_smoke(gguf_path: str, mod: Any) -> None:
@@ -246,8 +246,8 @@ def main() -> None:
     ap.add_argument("--gguf", default="", help="Optional path to a real Llama-3 GGUF file")
     args = ap.parse_args()
 
-    print("=== PyRattle v0.17.0 (Priority #14): Zero-Dependency GGUF Loader & Llama-3 BPE ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v14_") as tmp:
+    print("=== Nytro v0.17.0 (Priority #14): Zero-Dependency GGUF Loader & Llama-3 BPE ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v14_") as tmp:
         mod = _build_llama3(tmp, "metal")
         test_gate1_ggml_repack_and_dequant_exactness()
         test_gate2_synthetic_gguf_roundtrip_and_parity(tmp, mod)

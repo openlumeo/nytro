@@ -1,6 +1,6 @@
 # High-assurance Trusted Computing Base (requires dedicated security/verification review)
-/crates/pyrattle-checker/ @pyrattle/tcb-maintainers
-/crates/pyrattle-runtime/ @pyrattle/tcb-maintainers
-/crates/pyrattle-cli/src/verifier.rs @pyrattle/tcb-maintainers
-/crates/pyrattle-cli/src/codegen_c_abi3.rs @pyrattle/tcb-maintainers
-/.github/workflows/release.yml @pyrattle/release-maintainers
+/crates/nytro-checker/ @nytro/tcb-maintainers
+/crates/nytro-runtime/ @nytro/tcb-maintainers
+/crates/nytro-cli/src/verifier.rs @nytro/tcb-maintainers
+/crates/nytro-cli/src/codegen_c_abi3.rs @nytro/tcb-maintainers
+/.github/workflows/release.yml @nytro/release-maintainers

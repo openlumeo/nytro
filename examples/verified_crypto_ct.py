@@ -1,7 +1,7 @@
-"""PyRattle v3.0.0 Formally Verified Constant-Time Cryptographic Primitives (`RULE CONSTANT_TIME`).
+"""Nytro v3.0.0 Formally Verified Constant-Time Cryptographic Primitives (`RULE CONSTANT_TIME`).
 
 Every kernel in this module declares `Secret[...]` parameters and is mathematically proved by
-both PyRattle's verifier AND the independent zero-compiler-trust TCB (`pyrattle-check`) to have:
+both Nytro's verifier AND the independent zero-compiler-trust TCB (`nytro-check`) to have:
   1. ZERO secret-dependent branches or loop bounds (`if` / `while` / `for` — branch-timing free),
   2. ZERO secret-dependent memory/table indices (`buf[idx]` — cache-timing / S-box side-channel free),
   3. ZERO secret-dependent hardware divisions or remainders (`/` / `//` / `%`), AND
@@ -14,7 +14,7 @@ Primitives included:
   - `sha256_compress_ct`: Full FIPS 180-4 SHA-256 64-round compression function
 """
 
-from pyrattle import LocalArray, MutSlice, Secret, Slice, ensures, i64, local_array, requires, u8, verified
+from nytro import LocalArray, MutSlice, Secret, Slice, ensures, i64, local_array, requires, u8, verified
 
 
 @verified

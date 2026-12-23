@@ -1,4 +1,4 @@
-"""Flagship PyRattle v1.1.0 Expressiveness Demos:
+"""Flagship Nytro v1.1.0 Expressiveness Demos:
 Multi-Value `Tuple[...]` Returns + Tier-1 Z3 SMT Escalation (`RULE BOUNDS_SMT`).
 
 1. `decode_varint_tuple`  — Streaming LEB128 varint decoder returning `(value, next_pos)`
@@ -7,7 +7,7 @@ Multi-Value `Tuple[...]` Returns + Tier-1 Z3 SMT Escalation (`RULE BOUNDS_SMT`).
 4. `strided_tile_sum_smt` — Nonlinear `r * stride + c` access (no `shape_2d`) proved via Tier-1 Z3 SMT
 """
 
-from pyrattle import (
+from nytro import (
     Slice,
     Tuple,
     all_in,

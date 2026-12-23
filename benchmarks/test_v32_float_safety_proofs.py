@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-PyRattle v32 (Step 4 / Float-Safety Proof Gap): `ensures(finite(...))` & Domain Guards
+Nytro v32 (Step 4 / Float-Safety Proof Gap): `ensures(finite(...))` & Domain Guards
 
 Verifies:
   Gate 1: All 6 LLM kernels in `examples/ml_llm_quant.py` emit `RULE FP_FINITE` postconditions
-          for finiteness (`ensures(finite(result))`), independently pass `pyrattle-check`
+          for finiteness (`ensures(finite(result))`), independently pass `nytro-check`
           (`witnesses_bound=true`), and reject missing/incorrect finiteness proofs.
 
   Gate 2: RMSNorm division-by-sqrt explicitly guards preconditions:
@@ -48,8 +48,8 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
-from pyrattle import VerificationError, ensures, exp, f32, f64, finite, log, requires, sqrt, verified  # noqa: E402
+import nytro  # noqa: E402
+from nytro import VerificationError, ensures, exp, f32, f64, finite, log, requires, sqrt, verified  # noqa: E402
 
 
 def _find_z3() -> str | None:
@@ -65,8 +65,8 @@ def test_gate1_llm_kernels_emit_fp_finite(tmp: Path) -> None:
     """Gate 1: Verify all 6 LLM kernels emit FP_FINITE postconditions."""
     print("[Gate 1/6] LLM kernels (`ml_llm_quant.py`) emit `RULE FP_FINITE` postconditions...")
 
-    cli = pyrattle._bin_path("pyrattle")
-    checker = pyrattle._bin_path("pyrattle-check")
+    cli = nytro._bin_path("nytro")
+    checker = nytro._bin_path("nytro-check")
     src = ROOT / "examples" / "ml_llm_quant.py"
     out_dir = tmp / "llm_quant_build"
     out_dir.mkdir(exist_ok=True)
@@ -100,7 +100,7 @@ def test_gate1_llm_kernels_emit_fp_finite(tmp: Path) -> None:
             f" got {fp_finite_count}:\n{cert_txt[:500]}"
         )
 
-        # Run pyrattle-check
+        # Run nytro-check
         cmd = [checker, str(cert_path), "--pyvir", str(pyvir_path)]
         z3 = _find_z3()
         if z3:
@@ -404,10 +404,10 @@ def test_gate6_numerical_nonlinear_validation() -> None:
 
 def main() -> None:
     print("=" * 80)
-    print("PyRattle v32 (Step 4): Float-Safety Proof Gap (`ensures(finite(...))` + Domain Guards)")
+    print("Nytro v32 (Step 4): Float-Safety Proof Gap (`ensures(finite(...))` + Domain Guards)")
     print("=" * 80)
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v32_float_safety_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v32_float_safety_") as td:
         tmp = Path(td)
         test_gate1_llm_kernels_emit_fp_finite(tmp)
         test_gate2_rmsnorm_sqrt_domain_guards(tmp)

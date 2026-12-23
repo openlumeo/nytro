@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v2.12.0 Free-Threaded No-GIL (`3.13t`) & Multi-Thread Active Borrow Registry Stress Suite.
+"""Nytro v2.12.0 Free-Threaded No-GIL (`3.13t`) & Multi-Thread Active Borrow Registry Stress Suite.
 
 Gates:
   1. Verifies generated C seam declares `Py_MOD_GIL_NOT_USED` under `#ifdef Py_GIL_DISABLED`
@@ -30,11 +30,11 @@ import numpy as np
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
-CHECK_BIN = ROOT / "target" / "release" / "pyrattle-check"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
+CHECK_BIN = ROOT / "target" / "release" / "nytro-check"
 
 KERNEL_SRC = """
-from pyrattle import verified, requires, Slice, MutSlice, f64, i64
+from nytro import verified, requires, Slice, MutSlice, f64, i64
 
 @verified
 def scaled_axpy(x: Slice[f64], y: Slice[f64], out: MutSlice[f64], alpha: f64) -> f64:
@@ -51,11 +51,11 @@ def scaled_axpy(x: Slice[f64], y: Slice[f64], out: MutSlice[f64], alpha: f64) ->
 def main() -> None:
     gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
     print(
-        f"=== PyRattle v2.12.0 Free-Threaded / No-GIL Active Borrow Registry Stress Suite "
+        f"=== Nytro v2.12.0 Free-Threaded / No-GIL Active Borrow Registry Stress Suite "
         f"(Python {sys.version.split()[0]}, gil_enabled={gil_enabled}) ==="
     )
 
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v51_nogil_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v51_nogil_") as td:
         src_path = Path(td) / "nogil_axpy.py"
         out_dir = Path(td) / "build"
         src_path.write_text(KERNEL_SRC, encoding="utf-8")
@@ -63,7 +63,7 @@ def main() -> None:
         # Gate 1: Inspect generated C seam for Py_GIL_DISABLED + Py_MOD_GIL_NOT_USED
         print("[Gate 1/3] Checking `Py_GIL_DISABLED` & `Py_MOD_GIL_NOT_USED` in generated C seam...")
         subprocess.run(
-            [str(PYRATTLE_BIN), "build", str(src_path), "--backend", "c", "--out-dir", str(out_dir)],
+            [str(NYTRO_BIN), "build", str(src_path), "--backend", "c", "--out-dir", str(out_dir)],
             check=True,
             capture_output=True,
             text=True,
@@ -85,8 +85,8 @@ def main() -> None:
         loader.exec_module(mod)
         # On free-threaded 3.13t with PYTHON_GIL=0, importing our extension must NOT re-enable the GIL!
         if os.environ.get("PYTHON_GIL") == "0" and hasattr(sys, "_is_gil_enabled"):
-            assert sys._is_gil_enabled() is False, "Loading PyRattle extension unexpectedly re-enabled the GIL!"
-        print("  PASS: C seam declares Py_MOD_GIL_NOT_USED, passes pyrattle-check, and loads cleanly")
+            assert sys._is_gil_enabled() is False, "Loading Nytro extension unexpectedly re-enabled the GIL!"
+        print("  PASS: C seam declares Py_MOD_GIL_NOT_USED, passes nytro-check, and loads cleanly")
 
         # Gate 2: 8-thread parallel disjoint execution + concurrent aliasing contention
         print("[Gate 2/3] Running 8-thread stress test (2,400 disjoint + 240 aliasing traps)...")

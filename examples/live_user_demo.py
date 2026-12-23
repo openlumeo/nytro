@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Everyday Python Developer Experience Demo (`import pyrattle`).
+"""Everyday Python Developer Experience Demo (`import nytro`).
 
-Shows how a Python developer simply imports `pyrattle`, writes `@verified` functions
+Shows how a Python developer simply imports `nytro`, writes `@verified` functions
 using standard Python syntax + type annotations, and gets:
 1. Automatic certifying `AEgraph` optimization (`v / 4.0 -> v * 0.25`, `x * 2.0 -> x + x`),
 2. Higham-certified 4-lane NEON SIMD reduction (`fp_reassoc_tol(1e-10)`),
-3. Zero-TCB Proof-CAS caching (cold compile ~200ms -> warm cache hit <2ms w/ live `pyrattle-check`),
-4. Immediate `pyrattle.VerificationError` rejection on buggy or spec-gaming functions,
+3. Zero-TCB Proof-CAS caching (cold compile ~200ms -> warm cache hit <2ms w/ live `nytro-check`),
+4. Immediate `nytro.VerificationError` rejection on buggy or spec-gaming functions,
 5. Zero Python decorator wrapper overhead (`~250 ns` total seam call latency!).
 """
 
@@ -17,8 +17,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "python"))
 
-import pyrattle
-from pyrattle import (
+import nytro
+from nytro import (
     MutSlice,
     Slice,
     VerificationError,
@@ -61,14 +61,14 @@ def fused_energy_scale(x: Slice[f64], out: MutSlice[f64], eps: f64) -> f64:
 
 
 t_compile_ms = (time.perf_counter() - t0) * 1000.0
-mf = pyrattle.manifest(fused_energy_scale)
+mf = nytro.manifest(fused_energy_scale)
 print(
     f"[PASS] `@verified def fused_energy_scale` ready in {t_compile_ms:.1f} ms "
     f"(cache_hit={mf['cache_hit']}, sha256={mf['pyvir_sha256'][:12]}..)"
 )
-print(f"       TCB check: {pyrattle.verify_certificate(fused_energy_scale)}")
+print(f"       TCB check: {nytro.verify_certificate(fused_energy_scale)}")
 
-cert = pyrattle.read_certificate(fused_energy_scale)
+cert = nytro.read_certificate(fused_energy_scale)
 assert "RULE FLOAT_REASSOC_HIGHAM" in cert
 assert "RULE AEGRAPH_REWRITE KIND INT_ADD_ZERO" in cert
 assert "RULE AEGRAPH_REWRITE KIND FP_MUL_TWO_TO_ADD" in cert
@@ -131,4 +131,4 @@ try:
 except VerificationError as e:
     print(f"[PASS] Spec-gaming stub rejected at decoration time: [{e.code}] {e}")
 
-print(f"\nALL `import pyrattle` USER WORKFLOW CHECKS PASSED ON PYTHON {sys.version.split()[0]}!")
+print(f"\nALL `import nytro` USER WORKFLOW CHECKS PASSED ON PYTHON {sys.version.split()[0]}!")

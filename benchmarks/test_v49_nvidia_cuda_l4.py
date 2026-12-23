@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PyRattle v2.9.0 NVIDIA L4 Hardware Validation, 13-Kernel PTX 8.0 & Persistent VRAM Pinning Suite.
+"""Nytro v2.9.0 NVIDIA L4 Hardware Validation, 13-Kernel PTX 8.0 & Persistent VRAM Pinning Suite.
 
 Gates:
   1. Strict 7-bit ASCII PTX 8.0 (`sm_80`) audit across `gpu_ml_kernels.py` and `ml_llama3_verified.py`:
@@ -11,9 +11,9 @@ Gates:
        strict ASCII (`ptx.is_ascii()`), `exp(f64)` emitting `ex2.approx.f32`, and pre-loop
        float `Let` bindings (`one: f32 = 1.0` -> `0f3F800000`) in `swiglu_f32`.
   2. Live `dlopen` Mock NVIDIA Primary-Context Driver ABI test of persistent VRAM pinning
-     (`pyrattle.cuda_pin`, `__pyrattle_cuda_pin_device__`, `__pyrattle_cuda_upload__`,
-     `__pyrattle_cuda_readback__`, `__pyrattle_cuda_unpin_all__`) and deferred-sync batching
-     (`with pyrattle.cuda_batch(mod):`) confirming zero per-call `cuMemAlloc`/`cuMemcpyHtoD`
+     (`nytro.cuda_pin`, `__nytro_cuda_pin_device__`, `__nytro_cuda_upload__`,
+     `__nytro_cuda_readback__`, `__nytro_cuda_unpin_all__`) and deferred-sync batching
+     (`with nytro.cuda_batch(mod):`) confirming zero per-call `cuMemAlloc`/`cuMemcpyHtoD`
      churn on pinned weights and `1` sync commit per batch.
   3. SHA-256-pinned NVIDIA L4 (`sm_89`, Ubuntu 24.04 `x86_64`) hardware receipt audit.
 """
@@ -32,9 +32,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-import pyrattle  # noqa: E402
+import nytro  # noqa: E402
 
-PYRATTLE_BIN = ROOT / "target" / "release" / "pyrattle"
+NYTRO_BIN = ROOT / "target" / "release" / "nytro"
 EXPECTED_30_LLM_PTX = [
     "rmsnorm_2d_f32",
     "q4_0_gemv_f32",
@@ -99,7 +99,7 @@ CUresult cuInit(unsigned int f) { (void)f; return 0; }
 CUresult cuDeviceGet(CUdevice *d, int ord) { *d = ord; return 0; }
 CUresult cuDeviceGetName(char *name, int len, CUdevice d) {
     (void)d;
-    const char *s = "PyRattle Mock NVIDIA L4 Primary-Ctx";
+    const char *s = "Nytro Mock NVIDIA L4 Primary-Ctx";
     size_t n = strlen(s);
     if ((int)n >= len) n = (size_t)(len - 1);
     memcpy(name, s, n);
@@ -243,7 +243,7 @@ def gate_1_ptx_ascii_and_13_llm_kernels(tmp: Path) -> Path:
     out_llm.mkdir()
 
     r1 = subprocess.run(
-        [str(PYRATTLE_BIN), "build", str(ROOT / "examples" / "gpu_ml_kernels.py"), "--backend", "cuda", "--out-dir", str(out_gpu)],
+        [str(NYTRO_BIN), "build", str(ROOT / "examples" / "gpu_ml_kernels.py"), "--backend", "cuda", "--out-dir", str(out_gpu)],
         capture_output=True, text=True, check=True,
     )
     ptx_gpu = (out_gpu / "gpu_ml_kernels.ptx").read_text(encoding="utf-8")
@@ -252,7 +252,7 @@ def gate_1_ptx_ascii_and_13_llm_kernels(tmp: Path) -> Path:
     assert "cvt.f64.f32" in ptx_gpu and "0f3FB8AA3B" in ptx_gpu
 
     r2 = subprocess.run(
-        [str(PYRATTLE_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"), "--backend", "cuda", "--out-dir", str(out_llm)],
+        [str(NYTRO_BIN), "build", str(ROOT / "examples" / "ml_llama3_verified.py"), "--backend", "cuda", "--out-dir", str(out_llm)],
         capture_output=True, text=True, check=True,
     )
     ptx_llm = (out_llm / "ml_llama3_verified.ptx").read_text(encoding="utf-8")
@@ -279,7 +279,7 @@ def gate_2_persistent_pin_and_batch(tmp: Path, so_path: Path) -> None:
     probe = f"""
 import ctypes, importlib.machinery, importlib.util, sys, numpy as np
 sys.path.insert(0, {str(ROOT / 'python')!r})
-import pyrattle
+import nytro
 
 loader = importlib.machinery.ExtensionFileLoader("ml_llama3_verified", {str(so_path)!r})
 spec = importlib.util.spec_from_loader("ml_llama3_verified", loader)
@@ -291,7 +291,7 @@ for fn in ("mock_get_alloc_calls", "mock_get_h2d_calls", "mock_get_d2h_calls", "
     getattr(lib, fn).restype = ctypes.c_uint64
 lib.mock_primary_retained.restype = ctypes.c_int
 
-info0 = mod.__pyrattle_cuda_info__()
+info0 = mod.__nytro_cuda_info__()
 assert info0["available"] is True and len(info0["gpu_kernels"]) == 30 and info0["graphs_supported"] is True
 assert lib.mock_primary_retained() == 1, "Expected Primary CUDA Context retain!"
 
@@ -301,11 +301,11 @@ slot1 = pool[1]
 a = np.arange(256, dtype=np.float32)
 b = np.full(256, 2.0, dtype=np.float32)
 
-with pyrattle.cuda_pin(mod, a, b, device_only=(slot1, pool)):
+with nytro.cuda_pin(mod, a, b, device_only=(slot1, pool)):
     alloc_after_pin = lib.mock_get_alloc_calls()
     h2d_after_pin = lib.mock_get_h2d_calls()
     sync_before = lib.mock_get_sync_calls()
-    with pyrattle.cuda_batch(mod):
+    with nytro.cuda_batch(mod):
         for _ in range(10):
             mod.vec_add_scaled_f32(a, b, slot1, np.float32(3.5))
     # Zero extra allocs, zero extra H2D, zero extra D2H, and exactly ONE sync commit!
@@ -313,11 +313,11 @@ with pyrattle.cuda_pin(mod, a, b, device_only=(slot1, pool)):
     assert lib.mock_get_h2d_calls() == h2d_after_pin
     assert lib.mock_get_d2h_calls() == 0
     assert lib.mock_get_sync_calls() == sync_before + 1
-    assert mod.__pyrattle_cuda_readback__(pool) is True
+    assert mod.__nytro_cuda_readback__(pool) is True
     assert lib.mock_get_d2h_calls() == 1
     assert np.allclose(pool[1], a + 3.5 * b, atol=1e-6)
     assert np.allclose(pool[0], 0.0, atol=1e-6)
-    inf = mod.__pyrattle_cuda_info__()
+    inf = mod.__nytro_cuda_info__()
     assert inf["dispatches"] == 10 and inf["cpu_fallbacks"] == 0 and inf["batch_commits"] == 1 and inf["pinned_buffers"] == 3
 
     # Verify zero-SDK CUDA Graph capture-once + 5x single-call replay (`0` extra cuLaunchKernel calls!)
@@ -325,23 +325,23 @@ with pyrattle.cuda_pin(mod, a, b, device_only=(slot1, pool)):
     def _graph_body():
         for _ in range(4):
             mod.vec_add_scaled_f32(a, b, slot1, np.float32(5.0))
-    assert pyrattle.cuda_graph_run(mod, 42, _graph_body) is True
+    assert nytro.cuda_graph_run(mod, 42, _graph_body) is True
     launches_after_cap = lib.mock_get_launch_calls()
     assert launches_after_cap == launches_before_g + 4
     for _ in range(5):
-        assert pyrattle.cuda_graph_run(mod, 42, _graph_body) is True
+        assert nytro.cuda_graph_run(mod, 42, _graph_body) is True
     assert lib.mock_get_launch_calls() == launches_after_cap, "Graph replay must invoke 0 cuLaunchKernel calls!"
     assert lib.mock_get_graph_launches() == 6
-    assert mod.__pyrattle_cuda_readback__(pool) is True
+    assert mod.__nytro_cuda_readback__(pool) is True
     assert np.allclose(pool[1], a + 5.0 * b, atol=1e-6)
-    inf2 = mod.__pyrattle_cuda_info__()
+    inf2 = mod.__nytro_cuda_info__()
     assert inf2["graphs_captured"] == 1 and inf2["graph_replays"] == 5
 
-assert mod.__pyrattle_cuda_info__()["pinned_buffers"] == 0
+assert mod.__nytro_cuda_info__()["pinned_buffers"] == 0
 print("CUDA_PIN_BATCH_OK primary_ctx=1 subslice_alias=1 cuda_graph=1 replays=5 extra_launches=0")
 """
     env = os.environ.copy()
-    env["PYRATTLE_CUDA_LIB"] = str(mock_so)
+    env["NYTRO_CUDA_LIB"] = str(mock_so)
     r = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True)
     assert r.returncode == 0, f"Gate 2 failed:\n{r.stdout}\n{r.stderr}"
     assert "CUDA_PIN_BATCH_OK" in r.stdout
@@ -383,23 +383,23 @@ def gate_3_nvidia_l4_receipt(*, require_nvidia_hw: bool = False) -> None:
 
 
 def gate_4_verified_llama_and_serve_cuda_wiring() -> None:
-    print("[Gate 4/4] `VerifiedLLaMA3Model.pinned_gpu()` + `pyrattle-serve --backend cuda` CLI wiring...")
+    print("[Gate 4/4] `VerifiedLLaMA3Model.pinned_gpu()` + `nytro-serve --backend cuda` CLI wiring...")
     import inspect
-    from pyrattle.llm.verified_llama import VerifiedLLaMA3Model
-    from pyrattle import serve
+    from nytro.llm.verified_llama import VerifiedLLaMA3Model
+    from nytro import serve
 
     assert hasattr(VerifiedLLaMA3Model, "gpu_pinnable_buffers_split")
     assert hasattr(VerifiedLLaMA3Model, "_cuda_upload")
     assert hasattr(VerifiedLLaMA3Model, "_cuda_readback")
     src_serve = inspect.getsource(serve)
-    assert '"cuda"' in src_serve and "__pyrattle_cuda_info__" in src_serve and "pyrattle.cuda_pin" in src_serve
-    print("  PASS: `VerifiedLLaMA3Model` split CUDA pinning + upload/readback + `pyrattle-serve --backend cuda` verified")
+    assert '"cuda"' in src_serve and "__nytro_cuda_info__" in src_serve and "nytro.cuda_pin" in src_serve
+    print("  PASS: `VerifiedLLaMA3Model` split CUDA pinning + upload/readback + `nytro-serve --backend cuda` verified")
 
 
 def main() -> None:
     require_hw = "--require-nvidia-hw" in sys.argv
-    print("=== PyRattle v3.0.0 CUDA PTX Codegen, [MOCK-CUDA-ABI] Driver & Hardware Status Suite ===")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v49_cuda_") as td:
+    print("=== Nytro v3.0.0 CUDA PTX Codegen, [MOCK-CUDA-ABI] Driver & Hardware Status Suite ===")
+    with tempfile.TemporaryDirectory(prefix="nytro_v49_cuda_") as td:
         so_path = gate_1_ptx_ascii_and_13_llm_kernels(Path(td))
         gate_2_persistent_pin_and_batch(Path(td), so_path)
     gate_3_nvidia_l4_receipt(require_nvidia_hw=require_hw)

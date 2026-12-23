@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""PyRattle v3.0.0 Gate: `RULE CONSTANT_TIME` (22nd Proof Rule) & Verified Constant-Time Crypto Stdlib.
+"""Nytro v3.0.0 Gate: `RULE CONSTANT_TIME` (22nd Proof Rule) & Verified Constant-Time Crypto Stdlib.
 
 Gates:
   1. `examples/verified_crypto_ct.py` verifies with 4/4 `RULE CONSTANT_TIME` obligations,
-     passes independent zero-compiler-trust `pyrattle-check`, and passes Z3 `unsat` (if z3 installed).
-  2. Cryptographic bit-exactness of `pyrattle.stdlib.crypto` (`ct_memeq`, `ct_select`,
+     passes independent zero-compiler-trust `nytro-check`, and passes Z3 `unsat` (if z3 installed).
+  2. Cryptographic bit-exactness of `nytro.stdlib.crypto` (`ct_memeq`, `ct_select`,
      RFC 8439 Section 2.3.2 `chacha20_block`, FIPS 180-4 `sha256`, RFC 2104 `hmac_sha256`).
   3. Red-team side-channel rejections (`CONSTANT_TIME_VIOLATION`):
      - Secret-dependent `if` branch (control-flow timing leak)
      - Secret-dependent array lookup / S-box index (cache-timing leak)
      - Secret-dependent hardware division (`//` / `%`)
      - Loop-carried secret taint into a branch
-  4. Independent TCB (`pyrattle-check`) red-team tamper rejections:
+  4. Independent TCB (`nytro-check`) red-team tamper rejections:
      - Omitted `RULE CONSTANT_TIME` -> `OBLIGATION_OMITTED`
      - Wrong `SECRETS` count -> `WITNESS_MISMATCH`
      - Forged `RULE CONSTANT_TIME` on secret-branching PyVIR -> `WITNESS_FABRICATED`
@@ -30,20 +30,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
-from pyrattle.stdlib import crypto  # noqa: E402
+from nytro.stdlib import crypto  # noqa: E402
 
-CLI = str(ROOT / "target" / "release" / "pyrattle")
-CHECKER = str(ROOT / "target" / "release" / "pyrattle-check")
+CLI = str(ROOT / "target" / "release" / "nytro")
+CHECKER = str(ROOT / "target" / "release" / "nytro-check")
 
 
 def main() -> None:
-    print("=== PyRattle v3.0.0: RULE CONSTANT_TIME & Verified Constant-Time Crypto Suite ===")
+    print("=== Nytro v3.0.0: RULE CONSTANT_TIME & Verified Constant-Time Crypto Suite ===")
 
     # -------------------------------------------------------------------------
-    # Gate 1: Verify examples/verified_crypto_ct.py + pyrattle-check + Z3
+    # Gate 1: Verify examples/verified_crypto_ct.py + nytro-check + Z3
     # -------------------------------------------------------------------------
     print("[Gate 1/4] Verifying examples/verified_crypto_ct.py (RULE CONSTANT_TIME + TCB + Z3)...")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v56_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v56_") as td:
         out_dir = Path(td)
         r = subprocess.run(
             [CLI, "verify", str(ROOT / "examples" / "verified_crypto_ct.py"), "--out-dir", str(out_dir)],
@@ -116,7 +116,7 @@ def main() -> None:
         sha_forged = hashlib.sha256(forged_vir_txt.encode("utf-8")).hexdigest()
         forged_cert = out_dir / "forged.pyrcert"
         forged_cert.write_text(
-            f"PYRATTLE_CERT v1\nMODULE forged_ct\nPYVIR_SHA256 {sha_forged}\n"
+            f"NYTRO_CERT v1\nMODULE forged_ct\nPYVIR_SHA256 {sha_forged}\n"
             "FUNC bad_ct OBLIGATIONS 2\n"
             "  RULE NON_VACUOUS WITNESS k=0 CHECKS k>=0\n"
             "  RULE CONSTANT_TIME SECRETS 1 BRANCH_FREE 1 INDEX_FREE 1 DIV_FREE 1\n"
@@ -161,7 +161,7 @@ def main() -> None:
     print("[Gate 3/4] Red-team side-channel attacks (secret branch, S-box index, div, loop-carried taint)...")
     bad_kernels = {
         "secret_branch": """
-from pyrattle import Secret, Slice, i64, requires, u8, verified
+from nytro import Secret, Slice, i64, requires, u8, verified
 @verified
 def leaky_eq(a: Secret[Slice[u8]], b: Secret[Slice[u8]]) -> i64:
     requires(len(a) >= 1)
@@ -173,7 +173,7 @@ def leaky_eq(a: Secret[Slice[u8]], b: Secret[Slice[u8]]) -> i64:
     return 1
 """,
         "secret_sbox_index": """
-from pyrattle import Secret, Slice, i64, requires, u8, verified
+from nytro import Secret, Slice, i64, requires, u8, verified
 @verified
 def leaky_sbox(key: Secret[Slice[u8]], sbox: Slice[u8]) -> i64:
     requires(len(key) == 16)
@@ -185,7 +185,7 @@ def leaky_sbox(key: Secret[Slice[u8]], sbox: Slice[u8]) -> i64:
     return acc
 """,
         "secret_div": """
-from pyrattle import Secret, Slice, i64, requires, u8, verified
+from nytro import Secret, Slice, i64, requires, u8, verified
 @verified
 def leaky_div(key: Secret[Slice[u8]]) -> i64:
     requires(len(key) == 16)
@@ -195,7 +195,7 @@ def leaky_div(key: Secret[Slice[u8]]) -> i64:
     return acc
 """,
         "loop_carried_taint": """
-from pyrattle import Secret, Slice, i64, requires, u8, verified
+from nytro import Secret, Slice, i64, requires, u8, verified
 @verified
 def leaky_loop(key: Secret[Slice[u8]]) -> i64:
     requires(len(key) == 16)
@@ -207,7 +207,7 @@ def leaky_loop(key: Secret[Slice[u8]]) -> i64:
     return 0
 """,
     }
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v56_rt_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v56_rt_") as td:
         for name, src in bad_kernels.items():
             p = Path(td) / f"{name}.py"
             p.write_text(src, encoding="utf-8")

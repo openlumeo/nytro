@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Permanent Gate-Teeth Regression Suite (`benchmarks/test_gate_teeth.py`, `v3.0.0`).
 
-Proves that every critical PyRattle verification, security, boundary, and receipt gate
+Proves that every critical Nytro verification, security, boundary, and receipt gate
 actually goes RED (`exit != 0` or raises) on planted bad inputs — operating strictly on
 temporary scratch copies in `/tmp` so tracked repo files are never mutated:
 
@@ -10,7 +10,7 @@ temporary scratch copies in `/tmp` so tracked repo files are never mutated:
      and `Cargo.toml` version drift.
   2. `scripts/check_import_boundaries.py`: rejects `if True: import torch` in `__init__.py`,
      `importlib.import_module(name="pickle")` keyword smuggling, and nested `llm/sub/evil.py`.
-  3. `python/pyrattle/diff_attest.py`: rejects `NaN` divergence (never swallowed by `max(0.0, nan)`),
+  3. `python/nytro/diff_attest.py`: rejects `NaN` divergence (never swallowed by `max(0.0, nan)`),
      skips unavailable GPU backends (never marks CPU-fallback CUDA as `"tested"`), and rejects
      1-bit attestation tamper.
   4. `RULE FP_FINITE`: rejects unprovable unbounded `exp(x)` with `ensures(finite(result))`.
@@ -30,11 +30,11 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-CLI = ROOT / "target" / "release" / ("pyrattle.exe" if os.name == "nt" else "pyrattle")
+CLI = ROOT / "target" / "release" / ("nytro.exe" if os.name == "nt" else "nytro")
 
 
 def _clone_lightweight(dst: Path) -> None:
-    """Copy scripts, docs, manifests, baselines, python, and crates/pyrattle-checker for isolated teeth tests."""
+    """Copy scripts, docs, manifests, baselines, python, and crates/nytro-checker for isolated teeth tests."""
     dst.mkdir(parents=True, exist_ok=True)
     for rel in (
         "pyproject.toml",
@@ -53,8 +53,8 @@ def _clone_lightweight(dst: Path) -> None:
         "scripts",
         "docs",
         "benchmarks/baselines",
-        "python/pyrattle",
-        "crates/pyrattle-checker",
+        "python/nytro",
+        "crates/nytro-checker",
         "editors/vscode",
     ):
         src = ROOT / rel_dir
@@ -64,7 +64,7 @@ def _clone_lightweight(dst: Path) -> None:
 
 def test_sync_docs_teeth() -> None:
     print("[Gate 1/6] sync_docs_numbers.py teeth (perturbation, substring spoof, comment spoof, fake receipt)...")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_teeth_sync_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_teeth_sync_") as td:
         tmp = Path(td)
         _clone_lightweight(tmp)
         script = tmp / "scripts" / "sync_docs_numbers.py"
@@ -100,13 +100,13 @@ def test_sync_docs_teeth() -> None:
 
 def test_import_boundary_teeth() -> None:
     print("[Gate 2/6] check_import_boundaries.py teeth (if-guarded torch, kwarg pickle, nested llm/sub)...")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_teeth_bnd_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_teeth_bnd_") as td:
         tmp = Path(td)
         _clone_lightweight(tmp)
         script = tmp / "scripts" / "check_import_boundaries.py"
 
         # 2a. `if True: import torch` in __init__.py MUST FAIL
-        init_p = tmp / "python" / "pyrattle" / "__init__.py"
+        init_p = tmp / "python" / "nytro" / "__init__.py"
         orig_init = init_p.read_text(encoding="utf-8")
         init_p.write_text(orig_init + "\nif True:\n    import torch\n", encoding="utf-8")
         r1 = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
@@ -114,15 +114,15 @@ def test_import_boundary_teeth() -> None:
         init_p.write_text(orig_init, encoding="utf-8")
 
         # 2b. `importlib.import_module(name="pickle")` in serve.py MUST FAIL
-        serve_p = tmp / "python" / "pyrattle" / "serve.py"
+        serve_p = tmp / "python" / "nytro" / "serve.py"
         orig_serve = serve_p.read_text(encoding="utf-8")
         serve_p.write_text(orig_serve + '\nimport importlib\ndef _evil(): return importlib.import_module(name="pickle")\n', encoding="utf-8")
         r2 = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
         assert r2.returncode != 0, "TEETH FAILURE: check_import_boundaries missed kwarg import_module(name='pickle')!"
         serve_p.write_text(orig_serve, encoding="utf-8")
 
-        # 2c. Nested `python/pyrattle/llm/sub/evil.py` importing `torch` MUST FAIL
-        sub_p = tmp / "python" / "pyrattle" / "llm" / "sub" / "evil.py"
+        # 2c. Nested `python/nytro/llm/sub/evil.py` importing `torch` MUST FAIL
+        sub_p = tmp / "python" / "nytro" / "llm" / "sub" / "evil.py"
         sub_p.parent.mkdir(parents=True, exist_ok=True)
         sub_p.write_text("import torch\n", encoding="utf-8")
         r3 = subprocess.run([sys.executable, str(script)], capture_output=True, text=True)
@@ -133,17 +133,17 @@ def test_import_boundary_teeth() -> None:
 def test_diff_attest_teeth() -> None:
     print("[Gate 3/6] diff_attest.py teeth (NaN handling & GPU unavailability skip)...")
     sys.path.insert(0, str(ROOT / "python"))
-    from pyrattle import diff_attest
+    from nytro import diff_attest
 
     assert "math.isfinite" in Path(diff_attest.__file__).read_text(encoding="utf-8")
     assert "len(built_mods) >= 2" in Path(diff_attest.__file__).read_text(encoding="utf-8")
     # If no NVIDIA GPU on host, cuda must NEVER be stamped "tested"
     if shutil.which("nvidia-smi") is None:
         import numpy as np
-        with tempfile.TemporaryDirectory(prefix="pyrattle_teeth_da_") as td:
+        with tempfile.TemporaryDirectory(prefix="nytro_teeth_da_") as td:
             src = Path(td) / "tiny_da.py"
             src.write_text(
-                "from pyrattle import Slice, MutSlice, f32, i64, requires, verified\n"
+                "from nytro import Slice, MutSlice, f32, i64, requires, verified\n"
                 "@verified\n"
                 "def add1(x: Slice[f32], out: MutSlice[f32]) -> i64:\n"
                 "    requires(len(x) >= 1)\n"
@@ -167,10 +167,10 @@ def test_diff_attest_teeth() -> None:
 
 def test_fp_finite_and_ct_teeth() -> None:
     print("[Gate 4/6 & 5/6] RULE FP_FINITE (unbounded exp) & RULE CONSTANT_TIME (secret branch) teeth...")
-    with tempfile.TemporaryDirectory(prefix="pyrattle_teeth_ver_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_teeth_ver_") as td:
         bad_exp = Path(td) / "bad_exp.py"
         bad_exp.write_text(
-            "from pyrattle import f64, finite, requires, ensures, exp, verified\n"
+            "from nytro import f64, finite, requires, ensures, exp, verified\n"
             "@verified\n"
             "def unprovable_exp(x: f64) -> f64:\n"
             "    requires(finite(x))\n"
@@ -183,7 +183,7 @@ def test_fp_finite_and_ct_teeth() -> None:
 
         bad_ct = Path(td) / "bad_ct.py"
         bad_ct.write_text(
-            "from pyrattle import Secret, Slice, i64, u8, requires, verified\n"
+            "from nytro import Secret, Slice, i64, u8, requires, verified\n"
             "@verified\n"
             "def leaky(k: Secret[Slice[u8]]) -> i64:\n"
             "    requires(len(k) == 16)\n"
@@ -216,7 +216,7 @@ def test_nvidia_hw_absent_teeth() -> None:
 
 
 def main() -> int:
-    print("=== PyRattle v3.0.0 Permanent Gate-Teeth Regression Suite ===")
+    print("=== Nytro v3.0.0 Permanent Gate-Teeth Regression Suite ===")
     test_sync_docs_teeth()
     test_import_boundary_teeth()
     test_diff_attest_teeth()

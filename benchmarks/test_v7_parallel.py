@@ -4,14 +4,14 @@
 Proves:
 1. All 5 multi-core `prange` kernels (`examples/ml_parallel.py`) compile on BOTH `--backend c`
    (persistent work-stealing POSIX `pthread` pool) AND `--backend rust` (`std::thread::scope`),
-   pass foundational `pyrattle-check` (`witnesses_bound=true`), and emit `RULE PAR_RACE_FREE`
+   pass foundational `nytro-check` (`witnesses_bound=true`), and emit `RULE PAR_RACE_FREE`
    across all 3 partition axes (`row`, `col`, `1d`) + Lean 4 disjointness theorems.
 2. Live numerical exactness vs NumPy + cross-backend equivalence (`C11 parallel == Rust parallel`).
 3. 100-Case Multi-Core Confluence Fuzzing: single-threaded Safe `PyVIR` VM Oracle vs live
    multi-core `.abi3.so` across all 5 functions!
 4. 9 Adversarial Parallel Data-Race Red-Team Attacks (7 compiler-rejected race patterns +
    2 TCB certificate tamper attacks: omitted `PAR_RACE_FREE` and swapped `row`/`col` axis!).
-5. Live `@verified` + `from pyrattle import prange` decorator + Multi-Core GEMM & Softmax
+5. Live `@verified` + `from nytro import prange` decorator + Multi-Core GEMM & Softmax
    scaling benchmark vs 1-thread `ml_tensor2d` and NumPy!
 """
 
@@ -32,14 +32,14 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = ROOT / "build"
-CLI = ROOT / "target" / "release" / "pyrattle"
-CHECKER = ROOT / "target" / "release" / "pyrattle-check"
-RT_RUST = ROOT / "target" / "release" / "libpyrattle_runtime.a"
+CLI = ROOT / "target" / "release" / "nytro"
+CHECKER = ROOT / "target" / "release" / "nytro-check"
+RT_RUST = ROOT / "target" / "release" / "libnytro_runtime.a"
 sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(BUILD_DIR))
 
-import pyrattle
-from pyrattle import MutSlice, Slice, VerificationError, ensures, f64, i64, prange, requires, verified
+import nytro
+from nytro import MutSlice, Slice, VerificationError, ensures, f64, i64, prange, requires, verified
 
 
 def load_mod(name: str, so_path: Path):
@@ -52,7 +52,7 @@ def load_mod(name: str, so_path: Path):
 
 def test_build_tcb_and_lean4(tmp: Path):
     print("=== 1. Build `examples/ml_parallel.py` (C11 `pthread` & Rust `scope`) + Foundational TCB ===")
-    py_inc = pyrattle._python_include_dir()
+    py_inc = nytro._python_include_dir()
     c_cmd = [str(CLI), "build", str(ROOT / "examples/ml_parallel.py"), "--out-dir", str(BUILD_DIR), "--backend", "c"]
     if py_inc:
         c_cmd.extend(["--python-include", py_inc])
@@ -102,9 +102,9 @@ def test_build_tcb_and_lean4(tmp: Path):
 
     mc = load_mod("ml_parallel", BUILD_DIR / "ml_parallel.abi3.so")
     mr = load_mod("ml_parallel", r_dir / "ml_parallel.abi3.so")
-    assert mc.__pyrattle_manifest__()["backend"] == "c11"
-    assert mr.__pyrattle_manifest__()["backend"] == "rust"
-    assert mc.__pyrattle_manifest__()["pyvir_sha256"] == mr.__pyrattle_manifest__()["pyvir_sha256"]
+    assert mc.__nytro_manifest__()["backend"] == "c11"
+    assert mr.__nytro_manifest__()["backend"] == "rust"
+    assert mc.__nytro_manifest__()["pyvir_sha256"] == mr.__nytro_manifest__()["pyvir_sha256"]
     print(
         f"  [PASS] Cross-backend parallel build: C11={(BUILD_DIR / 'ml_parallel.abi3.so').stat().st_size/1024:.1f} KiB "
         f"vs Rust={(r_dir / 'ml_parallel.abi3.so').stat().st_size/1024:.1f} KiB"
@@ -327,7 +327,7 @@ def test_parallel_race_redteam(tmp: Path):
         text=True,
     )
     assert r_omit.returncode != 0 and "OBLIGATION_OMITTED" in r_omit.stderr
-    print("  [PASS] TCB `pyrattle-check` blocked omitted `RULE PAR_RACE_FREE` (`OBLIGATION_OMITTED`)")
+    print("  [PASS] TCB `nytro-check` blocked omitted `RULE PAR_RACE_FREE` (`OBLIGATION_OMITTED`)")
 
     # TCB Attack 9: Swap `AXIS row` -> `AXIS col` in real `ml_parallel.pyrcert`
     t_swap = tmp / "swap_axis.pyrcert"
@@ -341,7 +341,7 @@ def test_parallel_race_redteam(tmp: Path):
         text=True,
     )
     assert r_swap.returncode != 0 and "WITNESS_MISMATCH" in r_swap.stderr
-    print("  [PASS] TCB `pyrattle-check` blocked swapped parallel axis (`WITNESS_MISMATCH`)")
+    print("  [PASS] TCB `nytro-check` blocked swapped parallel axis (`WITNESS_MISMATCH`)")
 
 
 def test_decorator_and_scaling_benchmark(mc, tmp: Path):
@@ -363,11 +363,11 @@ def test_decorator_and_scaling_benchmark(mc, tmp: Path):
     o = np.zeros(200_000, dtype=np.float64)
     assert par_saxpy(x, y, o, 3.0) == 200_000
     assert np.allclose(o, 3.0 * x + y, rtol=1e-12)
-    assert "RULE PAR_RACE_FREE out AXIS 1d VAR i" in pyrattle.read_certificate(par_saxpy)
-    print(f"  [PASS] `@verified` + `prange` live decorator -> {pyrattle.verify_certificate(par_saxpy)}")
+    assert "RULE PAR_RACE_FREE out AXIS 1d VAR i" in nytro.read_certificate(par_saxpy)
+    print(f"  [PASS] `@verified` + `prange` live decorator -> {nytro.verify_certificate(par_saxpy)}")
 
     # Ensure 1-thread `ml_tensor2d` is built so we compare apples-to-apples (1-thread C11 vs Multi-Core C11)!
-    py_inc = pyrattle._python_include_dir()
+    py_inc = nytro._python_include_dir()
     t2d_cmd = [str(CLI), "build", str(ROOT / "examples/ml_tensor2d.py"), "--out-dir", str(BUILD_DIR), "--backend", "c"]
     if py_inc:
         t2d_cmd.extend(["--python-include", py_inc])
@@ -435,13 +435,13 @@ def test_decorator_and_scaling_benchmark(mc, tmp: Path):
         _ = e / e.sum(axis=1, keepdims=True)
     t_np_sm = (time.perf_counter_ns() - t0) / 20
     print(
-        f"\n  [1024x1024 f32 Row Softmax] PyRattle `prange`: {t_par_sm/1e3:.1f} us | "
+        f"\n  [1024x1024 f32 Row Softmax] Nytro `prange`: {t_par_sm/1e3:.1f} us | "
         f"NumPy: {t_np_sm/1e3:.1f} us ({t_np_sm/t_par_sm:.2f}x faster than NumPy!)"
     )
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix="pyrattle_v7_par_") as td:
+    with tempfile.TemporaryDirectory(prefix="nytro_v7_par_") as td:
         tmp = Path(td)
         mc, mr = test_build_tcb_and_lean4(tmp)
         test_exactness_and_cross_backend(mc, mr)

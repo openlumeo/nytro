@@ -4,7 +4,7 @@ Demonstrates Quant / Fintech & ML kernels that mathematically certify NaN/Inf ab
 (`ensures(finite(result))`) AND enforce `isfinite(...)` guards at the CPython `abi3` boundary.
 """
 
-from pyrattle import Slice, ensures, f64, finite, requires, sqrt, verified
+from nytro import Slice, ensures, f64, finite, requires, sqrt, verified
 
 
 @verified

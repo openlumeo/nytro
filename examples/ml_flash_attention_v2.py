@@ -1,8 +1,8 @@
 """
-PyRattle v0.12.0 — Formally-Verified Block-Tiled FlashAttention-2, GQA & KV-Cache Kernels.
+Nytro v0.12.0 — Formally-Verified Block-Tiled FlashAttention-2, GQA & KV-Cache Kernels.
 
 All 3 modern LLM attention kernels (LLaMA-3 / Qwen / Mistral architecture) are statically
-verified on frozen `PyVIR` by Tier-0 Flux + independent foundational `pyrattle-check`
+verified on frozen `PyVIR` by Tier-0 Flux + independent foundational `nytro-check`
 (`witnesses_bound=true`), and auto-scheduled to our 4x64 NEON-vectorized, LPT work-stealing
 FlashAttention-2 C11 micro-kernel:
   1. `flash_attn_gqa_causal_f32`: Grouped-Query Attention (`H_q = H_kv * kv_groups`) causal
@@ -14,7 +14,7 @@ FlashAttention-2 C11 micro-kernel:
      over static `[H_kv, MAX_SEQ, D]` cache buffers with active `1 <= cache_len <= dim1(k)`.
 """
 
-from pyrattle import (
+from nytro import (
     MutSlice3D,
     Slice3D,
     dim0,
