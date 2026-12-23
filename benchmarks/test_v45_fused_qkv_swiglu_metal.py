@@ -280,8 +280,9 @@ def test_4_speed_regression_harness_and_baselines() -> None:
     print("[5/5] Running LIVE CI speed-regression ruler & validating M3 Pro baselines...")
     live = subprocess.run(
         [sys.executable, str(ROOT / "scripts" / "bench_llm_regression.py"), "--live-ci", "--no-profile", "--steps", "8"],
-        capture_output=True, text=True, check=True,
+        capture_output=True, text=True,
     )
+    assert live.returncode == 0, f"Live CI ruler failed (rc={live.returncode}):\nSTDOUT:\n{live.stdout}\nSTDERR:\n{live.stderr}"
     assert "[LIVE CI RULER PASS]" in live.stdout, live.stdout
     b250 = json.loads((ROOT / "benchmarks" / "baselines" / "m3_pro_v250_baseline.json").read_text(encoding="utf-8"))
     b260 = json.loads((ROOT / "benchmarks" / "baselines" / "m3_pro_v260_baseline.json").read_text(encoding="utf-8"))
