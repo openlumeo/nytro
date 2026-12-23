@@ -1,10 +1,6 @@
 <h1 align="center"><a href="https://openlumeo.com/"><img src="assets/nytro/nytro-banner.svg" width="100%" alt="Nytro by OpenLumeo · Verified native kernels for Python"></a></h1>
 
 <p align="center">
-  <b>Contact:</b> <a href="mailto:info@openlumeo.com">info@openlumeo.com</a> &nbsp;·&nbsp; <b>Community:</b> <a href="https://discord.gg/tBz9fPC3V">Join our Discord</a>
-</p>
-
-<p align="center">
   <a href="https://discord.gg/tBz9fPC3V"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white" alt="Join the Discord server"></a>
   <a href="mailto:info@openlumeo.com"><img src="https://img.shields.io/badge/Email-info%40openlumeo.com-EA4335?logo=gmail&logoColor=white" alt="Email info@openlumeo.com"></a>
 </p>
@@ -22,7 +18,6 @@
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
-  <a href="https://github.com/openlumeo/nytro/tree/main/docs">Docs</a> ·
   <a href="https://github.com/openlumeo/nytro/releases">Releases</a>
 </p>
 
