@@ -1,4 +1,4 @@
-<h1 align="center"><a href="https://openlumeo.com/"><img src="assets/nytro/nytro.svg" width="100%" alt="Nytro by OpenLumeo · Verified native kernels for Python"></a></h1>
+<h1 align="center"><a href="https://openlumeo.com/"><img src="assets/nytro/nytro-banner.svg" width="100%" alt="Nytro by OpenLumeo · Verified native kernels for Python"></a></h1>
 
 <p align="center">
   <b>Contact:</b> <a href="mailto:info@openlumeo.com">info@openlumeo.com</a> &nbsp;·&nbsp; <b>Community:</b> <a href="https://discord.gg/tBz9fPC3V">Join our Discord</a>
