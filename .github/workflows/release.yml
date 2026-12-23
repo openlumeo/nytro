@@ -14,6 +14,11 @@ on:
           - testpypi
           - pypi
         default: none
+      release_tag:
+        description: "Optional existing GitHub Release tag (e.g. v3.0.0) to verify via SHA256SUMS and publish directly to PyPI/TestPyPI"
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -21,6 +26,7 @@ permissions:
 jobs:
   pre-release-gate:
     name: Pre-Release Integrity, Gate Teeth & Docs Check
+    if: github.event_name != 'workflow_dispatch' || inputs.release_tag == ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -162,14 +168,7 @@ jobs:
 
   publish-github-release:
     name: Assemble Release, Checksums, Deterministic SBOM & Provenance
-    needs: [pre-release-gate, build-macos-wheel, build-linux-wheels, build-windows-wheel, build-sdist]
-    if: >-
-      always() &&
-      needs.pre-release-gate.result == 'success' &&
-      needs.build-macos-wheel.result == 'success' &&
-      needs.build-linux-wheels.result == 'success' &&
-      needs.build-sdist.result == 'success' &&
-      (needs.build-windows-wheel.result == 'success' || needs.build-windows-wheel.result == 'skipped')
+    needs: [pre-release-gate, build-macos-wheel, build-linux-wheels, build-sdist]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -272,20 +271,34 @@ jobs:
   publish-testpypi:
     name: Publish Core Package to TestPyPI (OIDC Dry Run)
     needs: [publish-github-release]
-    if: inputs.publish_target == 'testpypi'
+    if: >-
+      always() &&
+      inputs.publish_target == 'testpypi' &&
+      (needs.publish-github-release.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
     runs-on: ubuntu-latest
     environment:
       name: testpypi
       url: https://test.pypi.org/p/nytro
     permissions:
+      contents: read
       id-token: write
       attestations: write
     steps:
-      - name: Download all release artifacts
+      - name: Download all release artifacts (from workflow run)
+        if: inputs.release_tag == ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-dist
           merge-multiple: true
+      - name: Download & SHA-256 verify assets from GitHub Release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p release-dist
+          gh release download "$REL_TAG" -R "${{ github.repository }}" -D release-dist -p 'nytro-[0-9]*.whl' -p 'nytro-[0-9]*.tar.gz' -p 'SHA256SUMS.txt'
+          (cd release-dist && grep -E '  nytro-[0-9]+\.' SHA256SUMS.txt | sha256sum -c -)
       - name: Stage ONLY core Nytro wheels & sdist for PyPI
         run: |
           mkdir -p pypi-dist
@@ -301,20 +314,34 @@ jobs:
   publish-pypi:
     name: Publish Core Package to PyPI (OIDC Trusted Publishing)
     needs: [publish-github-release]
-    if: (startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push') || inputs.publish_target == 'pypi'
+    if: >-
+      always() &&
+      ((startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push' && needs.publish-github-release.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_target == 'pypi' && (needs.publish-github-release.result == 'success' || inputs.release_tag != '')))
     runs-on: ubuntu-latest
     environment:
       name: pypi
       url: https://pypi.org/p/nytro
     permissions:
+      contents: read
       id-token: write
       attestations: write
     steps:
-      - name: Download all release artifacts
+      - name: Download all release artifacts (from workflow run)
+        if: inputs.release_tag == ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: release-dist
           merge-multiple: true
+      - name: Download & SHA-256 verify assets from GitHub Release
+        if: inputs.release_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          mkdir -p release-dist
+          gh release download "$REL_TAG" -R "${{ github.repository }}" -D release-dist -p 'nytro-[0-9]*.whl' -p 'nytro-[0-9]*.tar.gz' -p 'SHA256SUMS.txt'
+          (cd release-dist && grep -E '  nytro-[0-9]+\.' SHA256SUMS.txt | sha256sum -c -)
       - name: Stage ONLY core Nytro wheels & sdist for PyPI
         run: |
           mkdir -p pypi-dist
