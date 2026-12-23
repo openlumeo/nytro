@@ -123,7 +123,7 @@ def test_gate2_diff_proofs(tmp: Path) -> None:
 def test_gate3_github_workflows_and_docs() -> None:
     print("[Gate 3/3] GitHub CI/Release workflows, composite `action.yml` & repo hygiene...")
     ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for tok in ("macos-14", "ubuntu-latest", "abi3-python-matrix", '"3.9"', '"3.11"', '"3.13"', "--require-smt", "NYTRO_PORTABLE=1"):
+    for tok in ("macos-15", "ubuntu-latest", "abi3-python-matrix", '"3.9"', '"3.11"', '"3.13"', "--require-smt", "NYTRO_PORTABLE=1"):
         assert tok in ci_yml, f"Missing `{tok}` in ci.yml"
 
     rel_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")

@@ -57,6 +57,26 @@ class _ArrowArray(ctypes.Structure):
     ]
 
 
+_SCHEMA_RELEASE_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(_ArrowSchema))
+_ARRAY_RELEASE_FN = ctypes.CFUNCTYPE(None, ctypes.POINTER(_ArrowArray))
+
+
+def _release_arrow_schema(ptr: Any) -> None:
+    if ptr:
+        ptr.contents.release = 0
+
+
+def _release_arrow_array(ptr: Any) -> None:
+    if ptr:
+        ptr.contents.release = 0
+
+
+_RELEASE_SCHEMA_CB = _SCHEMA_RELEASE_FN(_release_arrow_schema)
+_RELEASE_ARRAY_CB = _ARRAY_RELEASE_FN(_release_arrow_array)
+_RELEASE_SCHEMA_PTR = ctypes.cast(_RELEASE_SCHEMA_CB, ctypes.c_void_p)
+_RELEASE_ARRAY_PTR = ctypes.cast(_RELEASE_ARRAY_CB, ctypes.c_void_p)
+
+
 _PyCapsule_New = ctypes.pythonapi.PyCapsule_New
 _PyCapsule_New.restype = ctypes.py_object
 _PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
@@ -210,7 +230,7 @@ class ArrowColumn:
         )
 
     def __arrow_c_array__(self, requested_schema: Any = None) -> Tuple[Any, Any]:
-        sc = _ArrowSchema(self._fmt, None, None, 0, 0, None, None, None, None)
+        sc = _ArrowSchema(self._fmt, None, None, 0, 0, None, None, _RELEASE_SCHEMA_PTR, None)
         bm_ptr = ctypes.c_void_p(int(self._bitmap.ctypes.data)) if self._bitmap is not None else ctypes.c_void_p(0)
         if self._offsets is not None and self._data is not None:
             bufs = (ctypes.c_void_p * 3)(
@@ -218,13 +238,13 @@ class ArrowColumn:
                 ctypes.c_void_p(int(self._offsets.ctypes.data)),
                 ctypes.c_void_p(int(self._data.ctypes.data)),
             )
-            ar = _ArrowArray(self._length, self._null_count, self._offset, 3, 0, bufs, None, None, None, None)
+            ar = _ArrowArray(self._length, self._null_count, self._offset, 3, 0, bufs, None, None, _RELEASE_ARRAY_PTR, None)
         else:
             bufs = (ctypes.c_void_p * 2)(
                 bm_ptr,
                 ctypes.c_void_p(int(self._values.ctypes.data)),
             )
-            ar = _ArrowArray(self._length, self._null_count, self._offset, 2, 0, bufs, None, None, None, None)
+            ar = _ArrowArray(self._length, self._null_count, self._offset, 2, 0, bufs, None, None, _RELEASE_ARRAY_PTR, None)
         # Keep C structs alive for the lifetime of this ArrowColumn
         self._alive_structs.append((sc, ar, bufs))
         return (
