@@ -15,6 +15,7 @@
 </p>
 
 <p align="center">
+  <a href="#download">Download</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -26,6 +27,86 @@
 - **Bad inputs stop early.** A failed length check raises before the loop writes anything.
 - **The proof can be audited.** The compiler emits a certificate that a separate tool, `nytro-check`, checks.
 - **Start small.** The core example needs only Python’s standard library, Nytro and a C compiler.
+
+## Download
+
+Nytro 3.0.0 for **CPython 3.9+**. Compiling your own kernels also needs a C11 compiler (Clang or GCC).
+
+<table>
+  <tr>
+    <td><b>Platform</b></td>
+    <td><b>Link</b></td>
+  </tr>
+  <tr>
+    <td><b>macOS (Apple Silicon)</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-3.0.0-py3-none-macosx_11_0_arm64.whl">Download</a></td>
+  </tr>
+  <tr>
+    <td><b>Linux (x86_64)</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-3.0.0-py3-none-manylinux_2_28_x86_64.whl">Download</a></td>
+  </tr>
+  <tr>
+    <td><b>Linux (ARM64)</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-3.0.0-py3-none-manylinux_2_28_aarch64.whl">Download</a></td>
+  </tr>
+  <tr>
+    <td><b>Source</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-3.0.0.tar.gz">Download</a></td>
+  </tr>
+</table>
+
+### Install
+
+#### macOS, Linux, WSL:
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --only-binary=:all: "nytro==3.0.0"
+nytro doctor
+```
+
+#### Windows:
+There is no native Windows wheel yet. Install WSL, then run the commands above inside it.
+```powershell
+wsl --install -d Ubuntu
+```
+Inside Ubuntu, install the tools once.
+```bash
+sudo apt update && sudo apt install -y python3-venv gcc
+```
+
+If pip cannot find a matching wheel, [build from source](#build-from-source). See the [installation guide](https://github.com/openlumeo/nytro/blob/main/docs/quickstart.md) for platform setup.
+
+### Extra tools
+
+<table>
+  <tr>
+    <td><b>Tool</b></td>
+    <td><b>Link</b></td>
+  </tr>
+  <tr>
+    <td><b>nytro-check for macOS (Apple Silicon)</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-check-3.0.0-darwin-arm64.tar.gz">Download</a></td>
+  </tr>
+  <tr>
+    <td><b>nytro-check for Linux (x86_64)</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-check-3.0.0-linux-x86_64.tar.gz">Download</a></td>
+  </tr>
+  <tr>
+    <td><b>nytro-check for Linux (ARM64)</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-check-3.0.0-linux-aarch64.tar.gz">Download</a></td>
+  </tr>
+  <tr>
+    <td><b>VS Code extension</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-vscode-3.0.0.vsix">Download</a></td>
+  </tr>
+  <tr>
+    <td><b>Checksums (SHA-256)</b></td>
+    <td><a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/SHA256SUMS.txt">Download</a></td>
+  </tr>
+</table>
+
+All files are on [GitHub Releases](https://github.com/openlumeo/nytro/releases/tag/v3.0.0).
 
 ## See it in action
 
@@ -47,18 +128,7 @@ The [scale example](#compile-a-function) doubles three numbers. Give it three ou
 
 ## Quickstart
 
-Use **CPython 3.9+** and a C11 compiler such as Clang or GCC. A compatible prebuilt wheel includes the Nytro tools. Compiling a new C kernel still needs the system compiler. The core example uses only Python’s standard library and Nytro.
-
-In a fresh virtual environment on macOS or Linux, install the matching wheel and check your host.
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --only-binary=:all: "nytro==3.0.0"
-nytro doctor
-```
-
-If pip cannot find a matching distribution, use the [source build](#build-from-source). See the [installation guide](https://github.com/openlumeo/nytro/blob/main/docs/quickstart.md) for platform setup.
+[Install Nytro](#download) first. The core example uses only Python’s standard library and Nytro.
 
 ### Compile a function
 
