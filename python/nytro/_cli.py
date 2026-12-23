@@ -30,6 +30,10 @@ def main_cli() -> None:
         from nytro.audit_report import main as audit_main
 
         raise SystemExit(audit_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "mcp":
+        from nytro.mcp_setup import main as mcp_main
+
+        raise SystemExit(mcp_main(sys.argv[2:]))
     _exec_bin("nytro")
 
 
