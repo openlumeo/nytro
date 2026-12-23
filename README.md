@@ -11,17 +11,15 @@
   <a href="https://github.com/openlumeo/nytro/actions/workflows/integrations.yml"><img src="https://img.shields.io/github/actions/workflow/status/openlumeo/nytro/integrations.yml?branch=main&label=integrations" alt="Integration tests"></a>
   <a href="#license"><img src="https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT-blue" alt="License: Apache-2.0 OR MIT"></a>
   <a href="https://github.com/openlumeo/nytro/tree/main/docs"><img src="https://img.shields.io/badge/docs-read-0b7285?logo=readthedocs&logoColor=white" alt="Documentation"></a>
-  <a href="https://nytro.openlumeo.com/"><img src="https://img.shields.io/badge/website-nytro.openlumeo.com-118d4f?logo=googlechrome&logoColor=white" alt="Nytro website"></a>
 </p>
 
 <p align="center">
-  <a href="https://nytro.openlumeo.com/research/nytro-paper"><img src="https://img.shields.io/badge/Read%20the%20research%20paper-Nytro%20paper-0e6a47?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Read the Nytro research paper"></a>
+  <a href="https://nytro.openlumeo.com/research/nytro-paper"><img src="https://img.shields.io/badge/Research%20paper-0e6a47?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Read the Nytro research paper"></a>
+  <a href="https://nytro.openlumeo.com/"><img src="https://img.shields.io/badge/Website-14201a?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Nytro website"></a>
+  <a href="#download"><img src="https://img.shields.io/badge/Download-14201a?style=for-the-badge&logo=python&logoColor=white" alt="Download Nytro"></a>
 </p>
 
 <p align="center">
-  <a href="https://nytro.openlumeo.com/">Website</a> ·
-  <a href="https://nytro.openlumeo.com/research/nytro-001">Research paper</a> ·
-  <a href="#download">Download</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="#examples">Examples</a> ·
   <a href="#benchmarks">Benchmarks</a> ·
@@ -42,17 +40,14 @@ pip install nytro
 
 ## Research paper
 
-<a href="https://nytro.openlumeo.com/research/nytro-001"><img src="assets/nytro/research-paper.svg" width="100%" alt="Research paper Nytro 001: No Proof, No Binary. By Arpan Mondal, OpenLumeo."></a>
+**[Nytro: A Proof-Carrying, Zero-Dependency Native Python Compiler with Minimal Trusted Verification Across CPU, Metal, and Zero-SDK CUDA PTX](https://nytro.openlumeo.com/research/nytro-paper)**<br>
+Arpan Mondal, OpenLumeo
 
-The research behind Nytro is available at **[nytro.openlumeo.com/research/nytro-001](https://nytro.openlumeo.com/research/nytro-001)**.
-
-**[Nytro: A Proof-Carrying, Zero-Dependency Native Python Compiler with Minimal Trusted Verification Across CPU, Metal, and Zero-SDK CUDA PTX](https://nytro.openlumeo.com/research/nytro-001)**, by Arpan Mondal (OpenLumeo).
-
-It covers:
-
-- **The proof rules.** 22 safety rules for memory bounds, integer overflow, floating point, termination, races and constant-time code.
-- **The trusted checker.** `nytro-check` audits each certificate independently of the compiler, before the binary is loaded.
-- **The measurements.** Live results on Apple M3 Pro and NVIDIA A100, with the paper's stated limitations.
+| Topic | What the paper covers |
+|---|---|
+| Proof rules | 22 safety rules for memory bounds, integer overflow, floating point, termination, races and constant-time code |
+| Trusted checker | `nytro-check` audits each certificate independently of the compiler, before the binary is loaded |
+| Measurements | Live results on Apple M3 Pro and NVIDIA A100, with stated limitations |
 
 ## Download
 
