@@ -22,6 +22,17 @@
   <a href="https://github.com/openlumeo/nytro/releases">Releases</a>
 </p>
 
+## Install with pip
+
+macOS, Linux and WSL:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --only-binary=:all: "nytro==3.0.0"
+nytro doctor
+```
+
 **Nytro compiles typed Python functions to native code.** Put `@verified` on a function, declare what its inputs must satisfy, and keep the rest of your application in ordinary Python. It targets C11, Rust, Metal and experimental CUDA.
 
 - **Bad inputs stop early.** A failed length check raises before the loop writes anything.
@@ -57,16 +68,10 @@ Nytro 3.0.0 for **CPython 3.9+**. Compiling your own kernels also needs a C11 co
 
 ### Install
 
-#### macOS, Linux, WSL:
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --only-binary=:all: "nytro==3.0.0"
-nytro doctor
-```
+On macOS, Linux and WSL, use the [pip install command](#install-with-pip) at the top.
 
 #### Windows:
-There is no native Windows wheel yet. Install WSL, then run the commands above inside it.
+There is no native Windows wheel yet. Install WSL, then run the pip commands inside it.
 ```powershell
 wsl --install -d Ubuntu
 ```
