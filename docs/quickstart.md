@@ -87,7 +87,7 @@ Keep the core zero-dependency, and install only the ecosystem integrations you u
 Requires Rust `1.88+` (`cargo`) and a C11 compiler (`clang`/`gcc`):
 
 ```bash
-git clone https://github.com/nytro-lang/nytro.git
+git clone https://github.com/openlumeo/nytro.git
 cd nytro
 cargo build --release --locked --workspace
 pip install --no-build-isolation -e .

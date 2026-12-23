@@ -56,11 +56,11 @@ torch = ["numpy>=1.24", "torch>=2.2"]
 dev = ["numpy>=1.24"]
 
 [project.urls]
-Homepage = "https://github.com/nytro-lang/nytro"
-Repository = "https://github.com/nytro-lang/nytro"
-Issues = "https://github.com/nytro-lang/nytro/issues"
-Documentation = "https://github.com/nytro-lang/nytro/tree/main/docs"
-Changelog = "https://github.com/nytro-lang/nytro/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/openlumeo/nytro"
+Repository = "https://github.com/openlumeo/nytro"
+Issues = "https://github.com/openlumeo/nytro/issues"
+Documentation = "https://github.com/openlumeo/nytro/tree/main/docs"
+Changelog = "https://github.com/openlumeo/nytro/blob/main/CHANGELOG.md"
 
 [project.scripts]
 nytro = "nytro._cli:main_cli"

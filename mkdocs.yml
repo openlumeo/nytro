@@ -1,8 +1,8 @@
 site_name: Nytro — Formally Verified Everyday Python
 site_description: Proof-carrying, bounds-elided native Python kernels with zero-rustc C11/LLVM & Apple Metal backends, independent nytro-check TCB, live Z3 SMT closure, and No-GIL Active Borrow Registry.
-site_url: https://nytro-lang.github.io/nytro/
-repo_url: https://github.com/nytro-lang/nytro
-repo_name: nytro-lang/nytro
+site_url: https://openlumeo.github.io/nytro/
+repo_url: https://github.com/openlumeo/nytro
+repo_name: openlumeo/nytro
 
 theme:
   name: material

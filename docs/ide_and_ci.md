@@ -67,7 +67,7 @@ For LangChain agents, install the satellite package `pip install langchain-nytro
 Add `.github/workflows/nytro.yml` to block pull requests if any `@verified` kernel regresses, fails live Z3, or breaks `--strict-fp`:
 
 ```yaml
-- uses: nytro-lang/nytro@v3.0.0
+- uses: openlumeo/nytro@v3.0.0
   with:
     paths: "examples/ml_kernels.py examples/verified_quant_suite.py"
     require-smt: "true"
