@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -505,7 +506,13 @@ def test_benchmarks(mc):
         f"Nytro={t_pyr:.2f} ms ({gflops:.1f} GFLOP/s, 0.0 MiB O(T^2)) "
         f"vs NumPy={t_np:.2f} ms ({score_mib:.1f} MiB O(T^2)) -> {t_np / t_pyr:.2f}x"
     )
-    assert gflops >= 80.0, f"Expected >= 80 GFLOP/s on 12-core Apple Silicon FA2, got {gflops:.1f}"
+    is_high_core_apple = (
+        sys.platform == "darwin"
+        and (os.cpu_count() or 1) >= 10
+        and not os.environ.get("CI")
+    )
+    min_gflops = 80.0 if is_high_core_apple else 10.0
+    assert gflops >= min_gflops, f"Expected >= {min_gflops:.0f} GFLOP/s on FA2, got {gflops:.1f}"
 
     # 2. LLaMA-3 8B GQA + KV-Cache Chunked Prefill: past=1024, Tq=128, Tkv=1152
     past, Tq, Tkv = 1024, 128, 1152

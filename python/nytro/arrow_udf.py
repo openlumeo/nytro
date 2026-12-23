@@ -284,6 +284,28 @@ def _array_from_ptr(addr: int, count: int, dtype: np.dtype) -> np.ndarray:
 
 def extract_arrow_primitive(obj: Any) -> ExtractedArrowPrimitive:
     """Zero-copy extract `(values, valid_u8)` from any Arrow C array, Polars Series, PyArrow Array, or NumPy array."""
+    if not hasattr(obj, "__arrow_c_array__") and type(obj).__module__.startswith("polars"):
+        if hasattr(obj, "to_arrow"):
+            try:
+                pa_obj = obj.to_arrow()
+                if hasattr(pa_obj, "combine_chunks"):
+                    pa_obj = pa_obj.combine_chunks()
+                if hasattr(pa_obj, "__arrow_c_array__"):
+                    return extract_arrow_primitive(pa_obj)
+            except Exception:
+                pass
+        if hasattr(obj, "to_numpy") and hasattr(obj, "is_not_null"):
+            null_cnt = int(obj.null_count()) if hasattr(obj, "null_count") else 0
+            valid = np.ascontiguousarray(obj.is_not_null().to_numpy(), dtype=np.uint8)
+            filled = obj.fill_null(0) if null_cnt > 0 and hasattr(obj, "fill_null") else obj
+            arr = np.ascontiguousarray(filled.to_numpy())
+            return ExtractedArrowPrimitive(
+                values=arr,
+                valid=valid,
+                null_count=null_cnt,
+                arrow_format=_DTYPE_TO_ARROW_FMT[arr.dtype],
+                _keepalive=(obj, arr, valid),
+            )
     if hasattr(obj, "__arrow_c_array__"):
         tup = obj.__arrow_c_array__()
         if not isinstance(tup, tuple) or len(tup) != 2:

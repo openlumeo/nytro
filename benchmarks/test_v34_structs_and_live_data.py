@@ -242,7 +242,8 @@ def main() -> None:
 
         pl_s = pl.Series("x", [1.0, None, 3.0], dtype=pl.Float64)
         pl_out = scale_nonnull(pl_s, 3.0)
-        assert isinstance(pl_out, pl.Series) and pl_out.to_list() == [3.0, None, 9.0]
+        assert isinstance(pl_out, pl.Series), f"Expected pl.Series, got {type(pl_out)}"
+        assert pl_out.to_list() == [3.0, None, 9.0], f"Expected [3.0, None, 9.0], got {pl_out.to_list()}"
         live_pkgs.append(f"polars {pl.__version__}")
     except ImportError:
         pass
