@@ -258,6 +258,7 @@ pub fn compile_python_file_with_options(
     let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
     let smt2_path = out_dir.join(format!("{module_name}.smt2"));
     let so_path = out_dir.join(format!("{module_name}.abi3.so"));
+    let so_tmp = out_dir.join(format!("{module_name}.abi3.so.tmp.{}", std::process::id()));
 
     fs::write(&pyvir_path, &pyvir_text).map_err(|e| e.to_string())?;
     fs::write(&cert_path, &pyrcert_text).map_err(|e| e.to_string())?;
@@ -360,15 +361,17 @@ pub fn compile_python_file_with_options(
             }
             let cc_out = cc_cmd
                 .arg("-o")
-                .arg(&so_path)
+                .arg(&so_tmp)
                 .output()
                 .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
             if !cc_out.status.success() {
+                let _ = fs::remove_file(&so_tmp);
                 return Err(format!(
                     "{cc_bin} C11 build failed:\n{}",
                     String::from_utf8_lossy(&cc_out.stderr)
                 ));
             }
+            fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
         }
         CodegenBackend::Rust => {
             // Bounds-elided Rust staticlib + CPython abi3 C shim + nytro-runtime Borrow Registry
@@ -440,15 +443,17 @@ pub fn compile_python_file_with_options(
             }
             let cc_out = cc_cmd
                 .arg("-o")
-                .arg(&so_path)
+                .arg(&so_tmp)
                 .output()
                 .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
             if !cc_out.status.success() {
+                let _ = fs::remove_file(&so_tmp);
                 return Err(format!(
                     "{cc_bin} link failed:\n{}",
                     String::from_utf8_lossy(&cc_out.stderr)
                 ));
             }
+            fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
         }
         CodegenBackend::Metal => {
             // Live Apple Silicon Metal GPU runtime + verified C11 CPU fallback + embedded Borrow Registry!
@@ -516,15 +521,17 @@ pub fn compile_python_file_with_options(
             }
             let cc_out = cc_cmd
                 .arg("-o")
-                .arg(&so_path)
+                .arg(&so_tmp)
                 .output()
                 .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
             if !cc_out.status.success() {
+                let _ = fs::remove_file(&so_tmp);
                 return Err(format!(
                     "{cc_bin} Metal build failed:\n{}",
                     String::from_utf8_lossy(&cc_out.stderr)
                 ));
             }
+            fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
         }
         CodegenBackend::Cuda => {
             // Dynamic `libcuda` PTX GPU runtime + verified C11 CPU fallback + embedded Borrow Registry!
@@ -580,15 +587,17 @@ pub fn compile_python_file_with_options(
             }
             let cc_out = cc_cmd
                 .arg("-o")
-                .arg(&so_path)
+                .arg(&so_tmp)
                 .output()
                 .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
             if !cc_out.status.success() {
+                let _ = fs::remove_file(&so_tmp);
                 return Err(format!(
                     "{cc_bin} CUDA build failed:\n{}",
                     String::from_utf8_lossy(&cc_out.stderr)
                 ));
             }
+            fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
         }
     }
 

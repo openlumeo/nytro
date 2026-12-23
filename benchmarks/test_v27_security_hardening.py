@@ -67,7 +67,7 @@ def _call_mcp(mcp_bin: str, tool_name: str, arguments: dict) -> tuple[bool, dict
 
 
 def test_gate1_mcp_hardening(tmp: Path) -> None:
-    print("[Gate 1/4] `nytro-mcp` module_name path-traversal & JSON escaping...")
+    print("[Gate 1/4] `nytro-mcp` module_name path-traversal & JSON escaping...", flush=True)
     mcp_bin = nytro._bin_path("nytro-mcp")
     out_dir = tmp / "mcp_out"
     out_dir.mkdir()
@@ -187,7 +187,7 @@ def _dispatch_handler_in_memory(handler_cls: Any, method: str, path: str, header
 
 
 def test_gate2_serve_hardening() -> None:
-    print("[Gate 2/4] `nytro-serve` max_body_bytes (413), auth (401), query stripping & clamping...")
+    print("[Gate 2/4] `nytro-serve` max_body_bytes (413), auth (401), query stripping & clamping...", flush=True)
     srv = VerifiedLLMServer(
         _MockModel(),
         _MockTok(),
@@ -346,7 +346,7 @@ _PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_void_p]
 
 
 def test_gate3_abi3_guards(tmp: Path) -> None:
-    print("[Gate 3/4] CPython `abi3` DLPack/Arrow overflow & NULL guards + UB-free abs...")
+    print("[Gate 3/4] CPython `abi3` DLPack/Arrow overflow & NULL guards + UB-free abs...", flush=True)
     cdir = str(tmp / "abi3_cache")
 
     @verified(cache_dir=cdir)
@@ -426,7 +426,7 @@ def test_gate3_abi3_guards(tmp: Path) -> None:
 
 
 def test_gate4_cached_so_integrity(tmp: Path) -> None:
-    print("[Gate 4/4] Cached `.abi3.so` SHA-256 tamper detection BEFORE `dlopen`...")
+    print("[Gate 4/4] Cached `.abi3.so` SHA-256 tamper detection BEFORE `dlopen`...", flush=True)
     cdir = str(tmp / "tamper_cache")
 
     def _compile() -> Any:
@@ -448,9 +448,12 @@ def test_gate4_cached_so_integrity(tmp: Path) -> None:
     assert orig_sha == hashlib.sha256(Path(so_path).read_bytes()).hexdigest()
 
     # Adversary tampers with cached `.abi3.so` while leaving `.pyrcert` & `.pyvir` untouched!
+    # Replace atomically (new inode) rather than truncating the live mmap'd inode in-place on Linux.
     data = bytearray(Path(so_path).read_bytes())
     data[-1] ^= 0xFF
-    Path(so_path).write_bytes(bytes(data))
+    tamper_tmp = Path(f"{so_path}.tamper")
+    tamper_tmp.write_bytes(bytes(data))
+    os.replace(tamper_tmp, so_path)
 
     # 4a. Direct cached load MUST fail closed BEFORE dlopen with BINARY_TAMPERED
     try:
