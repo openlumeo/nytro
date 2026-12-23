@@ -16,6 +16,7 @@
 <p align="center">
   <a href="https://nytro.openlumeo.com/research/nytro-paper"><img src="https://img.shields.io/badge/Research%20paper-0e6a47?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Read the Nytro research paper"></a>
   <a href="https://nytro.openlumeo.com/"><img src="https://img.shields.io/badge/Website-14201a?style=for-the-badge&logo=googlechrome&logoColor=white" alt="Nytro website"></a>
+  <a href="https://pypi.org/project/nytro/"><img src="https://img.shields.io/badge/PyPI-14201a?style=for-the-badge&logo=pypi&logoColor=white" alt="Nytro on PyPI"></a>
   <a href="#download"><img src="https://img.shields.io/badge/Download-14201a?style=for-the-badge&logo=python&logoColor=white" alt="Download Nytro"></a>
 </p>
 
