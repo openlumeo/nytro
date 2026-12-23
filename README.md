@@ -15,7 +15,7 @@
 </p>
 
 <p align="center">
-  <a href="https://nytro.openlumeo.com/research/nytro-007"><img src="https://img.shields.io/badge/Read%20the%20research%20paper-Nytro%20007-0e6a47?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Read the Nytro research paper"></a>
+  <a href="https://nytro.openlumeo.com/research/nytro-paper"><img src="https://img.shields.io/badge/Read%20the%20research%20paper-Nytro%20paper-0e6a47?style=for-the-badge&logo=readthedocs&logoColor=white" alt="Read the Nytro research paper"></a>
 </p>
 
 <p align="center">
