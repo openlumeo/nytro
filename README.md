@@ -1,4 +1,4 @@
-<h1 align="center"><a href="https://nytro.openlumeo.com/"><img src="assets/nytro/nytro-banner.svg" width="100%" alt="Nytro by OpenLumeo · Verified native kernels for Python"></a></h1>
+<h1 align="center"><a href="https://nytro.openlumeo.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/nytro/nytro-banner-dark.png"><img src="assets/nytro/nytro-banner-light.png" width="100%" alt="Nytro by OpenLumeo · Verified native kernels for Python"></picture></a></h1>
 
 <p align="center">
   <a href="https://discord.gg/tBz9fPC3V"><img src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white" alt="Join the Discord server"></a>
