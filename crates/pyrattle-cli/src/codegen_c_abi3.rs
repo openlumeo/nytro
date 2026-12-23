@@ -109,6 +109,29 @@ fn emit_c_abi3_shim_all(
     let _ = writeln!(&mut out, "#include <string.h>");
     let _ = writeln!(
         &mut out,
+        "#ifdef _WIN32\n\
+         #ifndef WIN32_LEAN_AND_MEAN\n\
+         #define WIN32_LEAN_AND_MEAN\n\
+         #endif\n\
+         #include <windows.h>\n\
+         static SRWLOCK g_pyr_attest_lock = SRWLOCK_INIT;\n\
+         #define PYR_ATTEST_LOCK() AcquireSRWLockExclusive(&g_pyr_attest_lock)\n\
+         #define PYR_ATTEST_UNLOCK() ReleaseSRWLockExclusive(&g_pyr_attest_lock)\n\
+         #define PYR_ATTEST_COUNT_LOAD() InterlockedCompareExchange(&g_pyr_attest_count, 0, 0)\n\
+         #define PYR_ATTEST_COUNT_STORE(v) InterlockedExchange(&g_pyr_attest_count, (LONG)(v))\n\
+         static volatile LONG g_pyr_attest_count = 0;\n\
+         #else\n\
+         #include <pthread.h>\n\
+         static pthread_mutex_t g_pyr_attest_lock = PTHREAD_MUTEX_INITIALIZER;\n\
+         #define PYR_ATTEST_LOCK() pthread_mutex_lock(&g_pyr_attest_lock)\n\
+         #define PYR_ATTEST_UNLOCK() pthread_mutex_unlock(&g_pyr_attest_lock)\n\
+         #define PYR_ATTEST_COUNT_LOAD() __atomic_load_n(&g_pyr_attest_count, __ATOMIC_ACQUIRE)\n\
+         #define PYR_ATTEST_COUNT_STORE(v) __atomic_store_n(&g_pyr_attest_count, (int)(v), __ATOMIC_RELEASE)\n\
+         static int g_pyr_attest_count = 0;\n\
+         #endif"
+    );
+    let _ = writeln!(
+        &mut out,
         "#if defined(_MSC_VER) && !defined(__clang__)\n\
          static inline int pyr_mul_overflow_size(size_t a, size_t b, size_t *out) {{\n\
              if (a != 0 && b > ((size_t)-1) / a) return 1;\n\
@@ -599,22 +622,27 @@ fn emit_c_abi3_shim_all(
          \x20   uint8_t kind; /* 0=empty, 1=i64_bounds, 2=f64_finite, 3=f32_finite */\n\
          \x20   Py_buffer view;\n\
          }} PyrAttestEntry;\n\
-         static PyrAttestEntry g_pyr_attest[PYR_ATTEST_CAP];\n\
-         static int g_pyr_attest_count = 0;\n\n\
+         static PyrAttestEntry g_pyr_attest[PYR_ATTEST_CAP];\n\n\
          static inline int pyr_attest_match_bounds(const void *ptr, int64_t len, int64_t lo, int64_t hi) {{\n\
-         \x20   if (g_pyr_attest_count == 0) return 0;\n\
+         \x20   if (PYR_ATTEST_COUNT_LOAD() == 0) return 0;\n\
+         \x20   int hit = 0;\n\
+         \x20   PYR_ATTEST_LOCK();\n\
          \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
          \x20       if (g_pyr_attest[i].kind == 1 && g_pyr_attest[i].ptr == ptr && g_pyr_attest[i].len == len &&\n\
-         \x20           g_pyr_attest[i].lo >= lo && g_pyr_attest[i].hi <= hi) return 1;\n\
+         \x20           g_pyr_attest[i].lo >= lo && g_pyr_attest[i].hi <= hi) {{ hit = 1; break; }}\n\
          \x20   }}\n\
-         \x20   return 0;\n\
+         \x20   PYR_ATTEST_UNLOCK();\n\
+         \x20   return hit;\n\
          }}\n\n\
          static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind) {{\n\
-         \x20   if (g_pyr_attest_count == 0) return 0;\n\
+         \x20   if (PYR_ATTEST_COUNT_LOAD() == 0) return 0;\n\
+         \x20   int hit = 0;\n\
+         \x20   PYR_ATTEST_LOCK();\n\
          \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
-         \x20       if (g_pyr_attest[i].kind == kind && g_pyr_attest[i].ptr == ptr && g_pyr_attest[i].len == len) return 1;\n\
+         \x20       if (g_pyr_attest[i].kind == kind && g_pyr_attest[i].ptr == ptr && g_pyr_attest[i].len == len) {{ hit = 1; break; }}\n\
          \x20   }}\n\
-         \x20   return 0;\n\
+         \x20   PYR_ATTEST_UNLOCK();\n\
+         \x20   return hit;\n\
          }}\n\n\
          static PyObject *pyrattle_attest_bounds_fn(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {{\n\
          \x20   (void)self;\n\
@@ -636,14 +664,18 @@ fn emit_c_abi3_shim_all(
          \x20   uint64_t bad = 0;\n\
          \x20   for (int64_t i = 0; i < n; i++) bad |= (uint64_t)(((uint64_t)p[i] - ulo) > span);\n\
          \x20   if (bad) {{ PyBuffer_Release(&view); PyErr_Format(PyExc_ValueError, \"attest_bounds failed: element outside [%lld, %lld]\", (long long)lo, (long long)hi); return NULL; }}\n\
+         \x20   PYR_ATTEST_LOCK();\n\
          \x20   int slot = -1;\n\
          \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
          \x20       if (g_pyr_attest[i].kind == 1 && g_pyr_attest[i].ptr == view.buf && g_pyr_attest[i].len == n) {{ slot = i; break; }}\n\
          \x20       if (g_pyr_attest[i].kind == 0 && slot < 0) slot = i;\n\
          \x20   }}\n\
-         \x20   if (slot < 0) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_RuntimeError, \"attestation table full (call __pyrattle_attest_clear__)\"); return NULL; }}\n\
-         \x20   if (g_pyr_attest[slot].kind != 0) {{ PyBuffer_Release(&g_pyr_attest[slot].view); }} else {{ g_pyr_attest_count++; }}\n\
+         \x20   if (slot < 0) {{ PYR_ATTEST_UNLOCK(); PyBuffer_Release(&view); PyErr_SetString(PyExc_RuntimeError, \"attestation table full (call __pyrattle_attest_clear__)\"); return NULL; }}\n\
+         \x20   Py_buffer old_view; int had_old = (g_pyr_attest[slot].kind != 0);\n\
+         \x20   if (had_old) {{ old_view = g_pyr_attest[slot].view; }} else {{ PYR_ATTEST_COUNT_STORE(PYR_ATTEST_COUNT_LOAD() + 1); }}\n\
          \x20   g_pyr_attest[slot].ptr = view.buf; g_pyr_attest[slot].len = n; g_pyr_attest[slot].lo = lo; g_pyr_attest[slot].hi = hi; g_pyr_attest[slot].kind = 1; g_pyr_attest[slot].view = view;\n\
+         \x20   PYR_ATTEST_UNLOCK();\n\
+         \x20   if (had_old) PyBuffer_Release(&old_view);\n\
          \x20   Py_RETURN_TRUE;\n\
          }}\n\n\
          static PyObject *pyrattle_attest_finite_fn(PyObject *self, PyObject *obj) {{\n\
@@ -665,27 +697,34 @@ fn emit_c_abi3_shim_all(
          \x20   }}\n\
          \x20   if (bad) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_ValueError, \"attest_finite failed: NaN or Inf present in buffer\"); return NULL; }}\n\
          \x20   uint8_t k = is_f64 ? 2 : 3;\n\
+         \x20   PYR_ATTEST_LOCK();\n\
          \x20   int slot = -1;\n\
          \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
          \x20       if (g_pyr_attest[i].kind == k && g_pyr_attest[i].ptr == view.buf && g_pyr_attest[i].len == n) {{ slot = i; break; }}\n\
          \x20       if (g_pyr_attest[i].kind == 0 && slot < 0) slot = i;\n\
          \x20   }}\n\
-         \x20   if (slot < 0) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_RuntimeError, \"attestation table full (call __pyrattle_attest_clear__)\"); return NULL; }}\n\
-         \x20   if (g_pyr_attest[slot].kind != 0) {{ PyBuffer_Release(&g_pyr_attest[slot].view); }} else {{ g_pyr_attest_count++; }}\n\
+         \x20   if (slot < 0) {{ PYR_ATTEST_UNLOCK(); PyBuffer_Release(&view); PyErr_SetString(PyExc_RuntimeError, \"attestation table full (call __pyrattle_attest_clear__)\"); return NULL; }}\n\
+         \x20   Py_buffer old_view; int had_old = (g_pyr_attest[slot].kind != 0);\n\
+         \x20   if (had_old) {{ old_view = g_pyr_attest[slot].view; }} else {{ PYR_ATTEST_COUNT_STORE(PYR_ATTEST_COUNT_LOAD() + 1); }}\n\
          \x20   g_pyr_attest[slot].ptr = view.buf; g_pyr_attest[slot].len = n; g_pyr_attest[slot].lo = 0; g_pyr_attest[slot].hi = 0; g_pyr_attest[slot].kind = k; g_pyr_attest[slot].view = view;\n\
+         \x20   PYR_ATTEST_UNLOCK();\n\
+         \x20   if (had_old) PyBuffer_Release(&old_view);\n\
          \x20   Py_RETURN_TRUE;\n\
          }}\n\n\
          static PyObject *pyrattle_attest_clear_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
          \x20   (void)self;\n\
+         \x20   Py_buffer to_release[PYR_ATTEST_CAP];\n\
          \x20   int freed = 0;\n\
+         \x20   PYR_ATTEST_LOCK();\n\
          \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
          \x20       if (g_pyr_attest[i].kind != 0) {{\n\
-         \x20           PyBuffer_Release(&g_pyr_attest[i].view);\n\
+         \x20           to_release[freed++] = g_pyr_attest[i].view;\n\
          \x20           g_pyr_attest[i].kind = 0; g_pyr_attest[i].ptr = NULL; g_pyr_attest[i].len = 0;\n\
-         \x20           freed++;\n\
          \x20       }}\n\
          \x20   }}\n\
-         \x20   g_pyr_attest_count = 0;\n\
+         \x20   PYR_ATTEST_COUNT_STORE(0);\n\
+         \x20   PYR_ATTEST_UNLOCK();\n\
+         \x20   for (int i = 0; i < freed; i++) PyBuffer_Release(&to_release[i]);\n\
          \x20   return PyLong_FromLong(freed);\n\
          }}\n",
         module.name,

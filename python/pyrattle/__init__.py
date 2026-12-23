@@ -1291,9 +1291,24 @@ def _resolve_native_mod(target: Any) -> Any:
     raise TypeError("Expected a `@verified` function or compiled PyRattle native module")
 
 
+def _ensure_no_writable_base(arr: Any) -> None:
+    """Reject read-only views backed by a still-writable owning base array (prevents post-attestation aliasing mutation)."""
+    cur = getattr(arr, "base", None)
+    seen = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        flags = getattr(cur, "flags", None)
+        if flags is not None and getattr(flags, "writeable", False):
+            raise ValueError(
+                "Cannot attest a view backed by a writable base array; mark the base array read-only or copy() first"
+            )
+        cur = getattr(cur, "base", None)
+
+
 def attest_bounds(target: Any, arr: Any, lo: int, hi: int, *, make_readonly: bool = True) -> Any:
     """Verify & attest a read-only 1D i64 buffer in `[lo, hi]` once so subsequent calls skip O(N) `all_in` scans."""
     mod = _resolve_native_mod(target)
+    _ensure_no_writable_base(arr)
     if make_readonly and hasattr(arr, "flags") and getattr(arr.flags, "writeable", False):
         arr.flags.writeable = False
     mod.__pyrattle_attest_bounds__(arr, int(lo), int(hi))
@@ -1303,6 +1318,7 @@ def attest_bounds(target: Any, arr: Any, lo: int, hi: int, *, make_readonly: boo
 def attest_finite(target: Any, arr: Any, *, make_readonly: bool = True) -> Any:
     """Verify & attest a read-only 1D f64/f32 buffer has zero NaN/Inf once so subsequent calls skip O(N) scans."""
     mod = _resolve_native_mod(target)
+    _ensure_no_writable_base(arr)
     if make_readonly and hasattr(arr, "flags") and getattr(arr.flags, "writeable", False):
         arr.flags.writeable = False
     mod.__pyrattle_attest_finite__(arr)

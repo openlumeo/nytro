@@ -219,6 +219,17 @@ def gate3_attested_readonly_fastpath(tmp: Path) -> None:
         rejected_oob = True
     assert rejected_oob, "attest_bounds must reject out-of-range elements!"
 
+    # Red-team 2b: Read-only view backed by a still-writable base array MUST be rejected!
+    writable_parent = pr.copy()
+    ro_view = writable_parent.view()
+    ro_view.flags.writeable = False
+    rejected_alias = False
+    try:
+        pyrattle.attest_bounds(mod, ro_view, 0, 10_000_000)
+    except ValueError:
+        rejected_alias = True
+    assert rejected_alias, "attest_bounds must reject read-only views backed by a writable base!"
+
     # Benchmark unattested (SIMD scan) vs O(1) attested read-only
     for _ in range(10):
         mod.fixed_point_vwap(pr, qt)
@@ -269,7 +280,21 @@ def gate4_compliance_audit_dossier(quant_dir: Path) -> None:
         assert rep_bad["overall_status"] == "FAIL", f"Expected FAIL on tampered PyVIR, got {rep_bad}"
     finally:
         pv.write_bytes(orig)
-    print(f"  PASS: Audit dossier generated ({m0['total_obligations']} obs, 18 funcs, strict-fp=PASS, Z3 verified) & 1-byte tamper rejected")
+
+    # Tamper 1 byte in .abi3.so with .abi3.so.sha256 sidecar -> audit-report MUST report FAIL!
+    so_p = quant_dir / "verified_quant_suite.abi3.so"
+    so_sha_p = quant_dir / "verified_quant_suite.abi3.so.sha256"
+    orig_so = so_p.read_bytes()
+    import hashlib
+    so_sha_p.write_text(hashlib.sha256(orig_so).hexdigest() + "\n", encoding="utf-8")
+    try:
+        so_p.write_bytes(orig_so[:-1] + bytes([orig_so[-1] ^ 0x01]))
+        rep_so_bad = generate_audit_report(str(quant_dir / "verified_quant_suite"), require_smt=False)
+        assert rep_so_bad["overall_status"] == "FAIL" and rep_so_bad["modules"][0]["so_sidecar_verified"] is False
+    finally:
+        so_p.write_bytes(orig_so)
+        so_sha_p.unlink(missing_ok=True)
+    print(f"  PASS: Audit dossier generated ({m0['total_obligations']} obs, 18 funcs, strict-fp=PASS, Z3 verified) & 1-byte PyVIR + .abi3.so tamper rejected")
 
 
 def gate5_strict_fp_replay_gate(tmp: Path) -> None:

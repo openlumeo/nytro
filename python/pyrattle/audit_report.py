@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -131,6 +132,16 @@ def generate_audit_report(
             if not bundle_ok:
                 tcb_ok = False
 
+        # 2b. Optional .abi3.so.sha256 sidecar constant-time tamper check
+        so_sha_p = Path(f"{stem}.abi3.so.sha256")
+        so_sidecar_ok: Optional[bool] = None
+        if so_p.is_file() and so_sha_p.is_file():
+            exp_so = so_sha_p.read_text(encoding="utf-8").strip().split()[0]
+            act_so = _sha256_file(so_p)
+            so_sidecar_ok = hmac.compare_digest(exp_so, act_so)
+            if not so_sidecar_ok:
+                tcb_ok = False
+
         # 3. Parse contracts & rule inventory
         pyvir_txt = pyvir_p.read_text(encoding="utf-8")
         cert_txt = cert_p.read_text(encoding="utf-8")
@@ -150,6 +161,7 @@ def generate_audit_report(
             "tcb_output": (r_chk.stdout or r_chk.stderr).strip(),
             "smt_checked": smt_checked,
             "bundle_verified": bundle_ok,
+            "so_sidecar_verified": so_sidecar_ok,
             "bundle_output": bundle_msg,
             "artifacts": {
                 "pyvir_sha256": _sha256_file(pyvir_p),
