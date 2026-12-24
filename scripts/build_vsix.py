@@ -79,7 +79,7 @@ def build_vsix(out_dir: Path = DIST_DIR) -> Path:
             fp = VSCODE_DIR / fname
             assert fp.is_file(), f"Missing VS Code extension file: {fp}"
             _zip_write(zf, f"extension/{fname}", fp.read_bytes())
-        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+        for lic_name in ("LICENSE",):
             lic_p = ROOT / lic_name
             if lic_p.is_file():
                 _zip_write(zf, f"extension/{lic_name}", lic_p.read_bytes())

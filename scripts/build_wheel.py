@@ -152,7 +152,7 @@ def build_wheel(
         f"zero-rustc C11/LLVM & Apple Metal backends, CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry\n"
         f"Home-page: https://github.com/openlumeo/nytro\n"
         f"Author: Nytro Contributors\n"
-        f"License: Apache-2.0 OR MIT\n"
+        f"License: Nytro Non-Commercial Research License (Free for research; commercial use requires permission from info@openlumeo.com)\n"
         f"Project-URL: Homepage, https://nytro.openlumeo.com/\n"
         f"Project-URL: Repository, https://github.com/openlumeo/nytro\n"
         f"Project-URL: Issues, https://github.com/openlumeo/nytro/issues\n"
@@ -163,8 +163,7 @@ def build_wheel(
         f"Classifier: Intended Audience :: Developers\n"
         f"Classifier: Intended Audience :: Financial and Insurance Industry\n"
         f"Classifier: Intended Audience :: Science/Research\n"
-        f"Classifier: License :: OSI Approved :: Apache Software License\n"
-        f"Classifier: License :: OSI Approved :: MIT License\n"
+        f"Classifier: License :: Other/Proprietary License\n"
         f"Classifier: Operating System :: MacOS :: MacOS X\n"
         f"Classifier: Operating System :: POSIX :: Linux\n"
         f"Classifier: Programming Language :: C\n"
@@ -231,7 +230,7 @@ def build_wheel(
         add_bytes(zf, records, f"{dist_info}/METADATA", metadata, mode=0o100644)
         add_bytes(zf, records, f"{dist_info}/WHEEL", wheel_meta, mode=0o100644)
         add_bytes(zf, records, f"{dist_info}/entry_points.txt", entry_points, mode=0o100644)
-        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+        for lic_name in ("LICENSE",):
             lic_path = ROOT / lic_name
             if lic_path.is_file():
                 lic_bytes = lic_path.read_bytes()

@@ -1,12 +1,109 @@
-Nytro is dual-licensed under either:
+Nytro Non-Commercial Research License (Version 1.0)
+Copyright (c) 2026 OpenLumeo (Lumeo). All rights reserved.
 
-  - Apache License, Version 2.0 (see LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0)
-  - MIT License (see LICENSE-MIT or http://opensource.org/licenses/MIT)
+SUMMARY (PLAIN ENGLISH)
+-----------------------
+- FREE FOR RESEARCH & NON-COMMERCIAL USE:
+  You are free to download, run, study, modify, benchmark, and reproduce Nytro
+  for non-commercial academic, educational, personal, and research purposes.
 
-at your option.
+- COMMERCIAL USE REQUIRES PERMISSION AND A COMMERCIAL LICENSE:
+  You may NOT use Nytro (in whole or in part, directly or indirectly) for any
+  commercial purpose or commercial activity without prior written permission
+  and a separate commercial license from OpenLumeo.
 
-SPDX-License-Identifier: Apache-2.0 OR MIT
+  For commercial licensing, enterprise deployment, or any commercial inquiries,
+  please contact:
 
-Unless you explicitly state otherwise, any contribution intentionally submitted
-for inclusion in Nytro by you, as defined in the Apache-2.0 license, shall
-be dual-licensed as above, without any additional terms or conditions.
+      info@openlumeo.com
+
+===============================================================================
+
+1. DEFINITIONS
+
+"Licensor" means OpenLumeo (Lumeo), the copyright holder of the Software.
+
+"Software" means the Nytro compiler, verifier, proof-certificate checker
+(nytro-check), runtime library, MCP server (nytro-mcp), Python bindings,
+standard library kernels, IDE extensions, documentation, and associated files
+distributed in this repository or its official packages.
+
+"Non-Commercial Research Use" means use of the Software solely for:
+  (a) academic, scientific, or educational research and teaching;
+  (b) personal, non-commercial learning, experimentation, and benchmarking; or
+  (c) internal, non-production technical evaluation solely to determine whether
+      to obtain a commercial license from Licensor.
+
+"Commercial Use" means any use of the Software that is intended for or directed
+toward commercial advantage, monetary compensation, or business operations,
+including without limitation:
+  (a) deploying, running, or incorporating the Software (or binaries, kernels,
+      or artifacts compiled by the Software) in any production environment,
+      internal business workflow, trading/financial system, or revenue-
+      generating operation;
+  (b) offering, hosting, or providing the Software (or functionality powered by
+      the Software) as a cloud service, API, SaaS, managed service, or product
+      to third parties;
+  (c) distributing, sublicensing, or bundling the Software as part of any
+      commercial software, hardware, or service; or
+  (d) using the Software to provide paid consulting, integration, or managed
+      engineering services to third parties.
+
+2. GRANT OF NON-COMMERCIAL RESEARCH LICENSE
+
+Subject to the terms and conditions of this License, Licensor hereby grants You
+a worldwide, royalty-free, non-exclusive, non-transferable, revocable license
+to use, reproduce, display, and modify the Software strictly for Non-Commercial
+Research Use.
+
+3. COMMERCIAL USE RESTRICTION AND COMMERCIAL LICENSING
+
+No rights are granted under this License for any Commercial Use. Any Commercial
+Use of the Software, or any derivative work thereof, requires prior written
+permission and a separate commercial license agreement executed with OpenLumeo.
+
+To request commercial permission or discuss a commercial license, contact:
+  Email:   info@openlumeo.com
+  Website: https://openlumeo.com
+
+4. CONDITIONS
+
+Any permitted Non-Commercial Research Use or non-commercial redistribution of
+the Software or modifications thereof must comply with the following:
+  (a) You must retain this LICENSE file and all copyright, attribution, and
+      notice headers intact in all copies and substantial portions of the
+      Software.
+  (b) If You distribute modified versions for Non-Commercial Research Use, You
+      must clearly state that You modified the Software and must distribute the
+      modifications under this same License, preserving the Commercial Use
+      restriction and the commercial licensing contact (info@openlumeo.com).
+  (c) This License does not grant permission to use the trade names,
+      trademarks, service marks, or product names of OpenLumeo, Lumeo, or
+      Nytro, except as required for reasonable and customary attribution.
+
+5. CONTRIBUTIONS
+
+Unless You explicitly state otherwise, any contribution intentionally submitted
+by You to Licensor for inclusion in the Software (such as via a pull request or
+issue) is licensed to Licensor on a perpetual, worldwide, royalty-free,
+irrevocable basis, including the right to use, reproduce, modify, distribute,
+and relicense the contribution under both this License and OpenLumeo's
+commercial licenses.
+
+6. DISCLAIMER OF WARRANTY
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE, TITLE, AND NON-INFRINGEMENT. IN NO EVENT
+SHALL LICENSOR OR CONTRIBUTORS BE LIABLE FOR ANY CLAIM, DAMAGES, OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT, OR OTHERWISE, ARISING FROM,
+OUT OF, OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+7. TERMINATION
+
+Your rights under this License terminate automatically without notice if You
+fail to comply with any of its terms, including engaging in any unauthorized
+Commercial Use. Upon termination, You must cease all use and distribution of
+the Software unless and until You obtain a commercial license from OpenLumeo
+(info@openlumeo.com).

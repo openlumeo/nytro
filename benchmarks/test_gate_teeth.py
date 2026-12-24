@@ -43,8 +43,6 @@ def _clone_lightweight(dst: Path) -> None:
         "PRD.md",
         "CHANGELOG.md",
         "LICENSE",
-        "LICENSE-APACHE",
-        "LICENSE-MIT",
     ):
         src = ROOT / rel
         if src.is_file():

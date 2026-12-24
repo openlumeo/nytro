@@ -10,7 +10,7 @@ Enforces strict integrity across hardware receipts, version manifests, licenses,
   3. Uses semantic version sorting (`v2.7.0 < v3.0.0`, never lexicographical `v2120 > v300`).
   4. Audits version lockstep across `pyproject.toml`, `python/nytro/__init__.py`, `Cargo.toml`,
      `editors/vscode/package.json`, `README.md`, `PRD.md`, and `CHANGELOG.md`, plus dual-license
-     files (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`).
+     license file (`LICENSE`) and commercial-licensing contact.
   5. Distinguishes local Apple Silicon receipts from GPU-absent NVIDIA receipts: NVIDIA receipts
      on a GPU-less host emit `[SKIP-HW-ABSENT]` (never falsely forced into primary "Live Measured"
      tables without live hardware provenance).
@@ -213,10 +213,14 @@ def check_all() -> Tuple[List[str], List[str]]:
     if ver_py != ver_vscode:
         errors.append(f"Version drift: pyproject.toml={ver_py} vs editors/vscode/package.json={ver_vscode}")
 
-    # 4. Dual-license legal presence check (`Apache-2.0 OR MIT`)
-    for lic in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
-        if not (ROOT / lic).is_file():
-            errors.append(f"Missing required dual-license file: `{lic}`")
+    # 4. License legal presence check (Nytro Non-Commercial Research License)
+    lic_path = ROOT / "LICENSE"
+    if not lic_path.is_file():
+        errors.append("Missing required license file: `LICENSE`")
+    else:
+        lic_txt = lic_path.read_text(encoding="utf-8")
+        if "info@openlumeo.com" not in lic_txt or "Commercial Use" not in lic_txt:
+            errors.append("`LICENSE` must state Non-Commercial Research / Commercial Use terms and `info@openlumeo.com`")
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     prd = (ROOT / "PRD.md").read_text(encoding="utf-8")

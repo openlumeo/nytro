@@ -29,8 +29,6 @@ INCLUDE_ROOT_FILES = [
     "SECURITY.md",
     "CODE_OF_CONDUCT.md",
     "LICENSE",
-    "LICENSE-APACHE",
-    "LICENSE-MIT",
     "action.yml",
 ]
 
@@ -93,7 +91,7 @@ def render_pkg_info(version: str) -> bytes:
         f"zero-rustc C11/LLVM & Apple Metal backends, CPython abi3, foundational witness-binding TCB, and No-GIL Active Borrow Registry\n"
         f"Home-page: https://github.com/openlumeo/nytro\n"
         f"Author: Nytro Contributors\n"
-        f"License: Apache-2.0 OR MIT\n"
+        f"License: Nytro Non-Commercial Research License (Free for research; commercial use requires permission from info@openlumeo.com)\n"
         f"Project-URL: Homepage, https://nytro.openlumeo.com/\n"
         f"Project-URL: Repository, https://github.com/openlumeo/nytro\n"
         f"Project-URL: Issues, https://github.com/openlumeo/nytro/issues\n"
