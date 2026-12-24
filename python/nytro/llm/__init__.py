@@ -46,6 +46,9 @@ _LAZY_EXPORTS: Dict[str, str] = {
     "load_verified_llama3_from_gguf": "nytro.llm.gguf_loader",
     "repack_gguf_q4_0_to_nytro": "nytro.llm.gguf_loader",
     "write_synthetic_llama3_gguf": "nytro.llm.gguf_loader",
+    "GGUFExportReport": "nytro.llm.gguf_export",
+    "export_gguf": "nytro.llm.gguf_export",
+    "write_ollama_modelfile": "nytro.llm.gguf_export",
     "SpeculativeStats": "nytro.llm.speculative",
     "VerifiedSpeculativeDecoder": "nytro.llm.speculative",
     "LLaMA3Config": "nytro.llm.verified_llama",
@@ -256,5 +259,3 @@ __all__ = [
     "write_ollama_modelfile",
     "GGUFExportReport",
 ]
-
-from .gguf_export import GGUFExportReport, export_gguf, write_ollama_modelfile  # noqa: E402

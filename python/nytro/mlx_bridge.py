@@ -21,7 +21,10 @@ from __future__ import annotations
 import platform
 from typing import Any, Callable, Dict, Optional, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 
 def _load_mlx(mx_mod: Any = None) -> Any:
