@@ -603,6 +603,10 @@ _LAYER_CACHE: Optional[Tuple[Any, ...]] = None
 
 def __getattr__(name: str) -> Any:
     global _LAYER_CACHE
+    if name in ("VerifiedCutCrossEntropy", "cut_cross_entropy_loss"):
+        import nytro.cce as _cce
+
+        return getattr(_cce, name)
     exports = (
         "VerifiedRMSNorm",
         "VerifiedGELU",
@@ -624,6 +628,8 @@ __all__ = [
     "VerifiedLogSoftmax",
     "VerifiedFlashAttention",
     "VerifiedTransformerBlock",
+    "VerifiedCutCrossEntropy",
+    "cut_cross_entropy_loss",
     "replace_with_verified",
     "get_proof_summary",
 ]

@@ -101,3 +101,24 @@ def softmax(x: np.ndarray) -> np.ndarray:
     out = np.empty_like(xa)
     get_softmax()(xa, out)
     return out
+
+
+from nytro.cce import (  # noqa: E402
+    cut_cross_entropy,
+    cut_cross_entropy_backward,
+    estimate_logit_bytes_saved,
+    get_cce_proof_summary,
+)
+
+__all__ = [
+    "get_rmsnorm",
+    "get_gelu",
+    "get_softmax",
+    "rmsnorm",
+    "gelu",
+    "softmax",
+    "cut_cross_entropy",
+    "cut_cross_entropy_backward",
+    "estimate_logit_bytes_saved",
+    "get_cce_proof_summary",
+]
