@@ -1,5 +1,22 @@
 # Changelog
 
+## `v3.1.0` (2026-12-25)
+- **P0: 10-Second Live `nytro demo` CLI & 5 One-Click Google Colab Notebooks (`python/nytro/demo.py`, `notebooks/`, `benchmarks/test_v59_demo_and_notebooks.py`):**
+  - Added `nytro demo` running a live 3-act proof right on users' machines: Pure Python vs NumPy vs Nytro C11 VWAP benchmark, live Z3 `INT_OVERFLOW` compile-time rejection, and live 1-bit `.abi3.so` tamper rejection via `nytro-check --bundle`.
+  - Added 5 one-click Google Colab & Apple Silicon notebooks covering Quickstart/Tamper, Quant/SR 11-7 Audit, Zero-SDK NVIDIA CUDA PTX, Constant-Time Security/Codecs, and Apache Arrow/Polars/DuckDB + `nytro-mcp`.
+- **P1: Formally Verified Cut Cross-Entropy (`nytro.cce`, `nytro.torch_nn.VerifiedCutCrossEntropy`, `codegen_metal.rs`, `codegen_cuda.rs`, `benchmarks/test_v60_cut_cross_entropy.py`):**
+  - Computes exact fused LM-head linear projection + cross-entropy directly from `(H, W, targets)` with zero `[N, V]` logit tensor allocation (`48/48` obligations, `12/12` Z3 `unsat`, `RULE FP_FINITE`, `RULE LOG_DOMAIN_F64`, `RULE PAR_RACE_FREE`, identical `PyVIR` SHA-256 across C11, Metal, and CUDA PTX).
+  - Apple Silicon `32x32` `simdgroup_float8x8` hardware matrix-core Metal forward shader (8 KiB SRAM): **2.79x faster** than PyTorch on Llama-3 128K vocab (`338.5 ms` vs `944.6 ms`), **64,128x less logit memory** (`16.0 KiB` vs `1,002.0 MiB`), `0.00e+00` loss parity.
+  - Live NVIDIA A100-SXM4-80GB & L4 Zero-SDK PTX 8.0 validation: **256,000x less VRAM** on Gemma-2 256K (`64.0 KiB` vs `16,000.0 MiB`), **zero OOM at `N=49,152`** where PyTorch OOMs on an 80 GB A100, `0` CPU fallbacks, `0` `torch.compile(fullgraph=True)` graph breaks.
+- **P2: 1-Line `nytro.patch_training(model)` & Verified SwiGLU / 3D RoPE / GRPO / DPO (`python/nytro/training.py`, `codegen_cuda.rs`, `benchmarks/test_v61_patch_training.py`):**
+  - 8 formally verified forward + backward kernels (`102/102` obligations, `42/42` Z3 `unsat`, `RULE FP_FINITE`, `RULE LOG_DOMAIN_F64`, `RULE DIV_NONZERO_F64`, `RULE PAR_RACE_FREE`) + 1D PTX `log()` lowering (`lg2.approx.f32`).
+  - Live NVIDIA A100-SXM4-80GB Zero-SDK PTX vs PyTorch CUDA (`1M` elems, GPU-resident, `0` fallbacks): **10.56x faster GRPO Loss** (`13.7 us` vs `145.1 us`), **5.12x faster DPO Loss** (`14.2 us` vs `72.6 us`), **2.37x faster SwiGLU** (`8.7 us` vs `20.7 us`).
+  - Live Apple M3 Pro PyTorch 2.16.0: **2.92x faster 3D RoPE** fwd+bwd (`1.14 ms` vs `3.34 ms`), **2.30x faster** end-to-end 128K-vocab GRPO rollout (`289.0 ms` vs `664.8 ms`, `64,128x` less logit RAM), and eliminates silent RLVR `grad = nan` blowups on extreme `log_ratio = +100` rollouts.
+- **P3: Zero-Copy MLX Metal Bridge, `nytro export gguf` CLI & Homebrew Tap (`python/nytro/mlx_bridge.py`, `python/nytro/llm/gguf_export.py`, `packaging/homebrew/nytro.rb`, `scripts/build_homebrew_formula.py`, `benchmarks/test_v62_mlx_gguf_homebrew.py`):**
+  - PEP-3118 unified-memory zero-copy bridge (`0.83 us/call`, 0 bytes copied) with `mx.custom_function` VJP autograd for CCE, SwiGLU, RoPE, GRPO, DPO, and RMSNorm.
+  - Zero-dep `nytro export gguf` (`q4_0` at `248.5M params/s` / `7.11x` smaller, `q8_0`, `f16`, `f32`) with built-in `.safetensors` `BF16`/`F16`/`F32` reader, automatic PEFT/LoRA adapter merging, NeoX->GGUF Q/K permutation, cryptographic provenance metadata, and Ollama `Modelfile` generation.
+  - Reproducible standalone Homebrew CLI tarballs (`nytro`, `nytro-check`, `nytro-mcp`, `2.23 MiB`) and `ruby -c` validated `nytro.rb` formula.
+
 ## `v3.0.0` (2026-12-22)
 - **Priority #2 — Symbolic Auto-Contract Inference (`@verified(infer=True)`) & Formally Verified Reverse-Mode Autograd (`@verified(autograd=True)`) (`python/nytro/auto_verify.py`, `python/nytro/__init__.py`, `codegen_c_abi3.rs`, `benchmarks/test_v55_auto_infer_and_verified_ad.py`):**
   - Added `@verified(infer=True)` AST symbolic contract synthesizer (`infer_contracts`) that infers minimal sufficient `requires(...)` bounds, shape, and non-zero divisor preconditions before handing the kernel to `nytro-check` + Z3 (zero TCB weakening — inherently OOB kernels are still strictly rejected).

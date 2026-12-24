@@ -3,7 +3,7 @@
   "name": "io.github.openlumeo/nytro",
   "title": "Nytro MCP Server",
   "description": "Zero-dependency MCP server for formally verified, C++/GPU-speed Python (@verified): 22 safety rules, <20 ms Z3 counterexamples, CEGIS repair, Safe VM oracle fuzzing, and No-Proof-No-Binary native builds.",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "protocolVersion": "2025-03-26",
   "websiteUrl": "https://nytro.openlumeo.com/docs/mcp",
   "repository": {
@@ -13,7 +13,7 @@
   "transport": "stdio",
   "server": {
     "name": "nytro-mcp",
-    "version": "3.0.0",
+    "version": "3.1.0",
     "command": "nytro-mcp",
     "args": []
   },
@@ -22,7 +22,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "nytro",
-      "version": "3.0.0",
+      "version": "3.1.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

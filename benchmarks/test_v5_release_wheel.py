@@ -185,7 +185,7 @@ from nytro import (
 pkg_file = os.path.realpath(nytro.__file__)
 venv_real = os.path.realpath(venv_root)
 assert pkg_file.startswith(venv_real), f"nytro imported outside venv: {pkg_file}"
-assert nytro.__version__ == "3.0.0"
+assert nytro.__version__ == "3.1.0"
 assert nytro.STABILITY_TIERS.get("kernel_table") == "stable"
 assert nytro.STABILITY_TIERS.get("repair_hooks") == "stable"
 assert callable(nytro.batch_invariant)
@@ -394,7 +394,7 @@ r_mcp = subprocess.run(
     check=True,
 )
 mcp_info = json.loads(r_mcp.stdout.strip())["result"]["serverInfo"]
-assert mcp_info["name"] == "nytro-mcp" and mcp_info["version"] == "3.0.0"
+assert mcp_info["name"] == "nytro-mcp" and mcp_info["version"] == "3.1.0"
 r_doc = subprocess.run(
     [str(venv_bin / "nytro"), "doctor", "--no-self-test", "--json"],
     cwd=str(tmp_dir),
@@ -403,7 +403,7 @@ r_doc = subprocess.run(
     check=True,
 )
 doc_info = json.loads(r_doc.stdout)
-assert doc_info["healthy"] is True and doc_info["version"] == "3.0.0", f"Unexpected doctor output: {doc_info}"
+assert doc_info["healthy"] is True and doc_info["version"] == "3.1.0", f"Unexpected doctor output: {doc_info}"
 r_srv = subprocess.run(
     [str(venv_bin / "nytro-serve"), "--help"],
     cwd=str(tmp_dir),

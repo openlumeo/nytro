@@ -80,7 +80,7 @@ def main() -> int:
 
     # 1. CLI flags
     r_ver = subprocess.run([str(MCP_BIN), "--version"], capture_output=True, text=True, timeout=5)
-    assert r_ver.returncode == 0 and "nytro-mcp 3.0.0" in r_ver.stdout, r_ver
+    assert r_ver.returncode == 0 and "nytro-mcp 3.1.0" in r_ver.stdout, r_ver
     r_help = subprocess.run([str(MCP_BIN), "--help"], capture_output=True, text=True, timeout=5)
     assert r_help.returncode == 0 and "claude mcp add nytro" in r_help.stdout, r_help
     print("  [PASS] Gate 1/6: CLI --version and --help exit cleanly")

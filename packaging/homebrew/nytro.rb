@@ -1,22 +1,22 @@
 class Nytro < Formula
   desc "Formally verified Python-to-C11/Metal/PTX compiler, 384 KiB TCB checker & MCP server"
   homepage "https://nytro.openlumeo.com"
-  version "3.0.0"
+  version "3.1.0"
   license :cannot_represent
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-cli-3.0.0-darwin-arm64.tar.gz"
+      url "https://github.com/openlumeo/nytro/releases/download/v3.1.0/nytro-cli-3.1.0-darwin-arm64.tar.gz"
       sha256 "REPLACE_WITH_DARWIN_ARM64_SHA256"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-cli-3.0.0-linux-aarch64.tar.gz"
+      url "https://github.com/openlumeo/nytro/releases/download/v3.1.0/nytro-cli-3.1.0-linux-aarch64.tar.gz"
       sha256 "REPLACE_WITH_LINUX_AARCH64_SHA256"
     else
-      url "https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-cli-3.0.0-linux-x86_64.tar.gz"
+      url "https://github.com/openlumeo/nytro/releases/download/v3.1.0/nytro-cli-3.1.0-linux-x86_64.tar.gz"
       sha256 "REPLACE_WITH_LINUX_X86_64_SHA256"
     end
   end
