@@ -4922,7 +4922,7 @@ fn is_ptx_scalar_expr(expr: &Expr) -> bool {
             "max" | "min" if args.len() == 2 => {
                 is_ptx_scalar_expr(&args[0]) && is_ptx_scalar_expr(&args[1])
             }
-            "abs" | "sqrt" | "exp" | "f64" | "f32" | "float" if args.len() == 1 => {
+            "abs" | "sqrt" | "exp" | "log" | "f64" | "f32" | "float" if args.len() == 1 => {
                 is_ptx_scalar_expr(&args[0])
             }
             _ => false,
@@ -4971,7 +4971,7 @@ fn is_ptx_lowerable_expr(expr: &Expr) -> bool {
             "max" | "min" if args.len() == 2 => {
                 is_ptx_lowerable_expr(&args[0]) && is_ptx_lowerable_expr(&args[1])
             }
-            "abs" | "sqrt" | "exp" | "f64" | "f32" | "float" if args.len() == 1 => {
+            "abs" | "sqrt" | "exp" | "log" | "f64" | "f32" | "float" if args.len() == 1 => {
                 is_ptx_lowerable_expr(&args[0])
             }
             _ => false,
@@ -5237,6 +5237,21 @@ fn emit_ptx_expr(
                     let _ = writeln!(out, "    cvt.rn.f32.f64 %ft1, {a};");
                     let _ = writeln!(out, "    mul.f32        %ft1, %ft1, 0f3FB8AA3B;");
                     let _ = writeln!(out, "    ex2.approx.f32 %ft1, %ft1;");
+                    let _ = writeln!(out, "    cvt.f64.f32    {r}, %ft1;");
+                }
+                r
+            }
+            "log" if args.len() == 1 => {
+                let a = emit_ptx_expr(out, &args[0], elem_ty, ptr_regs, flt_regs, next_rd, next_flt);
+                let r = alloc_flt_reg(reg_pfx, next_flt);
+                if elem_ty == ElemTy::F32 {
+                    let s = alloc_flt_reg(reg_pfx, next_flt);
+                    let _ = writeln!(out, "    lg2.approx.f32 {s}, {a};");
+                    let _ = writeln!(out, "    mul.f32        {r}, {s}, 0f3F317218;");
+                } else {
+                    let _ = writeln!(out, "    cvt.rn.f32.f64 %ft1, {a};");
+                    let _ = writeln!(out, "    lg2.approx.f32 %ft1, %ft1;");
+                    let _ = writeln!(out, "    mul.f32        %ft1, %ft1, 0f3F317218;");
                     let _ = writeln!(out, "    cvt.f64.f32    {r}, %ft1;");
                 }
                 r

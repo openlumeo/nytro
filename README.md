@@ -206,14 +206,15 @@ var99, cvar99 = risk.monte_carlo_var_cvar(100.0, 0.05, 0.20, 1/252, n_paths=1_00
 
 ```python
 import nytro
-from nytro.torch_nn import VerifiedCutCrossEntropy, replace_with_verified
+from nytro.torch_nn import VerifiedCutCrossEntropy, VerifiedGRPOLoss, VerifiedDPOLoss
 
-swapped = replace_with_verified(model, backend="auto")
-nytro.patch_huggingface(hf_model)  # Llama, Qwen2, Mistral
+# 1-line verified fine-tuning & RLVR hardener (RMSNorm + SwiGLU fwd/bwd + Cut Cross-Entropy)
+report = nytro.patch_training(hf_model, backend="auto")
 
-# Zero-[N, V]-logit Cut Cross-Entropy (64,128x less logit memory on 128K vocab, 0 graph breaks!)
+# Zero-[N, V]-logit Cut Cross-Entropy & NaN-proof GRPO / DPO losses (0 torch.compile graph breaks!)
 criterion = VerifiedCutCrossEntropy(ignore_index=-100, backend="auto")
 loss = criterion(hidden_states, hf_model.lm_head.weight, targets)
+grpo_loss, mean_kl = VerifiedGRPOLoss()(policy_logp, old_logp, ref_logp, advantages, mask)
 ```
 
 </details>
@@ -294,7 +295,7 @@ Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required
 | [`crates/nytro-checker`](crates/nytro-checker) | Zero-dependency independent TCB (`nytro-check`, 7,621 LOC): SHA-256 `PyVIR` binding, lockstep 22-rule witness auditor, `--tv` translation validation, external Z3/cvc5 runner |
 | [`crates/nytro-runtime`](crates/nytro-runtime) | Minimal No-GIL runtime (510 LOC): 64-shard Active Borrow Interval Registry (`3.13t`), N-D strided injectivity guard, persistent `pthread` pool |
 | [`crates/nytro-cli`](crates/nytro-cli) | Compiler frontend, AEgraph, Tier-0 + Z3 `QF_NIA` verifier, safe `PyVIR` VM oracle, C11/Rust/Metal/CUDA PTX 8.0 codegen, `nytro lsp`, `nytro-mcp`, `nytro fix` |
-| [`python/nytro`](python/nytro) | Zero-dep Python API (`@verified`, `@verified_udf`, `cce.py`, `stdlib/{ml,finance,risk,codecs,crypto,data}`, `torch_nn`, `arrow_udf`, `llm/`, `serve.py`) |
+| [`python/nytro`](python/nytro) | Zero-dep Python API (`@verified`, `@verified_udf`, `cce.py`, `training.py`, `stdlib/{ml,finance,risk,codecs,crypto,data}`, `torch_nn`, `arrow_udf`, `llm/`, `serve.py`) |
 | [`packages/`](packages) | Optional satellite wheels: [`nytro-vllm`](packages/nytro-vllm) (`No-Proof-No-Register`) and [`langchain-nytro`](packages/langchain-nytro) (`No-Proof-No-Tool`) |
 | [`examples/`](examples) | Standalone verified kernels (finance, ML/LLM, DEFLATE/LZ4/UTF-8, constant-time crypto, Arrow UDFs) |
 | [`notebooks/`](notebooks) | 5 one-click Google Colab & Apple Silicon interactive notebooks across all 5 user personas |
