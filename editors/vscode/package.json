@@ -2,7 +2,7 @@
   "name": "nytro-vscode",
   "displayName": "Nytro Formal Verification",
   "description": "Real-time formal verification, Z3 concrete counterexamples, TCB proof badges, and 1-click Quick Fix for @verified Python kernels via `nytro lsp`.",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "publisher": "nytro",
   "license": "SEE LICENSE IN LICENSE",
   "engines": {

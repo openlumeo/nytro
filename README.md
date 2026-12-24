@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  <strong>Nytro (<code>v3.0.0</code>) compiles Python to C++ and GPU speed, mathematically proven safe before it runs.</strong><br>
+  <strong>Nytro (<code>v3.1.0</code>) compiles Python to C++ and GPU speed, mathematically proven safe before it runs.</strong><br>
   Zero external Rust crates · Zero runtime Python dependencies · ~2.5 MiB wheel · Independent 384 KiB auditor
 </p>
 
@@ -121,12 +121,12 @@ flowchart LR
 
 ## Flagship Numbers by Persona
 
-Every figure below was live-measured on physical hardware (Apple M3 Pro CPU/Metal and NVIDIA A100-SXM4 40GB/80GB, `v3.0.0`). Click any persona to open its interactive cookbook with copy-paste AI agent prompts.
+Every figure below was live-measured on physical hardware (Apple M3 Pro CPU/Metal, NVIDIA L4, and NVIDIA A100-SXM4 40GB/80GB, `v3.1.0`). Click any persona to open its interactive cookbook with copy-paste AI agent prompts.
 
 | Persona | Headline Live Benchmarks | Key Formal Guarantees | Interactive Cookbook |
 |---|---|---|---|
 | **Quant & FinTech** | **461×** vs Python 100K VWAP (`28.23 µs`, beats `np.dot`) · **7.27×** vs PyTorch A100 1M FP64 options (`0.048 ms`) · **2.36×** vs hand C++ Max Drawdown (`68.94 µs`) · **259M fills/s** order book · **7/7** bit-exact Mac & Linux | `OVERFLOW_LOOP` (`i128`), `WHILE_TERM`, `FP_FINITE`, `--strict-fp`, 1-command SR 11-7 `nytro audit-report` | <a href="https://nytro.openlumeo.com/docs/finance" target="_blank" rel="noopener noreferrer">Quant Cookbook ↗</a> |
-| **ML & AI Systems** | **4.16×** vs PyTorch A100 SwiGLU (`4.5 µs`) · **2.37×** Fused Q4_0 FFN (`849.6 GB/s`) · **1,129.1 tok/s** Llama-3.2 1B on A100 (CUDA Graphs, zero CUDA SDK) · **418.91 tok/s** 1B & **97.17 tok/s** 8B on M3 Pro Metal | `DIV_BOUND` (GQA), `GPU_RACE_FREE`, `BATCH_INVARIANT`, 0 register spills on `sm_80`, `X-Nytro-Proof-SHA256` | <a href="https://nytro.openlumeo.com/docs/ai-models" target="_blank" rel="noopener noreferrer">ML &amp; LLM Cookbook ↗</a> |
+| **ML & AI Systems** | **256,000×** less CCE logit VRAM on A100 (**16 GiB → 64 KiB**, zero OOM at 49K ctx) · **10.56×** vs PyTorch A100 GRPO & **5.12×** DPO · **4.16×** SwiGLU · **1,129.1 tok/s** Llama-3.2 1B on A100 · **418.91 tok/s** 1B & **97.17 tok/s** 8B on M3 Pro Metal · `nytro.patch_training` + `mlx_bridge` + `nytro export gguf` | `FP_FINITE` (NaN-proof RLVR), `LOG_DOMAIN_F64`, `DIV_BOUND`, `GPU_RACE_FREE`, `BATCH_INVARIANT`, 0 register spills on `sm_80` | <a href="https://nytro.openlumeo.com/docs/ai-models" target="_blank" rel="noopener noreferrer">ML &amp; LLM Cookbook ↗</a> |
 | **Backend & Security** | **177.6 MiB/s** zero-heap RFC 1951 DEFLATE/zlib/gzip (`380/380` Z3 unsat) · **18 to 26 GB/s** LZ4 · **2.96 GB/s** UTF-8 · **130 µs** 1-bit tamper rejection | `BOUNDS_LOCAL`, `WHILE_TERM` (zip-bomb proof), `RULE CONSTANT_TIME`, pre-`dlopen` SHA-256 | <a href="https://nytro.openlumeo.com/docs/security" target="_blank" rel="noopener noreferrer">Security Cookbook ↗</a> |
 | **Data & Analytics** | **129×** vs Python 100K-row nullable Z-score UDF (`0.231 ms`, matches NumPy with zero temp mask copies) · zero-copy Arrow slices & UTF-8 strings | Zero-copy `__arrow_c_array__`, null-bitmap & non-zero slice-offset bounds, No-Proof-No-UDF | <a href="https://nytro.openlumeo.com/docs/data" target="_blank" rel="noopener noreferrer">Data Cookbook ↗</a> |
 | **AI Coding & CI/CD** | **`<20 ms`** Z3 concrete counterexamples in `nytro lsp` & `nytro-mcp` · `30/30` modules & `1,397/1,397` live Z3 unsat in CI | `SpecFreeze` (blocks spec weakening), `nytro diff-proofs` PR gate, `langchain-nytro` No-Proof-No-Tool | <a href="https://nytro.openlumeo.com/docs/ai-coding" target="_blank" rel="noopener noreferrer">AI Agents Cookbook ↗</a> |
@@ -273,18 +273,19 @@ See [`docs/verification_model.md`](docs/verification_model.md) and [`SECURITY.md
 
 ---
 
-## Downloads & Standalone Artifacts (`v3.0.0`)
+## Downloads & Standalone Artifacts (`v3.1.0`)
 
-Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required), the VS Code/Cursor `.vsix` extension, CycloneDX SBOM, and `SHA256SUMS.txt` are published on <a href="https://github.com/openlumeo/nytro/releases/tag/v3.0.0" target="_blank" rel="noopener noreferrer"><strong>GitHub Releases</strong></a> and <a href="https://pypi.org/project/nytro/" target="_blank" rel="noopener noreferrer"><strong>PyPI</strong></a> (OIDC Trusted Publishing + PEP 740 attestations):
+Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required), Homebrew CLI tarballs (`nytro` + `nytro-check` + `nytro-mcp`), the VS Code/Cursor `.vsix` extension, CycloneDX SBOM, and `SHA256SUMS.txt` are published on <a href="https://github.com/openlumeo/nytro/releases/tag/v3.1.0" target="_blank" rel="noopener noreferrer"><strong>GitHub Releases</strong></a> and <a href="https://pypi.org/project/nytro/" target="_blank" rel="noopener noreferrer"><strong>PyPI</strong></a> (OIDC Trusted Publishing + PEP 740 attestations):
 
 | Artifact | Platform | Link |
 |---|---|---|
-| Python Wheel (`.whl`) | macOS Apple Silicon (`arm64`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-3.0.0-py3-none-macosx_11_0_arm64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Python Wheel (`.whl`) | Linux `x86_64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-3.0.0-py3-none-manylinux_2_28_x86_64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Python Wheel (`.whl`) | Linux `ARM64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-3.0.0-py3-none-manylinux_2_28_aarch64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Standalone `nytro-check` | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v3.0.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
-| VS Code / Cursor Extension | `.vsix` (`nytro lsp`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/nytro-vscode-3.0.0.vsix" target="_blank" rel="noopener noreferrer">Download</a> |
-| Source Tarball &amp; Checksums | PEP 625 `.tar.gz` + `SHA256SUMS.txt` | <a href="https://github.com/openlumeo/nytro/releases/download/v3.0.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS</a> |
+| Python Wheel (`.whl`) | macOS Apple Silicon (`arm64`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.1.0/nytro-3.1.0-py3-none-macosx_11_0_arm64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Python Wheel (`.whl`) | Linux `x86_64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.1.0/nytro-3.1.0-py3-none-manylinux_2_28_x86_64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Python Wheel (`.whl`) | Linux `ARM64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.1.0/nytro-3.1.0-py3-none-manylinux_2_28_aarch64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Homebrew CLI Tarballs (`.tar.gz`) | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v3.1.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
+| Standalone `nytro-check` | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v3.1.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
+| VS Code / Cursor Extension | `.vsix` (`nytro lsp`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.1.0/nytro-vscode-3.1.0.vsix" target="_blank" rel="noopener noreferrer">Download</a> |
+| Source Tarball &amp; Checksums | PEP 625 `.tar.gz` + `SHA256SUMS.txt` | <a href="https://github.com/openlumeo/nytro/releases/download/v3.1.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS</a> |
 
 ---
 
