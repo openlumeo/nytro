@@ -18,6 +18,10 @@ def main_cli() -> None:
         from nytro.doctor import main as doctor_main
 
         raise SystemExit(doctor_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "demo":
+        from nytro.demo import main as demo_main
+
+        raise SystemExit(demo_main(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "diff-proofs":
         from nytro.ci_tools import main as diff_main
 

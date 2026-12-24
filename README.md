@@ -47,11 +47,24 @@
 pip install nytro
 ```
 
-Check your machine (detects C11, Apple Metal, NVIDIA CUDA driver, and optional Z3 in one second):
+Check your machine and run the 10-second live demo (benchmarks Pure Python vs NumPy vs verified C11, triggers a live Z3 overflow catch, and flips 1 bit in `.abi3.so` to show `nytro-check` blocking it):
 
 ```bash
 nytro doctor
+nytro demo
 ```
+
+### Try in 60 Seconds (1-Click Google Colab)
+
+Run Nytro live with zero local setup on free Google Colab or Apple Silicon ([`notebooks/`](notebooks/)):
+
+| Notebook | Persona | Runtime | Launch |
+| :--- | :--- | :--- | :--- |
+| [60-Second Quickstart & 1-Bit Tamper Demo](notebooks/01_nytro_60s_quickstart_and_tamper_demo.ipynb) | Everyone | CPU (free) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/openlumeo/nytro/blob/main/notebooks/01_nytro_60s_quickstart_and_tamper_demo.ipynb) |
+| [Quant VWAP, Pre-Trade Risk & SR 11-7 Audit](notebooks/02_quant_fintech_vwap_risk_and_sr11_7_audit.ipynb) | Quant & FinTech | CPU (free) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/openlumeo/nytro/blob/main/notebooks/02_quant_fintech_vwap_risk_and_sr11_7_audit.ipynb) |
+| [Zero-SDK NVIDIA CUDA PTX 8.0 vs PyTorch](notebooks/03_gpu_cuda_ptx_beat_pytorch_zero_sdk.ipynb) | ML & GPU | L4 / A100 GPU | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/openlumeo/nytro/blob/main/notebooks/03_gpu_cuda_ptx_beat_pytorch_zero_sdk.ipynb) |
+| [Verified UTF-8 & Constant-Time Crypto](notebooks/04_backend_security_codecs_and_constant_time.ipynb) | Backend & Security | CPU (free) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/openlumeo/nytro/blob/main/notebooks/04_backend_security_codecs_and_constant_time.ipynb) |
+| [Zero-Copy Arrow UDFs & `nytro-mcp` Agents](notebooks/05_data_arrow_polars_duckdb_and_mcp_agents.ipynb) | Data & AI Agents | CPU (free) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/openlumeo/nytro/blob/main/notebooks/05_data_arrow_polars_duckdb_and_mcp_agents.ipynb) |
 
 **Using an AI coding agent?** Connect Nytro's local MCP server so Claude Code, Codex, Gemini CLI, or Cursor can write and mathematically verify kernels automatically:
 
@@ -280,6 +293,7 @@ Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required
 | [`python/nytro`](python/nytro) | Zero-dep Python API (`@verified`, `@verified_udf`, `stdlib/{finance,risk,codecs,crypto,data}`, `torch_nn`, `arrow_udf`, `llm/`, `serve.py`) |
 | [`packages/`](packages) | Optional satellite wheels: [`nytro-vllm`](packages/nytro-vllm) (`No-Proof-No-Register`) and [`langchain-nytro`](packages/langchain-nytro) (`No-Proof-No-Tool`) |
 | [`examples/`](examples) | Standalone verified kernels (finance, ML/LLM, DEFLATE/LZ4/UTF-8, constant-time crypto, Arrow UDFs) |
+| [`notebooks/`](notebooks) | 5 one-click Google Colab & Apple Silicon interactive notebooks across all 5 user personas |
 | [`benchmarks/`](benchmarks) | Full verification & security test suites, gate-teeth suite (`test_gate_teeth.py`), and SHA-256 hardware baseline receipts |
 | [`scripts/`](scripts) | CI runner (`run_ci.py`), receipt-locked doc verifier (`sync_docs_numbers.py`), import-boundary linter, wheel/sdist/checker builders |
 | [`docs/`](docs) | In-repo Markdown guides, cookbooks, benchmarks, and API reference |
