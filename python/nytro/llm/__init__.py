@@ -252,4 +252,9 @@ __all__ = [
     "locate_llm_kernels_source",
     "build_verified_llm_kernels",
     "load_verified_gguf",
+    "export_gguf",
+    "write_ollama_modelfile",
+    "GGUFExportReport",
 ]
+
+from .gguf_export import GGUFExportReport, export_gguf, write_ollama_modelfile  # noqa: E402

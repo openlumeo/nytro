@@ -295,7 +295,8 @@ Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required
 | [`crates/nytro-checker`](crates/nytro-checker) | Zero-dependency independent TCB (`nytro-check`, 7,621 LOC): SHA-256 `PyVIR` binding, lockstep 22-rule witness auditor, `--tv` translation validation, external Z3/cvc5 runner |
 | [`crates/nytro-runtime`](crates/nytro-runtime) | Minimal No-GIL runtime (510 LOC): 64-shard Active Borrow Interval Registry (`3.13t`), N-D strided injectivity guard, persistent `pthread` pool |
 | [`crates/nytro-cli`](crates/nytro-cli) | Compiler frontend, AEgraph, Tier-0 + Z3 `QF_NIA` verifier, safe `PyVIR` VM oracle, C11/Rust/Metal/CUDA PTX 8.0 codegen, `nytro lsp`, `nytro-mcp`, `nytro fix` |
-| [`python/nytro`](python/nytro) | Zero-dep Python API (`@verified`, `@verified_udf`, `cce.py`, `training.py`, `stdlib/{ml,finance,risk,codecs,crypto,data}`, `torch_nn`, `arrow_udf`, `llm/`, `serve.py`) |
+| [`python/nytro`](python/nytro) | Zero-dep Python API (`@verified`, `@verified_udf`, `cce.py`, `training.py`, `mlx_bridge.py`, `stdlib/{ml,finance,risk,codecs,crypto,data}`, `torch_nn`, `arrow_udf`, `llm/` incl. `gguf_export.py`, `serve.py`) |
+| [`packaging/homebrew`](packaging/homebrew) | Standalone Homebrew tap formula (`nytro.rb`) for zero-dep `nytro`, `nytro-check`, and `nytro-mcp` binaries |
 | [`packages/`](packages) | Optional satellite wheels: [`nytro-vllm`](packages/nytro-vllm) (`No-Proof-No-Register`) and [`langchain-nytro`](packages/langchain-nytro) (`No-Proof-No-Tool`) |
 | [`examples/`](examples) | Standalone verified kernels (finance, ML/LLM, DEFLATE/LZ4/UTF-8, constant-time crypto, Arrow UDFs) |
 | [`notebooks/`](notebooks) | 5 one-click Google Colab & Apple Silicon interactive notebooks across all 5 user personas |
