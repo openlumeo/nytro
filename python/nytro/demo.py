@@ -283,18 +283,28 @@ def run_demo(ticks: int = 100_000, runs: int = 15) -> Dict[str, Any]:
         bug_help_line = next((ln for ln in bug_lines if ln.startswith("= help:")), "")
 
         # ------------------------------------------------------------------
-        # Act 3: Flip 1 single bit in the compiled .abi3.so -> tamper caught
+        # Act 3: Flip 1 single bit in a separate copy of the .abi3.so -> tamper caught
+        # (Never overwrite a live dlopen'd .so in place; on Linux ELF that corrupts
+        # mapped pages and causes SIGSEGV.)
         # ------------------------------------------------------------------
-        so_bytes = bytearray(so_path.read_bytes())
+        tamper_dir = tmp / "tamper_test"
+        tamper_dir.mkdir()
+        for src_artifact in (cert_path, pyvir_path, smt_path, so_path, bundle_path):
+            if src_artifact.is_file():
+                shutil.copy2(src_artifact, tamper_dir / src_artifact.name)
+        tamper_so = tamper_dir / so_path.name
+        tamper_bundle = tamper_dir / bundle_path.name
+
+        so_bytes = bytearray(tamper_so.read_bytes())
         flip_offset = len(so_bytes) // 2
         before_byte = so_bytes[flip_offset]
         so_bytes[flip_offset] ^= 0x01
         after_byte = so_bytes[flip_offset]
-        so_path.write_bytes(bytes(so_bytes))
+        tamper_so.write_bytes(bytes(so_bytes))
 
         t_tamp0 = time.perf_counter()
         chk_tamper = subprocess.run(
-            [checker, "--bundle", str(bundle_path)],
+            [checker, "--bundle", str(tamper_bundle)],
             capture_output=True,
             text=True,
         )
