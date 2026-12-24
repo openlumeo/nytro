@@ -172,7 +172,8 @@ def main() -> None:
         ("60/61 v56 RULE CONSTANT_TIME (22nd Rule) & Verified Crypto Stdlib", "benchmarks/test_v56_constant_time_crypto.py"),
         ("61/62 v57 Quant/FinTech Suite, O(1) Attested Guards & Audit Dossier", "benchmarks/test_v57_quant_fintech_suite.py"),
         ("62/63 v58 Full MCP Server (Tools, Resources, Prompts, CLI Setup)", "benchmarks/test_v58_mcp_server.py"),
-        ("63/64 v59 `nytro demo` Live CLI & 5 Colab Notebooks", "benchmarks/test_v59_demo_and_notebooks.py"),
+        ("63/65 v59 `nytro demo` Live CLI & 5 Colab Notebooks", "benchmarks/test_v59_demo_and_notebooks.py"),
+        ("64/65 v60 Verified Cut Cross-Entropy (Metal + CUDA PTX + C11)", "benchmarks/test_v60_cut_cross_entropy.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

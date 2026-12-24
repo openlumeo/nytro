@@ -1,7 +1,7 @@
 """Pre-Verified Everyday Standard Library (`nytro.stdlib`).
 
 Zero-proof Level-1 drop-in verified kernels across all 4 Nytro verticals:
-  - `nytro.stdlib.ml`      — `rmsnorm`, `softmax`, `gelu`
+  - `nytro.stdlib.ml`      — `rmsnorm`, `softmax`, `gelu`, `cut_cross_entropy`, `cut_cross_entropy_backward`
   - `nytro.stdlib.finance` — `vwap`, `sharpe_ratio`, `weighted_mid_price`, `match_order_book`
   - `nytro.stdlib.codecs`  — `crc32`, `validate_utf8`, `tokenize_json`, `deflate_decode_fixed`, `scan_protobuf`
   - `nytro.stdlib.data`    — `nullable_sum_count`, `nullable_zscore`, `string_ascii_upper`, `ArrowColumn`
@@ -32,7 +32,7 @@ def verify_stdlib() -> Dict[str, str]:
 def catalog() -> Dict[str, list[str]]:
     """List all pre-verified standard library functions grouped by vertical."""
     return {
-        "ml": ["rmsnorm", "softmax", "gelu"],
+        "ml": ["rmsnorm", "softmax", "gelu", "cut_cross_entropy", "cut_cross_entropy_backward"],
         "finance": [
             "vwap",
             "rolling_vwap",

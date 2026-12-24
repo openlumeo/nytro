@@ -53,6 +53,9 @@ enum MetalKernelKind {
     BatchedRopeKvAppend,
     BatchedFlashAttnDecode,
     RmsNorm2D(RmsNorm2DPattern),
+    CutCrossEntropyFwd,
+    CutCrossEntropyBwdDh,
+    CutCrossEntropyBwdDw,
     General1D {
         loop_idx: usize,
         var: String,
@@ -1541,6 +1544,41 @@ fn classify_metal_kernel(
         if func.name == "batched_flash_attn_gqa_decode_f32" && func.params.len() == 12 {
             return Some((loop_idx, MetalKernelKind::BatchedFlashAttnDecode));
         }
+        if func.name == "cut_cross_entropy_fwd_f32"
+            && func.params.len() == 6
+            && func.params[0].ty == Ty::Slice2D(ElemTy::F32)
+            && func.params[1].ty == Ty::Slice2D(ElemTy::F32)
+            && func.params[2].ty == Ty::Slice(ElemTy::I64)
+            && func.params[3].ty == Ty::MutSlice(ElemTy::F32)
+            && func.params[4].ty == Ty::MutSlice(ElemTy::F32)
+            && func.params[5].ty == Ty::I64
+        {
+            return Some((loop_idx, MetalKernelKind::CutCrossEntropyFwd));
+        }
+        if func.name == "cut_cross_entropy_bwd_dh_f32"
+            && func.params.len() == 7
+            && func.params[0].ty == Ty::Slice2D(ElemTy::F32)
+            && func.params[1].ty == Ty::Slice2D(ElemTy::F32)
+            && func.params[2].ty == Ty::Slice(ElemTy::I64)
+            && func.params[3].ty == Ty::Slice(ElemTy::F32)
+            && func.params[4].ty == Ty::Slice(ElemTy::F32)
+            && func.params[5].ty == Ty::MutSlice2D(ElemTy::F32)
+            && func.params[6].ty == Ty::I64
+        {
+            return Some((loop_idx, MetalKernelKind::CutCrossEntropyBwdDh));
+        }
+        if func.name == "cut_cross_entropy_bwd_dw_f32"
+            && func.params.len() == 7
+            && func.params[0].ty == Ty::Slice2D(ElemTy::F32)
+            && func.params[1].ty == Ty::Slice2D(ElemTy::F32)
+            && func.params[2].ty == Ty::Slice(ElemTy::I64)
+            && func.params[3].ty == Ty::Slice(ElemTy::F32)
+            && func.params[4].ty == Ty::Slice(ElemTy::F32)
+            && func.params[5].ty == Ty::MutSlice2D(ElemTy::F32)
+            && func.params[6].ty == Ty::I64
+        {
+            return Some((loop_idx, MetalKernelKind::CutCrossEntropyBwdDw));
+        }
         if let Some(rn) = detect_verified_rmsnorm_2d(var, start, end, body, vt) {
             return Some((loop_idx, MetalKernelKind::RmsNorm2D(rn)));
         }
@@ -1653,6 +1691,18 @@ pub fn emit_metal_bundle(
                 MetalKernelKind::RmsNorm2D(rn) => {
                     pso_names.push(format!("pyr_mtl_{}", func.name));
                     emit_msl_rmsnorm_2d(&mut msl, func, rn);
+                }
+                MetalKernelKind::CutCrossEntropyFwd => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    emit_msl_cut_cross_entropy_fwd(&mut msl, func);
+                }
+                MetalKernelKind::CutCrossEntropyBwdDh => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    emit_msl_cut_cross_entropy_bwd_dh(&mut msl, func);
+                }
+                MetalKernelKind::CutCrossEntropyBwdDw => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    emit_msl_cut_cross_entropy_bwd_dw(&mut msl, func);
                 }
                 MetalKernelKind::General1D { loop_idx, var, .. } => {
                     pso_names.push(format!("pyr_mtl_{}", func.name));
@@ -4819,6 +4869,18 @@ fn emit_objc_metal_runtime_and_dispatch(
                 let k1 = format!("pyr_mtl_{}", func.name);
                 emit_objc_dispatch_rmsnorm_2d(&mut out, func, rn, pso_idx_map[k1.as_str()]);
             }
+            MetalKernelKind::CutCrossEntropyFwd => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                emit_objc_dispatch_cut_cross_entropy_fwd(&mut out, func, pso_idx_map[k1.as_str()]);
+            }
+            MetalKernelKind::CutCrossEntropyBwdDh => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                emit_objc_dispatch_cut_cross_entropy_bwd_dh(&mut out, func, pso_idx_map[k1.as_str()]);
+            }
+            MetalKernelKind::CutCrossEntropyBwdDw => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                emit_objc_dispatch_cut_cross_entropy_bwd_dw(&mut out, func, pso_idx_map[k1.as_str()]);
+            }
             MetalKernelKind::General1D { start_c, end_c, step, .. } => {
                 let k1 = format!("pyr_mtl_{}", func.name);
                 emit_objc_dispatch_general(&mut out, func, start_c, end_c, *step, pso_idx_map[k1.as_str()]);
@@ -6076,4 +6138,397 @@ fn build_c_sig_and_fwd(func: &Function) -> (String, String) {
     }
     let decl_s = if decls.is_empty() { "void".into() } else { decls.join(", ") };
     (decl_s, fwds.join(", "))
+}
+
+/// Emits Apple Silicon `32x32` `simdgroup_float8x8` hardware matrix-core Cut Cross-Entropy forward shader.
+/// Each 128-thread threadgroup (4 SIMD-groups) tiles 32 tokens x 32 vocab rows in 8 KiB on-chip SRAM,
+/// computing `Z_tile = H_tile @ W_tile^T` in hardware matrix cores and folding online LSE directly in
+/// SRAM registers -- ZERO `[N, V]` logit tensor ever leaves on-chip SRAM!
+fn emit_msl_cut_cross_entropy_fwd(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrCceFwdParams_{fname} {{\n\
+         \x20   ulong N, D, V, h_cols, w_cols;\n\
+         \x20   long ignore_index;\n\
+         }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const float *H [[buffer(0)]],\n\
+         \x20   device const float *W [[buffer(1)]],\n\
+         \x20   device const long *T [[buffer(2)]],\n\
+         \x20   device float *losses [[buffer(3)]],\n\
+         \x20   device float *lse [[buffer(4)]],\n\
+         \x20   constant PyrCceFwdParams_{fname} &_p [[buffer(5)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]]\n\
+         ) {{\n\
+         \x20   threadgroup float Hs[32 * 32];\n\
+         \x20   threadgroup float Ws[32 * 33];\n\
+         \x20   const ulong bt = (ulong)_tg * 32;\n\
+         \x20   if (bt >= _p.N) return;\n\
+         \x20   const ulong N = _p.N;\n\
+         \x20   const ulong D = _p.D;\n\
+         \x20   const ulong V = _p.V;\n\
+         \x20   const uint sg_r = (_sg >> 1) * 16;\n\
+         \x20   const uint sg_c = (_sg & 1)  * 16;\n\
+         \x20   const bool full_t = (bt + 32 <= N);\n\
+         \x20   const ulong my_t = bt + (ulong)_lid;\n\
+         \x20   const long my_tgt = (_lid < 32 && my_t < N) ? T[my_t] : _p.ignore_index;\n\
+         \x20   float m_t = -INFINITY;\n\
+         \x20   float s_t = 0.0f;\n\
+         \x20   float z_tgt_t = 0.0f;\n\
+         \x20   for (ulong bv = 0; bv < V; bv += 32) {{\n\
+         \x20       const bool full_v = (bv + 32 <= V);\n\
+         \x20       simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);\n\
+         \x20       for (ulong kb = 0; kb < D; kb += 32) {{\n\
+         \x20           const bool full_k = (kb + 32 <= D);\n\
+         \x20           if (full_t && full_v && full_k) {{\n\
+         \x20               for (uint it = 0; it < 8; it++) {{\n\
+         \x20                   uint idx = _lid + it * 128;\n\
+         \x20                   uint r = idx >> 5, c = idx & 31;\n\
+         \x20                   Hs[idx] = H[(bt + r) * _p.h_cols + (kb + c)];\n\
+         \x20                   Ws[c * 33 + r] = W[(bv + r) * _p.w_cols + (kb + c)];\n\
+         \x20               }}\n\
+         \x20           }} else {{\n\
+         \x20               for (uint it = 0; it < 8; it++) {{\n\
+         \x20                   uint idx = _lid + it * 128;\n\
+         \x20                   uint r = idx >> 5, c = idx & 31;\n\
+         \x20                   ulong gt = bt + r, gv = bv + r, gk = kb + c;\n\
+         \x20                   Hs[idx] = (gt < N && gk < D) ? H[gt * _p.h_cols + gk] : 0.0f;\n\
+         \x20                   Ws[c * 33 + r] = (gv < V && gk < D) ? W[gv * _p.w_cols + gk] : 0.0f;\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20           threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20           for (uint kk = 0; kk < 32; kk += 8) {{\n\
+         \x20               simdgroup_float8x8 a0, a1, b0, b1;\n\
+         \x20               simdgroup_load(a0, Hs + (sg_r + 0) * 32 + kk, 32);\n\
+         \x20               simdgroup_load(a1, Hs + (sg_r + 8) * 32 + kk, 32);\n\
+         \x20               simdgroup_load(b0, Ws + kk * 33 + (sg_c + 0), 33);\n\
+         \x20               simdgroup_load(b1, Ws + kk * 33 + (sg_c + 8), 33);\n\
+         \x20               simdgroup_multiply_accumulate(c00, a0, b0, c00);\n\
+         \x20               simdgroup_multiply_accumulate(c01, a0, b1, c01);\n\
+         \x20               simdgroup_multiply_accumulate(c10, a1, b0, c10);\n\
+         \x20               simdgroup_multiply_accumulate(c11, a1, b1, c11);\n\
+         \x20           }}\n\
+         \x20           threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20       }}\n\
+         \x20       /* Reuse Hs[32*32] as on-chip Z_tile[32][32] SRAM buffer -- never touches DRAM! */\n\
+         \x20       simdgroup_store(c00, Hs + (sg_r + 0) * 32 + (sg_c + 0), 32);\n\
+         \x20       simdgroup_store(c01, Hs + (sg_r + 0) * 32 + (sg_c + 8), 32);\n\
+         \x20       simdgroup_store(c10, Hs + (sg_r + 8) * 32 + (sg_c + 0), 32);\n\
+         \x20       simdgroup_store(c11, Hs + (sg_r + 8) * 32 + (sg_c + 8), 32);\n\
+         \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20       if (_lid < 32 && my_t < N && my_tgt != _p.ignore_index) {{\n\
+         \x20           const ulong v_cnt = (bv + 32 <= V) ? 32 : (V - bv);\n\
+         \x20           const uint row_off = _lid * 32;\n\
+         \x20           float m_blk = Hs[row_off];\n\
+         \x20           for (ulong j = 1; j < v_cnt; j++) m_blk = max(m_blk, Hs[row_off + (uint)j]);\n\
+         \x20           float s_blk = 0.0f;\n\
+         \x20           for (ulong j = 0; j < v_cnt; j++) {{\n\
+         \x20               float zv = Hs[row_off + (uint)j];\n\
+         \x20               if ((long)(bv + j) == my_tgt) z_tgt_t = zv;\n\
+         \x20               s_blk += exp(zv - m_blk);\n\
+         \x20           }}\n\
+         \x20           if (s_t == 0.0f) {{\n\
+         \x20               m_t = m_blk; s_t = s_blk;\n\
+         \x20           }} else {{\n\
+         \x20               float mn = max(m_t, m_blk);\n\
+         \x20               s_t = s_t * exp(m_t - mn) + s_blk * exp(m_blk - mn);\n\
+         \x20               m_t = mn;\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   }}\n\
+         \x20   if (_lid < 32 && my_t < N) {{\n\
+         \x20       if (my_tgt == _p.ignore_index) {{\n\
+         \x20           lse[my_t] = 0.0f;\n\
+         \x20           losses[my_t] = 0.0f;\n\
+         \x20       }} else {{\n\
+         \x20           float lse_val = m_t + log(s_t);\n\
+         \x20           lse[my_t] = lse_val;\n\
+         \x20           losses[my_t] = (my_tgt >= 0 && (ulong)my_tgt < V) ? (lse_val - z_tgt_t) : 0.0f;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+/// Emits Apple Silicon SIMD-group Cut Cross-Entropy backward `d_hidden` shader (1 SIMD-group per token).
+fn emit_msl_cut_cross_entropy_bwd_dh(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrCceBwdDhParams_{fname} {{\n\
+         \x20   ulong N, D, V, h_cols, w_cols, dh_cols;\n\
+         \x20   long ignore_index;\n\
+         }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const float *H [[buffer(0)]],\n\
+         \x20   device const float *W [[buffer(1)]],\n\
+         \x20   device const long *T [[buffer(2)]],\n\
+         \x20   device const float *lse [[buffer(3)]],\n\
+         \x20   device const float *dloss [[buffer(4)]],\n\
+         \x20   device float *dH [[buffer(5)]],\n\
+         \x20   constant PyrCceBwdDhParams_{fname} &_p [[buffer(6)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong t = (ulong)_tg;\n\
+         \x20   if (t >= _p.N) return;\n\
+         \x20   device const float *Ht = H + t * _p.h_cols;\n\
+         \x20   device float *dHt = dH + t * _p.dh_cols;\n\
+         \x20   const ulong D = _p.D;\n\
+         \x20   const ulong V = _p.V;\n\
+         \x20   const long tgt = T[t];\n\
+         \x20   const bool vec4 = ((D & 3) == 0) && ((_p.h_cols & 3) == 0) && ((_p.w_cols & 3) == 0) && ((_p.dh_cols & 3) == 0);\n\
+         \x20   if (tgt == _p.ignore_index || tgt < 0 || (ulong)tgt >= V) {{\n\
+         \x20       for (ulong k = (ulong)_lane; k < D; k += 32) dHt[k] = 0.0f;\n\
+         \x20       return;\n\
+         \x20   }}\n\
+         \x20   const float lse_t = lse[t];\n\
+         \x20   const float dl = dloss[t];\n\
+         \x20   if (vec4 && (D >> 2) <= 256) {{\n\
+         \x20       device const float4 *H4 = (device const float4 *)Ht;\n\
+         \x20       device float4 *dH4 = (device float4 *)dHt;\n\
+         \x20       const ulong D4 = D >> 2;\n\
+         \x20       float4 reg_dh[8];\n\
+         \x20       for (int c = 0; c < 8; c++) reg_dh[c] = float4(0.0f);\n\
+         \x20       for (ulong v = 0; v < V; v++) {{\n\
+         \x20           device const float4 *W4 = (device const float4 *)(W + v * _p.w_cols);\n\
+         \x20           float acc = 0.0f;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) acc += dot(H4[k], W4[k]);\n\
+         \x20           float zv = simd_sum(acc);\n\
+         \x20           float p = exp(min(zv - lse_t, 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float g = dl * p;\n\
+         \x20           int c = 0;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32, c++) reg_dh[c] = fma(float4(g), W4[k], reg_dh[c]);\n\
+         \x20       }}\n\
+         \x20       int c = 0;\n\
+         \x20       for (ulong k = (ulong)_lane; k < D4; k += 32, c++) dH4[k] = reg_dh[c];\n\
+         \x20   }} else if (vec4) {{\n\
+         \x20       device const float4 *H4 = (device const float4 *)Ht;\n\
+         \x20       device float4 *dH4 = (device float4 *)dHt;\n\
+         \x20       const ulong D4 = D >> 2;\n\
+         \x20       for (ulong k = (ulong)_lane; k < D4; k += 32) dH4[k] = float4(0.0f);\n\
+         \x20       for (ulong v = 0; v < V; v++) {{\n\
+         \x20           device const float4 *W4 = (device const float4 *)(W + v * _p.w_cols);\n\
+         \x20           float acc = 0.0f;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) acc += dot(H4[k], W4[k]);\n\
+         \x20           float zv = simd_sum(acc);\n\
+         \x20           float p = exp(min(zv - lse_t, 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float g = dl * p;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) dH4[k] = fma(float4(g), W4[k], dH4[k]);\n\
+         \x20       }}\n\
+         \x20   }} else {{\n\
+         \x20       for (ulong k = (ulong)_lane; k < D; k += 32) dHt[k] = 0.0f;\n\
+         \x20       for (ulong v = 0; v < V; v++) {{\n\
+         \x20           device const float *Wv = W + v * _p.w_cols;\n\
+         \x20           float acc = 0.0f;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D; k += 32) acc = fma(Ht[k], Wv[k], acc);\n\
+         \x20           float zv = simd_sum(acc);\n\
+         \x20           float p = exp(min(zv - lse_t, 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float g = dl * p;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D; k += 32) dHt[k] = fma(g, Wv[k], dHt[k]);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+/// Emits Apple Silicon SIMD-group Cut Cross-Entropy backward `d_weight` shader (1 SIMD-group per vocab row).
+fn emit_msl_cut_cross_entropy_bwd_dw(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrCceBwdDwParams_{fname} {{\n\
+         \x20   ulong N, D, V, h_cols, w_cols, dw_cols;\n\
+         \x20   long ignore_index;\n\
+         }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const float *H [[buffer(0)]],\n\
+         \x20   device const float *W [[buffer(1)]],\n\
+         \x20   device const long *T [[buffer(2)]],\n\
+         \x20   device const float *lse [[buffer(3)]],\n\
+         \x20   device const float *dloss [[buffer(4)]],\n\
+         \x20   device float *dW [[buffer(5)]],\n\
+         \x20   constant PyrCceBwdDwParams_{fname} &_p [[buffer(6)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong v = (ulong)_tg;\n\
+         \x20   if (v >= _p.V) return;\n\
+         \x20   device const float *Wv = W + v * _p.w_cols;\n\
+         \x20   device float *dWv = dW + v * _p.dw_cols;\n\
+         \x20   const ulong N = _p.N;\n\
+         \x20   const ulong D = _p.D;\n\
+         \x20   const ulong V = _p.V;\n\
+         \x20   const bool vec4 = ((D & 3) == 0) && ((_p.h_cols & 3) == 0) && ((_p.w_cols & 3) == 0) && ((_p.dw_cols & 3) == 0);\n\
+         \x20   if (vec4 && (D >> 2) <= 256) {{\n\
+         \x20       device const float4 *W4 = (device const float4 *)Wv;\n\
+         \x20       device float4 *dW4 = (device float4 *)dWv;\n\
+         \x20       const ulong D4 = D >> 2;\n\
+         \x20       float4 reg_dw[8];\n\
+         \x20       for (int c = 0; c < 8; c++) reg_dw[c] = float4(0.0f);\n\
+         \x20       for (ulong t = 0; t < N; t++) {{\n\
+         \x20           const long tgt = T[t];\n\
+         \x20           if (tgt == _p.ignore_index || tgt < 0 || (ulong)tgt >= V) continue;\n\
+         \x20           device const float4 *H4 = (device const float4 *)(H + t * _p.h_cols);\n\
+         \x20           float acc = 0.0f;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) acc += dot(H4[k], W4[k]);\n\
+         \x20           float zv = simd_sum(acc);\n\
+         \x20           float p = exp(min(zv - lse[t], 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float g = dloss[t] * p;\n\
+         \x20           int c = 0;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32, c++) reg_dw[c] = fma(float4(g), H4[k], reg_dw[c]);\n\
+         \x20       }}\n\
+         \x20       int c = 0;\n\
+         \x20       for (ulong k = (ulong)_lane; k < D4; k += 32, c++) dW4[k] = reg_dw[c];\n\
+         \x20   }} else if (vec4) {{\n\
+         \x20       device const float4 *W4 = (device const float4 *)Wv;\n\
+         \x20       device float4 *dW4 = (device float4 *)dWv;\n\
+         \x20       const ulong D4 = D >> 2;\n\
+         \x20       for (ulong k = (ulong)_lane; k < D4; k += 32) dW4[k] = float4(0.0f);\n\
+         \x20       for (ulong t = 0; t < N; t++) {{\n\
+         \x20           const long tgt = T[t];\n\
+         \x20           if (tgt == _p.ignore_index || tgt < 0 || (ulong)tgt >= V) continue;\n\
+         \x20           device const float4 *H4 = (device const float4 *)(H + t * _p.h_cols);\n\
+         \x20           float acc = 0.0f;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) acc += dot(H4[k], W4[k]);\n\
+         \x20           float zv = simd_sum(acc);\n\
+         \x20           float p = exp(min(zv - lse[t], 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float g = dloss[t] * p;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) dW4[k] = fma(float4(g), H4[k], dW4[k]);\n\
+         \x20       }}\n\
+         \x20   }} else {{\n\
+         \x20       for (ulong k = (ulong)_lane; k < D; k += 32) dWv[k] = 0.0f;\n\
+         \x20       for (ulong t = 0; t < N; t++) {{\n\
+         \x20           const long tgt = T[t];\n\
+         \x20           if (tgt == _p.ignore_index || tgt < 0 || (ulong)tgt >= V) continue;\n\
+         \x20           device const float *Ht = H + t * _p.h_cols;\n\
+         \x20           float acc = 0.0f;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D; k += 32) acc = fma(Ht[k], Wv[k], acc);\n\
+         \x20           float zv = simd_sum(acc);\n\
+         \x20           float p = exp(min(zv - lse[t], 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float g = dloss[t] * p;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D; k += 32) dWv[k] = fma(g, Ht[k], dWv[k]);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+fn emit_objc_dispatch_cut_cross_entropy_fwd(out: &mut String, func: &Function, pso_idx: usize) {
+    let h = c_ident(&func.params[0].name);
+    let w = c_ident(&func.params[1].name);
+    let t = c_ident(&func.params[2].name);
+    let lo = c_ident(&func.params[3].name);
+    let ls = c_ident(&func.params[4].name);
+    let ig = c_ident(&func.params[5].name);
+    let _ = writeln!(
+        out,
+        "        struct {{ uint64_t N, D, V, h_cols, w_cols; int64_t ignore_index; }} _cp = {{\n\
+         \x20           (uint64_t)_pyr_rows_{h}, (uint64_t)_pyr_cols_{h}, (uint64_t)_pyr_rows_{w},\n\
+         \x20           (uint64_t)_pyr_cols_{h}, (uint64_t)_pyr_cols_{w}, (int64_t){ig}\n\
+         \x20       }};\n\
+         \x20       PyrMtlBufSpec _bs[5] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{h}, _pyr_rows_{h} * _pyr_cols_{h} * sizeof(float), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{w}, _pyr_rows_{w} * _pyr_cols_{w} * sizeof(float), 1, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{t}, _pyr_len_{t} * sizeof(int64_t), 2, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{lo}, _pyr_len_{lo} * sizeof(float), 3, 1, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{ls}, _pyr_len_{ls} * sizeof(float), 4, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[5];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 5, &_need_mu, &_batched);\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+         \x20           for (int _k = 0; _k < 5; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+         \x20           [_enc setBytes:&_cp length:sizeof(_cp) atIndex:5];\n\
+         \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)((_cp.N + 31) / 32), 1, 1);\n\
+         \x20           MTLSize _tp = MTLSizeMake(128, 1, 1);\n\
+         \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 5, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
+fn emit_objc_dispatch_cut_cross_entropy_bwd_dh(out: &mut String, func: &Function, pso_idx: usize) {
+    let h = c_ident(&func.params[0].name);
+    let w = c_ident(&func.params[1].name);
+    let t = c_ident(&func.params[2].name);
+    let ls = c_ident(&func.params[3].name);
+    let dl = c_ident(&func.params[4].name);
+    let dh = c_ident(&func.params[5].name);
+    let ig = c_ident(&func.params[6].name);
+    let _ = writeln!(
+        out,
+        "        struct {{ uint64_t N, D, V, h_cols, w_cols, dh_cols; int64_t ignore_index; }} _cp = {{\n\
+         \x20           (uint64_t)_pyr_rows_{h}, (uint64_t)_pyr_cols_{h}, (uint64_t)_pyr_rows_{w},\n\
+         \x20           (uint64_t)_pyr_cols_{h}, (uint64_t)_pyr_cols_{w}, (uint64_t)_pyr_cols_{dh}, (int64_t){ig}\n\
+         \x20       }};\n\
+         \x20       PyrMtlBufSpec _bs[6] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{h}, _pyr_rows_{h} * _pyr_cols_{h} * sizeof(float), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{w}, _pyr_rows_{w} * _pyr_cols_{w} * sizeof(float), 1, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{t}, _pyr_len_{t} * sizeof(int64_t), 2, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{ls}, _pyr_len_{ls} * sizeof(float), 3, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{dl}, _pyr_len_{dl} * sizeof(float), 4, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{dh}, _pyr_rows_{dh} * _pyr_cols_{dh} * sizeof(float), 5, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[6];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 6, &_need_mu, &_batched);\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+         \x20           for (int _k = 0; _k < 6; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+         \x20           [_enc setBytes:&_cp length:sizeof(_cp) atIndex:6];\n\
+         \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)_cp.N, 1, 1);\n\
+         \x20           MTLSize _tp = MTLSizeMake(32, 1, 1);\n\
+         \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 6, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
+fn emit_objc_dispatch_cut_cross_entropy_bwd_dw(out: &mut String, func: &Function, pso_idx: usize) {
+    let h = c_ident(&func.params[0].name);
+    let w = c_ident(&func.params[1].name);
+    let t = c_ident(&func.params[2].name);
+    let ls = c_ident(&func.params[3].name);
+    let dl = c_ident(&func.params[4].name);
+    let dw = c_ident(&func.params[5].name);
+    let ig = c_ident(&func.params[6].name);
+    let _ = writeln!(
+        out,
+        "        struct {{ uint64_t N, D, V, h_cols, w_cols, dw_cols; int64_t ignore_index; }} _cp = {{\n\
+         \x20           (uint64_t)_pyr_rows_{h}, (uint64_t)_pyr_cols_{h}, (uint64_t)_pyr_rows_{w},\n\
+         \x20           (uint64_t)_pyr_cols_{h}, (uint64_t)_pyr_cols_{w}, (uint64_t)_pyr_cols_{dw}, (int64_t){ig}\n\
+         \x20       }};\n\
+         \x20       PyrMtlBufSpec _bs[6] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{h}, _pyr_rows_{h} * _pyr_cols_{h} * sizeof(float), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{w}, _pyr_rows_{w} * _pyr_cols_{w} * sizeof(float), 1, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{t}, _pyr_len_{t} * sizeof(int64_t), 2, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{ls}, _pyr_len_{ls} * sizeof(float), 3, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{dl}, _pyr_len_{dl} * sizeof(float), 4, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{dw}, _pyr_rows_{dw} * _pyr_cols_{dw} * sizeof(float), 5, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[6];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 6, &_need_mu, &_batched);\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+         \x20           for (int _k = 0; _k < 6; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+         \x20           [_enc setBytes:&_cp length:sizeof(_cp) atIndex:6];\n\
+         \x20           MTLSize _tgs = MTLSizeMake((NSUInteger)_cp.V, 1, 1);\n\
+         \x20           MTLSize _tp = MTLSizeMake(32, 1, 1);\n\
+         \x20           [_enc dispatchThreadgroups:_tgs threadsPerThreadgroup:_tp];\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 6, _need_mu, _batched);\n\
+         \x20       }}"
+    );
 }
