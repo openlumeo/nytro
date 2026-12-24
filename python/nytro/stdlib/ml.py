@@ -109,6 +109,13 @@ from nytro.cce import (  # noqa: E402
     estimate_logit_bytes_saved,
     get_cce_proof_summary,
 )
+from nytro.training import (  # noqa: E402
+    dpo_loss,
+    get_training_proof_summary,
+    grpo_loss,
+    rope,
+    swiglu,
+)
 
 __all__ = [
     "get_rmsnorm",
@@ -121,4 +128,9 @@ __all__ = [
     "cut_cross_entropy_backward",
     "estimate_logit_bytes_saved",
     "get_cce_proof_summary",
+    "swiglu",
+    "rope",
+    "grpo_loss",
+    "dpo_loss",
+    "get_training_proof_summary",
 ]

@@ -47,6 +47,7 @@ STABILITY_TIERS: Dict[str, str] = {
     "lsp": "stable",
     "torch_nn": "stable",
     "patch_huggingface": "stable",
+    "patch_training": "stable",
     "serve": "stable",
     "kernel_table": "stable",
     "batch_invariant": "stable",
@@ -1249,6 +1250,30 @@ def patch_huggingface(
         patch_rmsnorm=patch_rmsnorm,
         patch_mlp=patch_mlp,
         patch_gelu=patch_gelu,
+    )
+
+
+def patch_training(
+    model: Any,
+    *,
+    backend: str = "auto",
+    patch_rmsnorm: bool = True,
+    patch_mlp: bool = True,
+    patch_gelu: bool = True,
+    patch_loss: bool = True,
+    ignore_index: int = -100,
+) -> Any:
+    """1-line verified LLM fine-tuning & RLVR/GRPO/DPO hardener (No-Proof-No-Patch)."""
+    from nytro.training import patch_training as _patch_training
+
+    return _patch_training(
+        model,
+        backend=backend,
+        patch_rmsnorm=patch_rmsnorm,
+        patch_mlp=patch_mlp,
+        patch_gelu=patch_gelu,
+        patch_loss=patch_loss,
+        ignore_index=ignore_index,
     )
 
 

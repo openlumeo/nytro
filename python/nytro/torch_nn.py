@@ -607,6 +607,21 @@ def __getattr__(name: str) -> Any:
         import nytro.cce as _cce
 
         return getattr(_cce, name)
+    if name in (
+        "VerifiedSwiGLU",
+        "VerifiedRoPE",
+        "VerifiedGRPOLoss",
+        "VerifiedDPOLoss",
+        "verified_swiglu",
+        "verified_rope",
+        "verified_token_logprobs",
+        "verified_grpo_loss",
+        "verified_dpo_loss",
+        "patch_training",
+    ):
+        import nytro.training as _train
+
+        return getattr(_train, name)
     exports = (
         "VerifiedRMSNorm",
         "VerifiedGELU",
@@ -630,6 +645,16 @@ __all__ = [
     "VerifiedTransformerBlock",
     "VerifiedCutCrossEntropy",
     "cut_cross_entropy_loss",
+    "VerifiedSwiGLU",
+    "VerifiedRoPE",
+    "VerifiedGRPOLoss",
+    "VerifiedDPOLoss",
+    "verified_swiglu",
+    "verified_rope",
+    "verified_token_logprobs",
+    "verified_grpo_loss",
+    "verified_dpo_loss",
+    "patch_training",
     "replace_with_verified",
     "get_proof_summary",
 ]
