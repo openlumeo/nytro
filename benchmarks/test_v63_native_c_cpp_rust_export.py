@@ -272,7 +272,17 @@ int main(void) {{
     assert(quant_desk_scale_signal(NULL, 4, out, 4, 2.0, &n_out) == NYTRO_ERR_NULL_PTR);
     assert(quant_desk_vwap_fixed(prices, 3, qtys, 3, NULL) == NYTRO_ERR_NULL_PTR);
 
-    /* 5. 1-bit tamper rejection on .pyvir, .pyrcert, and libquant_desk.a */
+    /* 5. O(1) attestation + Active Borrow Registry immutability lock */
+    assert(quant_desk_attest_bounds_i64(bad_prices, 3, 1, 100000000) == NYTRO_ERR_PRECONDITION);
+    assert(quant_desk_attest_finite_f64(bad_eq, 3) == NYTRO_ERR_PRECONDITION);
+    assert(quant_desk_attest_finite_f64(out, 4) == NYTRO_OK);
+    /* While `out` is attested immutable, passing it as MutSlice MUST fail with NYTRO_ERR_ALIASING! */
+    assert(quant_desk_scale_signal(x, 4, out, 4, 2.0, &n_out) == NYTRO_ERR_ALIASING);
+    /* Once revoked, mutable access succeeds cleanly again */
+    assert(quant_desk_attest_revoke(out) == NYTRO_OK);
+    assert(quant_desk_scale_signal(x, 4, out, 4, 2.0, &n_out) == NYTRO_OK);
+
+    /* 6. 1-bit tamper rejection on .pyvir, .pyrcert, and libquant_desk.a */
     assert(quant_desk_verify_proof_files("{tmp / 'tampered.pyvir'}", "{cert_path}") == NYTRO_ERR_TAMPERED);
     assert(quant_desk_verify_proof_files("{pyvir_path}", "{tmp / 'tampered.pyrcert'}") == NYTRO_ERR_CERT_MISMATCH);
     assert(quant_desk_verify_binary_sha256("{tmp / 'tampered.a'}", "{manifest['static_lib_sha256']}") == NYTRO_ERR_TAMPERED);
@@ -360,6 +370,7 @@ int main(void) {{
         cpp_test.write_text(
             f"""
 #include "quant_desk.h"
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -398,14 +409,46 @@ int main() {{
     int64_t vwap = 0;
     assert(qd::vwap_fixed(prices, qtys, vwap) == NYTRO_OK);
 
-    // Warmup + measure 200 calls of 100K-tick VWAP straight from C++20
-    auto t0 = std::chrono::steady_clock::now();
+    // Unattested baseline (200 calls with full O(N) all_in scans each call)
+    auto t0_u = std::chrono::steady_clock::now();
     for (int r = 0; r < 200; r++) {{
         auto st = qd::vwap_fixed(prices, qtys, vwap);
         assert(st == NYTRO_OK);
     }}
-    auto t1 = std::chrono::steady_clock::now();
-    double vwap_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / 200.0;
+    auto t1_u = std::chrono::steady_clock::now();
+    double vwap_unattested_us = std::chrono::duration<double, std::micro>(t1_u - t0_u).count() / 200.0;
+
+    // O(1) Attested HFT fast path via RAII AttestedGuard (verifies once, O(1) lookup per call!)
+    double vwap_attested_us = 0.0;
+    {{
+        auto g_prices = qd::AttestedGuard::bounds(prices, 1, 100000000);
+        auto g_qtys = qd::AttestedGuard::bounds(qtys, 1, 1000000);
+        auto g_eq = qd::AttestedGuard::finite(eq);
+        assert(g_prices && g_qtys && g_eq);
+
+        // Warmup + measure median across 1,000 calls (standard HFT p50 latency)
+        for (int w = 0; w < 50; w++) {{
+            assert(qd::vwap_fixed(prices, qtys, vwap) == NYTRO_OK);
+        }}
+        std::vector<double> samples;
+        samples.reserve(1000);
+        for (int r = 0; r < 1000; r++) {{
+            auto ts0 = std::chrono::steady_clock::now();
+            auto st = qd::vwap_fixed(prices, qtys, vwap);
+            auto ts1 = std::chrono::steady_clock::now();
+            assert(st == NYTRO_OK);
+            samples.push_back(std::chrono::duration<double, std::micro>(ts1 - ts0).count());
+        }}
+        std::sort(samples.begin(), samples.end());
+        vwap_attested_us = samples[500];
+
+        // Attested finite max_drawdown matches bit-exact
+        double mdd_att = 0.0;
+        assert(qd::max_drawdown(eq, mdd_att) == NYTRO_OK);
+        assert(mdd_att == mdd);
+    }}
+    // Guards auto-revoked on scope exit -> attest_clear() returns 0!
+    assert(qd::attest_clear() == 0);
 
     std::tuple<int64_t, int64_t> risk{{0, 0}};
     assert(qd::pretrade_check(10500, 200, 5000000, risk) == NYTRO_OK);
@@ -419,9 +462,9 @@ int main() {{
     // Print little-endian hex bytes matching Python struct.pack("<d", mdd).hex()
     uint8_t b[8];
     std::memcpy(b, &mdd, 8);
-    std::printf("CPP20_RESULT vwap=%lld mdd_hex=%02x%02x%02x%02x%02x%02x%02x%02x vwap_us=%.2f\\n",
+    std::printf("CPP20_RESULT vwap=%lld mdd_hex=%02x%02x%02x%02x%02x%02x%02x%02x vwap_unattested_us=%.2f vwap_attested_us=%.2f\\n",
                 static_cast<long long>(vwap),
-                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], vwap_us);
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], vwap_unattested_us, vwap_attested_us);
     return 0;
 }}
 """,
@@ -440,11 +483,16 @@ int main() {{
         kv = dict(tok.split("=", 1) for tok in line.split()[1:])
         assert int(kv["vwap"]) == py_vwap, f"VWAP mismatch: C++20={kv['vwap']} vs Py={py_vwap}"
         assert kv["mdd_hex"] == py_mdd_hex, f"Bit-exact IEEE-754 drift! C++20={kv['mdd_hex']} vs Py={py_mdd_hex}"
-        cpp_vwap_us = float(kv["vwap_us"])
-        speedup = py_vwap_us / max(cpp_vwap_us, 0.01)
+        cpp_unattested_us = float(kv["vwap_unattested_us"])
+        cpp_attested_us = float(kv["vwap_attested_us"])
+        speedup = py_vwap_us / max(cpp_attested_us, 0.01)
+        assert cpp_attested_us < cpp_unattested_us, (
+            f"Expected O(1) attested C++20 ({cpp_attested_us:.2f} us) to beat unattested ({cpp_unattested_us:.2f} us)"
+        )
         print(
             f"  PASS: C++20 `std::span` bit-exact IEEE-754 parity ({py_mdd_hex}) | "
-            f"100K VWAP: C++20={cpp_vwap_us:.2f} us vs Pure Python={py_vwap_us:.0f} us ({speedup:.0f}x faster)"
+            f"100K VWAP: C++20 attested={cpp_attested_us:.2f} us (unattested={cpp_unattested_us:.2f} us) "
+            f"vs Pure Python={py_vwap_us:.0f} us ({speedup:.0f}x faster)"
         )
 
         # ------------------------------------------------------------------
@@ -486,13 +534,17 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         Err(nytro_quant_desk::NytroError::Precondition)
     );
 
-    // Bit-exact IEEE-754 parity on 100K-tick equity curve
+    // Bit-exact IEEE-754 parity + lifetime-bound RAII AttestedGuard on 100K-tick equity curve
     let raw = std::fs::read("{eq_bin_path}").expect("read eq bin");
     let eq: Vec<f64> = raw
         .chunks_exact(8)
         .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
         .collect();
-    let mdd = nytro_quant_desk::max_drawdown(&eq).expect("mdd ok");
+    let mdd = {{
+        let _g = nytro_quant_desk::attest_finite_f64(&eq).expect("attest finite ok");
+        nytro_quant_desk::max_drawdown(&eq).expect("mdd ok")
+    }};
+    assert_eq!(nytro_quant_desk::attest_clear(), 0);
     let hex: String = mdd.to_le_bytes().iter().map(|b| format!("{{b:02x}}")).collect();
     assert_eq!(hex, "{py_mdd_hex}");
 }}

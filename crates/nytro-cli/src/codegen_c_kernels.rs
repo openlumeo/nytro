@@ -451,6 +451,53 @@ fn emit_c_stmts(
                     }
                 }
 
+                // Exact associative 4-lane `i64` reduction unroller (bit-exact even under `--strict-fp`!).
+                // Breaks 3-cycle scalar `madd`/`imul+add` chains on ARM64 & x86_64 for fixed-point VWAP/dot loops.
+                if step.unwrap_or(1) == 1 {
+                    if let Some(int_reds) = detect_exact_i64_add_reductions(body, var_types) {
+                        let _ = writeln!(out, "{pad}/* Exact 4-lane associative i64 reduction (breaks madd latency chain) */");
+                        let _ = writeln!(out, "{pad}{{");
+                        let _ = writeln!(out, "{pad}    const int64_t _r_start = (int64_t)({s});");
+                        let _ = writeln!(out, "{pad}    const int64_t _r_end = (int64_t)({e});");
+                        for (k, _) in int_reds.iter().enumerate() {
+                            let _ = writeln!(
+                                out,
+                                "{pad}    int64_t _ia{k}_0 = 0, _ia{k}_1 = 0, _ia{k}_2 = 0, _ia{k}_3 = 0;"
+                            );
+                        }
+                        let _ = writeln!(out, "{pad}    int64_t _i = _r_start;");
+                        let _ = writeln!(out, "{pad}    while (_i + 4 <= _r_end) {{");
+                        for lane in 0..4 {
+                            let _ = writeln!(out, "{pad}        {{");
+                            let _ = writeln!(out, "{pad}            const int64_t {cvar} = _i + {lane};");
+                            for (k, (_, delta)) in int_reds.iter().enumerate() {
+                                let d_s = emit_c_expr(delta, var_types);
+                                let _ = writeln!(out, "{pad}            _ia{k}_{lane} += (int64_t)({d_s});");
+                            }
+                            let _ = writeln!(out, "{pad}        }}");
+                        }
+                        let _ = writeln!(out, "{pad}        _i += 4;");
+                        let _ = writeln!(out, "{pad}    }}");
+                        let _ = writeln!(out, "{pad}    while (_i < _r_end) {{");
+                        let _ = writeln!(out, "{pad}        const int64_t {cvar} = _i;");
+                        for (k, (_, delta)) in int_reds.iter().enumerate() {
+                            let d_s = emit_c_expr(delta, var_types);
+                            let _ = writeln!(out, "{pad}        _ia{k}_0 += (int64_t)({d_s});");
+                        }
+                        let _ = writeln!(out, "{pad}        _i += 1;");
+                        let _ = writeln!(out, "{pad}    }}");
+                        for (k, (acc_name, _)) in int_reds.iter().enumerate() {
+                            let cacc = c_ident(acc_name);
+                            let _ = writeln!(
+                                out,
+                                "{pad}    {cacc} += (_ia{k}_0 + _ia{k}_1) + (_ia{k}_2 + _ia{k}_3);"
+                            );
+                        }
+                        let _ = writeln!(out, "{pad}}}");
+                        continue;
+                    }
+                }
+
                 let lid = *loop_counter;
                 *loop_counter += 1;
                 let step_val = step.unwrap_or(1);
@@ -2829,4 +2876,97 @@ fn emit_tiled_flash_attn_3d_c(
         );
     }
     let _ = writeln!(out, "{pad}}}");
+}
+
+fn expr_mentions_any(e: &Expr, names: &HashSet<&str>) -> bool {
+    match e {
+        Expr::Int(_, _) | Expr::Float(_, _) | Expr::Bool(_, _) => false,
+        Expr::Var(v, _) => names.contains(v.as_str()),
+        Expr::Len(b, _)
+        | Expr::Rows(b, _)
+        | Expr::Cols(b, _)
+        | Expr::Dim0(b, _)
+        | Expr::Dim1(b, _)
+        | Expr::Dim2(b, _) => names.contains(b.as_str()),
+        Expr::Index { index, .. } => expr_mentions_any(index, names),
+        Expr::Index2D { row, col, .. } => {
+            expr_mentions_any(row, names) || expr_mentions_any(col, names)
+        }
+        Expr::Index3D { i0, i1, i2, .. } => {
+            expr_mentions_any(i0, names)
+                || expr_mentions_any(i1, names)
+                || expr_mentions_any(i2, names)
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_mentions_any(lhs, names) || expr_mentions_any(rhs, names)
+        }
+        Expr::UnaryOp { expr, .. } => expr_mentions_any(expr, names),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_mentions_any(a, names)),
+    }
+}
+
+/// Detects pure additive `i64` reductions (`acc += delta` or `acc = acc + delta`) whose
+/// deltas do not read any reduction accumulator. Integer addition without overflow (proved
+/// by `OVERFLOW_LOOP`) is strictly associative, so 4-lane accumulation is bit-exact even
+/// under `--strict-fp` and breaks scalar `madd`/`imul+add` latency chains.
+fn detect_exact_i64_add_reductions<'a>(
+    body: &'a [Stmt],
+    var_types: &HashMap<String, Ty>,
+) -> Option<Vec<(&'a str, &'a Expr)>> {
+    if body.is_empty() || body.len() > 4 {
+        return None;
+    }
+    let mut accs: Vec<(&'a str, &'a Expr)> = Vec::with_capacity(body.len());
+    let mut seen: HashSet<&'a str> = HashSet::new();
+    for stmt in body {
+        let (acc_name, delta): (&'a str, &'a Expr) = match stmt {
+            Stmt::AugAssign {
+                name,
+                op: BinOp::Add,
+                value,
+                ..
+            } => (name.as_str(), value),
+            Stmt::Let {
+                name,
+                value:
+                    Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs,
+                        rhs,
+                        ..
+                    },
+                ..
+            } => {
+                if let Expr::Var(v, _) = lhs.as_ref() {
+                    if v == name {
+                        (name.as_str(), rhs.as_ref())
+                    } else {
+                        return None;
+                    }
+                } else if let Expr::Var(v, _) = rhs.as_ref() {
+                    if v == name {
+                        (name.as_str(), lhs.as_ref())
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+        if var_types.get(acc_name).copied() != Some(Ty::I64) {
+            return None;
+        }
+        if !seen.insert(acc_name) {
+            return None;
+        }
+        accs.push((acc_name, delta));
+    }
+    for (_, delta) in &accs {
+        if expr_mentions_any(delta, &seen) {
+            return None;
+        }
+    }
+    Some(accs)
 }

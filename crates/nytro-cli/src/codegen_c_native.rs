@@ -69,7 +69,7 @@ pub fn emit_native_c_header(
 
     let _ = writeln!(&mut out, "#ifdef __cplusplus\nextern \"C\" {{\n#endif\n");
 
-    // Provenance & tamper verification API
+    // Provenance, tamper verification & O(1) read-only buffer attestation API
     let _ = writeln!(&mut out, "const char *{m}_pyvir_sha256(void);");
     let _ = writeln!(&mut out, "const char *{m}_version(void);");
     let _ = writeln!(&mut out, "int {m}_strict_fp(void);");
@@ -80,8 +80,29 @@ pub fn emit_native_c_header(
     );
     let _ = writeln!(
         &mut out,
-        "nytro_status_t {m}_verify_binary_sha256(const char *binary_path, const char *expected_sha256_hex);\n"
+        "nytro_status_t {m}_verify_binary_sha256(const char *binary_path, const char *expected_sha256_hex);"
     );
+    let _ = writeln!(
+        &mut out,
+        "nytro_status_t {m}_attest_bounds_i64(const int64_t *ptr, size_t len, int64_t lo, int64_t hi);"
+    );
+    let _ = writeln!(
+        &mut out,
+        "nytro_status_t {m}_attest_bounds_i32(const int32_t *ptr, size_t len, int64_t lo, int64_t hi);"
+    );
+    let _ = writeln!(
+        &mut out,
+        "nytro_status_t {m}_attest_finite_f64(const double *ptr, size_t len);"
+    );
+    let _ = writeln!(
+        &mut out,
+        "nytro_status_t {m}_attest_finite_f32(const float *ptr, size_t len);"
+    );
+    let _ = writeln!(
+        &mut out,
+        "nytro_status_t {m}_attest_revoke(const void *ptr);"
+    );
+    let _ = writeln!(&mut out, "size_t {m}_attest_clear(void);\n");
 
     // Exported verified kernel declarations
     for f in &module.functions {
@@ -111,7 +132,55 @@ pub fn emit_native_c_header(
          inline nytro_status_t verify_binary_sha256(std::string_view binary_path, std::string_view expected_hex) {{\n\
          \x20   std::string p(binary_path), h(expected_hex);\n\
          \x20   return ::{m}_verify_binary_sha256(p.c_str(), h.c_str());\n\
-         }}\n"
+         }}\n\
+         inline nytro_status_t attest_bounds(std::span<const int64_t> data, int64_t lo, int64_t hi) noexcept {{\n\
+         \x20   return ::{m}_attest_bounds_i64(data.data(), data.size(), lo, hi);\n\
+         }}\n\
+         inline nytro_status_t attest_bounds(std::span<const int32_t> data, int64_t lo, int64_t hi) noexcept {{\n\
+         \x20   return ::{m}_attest_bounds_i32(data.data(), data.size(), lo, hi);\n\
+         }}\n\
+         inline nytro_status_t attest_finite(std::span<const double> data) noexcept {{\n\
+         \x20   return ::{m}_attest_finite_f64(data.data(), data.size());\n\
+         }}\n\
+         inline nytro_status_t attest_finite(std::span<const float> data) noexcept {{\n\
+         \x20   return ::{m}_attest_finite_f32(data.data(), data.size());\n\
+         }}\n\
+         inline nytro_status_t attest_revoke(const void *ptr) noexcept {{\n\
+         \x20   return ::{m}_attest_revoke(ptr);\n\
+         }}\n\
+         inline size_t attest_clear() noexcept {{\n\
+         \x20   return ::{m}_attest_clear();\n\
+         }}\n\n\
+         class AttestedGuard {{\n\
+         \x20   const void *ptr_{{nullptr}};\n\
+         \x20   nytro_status_t status_{{NYTRO_OK}};\n\
+         \x20   AttestedGuard(const void *p, nytro_status_t s) noexcept : ptr_(s == NYTRO_OK ? p : nullptr), status_(s) {{}}\n\
+         public:\n\
+         \x20   AttestedGuard() noexcept = default;\n\
+         \x20   AttestedGuard(const AttestedGuard &) = delete;\n\
+         \x20   AttestedGuard &operator=(const AttestedGuard &) = delete;\n\
+         \x20   AttestedGuard(AttestedGuard &&other) noexcept : ptr_(other.ptr_), status_(other.status_) {{ other.ptr_ = nullptr; }}\n\
+         \x20   AttestedGuard &operator=(AttestedGuard &&other) noexcept {{\n\
+         \x20       if (this != &other) {{ release(); ptr_ = other.ptr_; status_ = other.status_; other.ptr_ = nullptr; }}\n\
+         \x20       return *this;\n\
+         \x20   }}\n\
+         \x20   ~AttestedGuard() noexcept {{ release(); }}\n\
+         \x20   static AttestedGuard bounds(std::span<const int64_t> data, int64_t lo, int64_t hi) noexcept {{\n\
+         \x20       return AttestedGuard(data.data(), attest_bounds(data, lo, hi));\n\
+         \x20   }}\n\
+         \x20   static AttestedGuard bounds(std::span<const int32_t> data, int64_t lo, int64_t hi) noexcept {{\n\
+         \x20       return AttestedGuard(data.data(), attest_bounds(data, lo, hi));\n\
+         \x20   }}\n\
+         \x20   static AttestedGuard finite(std::span<const double> data) noexcept {{\n\
+         \x20       return AttestedGuard(data.data(), attest_finite(data));\n\
+         \x20   }}\n\
+         \x20   static AttestedGuard finite(std::span<const float> data) noexcept {{\n\
+         \x20       return AttestedGuard(data.data(), attest_finite(data));\n\
+         \x20   }}\n\
+         \x20   nytro_status_t status() const noexcept {{ return status_; }}\n\
+         \x20   explicit operator bool() const noexcept {{ return status_ == NYTRO_OK && ptr_ != nullptr; }}\n\
+         \x20   void release() noexcept {{ if (ptr_) {{ attest_revoke(ptr_); ptr_ = nullptr; }} }}\n\
+         }};\n"
     );
 
     for f in &module.functions {
@@ -219,6 +288,165 @@ pub fn emit_native_c_source(
 
     // Embedded pure-C FIPS 180-4 SHA-256 + constant-time tamper verifier (zero OpenSSL/Python!)
     out.push_str(EMBEDDED_SHA256_C);
+
+    // Embedded lock-fast O(1) read-only buffer attestation registry (paired with Active Borrow Registry!)
+    let _ = writeln!(
+        &mut out,
+        "#define PYR_NATIVE_ATTEST_CAP 64\n\
+         typedef struct {{\n\
+         \x20   const void *ptr;\n\
+         \x20   int64_t len;\n\
+         \x20   int64_t lo;\n\
+         \x20   int64_t hi;\n\
+         \x20   size_t byte_len;\n\
+         \x20   uint8_t kind; /* 0=empty, 1=i64_bounds, 2=f64_finite, 3=f32_finite, 4=i32_bounds */\n\
+         }} PyrNativeAttestEntry;\n\
+         static PyrNativeAttestEntry g_pyr_nat_attest[PYR_NATIVE_ATTEST_CAP];\n\
+         static atomic_int g_pyr_nat_attest_count = 0;\n\
+         static atomic_uint_fast8_t g_pyr_nat_attest_lock = 0;\n\
+         static inline void pyr_nat_attest_lock(void) {{\n\
+         \x20   uint_fast8_t expected = 0;\n\
+         \x20   while (!atomic_compare_exchange_weak_explicit(&g_pyr_nat_attest_lock, &expected, 1, memory_order_acquire, memory_order_relaxed)) {{\n\
+         \x20       expected = 0;\n\
+         \x20       pyr_cpu_relax();\n\
+         \x20   }}\n\
+         }}\n\
+         static inline void pyr_nat_attest_unlock(void) {{\n\
+         \x20   atomic_store_explicit(&g_pyr_nat_attest_lock, 0, memory_order_release);\n\
+         }}\n\
+         static inline int pyr_nat_attest_match_bounds(const void *ptr, int64_t len, int64_t lo, int64_t hi, uint8_t kind) {{\n\
+         \x20   int cnt = atomic_load_explicit(&g_pyr_nat_attest_count, memory_order_acquire);\n\
+         \x20   if (cnt == 0) return 0;\n\
+         \x20   int hit = 0, seen = 0;\n\
+         \x20   pyr_nat_attest_lock();\n\
+         \x20   for (int i = 0; i < PYR_NATIVE_ATTEST_CAP && seen < cnt; i++) {{\n\
+         \x20       if (g_pyr_nat_attest[i].kind != 0) {{\n\
+         \x20           seen++;\n\
+         \x20           if (g_pyr_nat_attest[i].kind == kind && g_pyr_nat_attest[i].ptr == ptr && g_pyr_nat_attest[i].len == len && g_pyr_nat_attest[i].lo >= lo && g_pyr_nat_attest[i].hi <= hi) {{ hit = 1; break; }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   pyr_nat_attest_unlock();\n\
+         \x20   return hit;\n\
+         }}\n\
+         static inline int pyr_nat_attest_match_finite(const void *ptr, int64_t len, uint8_t kind) {{\n\
+         \x20   int cnt = atomic_load_explicit(&g_pyr_nat_attest_count, memory_order_acquire);\n\
+         \x20   if (cnt == 0) return 0;\n\
+         \x20   int hit = 0, seen = 0;\n\
+         \x20   pyr_nat_attest_lock();\n\
+         \x20   for (int i = 0; i < PYR_NATIVE_ATTEST_CAP && seen < cnt; i++) {{\n\
+         \x20       if (g_pyr_nat_attest[i].kind != 0) {{\n\
+         \x20           seen++;\n\
+         \x20           if (g_pyr_nat_attest[i].kind == kind && g_pyr_nat_attest[i].ptr == ptr && g_pyr_nat_attest[i].len == len) {{ hit = 1; break; }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   pyr_nat_attest_unlock();\n\
+         \x20   return hit;\n\
+         }}\n\
+         static nytro_status_t pyr_nat_attest_insert(const void *ptr, size_t len, size_t itemsize, int64_t lo, int64_t hi, uint8_t kind) {{\n\
+         \x20   size_t blen = 0;\n\
+         \x20   if (pyr_mul_overflow_size(len, itemsize, &blen)) return NYTRO_ERR_OVERFLOW;\n\
+         \x20   if (nytro_borrow_acquire((uintptr_t)ptr, blen, 0) != 0) return NYTRO_ERR_ALIASING;\n\
+         \x20   pyr_nat_attest_lock();\n\
+         \x20   int slot = -1;\n\
+         \x20   for (int i = 0; i < PYR_NATIVE_ATTEST_CAP; i++) {{\n\
+         \x20       if (g_pyr_nat_attest[i].kind == kind && g_pyr_nat_attest[i].ptr == ptr && g_pyr_nat_attest[i].len == (int64_t)len) {{ slot = i; break; }}\n\
+         \x20       if (g_pyr_nat_attest[i].kind == 0 && slot < 0) slot = i;\n\
+         \x20   }}\n\
+         \x20   if (slot < 0) {{\n\
+         \x20       pyr_nat_attest_unlock();\n\
+         \x20       nytro_borrow_release((uintptr_t)ptr, blen, 0);\n\
+         \x20       return NYTRO_ERR_OVERFLOW;\n\
+         \x20   }}\n\
+         \x20   int had_old = (g_pyr_nat_attest[slot].kind != 0);\n\
+         \x20   uintptr_t old_ptr = (uintptr_t)g_pyr_nat_attest[slot].ptr;\n\
+         \x20   size_t old_blen = g_pyr_nat_attest[slot].byte_len;\n\
+         \x20   g_pyr_nat_attest[slot].ptr = ptr;\n\
+         \x20   g_pyr_nat_attest[slot].len = (int64_t)len;\n\
+         \x20   g_pyr_nat_attest[slot].lo = lo;\n\
+         \x20   g_pyr_nat_attest[slot].hi = hi;\n\
+         \x20   g_pyr_nat_attest[slot].byte_len = blen;\n\
+         \x20   g_pyr_nat_attest[slot].kind = kind;\n\
+         \x20   if (!had_old) atomic_fetch_add_explicit(&g_pyr_nat_attest_count, 1, memory_order_release);\n\
+         \x20   pyr_nat_attest_unlock();\n\
+         \x20   if (had_old) nytro_borrow_release(old_ptr, old_blen, 0);\n\
+         \x20   return NYTRO_OK;\n\
+         }}\n\n\
+         nytro_status_t {m}_attest_bounds_i64(const int64_t *ptr, size_t len, int64_t lo, int64_t hi) {{\n\
+         \x20   if (lo > hi || len > (size_t)INT64_MAX) return NYTRO_ERR_PRECONDITION;\n\
+         \x20   if (len > 0 && !ptr) return NYTRO_ERR_NULL_PTR;\n\
+         \x20   const uint64_t ulo = (uint64_t)lo;\n\
+         \x20   const uint64_t span = (uint64_t)hi - ulo;\n\
+         \x20   uint64_t bad = 0;\n\
+         \x20   for (size_t i = 0; i < len; i++) bad |= (uint64_t)(((uint64_t)ptr[i] - ulo) > span);\n\
+         \x20   if (bad) return NYTRO_ERR_PRECONDITION;\n\
+         \x20   return pyr_nat_attest_insert(ptr, len, sizeof(int64_t), lo, hi, 1);\n\
+         }}\n\
+         nytro_status_t {m}_attest_bounds_i32(const int32_t *ptr, size_t len, int64_t lo, int64_t hi) {{\n\
+         \x20   if (lo > hi || len > (size_t)INT64_MAX) return NYTRO_ERR_PRECONDITION;\n\
+         \x20   if (len > 0 && !ptr) return NYTRO_ERR_NULL_PTR;\n\
+         \x20   const uint64_t ulo = (uint64_t)lo;\n\
+         \x20   const uint64_t span = (uint64_t)hi - ulo;\n\
+         \x20   uint64_t bad = 0;\n\
+         \x20   for (size_t i = 0; i < len; i++) bad |= (uint64_t)(((uint64_t)(int64_t)ptr[i] - ulo) > span);\n\
+         \x20   if (bad) return NYTRO_ERR_PRECONDITION;\n\
+         \x20   return pyr_nat_attest_insert(ptr, len, sizeof(int32_t), lo, hi, 4);\n\
+         }}\n\
+         nytro_status_t {m}_attest_finite_f64(const double *ptr, size_t len) {{\n\
+         \x20   if (len > (size_t)INT64_MAX) return NYTRO_ERR_OVERFLOW;\n\
+         \x20   if (len > 0 && !ptr) return NYTRO_ERR_NULL_PTR;\n\
+         \x20   const uint64_t *u = (const uint64_t *)ptr;\n\
+         \x20   uint64_t bad = 0;\n\
+         \x20   for (size_t i = 0; i < len; i++) bad |= (uint64_t)((u[i] & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL);\n\
+         \x20   if (bad) return NYTRO_ERR_PRECONDITION;\n\
+         \x20   return pyr_nat_attest_insert(ptr, len, sizeof(double), 0, 0, 2);\n\
+         }}\n\
+         nytro_status_t {m}_attest_finite_f32(const float *ptr, size_t len) {{\n\
+         \x20   if (len > (size_t)INT64_MAX) return NYTRO_ERR_OVERFLOW;\n\
+         \x20   if (len > 0 && !ptr) return NYTRO_ERR_NULL_PTR;\n\
+         \x20   const uint32_t *u = (const uint32_t *)ptr;\n\
+         \x20   uint64_t bad = 0;\n\
+         \x20   for (size_t i = 0; i < len; i++) bad |= (uint64_t)((u[i] & 0x7F800000U) == 0x7F800000U);\n\
+         \x20   if (bad) return NYTRO_ERR_PRECONDITION;\n\
+         \x20   return pyr_nat_attest_insert(ptr, len, sizeof(float), 0, 0, 3);\n\
+         }}\n\
+         nytro_status_t {m}_attest_revoke(const void *ptr) {{\n\
+         \x20   if (!ptr) return NYTRO_ERR_NULL_PTR;\n\
+         \x20   uintptr_t rel_ptrs[PYR_NATIVE_ATTEST_CAP];\n\
+         \x20   size_t rel_blens[PYR_NATIVE_ATTEST_CAP];\n\
+         \x20   int nrel = 0;\n\
+         \x20   pyr_nat_attest_lock();\n\
+         \x20   for (int i = 0; i < PYR_NATIVE_ATTEST_CAP; i++) {{\n\
+         \x20       if (g_pyr_nat_attest[i].kind != 0 && g_pyr_nat_attest[i].ptr == ptr) {{\n\
+         \x20           rel_ptrs[nrel] = (uintptr_t)g_pyr_nat_attest[i].ptr;\n\
+         \x20           rel_blens[nrel] = g_pyr_nat_attest[i].byte_len;\n\
+         \x20           nrel++;\n\
+         \x20           g_pyr_nat_attest[i].kind = 0; g_pyr_nat_attest[i].ptr = NULL; g_pyr_nat_attest[i].len = 0; g_pyr_nat_attest[i].byte_len = 0;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   if (nrel > 0) atomic_fetch_sub_explicit(&g_pyr_nat_attest_count, nrel, memory_order_release);\n\
+         \x20   pyr_nat_attest_unlock();\n\
+         \x20   for (int i = 0; i < nrel; i++) nytro_borrow_release(rel_ptrs[i], rel_blens[i], 0);\n\
+         \x20   return NYTRO_OK;\n\
+         }}\n\
+         size_t {m}_attest_clear(void) {{\n\
+         \x20   uintptr_t rel_ptrs[PYR_NATIVE_ATTEST_CAP];\n\
+         \x20   size_t rel_blens[PYR_NATIVE_ATTEST_CAP];\n\
+         \x20   int nrel = 0;\n\
+         \x20   pyr_nat_attest_lock();\n\
+         \x20   for (int i = 0; i < PYR_NATIVE_ATTEST_CAP; i++) {{\n\
+         \x20       if (g_pyr_nat_attest[i].kind != 0) {{\n\
+         \x20           rel_ptrs[nrel] = (uintptr_t)g_pyr_nat_attest[i].ptr;\n\
+         \x20           rel_blens[nrel] = g_pyr_nat_attest[i].byte_len;\n\
+         \x20           nrel++;\n\
+         \x20           g_pyr_nat_attest[i].kind = 0; g_pyr_nat_attest[i].ptr = NULL; g_pyr_nat_attest[i].len = 0; g_pyr_nat_attest[i].byte_len = 0;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   atomic_store_explicit(&g_pyr_nat_attest_count, 0, memory_order_release);\n\
+         \x20   pyr_nat_attest_unlock();\n\
+         \x20   for (int i = 0; i < nrel; i++) nytro_borrow_release(rel_ptrs[i], rel_blens[i], 0);\n\
+         \x20   return (size_t)nrel;\n\
+         }}\n"
+    );
 
     let strict_int = if strict_fp { 1 } else { 0 };
     let _ = writeln!(
@@ -510,16 +738,20 @@ fn emit_native_requires_check(
                     if ety == ElemTy::F64 {
                         let _ = writeln!(
                             out,
-                            "    {{ const uint64_t *_p = (const uint64_t *){pname}_ptr; uint64_t _bad = 0;\n\
-                             \x20     for (int64_t _i = 0; _i < len_{v}; _i++) {{ _bad |= (uint64_t)((_p[_i] & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL); }}\n\
-                             \x20     if (_bad) {{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }} }}"
+                            "    if (!pyr_nat_attest_match_finite({pname}_ptr, len_{v}, 2)) {{\n\
+                             \x20       const uint64_t *_p = (const uint64_t *){pname}_ptr; uint64_t _bad = 0;\n\
+                             \x20       for (int64_t _i = 0; _i < len_{v}; _i++) {{ _bad |= (uint64_t)((_p[_i] & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL); }}\n\
+                             \x20       if (_bad) {{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }}\n\
+                             \x20   }}"
                         );
                     } else if ety == ElemTy::F32 {
                         let _ = writeln!(
                             out,
-                            "    {{ const uint32_t *_p = (const uint32_t *){pname}_ptr; uint64_t _bad = 0;\n\
-                             \x20     for (int64_t _i = 0; _i < len_{v}; _i++) {{ _bad |= (uint64_t)((_p[_i] & 0x7F800000U) == 0x7F800000U); }}\n\
-                             \x20     if (_bad) {{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }} }}"
+                            "    if (!pyr_nat_attest_match_finite({pname}_ptr, len_{v}, 3)) {{\n\
+                             \x20       const uint32_t *_p = (const uint32_t *){pname}_ptr; uint64_t _bad = 0;\n\
+                             \x20       for (int64_t _i = 0; _i < len_{v}; _i++) {{ _bad |= (uint64_t)((_p[_i] & 0x7F800000U) == 0x7F800000U); }}\n\
+                             \x20       if (_bad) {{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }}\n\
+                             \x20   }}"
                         );
                     }
                 } else {
@@ -539,22 +771,26 @@ fn emit_native_requires_check(
                     if ety == ElemTy::I64 {
                         let _ = writeln!(
                             out,
-                            "    {{ const int64_t *_p = (const int64_t *){pname}_ptr;\n\
-                             \x20     const uint64_t _ulo = (uint64_t)({lo}LL);\n\
-                             \x20     const uint64_t _span = (uint64_t)({hi}LL) - _ulo;\n\
-                             \x20     uint64_t _bad = 0;\n\
-                             \x20     for (int64_t _i = 0; _i < len_{buf}; _i++) {{ _bad |= (uint64_t)(((uint64_t)_p[_i] - _ulo) > _span); }}\n\
-                             \x20     if (_bad) {{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }} }}"
+                            "    if (!pyr_nat_attest_match_bounds({pname}_ptr, len_{buf}, {lo}LL, {hi}LL, 1)) {{\n\
+                             \x20       const int64_t *_p = (const int64_t *){pname}_ptr;\n\
+                             \x20       const uint64_t _ulo = (uint64_t)({lo}LL);\n\
+                             \x20       const uint64_t _span = (uint64_t)({hi}LL) - _ulo;\n\
+                             \x20       uint64_t _bad = 0;\n\
+                             \x20       for (int64_t _i = 0; _i < len_{buf}; _i++) {{ _bad |= (uint64_t)(((uint64_t)_p[_i] - _ulo) > _span); }}\n\
+                             \x20       if (_bad) {{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }}\n\
+                             \x20   }}"
                         );
                     } else if ety == ElemTy::I32 {
                         let _ = writeln!(
                             out,
-                            "    {{ const int32_t *_p = (const int32_t *){pname}_ptr;\n\
-                             \x20     const uint64_t _ulo = (uint64_t)({lo}LL);\n\
-                             \x20     const uint64_t _span = (uint64_t)({hi}LL) - _ulo;\n\
-                             \x20     uint64_t _bad = 0;\n\
-                             \x20     for (int64_t _i = 0; _i < len_{buf}; _i++) {{ _bad |= (uint64_t)(((uint64_t)(int64_t)_p[_i] - _ulo) > _span); }}\n\
-                             \x20     if (_bad) {{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }} }}"
+                            "    if (!pyr_nat_attest_match_bounds({pname}_ptr, len_{buf}, {lo}LL, {hi}LL, 4)) {{\n\
+                             \x20       const int32_t *_p = (const int32_t *){pname}_ptr;\n\
+                             \x20       const uint64_t _ulo = (uint64_t)({lo}LL);\n\
+                             \x20       const uint64_t _span = (uint64_t)({hi}LL) - _ulo;\n\
+                             \x20       uint64_t _bad = 0;\n\
+                             \x20       for (int64_t _i = 0; _i < len_{buf}; _i++) {{ _bad |= (uint64_t)(((uint64_t)(int64_t)_p[_i] - _ulo) > _span); }}\n\
+                             \x20       if (_bad) {{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }}\n\
+                             \x20   }}"
                         );
                     }
                 }
@@ -749,7 +985,8 @@ pub fn emit_rust_crate(module: &Module, pyvir_sha256: &str) -> RustCrateFiles {
         "//! Auto-generated by Nytro v3.1.0 (Safe Zero-Python Rust Bindings for `{m}`)\n\
          //! PyVIR SHA-256: `{pyvir_sha256}`\n\n\
          use std::ffi::{{CStr, CString}};\n\
-         use std::os::raw::c_int;\n\
+         use std::marker::PhantomData;\n\
+         use std::os::raw::{{c_int, c_void}};\n\
          use std::path::Path;\n\n\
          #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n\
          pub enum NytroError {{\n\
@@ -782,13 +1019,19 @@ pub fn emit_rust_crate(module: &Module, pyvir_sha256: &str) -> RustCrateFiles {
          \x20   }}\n\
          }}\n\n\
          mod ffi {{\n\
-         \x20   use std::os::raw::{{c_char, c_int}};\n\
+         \x20   use std::os::raw::{{c_char, c_int, c_void}};\n\
          \x20   extern \"C\" {{\n\
          \x20       pub fn {m}_pyvir_sha256() -> *const c_char;\n\
          \x20       pub fn {m}_version() -> *const c_char;\n\
          \x20       pub fn {m}_strict_fp() -> c_int;\n\
          \x20       pub fn {m}_verify_proof_files(pyvir_path: *const c_char, pyrcert_path: *const c_char) -> c_int;\n\
-         \x20       pub fn {m}_verify_binary_sha256(binary_path: *const c_char, expected_hex: *const c_char) -> c_int;"
+         \x20       pub fn {m}_verify_binary_sha256(binary_path: *const c_char, expected_hex: *const c_char) -> c_int;\n\
+         \x20       pub fn {m}_attest_bounds_i64(ptr: *const i64, len: usize, lo: i64, hi: i64) -> c_int;\n\
+         \x20       pub fn {m}_attest_bounds_i32(ptr: *const i32, len: usize, lo: i64, hi: i64) -> c_int;\n\
+         \x20       pub fn {m}_attest_finite_f64(ptr: *const f64, len: usize) -> c_int;\n\
+         \x20       pub fn {m}_attest_finite_f32(ptr: *const f32, len: usize) -> c_int;\n\
+         \x20       pub fn {m}_attest_revoke(ptr: *const c_void) -> c_int;\n\
+         \x20       pub fn {m}_attest_clear() -> usize;"
     );
 
     for f in &module.functions {
@@ -867,6 +1110,39 @@ pub fn emit_rust_crate(module: &Module, pyvir_sha256: &str) -> RustCrateFiles {
          \x20   let p = CString::new(binary_path.to_string_lossy().as_bytes()).map_err(|_| NytroError::NullPtr)?;\n\
          \x20   let h = CString::new(expected_hex.as_bytes()).map_err(|_| NytroError::NullPtr)?;\n\
          \x20   map_status(unsafe {{ ffi::{m}_verify_binary_sha256(p.as_ptr(), h.as_ptr()) }})\n\
+         }}\n\n\
+         /// Lifetime-bound RAII guard for O(1) attested immutable slices.\n\
+         /// Rust's borrow checker statically forbids mutating or dropping the borrowed slice\n\
+         /// while this guard is alive, and `Drop` automatically revokes the attestation.\n\
+         pub struct AttestedGuard<'a> {{\n\
+         \x20   ptr: *const c_void,\n\
+         \x20   _life: PhantomData<&'a ()>,\n\
+         }}\n\n\
+         impl<'a> Drop for AttestedGuard<'a> {{\n\
+         \x20   fn drop(&mut self) {{\n\
+         \x20       if !self.ptr.is_null() {{\n\
+         \x20           unsafe {{ let _ = ffi::{m}_attest_revoke(self.ptr); }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\n\
+         pub fn attest_bounds_i64<'a>(data: &'a [i64], lo: i64, hi: i64) -> Result<AttestedGuard<'a>, NytroError> {{\n\
+         \x20   map_status(unsafe {{ ffi::{m}_attest_bounds_i64(data.as_ptr(), data.len(), lo, hi) }})?;\n\
+         \x20   Ok(AttestedGuard {{ ptr: data.as_ptr() as *const c_void, _life: PhantomData }})\n\
+         }}\n\n\
+         pub fn attest_bounds_i32<'a>(data: &'a [i32], lo: i64, hi: i64) -> Result<AttestedGuard<'a>, NytroError> {{\n\
+         \x20   map_status(unsafe {{ ffi::{m}_attest_bounds_i32(data.as_ptr(), data.len(), lo, hi) }})?;\n\
+         \x20   Ok(AttestedGuard {{ ptr: data.as_ptr() as *const c_void, _life: PhantomData }})\n\
+         }}\n\n\
+         pub fn attest_finite_f64<'a>(data: &'a [f64]) -> Result<AttestedGuard<'a>, NytroError> {{\n\
+         \x20   map_status(unsafe {{ ffi::{m}_attest_finite_f64(data.as_ptr(), data.len()) }})?;\n\
+         \x20   Ok(AttestedGuard {{ ptr: data.as_ptr() as *const c_void, _life: PhantomData }})\n\
+         }}\n\n\
+         pub fn attest_finite_f32<'a>(data: &'a [f32]) -> Result<AttestedGuard<'a>, NytroError> {{\n\
+         \x20   map_status(unsafe {{ ffi::{m}_attest_finite_f32(data.as_ptr(), data.len()) }})?;\n\
+         \x20   Ok(AttestedGuard {{ ptr: data.as_ptr() as *const c_void, _life: PhantomData }})\n\
+         }}\n\n\
+         pub fn attest_clear() -> usize {{\n\
+         \x20   unsafe {{ ffi::{m}_attest_clear() }}\n\
          }}\n"
     );
 

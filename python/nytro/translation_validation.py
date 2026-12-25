@@ -345,6 +345,7 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
             )
         structural += 1
 
+        c_ia_lanes: Dict[int, List[str]] = {}
         c_assigns: Dict[str, List[str]] = {}
         c_returns: List[str] = []
         c_loops: Dict[str, List[Tuple[str, str]]] = {}
@@ -386,7 +387,11 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
             m_aug = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*(\+=|-=|\*=)\s*(.+);$", cs)
             if m_aug:
                 v, op, rhs = m_aug.group(1), m_aug.group(2)[0], m_aug.group(3)
-                c_assigns.setdefault(v, []).append(f"({v} {op} ({rhs}))")
+                m_ia = re.match(r"^_ia(\d+)_[0-3]$", v)
+                if m_ia and op == "+":
+                    c_ia_lanes.setdefault(int(m_ia.group(1)), []).append(rhs)
+                else:
+                    c_assigns.setdefault(v, []).append(f"({v} {op} ({rhs}))")
                 continue
             m_let = re.match(r"^(?:(?:const\s+)?(?:double|float|int64_t|int32_t|uint64_t|uint32_t|uint8_t|int8_t|uint16_t|bool)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);$", cs)
             if m_let:
@@ -433,6 +438,19 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
                     continue
                 c_rhs = c_list[idx]
                 c_assign_cursor[v] = idx + 1
+                m_i4 = re.match(
+                    rf"^\({re.escape(v)} \+ \(\(_ia(\d+)_0 \+ _ia\1_1\) \+ \(_ia\1_2 \+ _ia\1_3\)\)\)$",
+                    c_rhs,
+                )
+                if m_i4 and int(m_i4.group(1)) in c_ia_lanes:
+                    k_idx = int(m_i4.group(1))
+                    for l_idx, lane_delta in enumerate(c_ia_lanes[k_idx]):
+                        try:
+                            s1, s2, vs, ufs = _build_vc_pair(py_rhs, f"({v} + ({lane_delta}))")
+                            vcs.append((f"{fn_name}.let.{v}#{idx}.lane{l_idx}", "expr", f"(not (= {s1} {s2}))", vs, ufs))
+                        except ValueError:
+                            structural += 1
+                    continue
                 try:
                     s1, s2, vs, ufs = _build_vc_pair(py_rhs, c_rhs)
                     vcs.append((f"{fn_name}.let.{v}#{idx}", "expr", f"(not (= {s1} {s2}))", vs, ufs))
@@ -449,6 +467,19 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
                     continue
                 c_rhs = c_list[idx]
                 c_assign_cursor[v] = idx + 1
+                m_i4 = re.match(
+                    rf"^\({re.escape(v)} \+ \(\(_ia(\d+)_0 \+ _ia\1_1\) \+ \(_ia\1_2 \+ _ia\1_3\)\)\)$",
+                    c_rhs,
+                )
+                if op == "+" and m_i4 and int(m_i4.group(1)) in c_ia_lanes:
+                    k_idx = int(m_i4.group(1))
+                    for l_idx, lane_delta in enumerate(c_ia_lanes[k_idx]):
+                        try:
+                            s1, s2, vs, ufs = _build_vc_pair(f"({v} + ({py_rhs}))", f"({v} + ({lane_delta}))")
+                            vcs.append((f"{fn_name}.aug.{v}#{idx}.lane{l_idx}", "expr", f"(not (= {s1} {s2}))", vs, ufs))
+                        except ValueError:
+                            structural += 1
+                    continue
                 try:
                     s1, s2, vs, ufs = _build_vc_pair(f"({v} {op} ({py_rhs}))", c_rhs)
                     vcs.append((f"{fn_name}.aug.{v}#{idx}", "expr", f"(not (= {s1} {s2}))", vs, ufs))
