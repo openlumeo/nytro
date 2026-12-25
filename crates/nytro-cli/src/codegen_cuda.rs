@@ -5015,24 +5015,18 @@ fn emit_ptx_1d_kernel(
         func.name,
         ptx_params.join(",\n    ")
     );
-    let _ = writeln!(out, "    .reg .pred %p<4>;");
-    let _ = writeln!(out, "    .reg .b32  %r<8>;");
-    let _ = writeln!(out, "    .reg .b64  %rd<32>;");
-    let _ = writeln!(out, "    .reg .{ptx_ty}  {reg_pfx}<48>;");
-    if elem_ty == ElemTy::F64 {
-        let _ = writeln!(out, "    .reg .f32  %ft<4>;");
-    }
-    let _ = writeln!(out);
-    let _ = writeln!(out, "    // Global thread id `{tid_var}` = ctaid.x * ntid.x + tid.x");
-    let _ = writeln!(out, "    mov.u32     %r1, %ctaid.x;");
-    let _ = writeln!(out, "    mov.u32     %r2, %ntid.x;");
-    let _ = writeln!(out, "    mov.u32     %r3, %tid.x;");
-    let _ = writeln!(out, "    mad.lo.s32  %r4, %r1, %r2, %r3;");
-    let _ = writeln!(out, "    cvt.s64.s32 %rd1, %r4;");
-    let _ = writeln!(out, "    ld.param.s64 %rd2, [param_grid_n];");
-    let _ = writeln!(out, "    setp.ge.s64 %p1, %rd1, %rd2;");
-    let _ = writeln!(out, "    @%p1 bra    DONE;");
-    let _ = writeln!(out, "    shl.b64     %rd3, %rd1, {shift_bits};");
+
+    let mut body_out = String::new();
+    let _ = writeln!(&mut body_out, "    // Global thread id `{tid_var}` = ctaid.x * ntid.x + tid.x");
+    let _ = writeln!(&mut body_out, "    mov.u32     %r1, %ctaid.x;");
+    let _ = writeln!(&mut body_out, "    mov.u32     %r2, %ntid.x;");
+    let _ = writeln!(&mut body_out, "    mov.u32     %r3, %tid.x;");
+    let _ = writeln!(&mut body_out, "    mad.lo.s32  %r4, %r1, %r2, %r3;");
+    let _ = writeln!(&mut body_out, "    cvt.s64.s32 %rd1, %r4;");
+    let _ = writeln!(&mut body_out, "    ld.param.s64 %rd2, [param_grid_n];");
+    let _ = writeln!(&mut body_out, "    setp.ge.s64 %p1, %rd1, %rd2;");
+    let _ = writeln!(&mut body_out, "    @%p1 bra    DONE;");
+    let _ = writeln!(&mut body_out, "    shl.b64     %rd3, %rd1, {shift_bits};");
 
     let mut ptr_regs: HashMap<String, String> = HashMap::new();
     let mut flt_regs: HashMap<String, String> = HashMap::new();
@@ -5044,19 +5038,19 @@ fn emit_ptx_1d_kernel(
             Ty::Slice(_) | Ty::MutSlice(_) => {
                 let r = format!("%rd{next_rd}");
                 next_rd += 1;
-                let _ = writeln!(out, "    ld.param.u64 {r}, [param_{}];", p.name);
+                let _ = writeln!(&mut body_out, "    ld.param.u64 {r}, [param_{}];", p.name);
                 ptr_regs.insert(p.name.clone(), r);
             }
             Ty::F64 if elem_ty == ElemTy::F64 => {
                 let r = format!("{reg_pfx}{next_flt}");
                 next_flt += 1;
-                let _ = writeln!(out, "    ld.param.f64 {r}, [param_{}];", p.name);
+                let _ = writeln!(&mut body_out, "    ld.param.f64 {r}, [param_{}];", p.name);
                 flt_regs.insert(p.name.clone(), r);
             }
             Ty::F32 if elem_ty == ElemTy::F32 => {
                 let r = format!("{reg_pfx}{next_flt}");
                 next_flt += 1;
-                let _ = writeln!(out, "    ld.param.f32 {r}, [param_{}];", p.name);
+                let _ = writeln!(&mut body_out, "    ld.param.f32 {r}, [param_{}];", p.name);
                 flt_regs.insert(p.name.clone(), r);
             }
             _ => {}
@@ -5065,7 +5059,7 @@ fn emit_ptx_1d_kernel(
 
     for (lname, lval) in pre_lets {
         let r = emit_ptx_expr(
-            out,
+            &mut body_out,
             lval,
             elem_ty,
             &ptr_regs,
@@ -5080,7 +5074,7 @@ fn emit_ptx_1d_kernel(
         match stmt {
             Stmt::Let { name, value, .. } => {
                 let r = emit_ptx_expr(
-                    out,
+                    &mut body_out,
                     value,
                     elem_ty,
                     &ptr_regs,
@@ -5092,7 +5086,7 @@ fn emit_ptx_1d_kernel(
             }
             Stmt::IndexAssign { buf, value, .. } => {
                 let val_r = emit_ptx_expr(
-                    out,
+                    &mut body_out,
                     value,
                     elem_ty,
                     &ptr_regs,
@@ -5103,9 +5097,9 @@ fn emit_ptx_1d_kernel(
                 if let Some(base_r) = ptr_regs.get(buf) {
                     let addr_r = format!("%rd{next_rd}");
                     next_rd += 1;
-                    let _ = writeln!(out, "    add.u64     {addr_r}, {base_r}, %rd3;");
+                    let _ = writeln!(&mut body_out, "    add.u64     {addr_r}, {base_r}, %rd3;");
                     let _ = writeln!(
-                        out,
+                        &mut body_out,
                         "    st.global.{ptx_ty} [{addr_r}], {val_r};    // PAR_RACE_FREE injective store"
                     );
                 }
@@ -5114,6 +5108,17 @@ fn emit_ptx_1d_kernel(
         }
     }
 
+    let rd_count = next_rd.max(8);
+    let flt_count = next_flt.max(8);
+    let _ = writeln!(out, "    .reg .pred %p<4>;");
+    let _ = writeln!(out, "    .reg .b32  %r<8>;");
+    let _ = writeln!(out, "    .reg .b64  %rd<{rd_count}>;");
+    let _ = writeln!(out, "    .reg .{ptx_ty}  {reg_pfx}<{flt_count}>;");
+    if elem_ty == ElemTy::F64 {
+        let _ = writeln!(out, "    .reg .f32  %ft<4>;");
+    }
+    let _ = writeln!(out);
+    out.push_str(&body_out);
     let _ = writeln!(out, "DONE:\n    ret;\n}}\n");
 }
 
