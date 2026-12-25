@@ -175,7 +175,8 @@ def main() -> None:
         ("63/65 v59 `nytro demo` Live CLI & 5 Colab Notebooks", "benchmarks/test_v59_demo_and_notebooks.py"),
         ("64/66 v60 Verified Cut Cross-Entropy (Metal + CUDA PTX + C11)", "benchmarks/test_v60_cut_cross_entropy.py"),
         ("65/67 v61 `nytro.patch_training` & Verified SwiGLU/RoPE/GRPO/DPO", "benchmarks/test_v61_patch_training.py"),
-        ("66/67 v62 Zero-Copy MLX Bridge, `nytro export gguf` & Homebrew Tap", "benchmarks/test_v62_mlx_gguf_homebrew.py"),
+        ("66/68 v62 Zero-Copy MLX Bridge, `nytro export gguf` & Homebrew Tap", "benchmarks/test_v62_mlx_gguf_homebrew.py"),
+        ("67/68 v63 Zero-Python Native C11 / C++20 / Rust Library Export", "benchmarks/test_v63_native_c_cpp_rust_export.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

@@ -3,6 +3,7 @@ pub mod audit;
 pub mod cas;
 pub mod codegen_c_abi3;
 pub mod codegen_c_kernels;
+pub mod codegen_c_native;
 pub mod codegen_cuda;
 pub mod codegen_gpu;
 pub mod codegen_lean4;
@@ -618,5 +619,297 @@ pub fn compile_python_file_with_options(
         cert_path,
         smt2_path,
         so_path,
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct NativeBuildReport {
+    pub module_name: String,
+    pub pyvir_sha256: String,
+    pub obligations_verified: usize,
+    pub simd_loops_certified: usize,
+    pub strict_fp: bool,
+    pub pyvir_path: PathBuf,
+    pub cert_path: PathBuf,
+    pub smt2_path: PathBuf,
+    pub header_path: PathBuf,
+    pub c_source_path: PathBuf,
+    pub static_lib_path: PathBuf,
+    pub shared_lib_path: PathBuf,
+    pub cmake_path: PathBuf,
+    pub pkgconfig_path: PathBuf,
+    pub manifest_path: PathBuf,
+    pub rust_crate_dir: Option<PathBuf>,
+    pub static_lib_sha256: String,
+    pub shared_lib_sha256: String,
+}
+
+/// Zero-Python Native Library Pipeline (`P0`):
+/// Python `@verified` source -> frozen `PyVIR` -> 22-rule Verifier + `nytro-checker`
+/// -> standalone C11/C++20 header (`<mod>.h`), static library (`lib<mod>.a`), shared library
+/// (`lib<mod>.dylib`/`.so`), `CMakeLists.txt`, `<mod>.pc`, cryptographic manifest,
+/// and optional safe zero-dependency Rust crate (`<mod>_rs/`).
+///
+/// Requires ZERO `Python.h` and ZERO `libpython` linkage.
+pub fn compile_native_library(
+    input_py: &Path,
+    out_dir: &Path,
+    strict_fp: bool,
+    emit_rust_crate: bool,
+) -> Result<NativeBuildReport, String> {
+    let src = fs::read_to_string(input_py)
+        .map_err(|e| format!("failed to read `{}`: {e}", input_py.display()))?;
+    let module_name = input_py
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| "invalid input filename".to_string())?
+        .replace('-', "_");
+
+    let mut module = frontend::parse_python_module(&module_name, &src).map_err(|e| e.to_string())?;
+    let ae_stats = aegraph::optimize_module(&mut module);
+    let verified = verifier::verify_module_with_aegraph(&module, Some(&ae_stats)).map_err(|e| {
+        format!(
+            "{}\n{}",
+            e.format_diagnostic(&input_py.display().to_string(), &src),
+            e.to_json()
+        )
+    })?;
+
+    // Independent TCB audit before emitting a single byte of C or Rust (`No Proof, No Binary`)
+    let _checked = nytro_checker::verify_certificate(&verified.pyrcert_text, Some(&verified.pyvir_text))
+        .map_err(|e| format!("TCB REFUSED NATIVE EXPORT: nytro-checker rejected proof: {e}"))?;
+
+    if strict_fp && verified.pyrcert_text.contains("RULE FLOAT_REASSOC_HIGHAM") {
+        return Err(
+            "STRICT_FP_VIOLATION: `--strict-fp` prohibits non-associative `RULE FLOAT_REASSOC_HIGHAM` reductions (use deterministic sequential accumulation for bit-exact ARM64 <-> x86_64 replay)."
+                .to_string(),
+        );
+    }
+
+    fs::create_dir_all(out_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+
+    let pyvir_path = out_dir.join(format!("{module_name}.pyvir"));
+    let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
+    let smt2_path = out_dir.join(format!("{module_name}.smt2"));
+    let lean_path = out_dir.join(format!("{module_name}.lean"));
+    fs::write(&pyvir_path, &verified.pyvir_text).map_err(|e| e.to_string())?;
+    fs::write(&cert_path, &verified.pyrcert_text).map_err(|e| e.to_string())?;
+    fs::write(&smt2_path, &verified.smt2_text).map_err(|e| e.to_string())?;
+    let lean_text =
+        codegen_lean4::emit_lean4_theorems(&module, &verified.pyvir_sha256, &verified.pyrcert_text);
+    fs::write(&lean_path, &lean_text).map_err(|e| e.to_string())?;
+
+    let empty_simd_loops = std::collections::HashSet::new();
+    let effective_simd_loops = if strict_fp {
+        &empty_simd_loops
+    } else {
+        &verified.simd_reducible_loops
+    };
+
+    let c_kernels = codegen_c_kernels::emit_c_kernels_module(
+        &module,
+        &verified.fn_var_types,
+        effective_simd_loops,
+    );
+    let header_src =
+        codegen_c_native::emit_native_c_header(&module, &verified.pyvir_sha256, strict_fp);
+    let cert_sha256 = nytro_checker::sha256::sha256_hex(verified.pyrcert_text.as_bytes());
+    let c_src = codegen_c_native::emit_native_c_source(
+        &module,
+        &verified.pyvir_sha256,
+        &cert_sha256,
+        strict_fp,
+        &c_kernels,
+    );
+    let cmake_src = codegen_c_native::emit_cmake_lists(&module);
+    let pc_src = codegen_c_native::emit_pkg_config(&module, &verified.pyvir_sha256);
+
+    let header_path = out_dir.join(format!("{module_name}.h"));
+    let c_source_path = out_dir.join(format!("{module_name}_native.c"));
+    let obj_path = out_dir.join(format!("{module_name}_native.o"));
+    let static_lib_path = out_dir.join(format!("lib{module_name}.a"));
+    let shared_ext = if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    let shared_lib_path = out_dir.join(format!("lib{module_name}.{shared_ext}"));
+    let cmake_path = out_dir.join("CMakeLists.txt");
+    let pkgconfig_path = out_dir.join(format!("nytro-{module_name}.pc"));
+    let manifest_path = out_dir.join(format!("{module_name}.native-manifest.json"));
+
+    fs::write(&header_path, &header_src).map_err(|e| e.to_string())?;
+    fs::write(&c_source_path, &c_src).map_err(|e| e.to_string())?;
+    fs::write(&cmake_path, &cmake_src).map_err(|e| e.to_string())?;
+    fs::write(&pkgconfig_path, &pc_src).map_err(|e| e.to_string())?;
+
+    let cc_bin = if let Ok(custom_cc) = env::var("CC") {
+        if !custom_cc.trim().is_empty() {
+            custom_cc
+        } else if Path::new("/usr/bin/clang").is_file() {
+            "clang".to_string()
+        } else {
+            "cc".to_string()
+        }
+    } else if Path::new("/usr/bin/clang").is_file() {
+        "clang".to_string()
+    } else {
+        "cc".to_string()
+    };
+
+    let portable_mode = env::var("NYTRO_PORTABLE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    // 1. Compile zero-Python object file `<mod>_native.o`
+    let mut obj_cmd = Command::new(&cc_bin);
+    obj_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-c"]);
+    if strict_fp {
+        obj_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+    }
+    if !portable_mode {
+        if cfg!(target_arch = "aarch64") {
+            obj_cmd.arg("-mcpu=native");
+        } else if cfg!(target_arch = "x86_64") {
+            obj_cmd.arg("-march=native");
+        }
+    }
+    let obj_out = obj_cmd
+        .arg("-I")
+        .arg(out_dir)
+        .arg(&c_source_path)
+        .arg("-o")
+        .arg(&obj_path)
+        .output()
+        .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+    if !obj_out.status.success() {
+        return Err(format!(
+            "{cc_bin} native C11 object build failed:\n{}",
+            String::from_utf8_lossy(&obj_out.stderr)
+        ));
+    }
+
+    // 2. Archive static library `lib<mod>.a`
+    let _ = fs::remove_file(&static_lib_path);
+    let ar_bin = env::var("AR").unwrap_or_else(|_| "ar".to_string());
+    let ar_out = Command::new(&ar_bin)
+        .arg("rcs")
+        .arg(&static_lib_path)
+        .arg(&obj_path)
+        .output()
+        .map_err(|e| format!("failed to invoke {ar_bin}: {e}"))?;
+    if !ar_out.status.success() {
+        return Err(format!(
+            "{ar_bin} static archive failed:\n{}",
+            String::from_utf8_lossy(&ar_out.stderr)
+        ));
+    }
+
+    // 3. Link standalone shared library `lib<mod>.{dylib|so}` (ZERO libpython linkage!)
+    let mut sh_cmd = Command::new(&cc_bin);
+    sh_cmd.args(["-O3", "-fPIC", "-shared"]).arg(&obj_path).arg("-lm");
+    if cfg!(target_os = "macos") {
+        let install_name = format!("@rpath/lib{module_name}.dylib");
+        sh_cmd.args(["-install_name", &install_name]);
+    } else {
+        sh_cmd.arg("-lpthread");
+    }
+    let sh_out = sh_cmd
+        .arg("-o")
+        .arg(&shared_lib_path)
+        .output()
+        .map_err(|e| format!("failed to invoke {cc_bin} for shared lib: {e}"))?;
+    if !sh_out.status.success() {
+        return Err(format!(
+            "{cc_bin} native shared lib build failed:\n{}",
+            String::from_utf8_lossy(&sh_out.stderr)
+        ));
+    }
+    let _ = fs::remove_file(&obj_path);
+
+    // 4. Optional self-contained safe zero-dependency Rust crate wrapping `lib<mod>.a`
+    let rust_crate_dir = if emit_rust_crate {
+        let crate_dir = out_dir.join(format!("{module_name}_rs"));
+        let src_dir = crate_dir.join("src");
+        let native_dir = crate_dir.join("native");
+        fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&native_dir).map_err(|e| e.to_string())?;
+        fs::copy(&static_lib_path, native_dir.join(format!("lib{module_name}.a")))
+            .map_err(|e| e.to_string())?;
+        let rs_files = codegen_c_native::emit_rust_crate(&module, &verified.pyvir_sha256);
+        fs::write(crate_dir.join("Cargo.toml"), &rs_files.cargo_toml)
+            .map_err(|e| e.to_string())?;
+        fs::write(crate_dir.join("build.rs"), &rs_files.build_rs).map_err(|e| e.to_string())?;
+        fs::write(src_dir.join("lib.rs"), &rs_files.lib_rs).map_err(|e| e.to_string())?;
+        Some(crate_dir)
+    } else {
+        None
+    };
+
+    // 5. Cryptographic provenance manifest binding PyVIR, header, static & shared libs
+    let static_lib_sha256 = nytro_checker::sha256::sha256_hex(
+        &fs::read(&static_lib_path).map_err(|e| e.to_string())?,
+    );
+    let shared_lib_sha256 = nytro_checker::sha256::sha256_hex(
+        &fs::read(&shared_lib_path).map_err(|e| e.to_string())?,
+    );
+    let header_sha256 = nytro_checker::sha256::sha256_hex(header_src.as_bytes());
+    let cert_sha256 = nytro_checker::sha256::sha256_hex(verified.pyrcert_text.as_bytes());
+    let fn_names_json: Vec<String> = module
+        .functions
+        .iter()
+        .map(|f| format!("\"{}\"", f.name))
+        .collect();
+    let rust_crate_json = match &rust_crate_dir {
+        Some(p) => format!("\"{}\"", p.file_name().and_then(|s| s.to_str()).unwrap_or("")),
+        None => "null".to_string(),
+    };
+    let manifest_json = format!(
+        "{{\n\
+         \x20 \"schema\": \"nytro.native_lib.v1\",\n\
+         \x20 \"version\": \"3.1.0\",\n\
+         \x20 \"module\": \"{module_name}\",\n\
+         \x20 \"python_dependency\": false,\n\
+         \x20 \"strict_fp\": {strict_fp},\n\
+         \x20 \"obligations_verified\": {},\n\
+         \x20 \"functions\": [{}],\n\
+         \x20 \"pyvir_sha256\": \"{}\",\n\
+         \x20 \"pyrcert_sha256\": \"{cert_sha256}\",\n\
+         \x20 \"header\": \"{module_name}.h\",\n\
+         \x20 \"header_sha256\": \"{header_sha256}\",\n\
+         \x20 \"static_lib\": \"lib{module_name}.a\",\n\
+         \x20 \"static_lib_sha256\": \"{static_lib_sha256}\",\n\
+         \x20 \"shared_lib\": \"lib{module_name}.{shared_ext}\",\n\
+         \x20 \"shared_lib_sha256\": \"{shared_lib_sha256}\",\n\
+         \x20 \"cmake\": \"CMakeLists.txt\",\n\
+         \x20 \"pkgconfig\": \"nytro-{module_name}.pc\",\n\
+         \x20 \"rust_crate\": {rust_crate_json}\n\
+         }}\n",
+        verified.total_obligations,
+        fn_names_json.join(", "),
+        verified.pyvir_sha256
+    );
+    fs::write(&manifest_path, &manifest_json).map_err(|e| e.to_string())?;
+
+    Ok(NativeBuildReport {
+        module_name,
+        pyvir_sha256: verified.pyvir_sha256,
+        obligations_verified: verified.total_obligations,
+        simd_loops_certified: effective_simd_loops.len(),
+        strict_fp,
+        pyvir_path,
+        cert_path,
+        smt2_path,
+        header_path,
+        c_source_path,
+        static_lib_path,
+        shared_lib_path,
+        cmake_path,
+        pkgconfig_path,
+        manifest_path,
+        rust_crate_dir,
+        static_lib_sha256,
+        shared_lib_sha256,
     })
 }

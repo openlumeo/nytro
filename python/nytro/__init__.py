@@ -1330,6 +1330,26 @@ def _ensure_no_writable_base(arr: Any) -> None:
         cur = getattr(cur, "base", None)
 
 
+def export_native_lib(
+    source_or_fn: Any,
+    out_dir: Any,
+    *,
+    strict_fp: bool = False,
+    emit_rust_crate: bool = False,
+    module_name: Optional[str] = None,
+) -> Any:
+    """Export a verified Python file, source, or `@verified` function to a zero-Python C11/C++20 library (+ optional Rust crate)."""
+    from nytro.native_export import export_native_lib as _export_native_lib
+
+    return _export_native_lib(
+        source_or_fn,
+        out_dir,
+        strict_fp=strict_fp,
+        emit_rust_crate=emit_rust_crate,
+        module_name=module_name,
+    )
+
+
 def attest_bounds(target: Any, arr: Any, lo: int, hi: int, *, make_readonly: bool = True) -> Any:
     """Verify & attest a read-only 1D i64 buffer in `[lo, hi]` once so subsequent calls skip O(N) `all_in` scans."""
     mod = _resolve_native_mod(target)
