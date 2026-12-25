@@ -5521,7 +5521,10 @@ fn emit_cuda_c_runtime(
              size_t bytes;\n\
              PyrCUdeviceptr dptr;\n\
              int device_only;\n\
+             int external_dptr;\n\
+         #ifndef NYTRO_NATIVE_NO_PYTHON\n\
              Py_buffer view;\n\
+         #endif\n\
              int active;\n\
          }} PyrCudaPinEntry;\n\
          static PyrCudaPinEntry g_cuda_pins[PYR_CUDA_PIN_CAP];\n\
@@ -6849,10 +6852,20 @@ fn emit_cuda_c_runtime(
         let _ = writeln!(&mut out, "}}\n");
     }
 
-    // Persistent VRAM pinning & batching Python C API methods
+    // Shared CUDA Graph cache cleanup
     let _ = writeln!(
         &mut out,
-        "static PyObject *pyr_cuda_pin_impl(PyObject *obj, int device_only) {{\n\
+        "static void pyr_cuda_graphs_clear_all(void) {{\n\
+         \x20   for (int i = 0; i < PYR_CUDA_GRAPH_CAP; i++) {{\n\
+         \x20       if (g_cuda_graphs[i].active) {{\n\
+         \x20           if (p_cuGraphExecDestroy && g_cuda_graphs[i].exec) p_cuGraphExecDestroy(g_cuda_graphs[i].exec);\n\
+         \x20           g_cuda_graphs[i].active = 0;\n\
+         \x20           g_cuda_graphs[i].exec = NULL;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\n\
+         #ifndef NYTRO_NATIVE_NO_PYTHON\n\
+         static PyObject *pyr_cuda_pin_impl(PyObject *obj, int device_only) {{\n\
          \x20   if (!pyr_cuda_init()) Py_RETURN_FALSE;\n\
          \x20   Py_buffer view;\n\
          \x20   if (PyObject_GetBuffer(obj, &view, PyBUF_SIMPLE) != 0) return NULL;\n\
@@ -6874,13 +6887,14 @@ fn emit_cuda_c_runtime(
          \x20               uintptr_t e0 = (uintptr_t)g_cuda_pins[i].host_ptr;\n\
          \x20               uintptr_t e1 = e0 + g_cuda_pins[i].bytes;\n\
          \x20               if (e0 >= np0 && e1 <= np1) {{\n\
-         \x20                   if (p_cuMemFree && g_cuda_pins[i].dptr) p_cuMemFree(g_cuda_pins[i].dptr);\n\
+         \x20                   if (p_cuMemFree && g_cuda_pins[i].dptr && !g_cuda_pins[i].external_dptr) p_cuMemFree(g_cuda_pins[i].dptr);\n\
          \x20                   PyBuffer_Release(&g_cuda_pins[i].view);\n\
          \x20                   g_cuda_pin_bytes -= g_cuda_pins[i].bytes;\n\
          \x20                   g_cuda_pin_count--;\n\
          \x20                   g_cuda_pins[i].active = 2;\n\
          \x20                   g_cuda_pins[i].host_ptr = NULL;\n\
          \x20                   g_cuda_pins[i].dptr = 0;\n\
+         \x20                   g_cuda_pins[i].external_dptr = 0;\n\
          \x20               }}\n\
          \x20           }}\n\
          \x20       }}\n\
@@ -6908,6 +6922,7 @@ fn emit_cuda_c_runtime(
          \x20   g_cuda_pins[slot].bytes = bytes;\n\
          \x20   g_cuda_pins[slot].dptr = dptr;\n\
          \x20   g_cuda_pins[slot].device_only = device_only;\n\
+         \x20   g_cuda_pins[slot].external_dptr = 0;\n\
          \x20   g_cuda_pins[slot].view = view;\n\
          \x20   g_cuda_pins[slot].active = 1;\n\
          \x20   g_cuda_pin_count++;\n\
@@ -6944,28 +6959,20 @@ fn emit_cuda_c_runtime(
          \x20   PyBuffer_Release(&view);\n\
          \x20   return PyBool_FromLong(ok);\n\
          }}\n\n\
-         static void pyr_cuda_graphs_clear_all(void) {{\n\
-         \x20   for (int i = 0; i < PYR_CUDA_GRAPH_CAP; i++) {{\n\
-         \x20       if (g_cuda_graphs[i].active) {{\n\
-         \x20           if (p_cuGraphExecDestroy && g_cuda_graphs[i].exec) p_cuGraphExecDestroy(g_cuda_graphs[i].exec);\n\
-         \x20           g_cuda_graphs[i].active = 0;\n\
-         \x20           g_cuda_graphs[i].exec = NULL;\n\
-         \x20       }}\n\
-         \x20   }}\n\
-         }}\n\n\
          static PyObject *nytro_cuda_unpin_all_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
          \x20   (void)self;\n\
          \x20   pyr_cuda_graphs_clear_all();\n\
          \x20   size_t freed = 0;\n\
          \x20   for (size_t i = 0; i < PYR_CUDA_PIN_CAP; i++) {{\n\
          \x20       if (g_cuda_pins[i].active == 1) {{\n\
-         \x20           if (p_cuMemFree && g_cuda_pins[i].dptr) p_cuMemFree(g_cuda_pins[i].dptr);\n\
+         \x20           if (p_cuMemFree && g_cuda_pins[i].dptr && !g_cuda_pins[i].external_dptr) p_cuMemFree(g_cuda_pins[i].dptr);\n\
          \x20           PyBuffer_Release(&g_cuda_pins[i].view);\n\
          \x20           freed++;\n\
          \x20       }}\n\
          \x20       g_cuda_pins[i].active = 0;\n\
          \x20       g_cuda_pins[i].host_ptr = NULL;\n\
          \x20       g_cuda_pins[i].dptr = 0;\n\
+         \x20       g_cuda_pins[i].external_dptr = 0;\n\
          \x20   }}\n\
          \x20   g_cuda_pin_count = 0;\n\
          \x20   g_cuda_pin_bytes = 0;\n\
@@ -7091,7 +7098,171 @@ fn emit_cuda_c_runtime(
          \x20   PyDict_SetItemString(d, \"graph_replays\", v_gr); Py_DECREF(v_gr);\n\
          \x20   PyDict_SetItemString(d, \"gpu_kernels\", v_ks); Py_DECREF(v_ks);\n\
          \x20   return d;\n\
-         }}\n"
+         }}\n\
+         #else /* NYTRO_NATIVE_NO_PYTHON: Zero-Python C11 / C++20 / Rust CUDA Driver Runtime API */\n\
+         static int pyr_cuda_native_pin_impl(const void *ptr, size_t bytes, int device_only) {{\n\
+         \x20   if (!ptr && bytes > 0) return -1;\n\
+         \x20   if (!pyr_cuda_init()) return -2;\n\
+         \x20   PyrCUdeviceptr ex_dp = 0;\n\
+         \x20   PyrCudaPinEntry *ex = pyr_cuda_pin_find_range(ptr, bytes, &ex_dp);\n\
+         \x20   if (ex) {{\n\
+         \x20       if (bytes > 0 && !ex->external_dptr) p_cuMemcpyHtoD(ex_dp, ptr, bytes);\n\
+         \x20       if (ex->host_ptr == ptr && ex->bytes == bytes) ex->device_only = device_only;\n\
+         \x20       return 0;\n\
+         \x20   }}\n\
+         \x20   if (g_cuda_pin_count >= PYR_CUDA_PIN_CAP - 64) return -3;\n\
+         \x20   PyrCUdeviceptr dptr = 0;\n\
+         \x20   if (p_cuMemAlloc(&dptr, bytes > 0 ? bytes : 16) != 0) return -4;\n\
+         \x20   if (bytes > 0 && p_cuMemcpyHtoD(dptr, ptr, bytes) != 0) {{ p_cuMemFree(dptr); return -5; }}\n\
+         \x20   size_t slot = pyr_cuda_pin_hash(ptr);\n\
+         \x20   while (g_cuda_pins[slot].active == 1) slot = (slot + 1) & (PYR_CUDA_PIN_CAP - 1);\n\
+         \x20   g_cuda_pins[slot].host_ptr = ptr;\n\
+         \x20   g_cuda_pins[slot].bytes = bytes;\n\
+         \x20   g_cuda_pins[slot].dptr = dptr;\n\
+         \x20   g_cuda_pins[slot].device_only = device_only;\n\
+         \x20   g_cuda_pins[slot].external_dptr = 0;\n\
+         \x20   g_cuda_pins[slot].active = 1;\n\
+         \x20   g_cuda_pin_count++;\n\
+         \x20   g_cuda_pin_bytes += bytes;\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         static int pyr_cuda_native_pin_device_ptr(const void *host_key, uint64_t device_ptr, size_t bytes, int device_only) {{\n\
+         \x20   if (!host_key || !device_ptr) return -1;\n\
+         \x20   if (!pyr_cuda_init()) return -2;\n\
+         \x20   PyrCUdeviceptr ex_dp = 0;\n\
+         \x20   PyrCudaPinEntry *ex = pyr_cuda_pin_find_range(host_key, bytes, &ex_dp);\n\
+         \x20   if (ex && ex->host_ptr == host_key) {{\n\
+         \x20       if (!ex->external_dptr && ex->dptr && p_cuMemFree) p_cuMemFree(ex->dptr);\n\
+         \x20       ex->dptr = (PyrCUdeviceptr)device_ptr;\n\
+         \x20       ex->bytes = bytes;\n\
+         \x20       ex->device_only = device_only;\n\
+         \x20       ex->external_dptr = 1;\n\
+         \x20       return 0;\n\
+         \x20   }}\n\
+         \x20   if (g_cuda_pin_count >= PYR_CUDA_PIN_CAP - 64) return -3;\n\
+         \x20   size_t slot = pyr_cuda_pin_hash(host_key);\n\
+         \x20   while (g_cuda_pins[slot].active == 1) slot = (slot + 1) & (PYR_CUDA_PIN_CAP - 1);\n\
+         \x20   g_cuda_pins[slot].host_ptr = host_key;\n\
+         \x20   g_cuda_pins[slot].bytes = bytes;\n\
+         \x20   g_cuda_pins[slot].dptr = (PyrCUdeviceptr)device_ptr;\n\
+         \x20   g_cuda_pins[slot].device_only = device_only;\n\
+         \x20   g_cuda_pins[slot].external_dptr = 1;\n\
+         \x20   g_cuda_pins[slot].active = 1;\n\
+         \x20   g_cuda_pin_count++;\n\
+         \x20   g_cuda_pin_bytes += bytes;\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         static int pyr_cuda_native_upload(const void *ptr, size_t bytes) {{\n\
+         \x20   if (!ptr || !pyr_cuda_init()) return -1;\n\
+         \x20   PyrCUdeviceptr dp = 0;\n\
+         \x20   PyrCudaPinEntry *e = pyr_cuda_pin_find_range(ptr, bytes, &dp);\n\
+         \x20   if (!e) return -2;\n\
+         \x20   if (bytes == 0) return 0;\n\
+         \x20   return p_cuMemcpyHtoD(dp, ptr, bytes) == 0 ? 0 : -3;\n\
+         }}\n\n\
+         static int pyr_cuda_native_readback(void *ptr, size_t bytes) {{\n\
+         \x20   if (!ptr || !pyr_cuda_init()) return -1;\n\
+         \x20   PyrCUdeviceptr dp = 0;\n\
+         \x20   PyrCudaPinEntry *e = pyr_cuda_pin_find_range(ptr, bytes, &dp);\n\
+         \x20   if (!e) return -2;\n\
+         \x20   if (bytes == 0) return 0;\n\
+         \x20   return p_cuMemcpyDtoH(ptr, dp, bytes) == 0 ? 0 : -3;\n\
+         }}\n\n\
+         static size_t pyr_cuda_native_unpin_all(void) {{\n\
+         \x20   pyr_cuda_graphs_clear_all();\n\
+         \x20   size_t freed = 0;\n\
+         \x20   for (size_t i = 0; i < PYR_CUDA_PIN_CAP; i++) {{\n\
+         \x20       if (g_cuda_pins[i].active == 1) {{\n\
+         \x20           if (p_cuMemFree && g_cuda_pins[i].dptr && !g_cuda_pins[i].external_dptr) p_cuMemFree(g_cuda_pins[i].dptr);\n\
+         \x20           freed++;\n\
+         \x20       }}\n\
+         \x20       g_cuda_pins[i].active = 0;\n\
+         \x20       g_cuda_pins[i].host_ptr = NULL;\n\
+         \x20       g_cuda_pins[i].dptr = 0;\n\
+         \x20       g_cuda_pins[i].external_dptr = 0;\n\
+         \x20   }}\n\
+         \x20   g_cuda_pin_count = 0;\n\
+         \x20   g_cuda_pin_bytes = 0;\n\
+         \x20   return freed;\n\
+         }}\n\n\
+         static void pyr_cuda_native_batch_begin(void) {{ g_cuda_batch_depth++; }}\n\
+         static void pyr_cuda_native_batch_end(void) {{\n\
+         \x20   if (g_cuda_batch_depth > 0) g_cuda_batch_depth--;\n\
+         \x20   if (g_cuda_batch_depth == 0 && !g_cuda_capturing && g_cuda_avail) {{\n\
+         \x20       if (g_cuda_stream && p_cuStreamSynchronize) p_cuStreamSynchronize(g_cuda_stream);\n\
+         \x20       else if (p_cuCtxSynchronize) p_cuCtxSynchronize();\n\
+         \x20       g_cuda_batch_commits++;\n\
+         \x20   }}\n\
+         }}\n\n\
+         static int pyr_cuda_native_graph_begin(int64_t key) {{\n\
+         \x20   (void)key;\n\
+         \x20   if (!pyr_cuda_init() || !g_cuda_graphs_supported || g_cuda_capturing) return -1;\n\
+         \x20   if (p_cuStreamBeginCapture(g_cuda_stream, 0u) != 0) return -2;\n\
+         \x20   g_cuda_capturing = 1;\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         static int pyr_cuda_native_graph_end(int64_t key) {{\n\
+         \x20   if (!g_cuda_capturing) return -1;\n\
+         \x20   g_cuda_capturing = 0;\n\
+         \x20   PyrCUgraph gr = NULL;\n\
+         \x20   if (p_cuStreamEndCapture(g_cuda_stream, &gr) != 0 || !gr) return -2;\n\
+         \x20   PyrCUgraphExec ex = NULL;\n\
+         \x20   PyrCUresult rc = p_cuGraphInstantiateWithFlags(&ex, gr, 0ull);\n\
+         \x20   p_cuGraphDestroy(gr);\n\
+         \x20   if (rc != 0 || !ex) return -3;\n\
+         \x20   int slot = -1;\n\
+         \x20   for (int i = 0; i < PYR_CUDA_GRAPH_CAP; i++) {{\n\
+         \x20       if (g_cuda_graphs[i].active && g_cuda_graphs[i].key == key) {{ slot = i; break; }}\n\
+         \x20       if (!g_cuda_graphs[i].active && slot < 0) slot = i;\n\
+         \x20   }}\n\
+         \x20   if (slot < 0) slot = 0;\n\
+         \x20   if (g_cuda_graphs[slot].active && g_cuda_graphs[slot].exec) p_cuGraphExecDestroy(g_cuda_graphs[slot].exec);\n\
+         \x20   g_cuda_graphs[slot].active = 1;\n\
+         \x20   g_cuda_graphs[slot].key = key;\n\
+         \x20   g_cuda_graphs[slot].exec = ex;\n\
+         \x20   g_cuda_graphs_captured++;\n\
+         \x20   if (p_cuGraphLaunch(ex, g_cuda_stream) != 0) return -4;\n\
+         \x20   if (p_cuStreamSynchronize(g_cuda_stream) != 0) return -5;\n\
+         \x20   g_cuda_batch_commits++;\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         static int pyr_cuda_native_graph_replay(int64_t key) {{\n\
+         \x20   if (!pyr_cuda_init() || !g_cuda_graphs_supported || g_cuda_capturing) return -1;\n\
+         \x20   for (int i = 0; i < PYR_CUDA_GRAPH_CAP; i++) {{\n\
+         \x20       if (g_cuda_graphs[i].active && g_cuda_graphs[i].key == key && g_cuda_graphs[i].exec) {{\n\
+         \x20           if (p_cuGraphLaunch(g_cuda_graphs[i].exec, g_cuda_stream) != 0) return -2;\n\
+         \x20           if (p_cuStreamSynchronize(g_cuda_stream) != 0) return -3;\n\
+         \x20           g_cuda_graph_replays++;\n\
+         \x20           g_cuda_batch_commits++;\n\
+         \x20           return 0;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   return -4;\n\
+         }}\n\n\
+         static void pyr_cuda_native_graph_reset(void) {{ pyr_cuda_graphs_clear_all(); }}\n\n\
+         static void pyr_cuda_native_get_info(nytro_gpu_info_t *info) {{\n\
+         \x20   if (!info) return;\n\
+         \x20   pyr_cuda_init();\n\
+         \x20   memset(info, 0, sizeof(*info));\n\
+         \x20   info->available = g_cuda_avail;\n\
+         \x20   info->backend = \"cuda\";\n\
+         \x20   info->device = g_cuda_dev_name;\n\
+         \x20   info->last_error = g_cuda_last_err;\n\
+         \x20   info->shader_sha256 = PYR_PTX_SHA256;\n\
+         \x20   info->shader_bytes = PYR_PTX_BYTES;\n\
+         \x20   info->dispatches = g_cuda_dispatches;\n\
+         \x20   info->cpu_fallbacks = g_cuda_cpu_fallbacks;\n\
+         \x20   info->zero_copy_binds = 0;\n\
+         \x20   info->pinned_buffers = (uint64_t)g_cuda_pin_count;\n\
+         \x20   info->pinned_bytes = (uint64_t)g_cuda_pin_bytes;\n\
+         \x20   info->batch_commits = g_cuda_batch_commits;\n\
+         \x20   info->graphs_supported = g_cuda_graphs_supported;\n\
+         \x20   info->graphs_captured = g_cuda_graphs_captured;\n\
+         \x20   info->graph_replays = g_cuda_graph_replays;\n\
+         \x20   info->kernel_count = {};\n\
+         }}\n\
+         #endif /* NYTRO_NATIVE_NO_PYTHON */\n",
+        gpu_kernel_names.len()
     );
 
     out

@@ -625,6 +625,8 @@ pub fn compile_python_file_with_options(
 #[derive(Clone, Debug)]
 pub struct NativeBuildReport {
     pub module_name: String,
+    pub backend: CodegenBackend,
+    pub toolchain: String,
     pub pyvir_sha256: String,
     pub obligations_verified: usize,
     pub simd_loops_certified: usize,
@@ -636,19 +638,22 @@ pub struct NativeBuildReport {
     pub c_source_path: PathBuf,
     pub static_lib_path: PathBuf,
     pub shared_lib_path: PathBuf,
+    pub import_lib_path: Option<PathBuf>,
     pub cmake_path: PathBuf,
     pub pkgconfig_path: PathBuf,
     pub manifest_path: PathBuf,
     pub rust_crate_dir: Option<PathBuf>,
+    pub gpu_artifact_path: Option<PathBuf>,
+    pub gpu_kernels: Vec<String>,
     pub static_lib_sha256: String,
     pub shared_lib_sha256: String,
 }
 
 /// Zero-Python Native Library Pipeline (`P0`):
 /// Python `@verified` source -> frozen `PyVIR` -> 22-rule Verifier + `nytro-checker`
-/// -> standalone C11/C++20 header (`<mod>.h`), static library (`lib<mod>.a`), shared library
-/// (`lib<mod>.dylib`/`.so`), `CMakeLists.txt`, `<mod>.pc`, cryptographic manifest,
-/// and optional safe zero-dependency Rust crate (`<mod>_rs/`).
+/// -> standalone C11/C++20 header (`<mod>.h`), static library (`lib<mod>.a` / `<mod>_static.lib`),
+/// shared library (`lib<mod>.dylib`/`.so` / `<mod>.dll`), `CMakeLists.txt`, `<mod>.pc`,
+/// cryptographic manifest, and optional safe zero-dependency Rust crate (`<mod>_rs/`).
 ///
 /// Requires ZERO `Python.h` and ZERO `libpython` linkage.
 pub fn compile_native_library(
@@ -657,6 +662,33 @@ pub fn compile_native_library(
     strict_fp: bool,
     emit_rust_crate: bool,
 ) -> Result<NativeBuildReport, String> {
+    compile_native_library_with_backend(
+        input_py,
+        out_dir,
+        strict_fp,
+        emit_rust_crate,
+        CodegenBackend::C11,
+    )
+}
+
+pub fn compile_native_library_with_backend(
+    input_py: &Path,
+    out_dir: &Path,
+    strict_fp: bool,
+    emit_rust_crate: bool,
+    backend: CodegenBackend,
+) -> Result<NativeBuildReport, String> {
+    let gpu_backend = match backend {
+        CodegenBackend::Cuda => codegen_c_native::NativeGpuBackend::Cuda,
+        CodegenBackend::Metal => codegen_c_native::NativeGpuBackend::Metal,
+        CodegenBackend::C11 | CodegenBackend::Rust => codegen_c_native::NativeGpuBackend::Cpu,
+    };
+    let effective_backend = match gpu_backend {
+        codegen_c_native::NativeGpuBackend::Cuda => CodegenBackend::Cuda,
+        codegen_c_native::NativeGpuBackend::Metal => CodegenBackend::Metal,
+        codegen_c_native::NativeGpuBackend::Cpu => CodegenBackend::C11,
+    };
+
     let src = fs::read_to_string(input_py)
         .map_err(|e| format!("failed to read `{}`: {e}", input_py.display()))?;
     let module_name = input_py
@@ -675,7 +707,7 @@ pub fn compile_native_library(
         )
     })?;
 
-    // Independent TCB audit before emitting a single byte of C or Rust (`No Proof, No Binary`)
+    // Independent TCB audit before emitting a single byte of C, PTX, MSL, or Rust (`No Proof, No Binary`)
     let _checked = nytro_checker::verify_certificate(&verified.pyrcert_text, Some(&verified.pyvir_text))
         .map_err(|e| format!("TCB REFUSED NATIVE EXPORT: nytro-checker rejected proof: {e}"))?;
 
@@ -707,34 +739,93 @@ pub fn compile_native_library(
         &verified.simd_reducible_loops
     };
 
-    let c_kernels = codegen_c_kernels::emit_c_kernels_module(
+    let (c_kernels, gpu_runtime, gpu_artifact_path, gpu_kernels) = match gpu_backend {
+        codegen_c_native::NativeGpuBackend::Cpu => (
+            codegen_c_kernels::emit_c_kernels_module(
+                &module,
+                &verified.fn_var_types,
+                effective_simd_loops,
+            ),
+            None,
+            None,
+            Vec::new(),
+        ),
+        codegen_c_native::NativeGpuBackend::Cuda => {
+            let ck = codegen_c_kernels::emit_c_kernels_module_with_prefix(
+                &module,
+                &verified.fn_var_types,
+                effective_simd_loops,
+                "nytro_cpu_fn_",
+            );
+            let bundle = codegen_cuda::emit_cuda_bundle(
+                &module,
+                &verified.fn_var_types,
+                &verified.pyvir_sha256,
+            );
+            let ptx_path = out_dir.join(format!("{module_name}.ptx"));
+            fs::write(&ptx_path, &bundle.ptx_src).map_err(|e| e.to_string())?;
+            (
+                ck,
+                Some(bundle.c_runtime_and_dispatch),
+                Some(ptx_path),
+                bundle.gpu_kernel_names,
+            )
+        }
+        codegen_c_native::NativeGpuBackend::Metal => {
+            let ck = codegen_c_kernels::emit_c_kernels_module_with_prefix(
+                &module,
+                &verified.fn_var_types,
+                effective_simd_loops,
+                "nytro_cpu_fn_",
+            );
+            let bundle = codegen_metal::emit_metal_bundle(
+                &module,
+                &verified.fn_var_types,
+                &verified.pyvir_sha256,
+            );
+            let msl_path = out_dir.join(format!("{module_name}.metal"));
+            fs::write(&msl_path, &bundle.metal_msl).map_err(|e| e.to_string())?;
+            (
+                ck,
+                Some(bundle.objc_runtime_and_dispatch),
+                Some(msl_path),
+                bundle.gpu_kernel_names,
+            )
+        }
+    };
+
+    let header_src = codegen_c_native::emit_native_c_header_with_gpu(
         &module,
-        &verified.fn_var_types,
-        effective_simd_loops,
+        &verified.pyvir_sha256,
+        strict_fp,
+        gpu_backend,
     );
-    let header_src =
-        codegen_c_native::emit_native_c_header(&module, &verified.pyvir_sha256, strict_fp);
     let cert_sha256 = nytro_checker::sha256::sha256_hex(verified.pyrcert_text.as_bytes());
-    let c_src = codegen_c_native::emit_native_c_source(
+    let c_src = codegen_c_native::emit_native_c_source_with_gpu(
         &module,
         &verified.pyvir_sha256,
         &cert_sha256,
         strict_fp,
         &c_kernels,
+        gpu_backend,
+        gpu_runtime.as_deref(),
     );
-    let cmake_src = codegen_c_native::emit_cmake_lists(&module);
-    let pc_src = codegen_c_native::emit_pkg_config(&module, &verified.pyvir_sha256);
+    let cmake_src = codegen_c_native::emit_cmake_lists_with_gpu(&module, gpu_backend);
+    let pc_src = codegen_c_native::emit_pkg_config_with_gpu(
+        &module,
+        &verified.pyvir_sha256,
+        gpu_backend,
+    );
 
     let header_path = out_dir.join(format!("{module_name}.h"));
-    let c_source_path = out_dir.join(format!("{module_name}_native.c"));
-    let obj_path = out_dir.join(format!("{module_name}_native.o"));
-    let static_lib_path = out_dir.join(format!("lib{module_name}.a"));
-    let shared_ext = if cfg!(target_os = "macos") {
-        "dylib"
+    let src_ext = if cfg!(target_os = "macos")
+        && gpu_backend == codegen_c_native::NativeGpuBackend::Metal
+    {
+        "m"
     } else {
-        "so"
+        "c"
     };
-    let shared_lib_path = out_dir.join(format!("lib{module_name}.{shared_ext}"));
+    let c_source_path = out_dir.join(format!("{module_name}_native.{src_ext}"));
     let cmake_path = out_dir.join("CMakeLists.txt");
     let pkgconfig_path = out_dir.join(format!("nytro-{module_name}.pc"));
     let manifest_path = out_dir.join(format!("{module_name}.native-manifest.json"));
@@ -744,100 +835,215 @@ pub fn compile_native_library(
     fs::write(&cmake_path, &cmake_src).map_err(|e| e.to_string())?;
     fs::write(&pkgconfig_path, &pc_src).map_err(|e| e.to_string())?;
 
-    let cc_bin = if let Ok(custom_cc) = env::var("CC") {
-        if !custom_cc.trim().is_empty() {
-            custom_cc
-        } else if Path::new("/usr/bin/clang").is_file() {
-            "clang".to_string()
-        } else {
-            "cc".to_string()
-        }
-    } else if Path::new("/usr/bin/clang").is_file() {
-        "clang".to_string()
-    } else {
-        "cc".to_string()
-    };
-
     let portable_mode = env::var("NYTRO_PORTABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    // 1. Compile zero-Python object file `<mod>_native.o`
-    let mut obj_cmd = Command::new(&cc_bin);
-    obj_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-c"]);
-    if strict_fp {
-        obj_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
-    }
-    if !portable_mode {
-        if cfg!(target_arch = "aarch64") {
-            obj_cmd.arg("-mcpu=native");
-        } else if cfg!(target_arch = "x86_64") {
-            obj_cmd.arg("-march=native");
+    let (static_lib_path, shared_lib_path, import_lib_path, toolchain): (
+        PathBuf,
+        PathBuf,
+        Option<PathBuf>,
+        String,
+    ) = if cfg!(target_os = "windows") {
+        // Native Windows MSVC (`cl.exe` + `lib.exe` + `link.exe`) producing `<mod>_static.lib`, `<mod>.dll`, and `<mod>.lib`
+        let static_obj = out_dir.join(format!("{module_name}_static.obj"));
+        let dll_obj = out_dir.join(format!("{module_name}_dll.obj"));
+        let static_lib = out_dir.join(format!("{module_name}_static.lib"));
+        let shared_dll = out_dir.join(format!("{module_name}.dll"));
+        let import_lib = out_dir.join(format!("{module_name}.lib"));
+        let cl_bin = env::var("CC").unwrap_or_else(|_| "cl.exe".to_string());
+
+        let mut st_cmd = Command::new(&cl_bin);
+        st_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/c"]);
+        if strict_fp {
+            st_cmd.args(["/fp:precise", "/fp:contract-"]);
         }
-    }
-    let obj_out = obj_cmd
-        .arg("-I")
-        .arg(out_dir)
-        .arg(&c_source_path)
-        .arg("-o")
-        .arg(&obj_path)
-        .output()
-        .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
-    if !obj_out.status.success() {
-        return Err(format!(
-            "{cc_bin} native C11 object build failed:\n{}",
-            String::from_utf8_lossy(&obj_out.stderr)
-        ));
-    }
+        let st_out = st_cmd
+            .arg(format!("/I{}", out_dir.display()))
+            .arg(format!("/Fo{}", static_obj.display()))
+            .arg(&c_source_path)
+            .output()
+            .map_err(|e| format!("failed to invoke {cl_bin}: {e}"))?;
+        if !st_out.status.success() {
+            return Err(format!(
+                "{cl_bin} MSVC static object build failed:\n{}\n{}",
+                String::from_utf8_lossy(&st_out.stdout),
+                String::from_utf8_lossy(&st_out.stderr)
+            ));
+        }
 
-    // 2. Archive static library `lib<mod>.a`
-    let _ = fs::remove_file(&static_lib_path);
-    let ar_bin = env::var("AR").unwrap_or_else(|_| "ar".to_string());
-    let ar_out = Command::new(&ar_bin)
-        .arg("rcs")
-        .arg(&static_lib_path)
-        .arg(&obj_path)
-        .output()
-        .map_err(|e| format!("failed to invoke {ar_bin}: {e}"))?;
-    if !ar_out.status.success() {
-        return Err(format!(
-            "{ar_bin} static archive failed:\n{}",
-            String::from_utf8_lossy(&ar_out.stderr)
-        ));
-    }
+        let _ = fs::remove_file(&static_lib);
+        let lib_out = Command::new("lib.exe")
+            .arg("/NOLOGO")
+            .arg(format!("/OUT:{}", static_lib.display()))
+            .arg(&static_obj)
+            .output()
+            .map_err(|e| format!("failed to invoke lib.exe: {e}"))?;
+        if !lib_out.status.success() {
+            return Err(format!(
+                "lib.exe static archive failed:\n{}\n{}",
+                String::from_utf8_lossy(&lib_out.stdout),
+                String::from_utf8_lossy(&lib_out.stderr)
+            ));
+        }
 
-    // 3. Link standalone shared library `lib<mod>.{dylib|so}` (ZERO libpython linkage!)
-    let mut sh_cmd = Command::new(&cc_bin);
-    sh_cmd.args(["-O3", "-fPIC", "-shared"]).arg(&obj_path).arg("-lm");
-    if cfg!(target_os = "macos") {
-        let install_name = format!("@rpath/lib{module_name}.dylib");
-        sh_cmd.args(["-install_name", &install_name]);
+        let mut dll_cmd = Command::new(&cl_bin);
+        dll_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/DNYTRO_BUILD_DLL", "/c"]);
+        if strict_fp {
+            dll_cmd.args(["/fp:precise", "/fp:contract-"]);
+        }
+        let dll_out = dll_cmd
+            .arg(format!("/I{}", out_dir.display()))
+            .arg(format!("/Fo{}", dll_obj.display()))
+            .arg(&c_source_path)
+            .output()
+            .map_err(|e| format!("failed to invoke {cl_bin} for DLL object: {e}"))?;
+        if !dll_out.status.success() {
+            return Err(format!(
+                "{cl_bin} MSVC DLL object build failed:\n{}\n{}",
+                String::from_utf8_lossy(&dll_out.stdout),
+                String::from_utf8_lossy(&dll_out.stderr)
+            ));
+        }
+
+        let link_out = Command::new("link.exe")
+            .args(["/NOLOGO", "/DLL"])
+            .arg(format!("/IMPLIB:{}", import_lib.display()))
+            .arg(format!("/OUT:{}", shared_dll.display()))
+            .arg(&dll_obj)
+            .output()
+            .map_err(|e| format!("failed to invoke link.exe: {e}"))?;
+        if !link_out.status.success() {
+            return Err(format!(
+                "link.exe DLL build failed:\n{}\n{}",
+                String::from_utf8_lossy(&link_out.stdout),
+                String::from_utf8_lossy(&link_out.stderr)
+            ));
+        }
+        let _ = fs::remove_file(&static_obj);
+        let _ = fs::remove_file(&dll_obj);
+        (static_lib, shared_dll, Some(import_lib), "msvc".to_string())
     } else {
-        sh_cmd.arg("-lpthread");
-    }
-    let sh_out = sh_cmd
-        .arg("-o")
-        .arg(&shared_lib_path)
-        .output()
-        .map_err(|e| format!("failed to invoke {cc_bin} for shared lib: {e}"))?;
-    if !sh_out.status.success() {
-        return Err(format!(
-            "{cc_bin} native shared lib build failed:\n{}",
-            String::from_utf8_lossy(&sh_out.stderr)
-        ));
-    }
-    let _ = fs::remove_file(&obj_path);
+        let obj_path = out_dir.join(format!("{module_name}_native.o"));
+        let static_lib = out_dir.join(format!("lib{module_name}.a"));
+        let shared_ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let shared_lib = out_dir.join(format!("lib{module_name}.{shared_ext}"));
 
-    // 4. Optional self-contained safe zero-dependency Rust crate wrapping `lib<mod>.a`
+        let cc_bin = if let Ok(custom_cc) = env::var("CC") {
+            if !custom_cc.trim().is_empty() {
+                custom_cc
+            } else if Path::new("/usr/bin/clang").is_file() {
+                "clang".to_string()
+            } else {
+                "cc".to_string()
+            }
+        } else if Path::new("/usr/bin/clang").is_file() {
+            "clang".to_string()
+        } else {
+            "cc".to_string()
+        };
+
+        // 1. Compile zero-Python object file `<mod>_native.o`
+        let mut obj_cmd = Command::new(&cc_bin);
+        if cfg!(target_os = "macos")
+            && gpu_backend == codegen_c_native::NativeGpuBackend::Metal
+        {
+            obj_cmd.args(["-x", "objective-c", "-fobjc-arc"]);
+        }
+        obj_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-c"]);
+        if strict_fp {
+            obj_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+        }
+        if !portable_mode {
+            if cfg!(target_arch = "aarch64") {
+                obj_cmd.arg("-mcpu=native");
+            } else if cfg!(target_arch = "x86_64") {
+                obj_cmd.arg("-march=native");
+            }
+        }
+        let obj_out = obj_cmd
+            .arg("-I")
+            .arg(out_dir)
+            .arg(&c_source_path)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+        if !obj_out.status.success() {
+            return Err(format!(
+                "{cc_bin} native C11 object build failed:\n{}",
+                String::from_utf8_lossy(&obj_out.stderr)
+            ));
+        }
+
+        // 2. Archive static library `lib<mod>.a`
+        let _ = fs::remove_file(&static_lib);
+        let ar_bin = env::var("AR").unwrap_or_else(|_| "ar".to_string());
+        let ar_out = Command::new(&ar_bin)
+            .arg("rcs")
+            .arg(&static_lib)
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("failed to invoke {ar_bin}: {e}"))?;
+        if !ar_out.status.success() {
+            return Err(format!(
+                "{ar_bin} static archive failed:\n{}",
+                String::from_utf8_lossy(&ar_out.stderr)
+            ));
+        }
+
+        // 3. Link standalone shared library `lib<mod>.{dylib|so}` (ZERO libpython linkage!)
+        let mut sh_cmd = Command::new(&cc_bin);
+        sh_cmd.args(["-O3", "-fPIC", "-shared"]).arg(&obj_path).arg("-lm");
+        if cfg!(target_os = "macos") {
+            let install_name = format!("@rpath/lib{module_name}.dylib");
+            sh_cmd.args(["-install_name", &install_name]);
+            if gpu_backend == codegen_c_native::NativeGpuBackend::Metal {
+                sh_cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+            }
+        } else {
+            sh_cmd.arg("-lpthread");
+            if gpu_backend == codegen_c_native::NativeGpuBackend::Cuda {
+                sh_cmd.arg("-ldl");
+            }
+        }
+        let sh_out = sh_cmd
+            .arg("-o")
+            .arg(&shared_lib)
+            .output()
+            .map_err(|e| format!("failed to invoke {cc_bin} for shared lib: {e}"))?;
+        if !sh_out.status.success() {
+            return Err(format!(
+                "{cc_bin} native shared lib build failed:\n{}",
+                String::from_utf8_lossy(&sh_out.stderr)
+            ));
+        }
+        let _ = fs::remove_file(&obj_path);
+        (static_lib, shared_lib, None, cc_bin)
+    };
+
+    // 4. Optional self-contained safe zero-dependency Rust crate wrapping static lib
     let rust_crate_dir = if emit_rust_crate {
         let crate_dir = out_dir.join(format!("{module_name}_rs"));
         let src_dir = crate_dir.join("src");
         let native_dir = crate_dir.join("native");
         fs::create_dir_all(&src_dir).map_err(|e| e.to_string())?;
         fs::create_dir_all(&native_dir).map_err(|e| e.to_string())?;
-        fs::copy(&static_lib_path, native_dir.join(format!("lib{module_name}.a")))
-            .map_err(|e| e.to_string())?;
-        let rs_files = codegen_c_native::emit_rust_crate(&module, &verified.pyvir_sha256);
+        let bundled_static = if cfg!(target_os = "windows") {
+            native_dir.join(format!("{module_name}.lib"))
+        } else {
+            native_dir.join(format!("lib{module_name}.a"))
+        };
+        fs::copy(&static_lib_path, &bundled_static).map_err(|e| e.to_string())?;
+        let rs_files = codegen_c_native::emit_rust_crate_with_gpu(
+            &module,
+            &verified.pyvir_sha256,
+            gpu_backend,
+        );
         fs::write(crate_dir.join("Cargo.toml"), &rs_files.cargo_toml)
             .map_err(|e| e.to_string())?;
         fs::write(crate_dir.join("build.rs"), &rs_files.build_rs).map_err(|e| e.to_string())?;
@@ -847,7 +1053,7 @@ pub fn compile_native_library(
         None
     };
 
-    // 5. Cryptographic provenance manifest binding PyVIR, header, static & shared libs
+    // 5. Cryptographic provenance manifest binding PyVIR, header, static & shared libs (+ GPU shader/PTX)
     let static_lib_sha256 = nytro_checker::sha256::sha256_hex(
         &fs::read(&static_lib_path).map_err(|e| e.to_string())?,
     );
@@ -861,39 +1067,68 @@ pub fn compile_native_library(
         .iter()
         .map(|f| format!("\"{}\"", f.name))
         .collect();
+    let gpu_kernels_json: Vec<String> = gpu_kernels
+        .iter()
+        .map(|k| format!("\"{k}\""))
+        .collect();
     let rust_crate_json = match &rust_crate_dir {
         Some(p) => format!("\"{}\"", p.file_name().and_then(|s| s.to_str()).unwrap_or("")),
         None => "null".to_string(),
     };
+    let gpu_artifact_json = match &gpu_artifact_path {
+        Some(p) => format!("\"{}\"", p.file_name().and_then(|s| s.to_str()).unwrap_or("")),
+        None => "null".to_string(),
+    };
+    let import_lib_json = match &import_lib_path {
+        Some(p) => format!("\"{}\"", p.file_name().and_then(|s| s.to_str()).unwrap_or("")),
+        None => "null".to_string(),
+    };
+    let static_lib_name = static_lib_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let shared_lib_name = shared_lib_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
     let manifest_json = format!(
         "{{\n\
          \x20 \"schema\": \"nytro.native_lib.v1\",\n\
          \x20 \"version\": \"3.1.0\",\n\
          \x20 \"module\": \"{module_name}\",\n\
+         \x20 \"backend\": \"{}\",\n\
+         \x20 \"toolchain\": \"{toolchain}\",\n\
          \x20 \"python_dependency\": false,\n\
          \x20 \"strict_fp\": {strict_fp},\n\
          \x20 \"obligations_verified\": {},\n\
          \x20 \"functions\": [{}],\n\
+         \x20 \"gpu_kernels\": [{}],\n\
+         \x20 \"gpu_artifact\": {gpu_artifact_json},\n\
          \x20 \"pyvir_sha256\": \"{}\",\n\
          \x20 \"pyrcert_sha256\": \"{cert_sha256}\",\n\
          \x20 \"header\": \"{module_name}.h\",\n\
          \x20 \"header_sha256\": \"{header_sha256}\",\n\
-         \x20 \"static_lib\": \"lib{module_name}.a\",\n\
+         \x20 \"static_lib\": \"{static_lib_name}\",\n\
          \x20 \"static_lib_sha256\": \"{static_lib_sha256}\",\n\
-         \x20 \"shared_lib\": \"lib{module_name}.{shared_ext}\",\n\
+         \x20 \"shared_lib\": \"{shared_lib_name}\",\n\
          \x20 \"shared_lib_sha256\": \"{shared_lib_sha256}\",\n\
+         \x20 \"import_lib\": {import_lib_json},\n\
          \x20 \"cmake\": \"CMakeLists.txt\",\n\
          \x20 \"pkgconfig\": \"nytro-{module_name}.pc\",\n\
          \x20 \"rust_crate\": {rust_crate_json}\n\
          }}\n",
+        gpu_backend.as_str(),
         verified.total_obligations,
         fn_names_json.join(", "),
+        gpu_kernels_json.join(", "),
         verified.pyvir_sha256
     );
     fs::write(&manifest_path, &manifest_json).map_err(|e| e.to_string())?;
 
     Ok(NativeBuildReport {
         module_name,
+        backend: effective_backend,
+        toolchain,
         pyvir_sha256: verified.pyvir_sha256,
         obligations_verified: verified.total_obligations,
         simd_loops_certified: effective_simd_loops.len(),
@@ -905,10 +1140,13 @@ pub fn compile_native_library(
         c_source_path,
         static_lib_path,
         shared_lib_path,
+        import_lib_path,
         cmake_path,
         pkgconfig_path,
         manifest_path,
         rust_crate_dir,
+        gpu_artifact_path,
+        gpu_kernels,
         static_lib_sha256,
         shared_lib_sha256,
     })

@@ -38,6 +38,28 @@ pub fn emit_c_kernels_module_with_prefix(
     let _ = writeln!(&mut out, "#include <math.h>");
     let _ = writeln!(&mut out, "#include <stdlib.h>");
     let _ = writeln!(&mut out, "#include <string.h>");
+    let _ = writeln!(
+        &mut out,
+        "#if defined(_MSC_VER) && !defined(__clang__)\n\
+         #include <intrin.h>\n\
+         #if !defined(__STDC_VERSION__) || __STDC_VERSION__ < 201112L\n\
+         #define restrict __restrict\n\
+         #endif\n\
+         static inline int64_t pyr_ctz_i64(int64_t a) {{ unsigned long _idx = 0; return _BitScanForward64(&_idx, (uint64_t)a) ? (int64_t)_idx : 64; }}\n\
+         static inline int64_t pyr_popcount_i64(uint64_t x) {{\n\
+         #  if defined(_M_X64)\n\
+             return (int64_t)__popcnt64(x);\n\
+         #  else\n\
+             x = x - ((x >> 1) & 0x5555555555555555ULL);\n\
+             x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);\n\
+             return (int64_t)((((x + (x >> 4)) & 0x0F0F0F0F0F0F0F0FULL) * 0x0101010101010101ULL) >> 56);\n\
+         #  endif\n\
+         }}\n\
+         #else\n\
+         static inline int64_t pyr_ctz_i64(int64_t a) {{ return a == 0 ? 64 : (int64_t)__builtin_ctzll((uint64_t)a); }}\n\
+         static inline int64_t pyr_popcount_i64(uint64_t x) {{ return (int64_t)__builtin_popcountll(x); }}\n\
+         #endif"
+    );
     let _ = writeln!(&mut out);
     let _ = writeln!(
         &mut out,
@@ -49,7 +71,6 @@ pub fn emit_c_kernels_module_with_prefix(
          static inline float pyr_max_f32(float a, float b) {{ return fmaxf(a, b); }}\n\
          static inline int64_t pyr_abs_i64(int64_t a) {{ return a < 0 ? (int64_t)(0ULL - (uint64_t)a) : a; }}\n\
          static inline int32_t pyr_abs_i32(int32_t a) {{ return a < 0 ? (int32_t)(0U - (uint32_t)a) : a; }}\n\
-         static inline int64_t pyr_ctz_i64(int64_t a) {{ return a == 0 ? 64 : (int64_t)__builtin_ctzll((uint64_t)a); }}\n\
          static inline int64_t pyr_bitrev(int64_t val, int64_t nbits) {{\n\
              uint64_t x = (uint64_t)val, r = 0;\n\
              for (int64_t i = 0; i < nbits; i++) {{ r = (r << 1) | (x & 1ULL); x >>= 1; }}\n\
@@ -796,7 +817,7 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
                 emit_c_expr(&args[0], var_types),
                 emit_c_expr(&args[1], var_types)
             ),
-            "popcount" => format!("((int64_t)__builtin_popcountll((uint64_t)({})))", emit_c_expr(&args[0], var_types)),
+            "popcount" => format!("pyr_popcount_i64((uint64_t)({}))", emit_c_expr(&args[0], var_types)),
             "ctz" => format!("pyr_ctz_i64((int64_t)({}))", emit_c_expr(&args[0], var_types)),
             "bitrev" => format!(
                 "pyr_bitrev((int64_t)({}), (int64_t)({}))",

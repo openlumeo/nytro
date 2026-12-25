@@ -44,6 +44,11 @@ class NativeLibReport:
     cert_path: Path
     smt2_path: Path
     rust_crate_dir: Optional[Path] = None
+    backend: str = "c"
+    toolchain: str = "cc"
+    gpu_artifact_path: Optional[Path] = None
+    gpu_kernels: Optional[List[str]] = None
+    import_lib_path: Optional[Path] = None
 
 
 def _extract_verified_source(target: Any) -> str:
@@ -70,6 +75,7 @@ def export_native_lib(
     *,
     strict_fp: bool = False,
     emit_rust_crate: bool = False,
+    backend: str = "c",
     module_name: Optional[str] = None,
 ) -> NativeLibReport:
     """Compile a verified Python file, source string, or `@verified` function
@@ -124,7 +130,16 @@ def export_native_lib(
             input_py = Path(tmp_dir_ctx.name) / f"{mod_name}.py"
             input_py.write_text(src_text, encoding="utf-8")
 
-        cmd = [nytro_bin, "build", str(input_py), "--emit-c-lib", "--out-dir", str(out_path)]
+        cmd = [
+            nytro_bin,
+            "build",
+            str(input_py),
+            "--emit-c-lib",
+            "--backend",
+            backend,
+            "--out-dir",
+            str(out_path),
+        ]
         if emit_rust_crate:
             cmd.append("--emit-rust-crate")
         if strict_fp:
@@ -141,6 +156,10 @@ def export_native_lib(
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
         rs_rel = data.get("rust_crate")
         rust_crate_dir = (out_path / rs_rel) if rs_rel else None
+        gpu_rel = data.get("gpu_artifact")
+        gpu_artifact_path = (out_path / gpu_rel) if gpu_rel else None
+        imp_rel = data.get("import_lib")
+        import_lib_path = (out_path / imp_rel) if imp_rel else None
 
         return NativeLibReport(
             module_name=data["module"],
@@ -164,6 +183,11 @@ def export_native_lib(
             cert_path=out_path / f"{mod_name}.pyrcert",
             smt2_path=out_path / f"{mod_name}.smt2",
             rust_crate_dir=rust_crate_dir,
+            backend=str(data.get("backend", "c")),
+            toolchain=str(data.get("toolchain", "cc")),
+            gpu_artifact_path=gpu_artifact_path,
+            gpu_kernels=list(data.get("gpu_kernels") or []),
+            import_lib_path=import_lib_path,
         )
     finally:
         if tmp_dir_ctx is not None:

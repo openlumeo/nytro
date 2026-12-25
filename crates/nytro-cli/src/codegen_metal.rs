@@ -32,6 +32,8 @@ use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Stmt, Ty, UnaryOp};
 pub struct MetalBundle {
     /// Standalone `.metal` shader source (written alongside `.pyvir` / `.pyrcert` / `.lean`).
     pub metal_msl: String,
+    /// SHA-256 hex digest of `metal_msl`.
+    pub msl_sha256: String,
     /// Objective-C `Metal.framework` runtime + `nytro_fn_*` dispatchers + `__nytro_metal_info__`.
     pub objc_runtime_and_dispatch: String,
     /// Names of functions compiled to native Metal GPU pipelines.
@@ -1713,16 +1715,19 @@ pub fn emit_metal_bundle(
         classified.push((func, cls));
     }
 
+    let msl_sha256 = nytro_checker::sha256::sha256_hex(msl.as_bytes());
     let objc = emit_objc_metal_runtime_and_dispatch(
         module,
         &classified,
         fn_var_types,
         &msl,
+        &msl_sha256,
         &gpu_kernel_names,
         &pso_names,
     );
     MetalBundle {
         metal_msl: msl,
+        msl_sha256,
         objc_runtime_and_dispatch: objc,
         gpu_kernel_names,
     }
@@ -4408,6 +4413,7 @@ fn emit_objc_metal_runtime_and_dispatch(
     classified: &[(&Function, Option<(usize, MetalKernelKind)>)],
     fn_var_types: &HashMap<String, HashMap<String, Ty>>,
     msl_src: &str,
+    msl_sha256: &str,
     gpu_kernel_names: &[String],
     pso_names: &[String],
 ) -> String {
@@ -4423,16 +4429,31 @@ fn emit_objc_metal_runtime_and_dispatch(
 
     let n_gpu = gpu_kernel_names.len();
     let n_pso = pso_names.len();
+    let msl_bytes = msl_src.len();
     let _ = writeln!(
         &mut out,
         "/* ==========================================================================\n\
          \x20* Nytro v3.0.0 — Live Apple Silicon Metal.framework Zero-Copy + Batched Runtime\n\
          \x20* ========================================================================== */\n\
+         static const char PYR_MTL_SHA256[] = \"{msl_sha256}\";\n\
+         static const size_t PYR_MTL_BYTES = {msl_bytes};\n\
+         #ifdef _MSC_VER\n\
+         static volatile long long pyr_mtl_dispatches = 0;\n\
+         static volatile long long pyr_mtl_batch_commits = 0;\n\
+         static volatile long long pyr_mtl_zero_copy_binds = 0;\n\
+         static volatile long long pyr_mtl_pinned_hits = 0;\n\
+         static volatile long long pyr_mtl_cpu_fallbacks = 0;\n\
+         #define PYR_MTL_INC(v) InterlockedIncrement64(&(v))\n\
+         #define PYR_MTL_LOAD(v) ((uint64_t)InterlockedOr64(&(v), 0))\n\
+         #else\n\
          static _Atomic uint64_t pyr_mtl_dispatches = 0;\n\
          static _Atomic uint64_t pyr_mtl_batch_commits = 0;\n\
          static _Atomic uint64_t pyr_mtl_zero_copy_binds = 0;\n\
          static _Atomic uint64_t pyr_mtl_pinned_hits = 0;\n\
          static _Atomic uint64_t pyr_mtl_cpu_fallbacks = 0;\n\
+         #define PYR_MTL_INC(v) atomic_fetch_add_explicit(&(v), 1, memory_order_relaxed)\n\
+         #define PYR_MTL_LOAD(v) ((uint64_t)atomic_load_explicit(&(v), memory_order_relaxed))\n\
+         #endif\n\
          static char pyr_mtl_device_name[128] = \"none\";\n\
          static char pyr_mtl_last_error[256] = \"\";\n\
          static int pyr_mtl_available = 0;\n"
@@ -4475,7 +4496,9 @@ fn emit_objc_metal_runtime_and_dispatch(
          \x20   CFTypeRef buf_cf;\n\
          \x20   int zero_copy;\n\
          \x20   int refcount;\n\
+         #ifndef NYTRO_NATIVE_NO_PYTHON\n\
          \x20   Py_buffer view;\n\
+         #endif\n\
          }} PyrMtlPinBuf;\n\
          typedef struct {{\n\
          \x20   uint64_t pin_id;\n\
@@ -4592,7 +4615,9 @@ fn emit_objc_metal_runtime_and_dispatch(
          }}\n\n\
          static void pyr_mtl_release_pin_id(uint64_t pin_id) {{\n\
          \x20   CFTypeRef cf_rel = NULL;\n\
+         #ifndef NYTRO_NATIVE_NO_PYTHON\n\
          \x20   Py_buffer view_rel;\n\
+         #endif\n\
          \x20   int do_rel = 0;\n\
          \x20   pthread_mutex_lock(&pyr_mtl_pin_mu);\n\
          \x20   for (int i = 0; i < pyr_mtl_pins_n; i++) {{\n\
@@ -4600,7 +4625,9 @@ fn emit_objc_metal_runtime_and_dispatch(
          \x20           pyr_mtl_pins[i].refcount--;\n\
          \x20           if (pyr_mtl_pins[i].refcount <= 0) {{\n\
          \x20               cf_rel = pyr_mtl_pins[i].buf_cf;\n\
+         #ifndef NYTRO_NATIVE_NO_PYTHON\n\
          \x20               view_rel = pyr_mtl_pins[i].view;\n\
+         #endif\n\
          \x20               do_rel = 1;\n\
          \x20               pyr_mtl_pins[i] = pyr_mtl_pins[--pyr_mtl_pins_n];\n\
          \x20           }}\n\
@@ -4610,9 +4637,12 @@ fn emit_objc_metal_runtime_and_dispatch(
          \x20   pthread_mutex_unlock(&pyr_mtl_pin_mu);\n\
          \x20   if (do_rel) {{\n\
          \x20       if (cf_rel) CFRelease(cf_rel);\n\
+         #ifndef NYTRO_NATIVE_NO_PYTHON\n\
          \x20       PyBuffer_Release(&view_rel);\n\
+         #endif\n\
          \x20   }}\n\
          }}\n\n\
+         #ifndef NYTRO_NATIVE_NO_PYTHON\n\
          static void pyr_mtl_pin_capsule_dtor(PyObject *cap) {{\n\
          \x20   PyrMtlPinToken *tok = (PyrMtlPinToken *)PyCapsule_GetPointer(cap, \"nytro.metal_pin\");\n\
          \x20   if (!tok) {{ PyErr_Clear(); return; }}\n\
@@ -4621,7 +4651,8 @@ fn emit_objc_metal_runtime_and_dispatch(
          \x20       pyr_mtl_release_pin_id(tok->pin_id);\n\
          \x20   }}\n\
          \x20   free(tok);\n\
-         }}\n\n\
+         }}\n\
+         #endif\n\n\
          static id<MTLBuffer> pyr_mtl_prepare_buf(PyrMtlBufSpec *s) {{\n\
          \x20   int pzc = 0;\n\
          \x20   id<MTLBuffer> pb = pyr_mtl_lookup_pin(s->host_ptr, s->byte_len, s->is_mut, &pzc);\n\
@@ -4901,7 +4932,7 @@ fn emit_objc_metal_runtime_and_dispatch(
         let _ = writeln!(&mut out, "#endif");
         let _ = writeln!(
             &mut out,
-            "    atomic_fetch_add_explicit(&pyr_mtl_cpu_fallbacks, 1, memory_order_relaxed);"
+            "    PYR_MTL_INC(pyr_mtl_cpu_fallbacks);"
         );
         if func.ret_ty == Ty::Void {
             let _ = writeln!(&mut out, "    nytro_cpu_fn_{}({fwd_args});", func.name);
@@ -4911,10 +4942,11 @@ fn emit_objc_metal_runtime_and_dispatch(
         let _ = writeln!(&mut out, "}}\n");
     }
 
-    // Emit `__nytro_metal_info__()` Python method helper
+    // Emit `__nytro_metal_info__()` Python method helper (or Zero-Python native Metal API)
     let _ = writeln!(
         &mut out,
-        "static PyObject *nytro_metal_info_fn(PyObject *self, PyObject *args) {{\n\
+        "#ifndef NYTRO_NATIVE_NO_PYTHON\n\
+         static PyObject *nytro_metal_info_fn(PyObject *self, PyObject *args) {{\n\
          \x20   (void)self; (void)args;\n\
          \x20   pyr_mtl_init();\n\
          \x20   PyObject *d = PyDict_New();\n\
@@ -4922,10 +4954,10 @@ fn emit_objc_metal_runtime_and_dispatch(
          \x20   PyObject *avail = PyBool_FromLong(pyr_mtl_available);\n\
          \x20   PyObject *dev = PyUnicode_FromString(pyr_mtl_device_name);\n\
          \x20   PyObject *err_s = PyUnicode_FromString(pyr_mtl_last_error);\n\
-         \x20   PyObject *disp = PyLong_FromUnsignedLongLong((unsigned long long)atomic_load_explicit(&pyr_mtl_dispatches, memory_order_relaxed));\n\
-         \x20   PyObject *bc = PyLong_FromUnsignedLongLong((unsigned long long)atomic_load_explicit(&pyr_mtl_batch_commits, memory_order_relaxed));\n\
-         \x20   PyObject *zc = PyLong_FromUnsignedLongLong((unsigned long long)atomic_load_explicit(&pyr_mtl_zero_copy_binds, memory_order_relaxed));\n\
-         \x20   PyObject *ph = PyLong_FromUnsignedLongLong((unsigned long long)atomic_load_explicit(&pyr_mtl_pinned_hits, memory_order_relaxed));\n\
+         \x20   PyObject *disp = PyLong_FromUnsignedLongLong((unsigned long long)PYR_MTL_LOAD(pyr_mtl_dispatches));\n\
+         \x20   PyObject *bc = PyLong_FromUnsignedLongLong((unsigned long long)PYR_MTL_LOAD(pyr_mtl_batch_commits));\n\
+         \x20   PyObject *zc = PyLong_FromUnsignedLongLong((unsigned long long)PYR_MTL_LOAD(pyr_mtl_zero_copy_binds));\n\
+         \x20   PyObject *ph = PyLong_FromUnsignedLongLong((unsigned long long)PYR_MTL_LOAD(pyr_mtl_pinned_hits));\n\
          #ifdef __APPLE__\n\
          \x20   pthread_mutex_lock(&pyr_mtl_pin_mu);\n\
          \x20   long _pc_val = (long)pyr_mtl_pins_n;\n\
@@ -4934,7 +4966,7 @@ fn emit_objc_metal_runtime_and_dispatch(
          \x20   long _pc_val = 0;\n\
          #endif\n\
          \x20   PyObject *pc = PyLong_FromLong(_pc_val);\n\
-         \x20   PyObject *fb = PyLong_FromUnsignedLongLong((unsigned long long)atomic_load_explicit(&pyr_mtl_cpu_fallbacks, memory_order_relaxed));\n\
+         \x20   PyObject *fb = PyLong_FromUnsignedLongLong((unsigned long long)PYR_MTL_LOAD(pyr_mtl_cpu_fallbacks));\n\
          \x20   PyObject *klist = PyList_New({n_gpu});"
     );
     for (idx, name) in gpu_kernel_names.iter().enumerate() {
@@ -5090,7 +5122,125 @@ fn emit_objc_metal_runtime_and_dispatch(
          \x20   }}\n\
          #endif\n\
          \x20   Py_RETURN_NONE;\n\
-         }}\n"
+         }}\n\
+         #else /* NYTRO_NATIVE_NO_PYTHON: Zero-Python Metal Runtime API */\n\
+         static int pyr_mtl_native_pin(const void *ptr, size_t blen) {{\n\
+         #ifdef __APPLE__\n\
+         \x20   pyr_mtl_init();\n\
+         \x20   if (!pyr_mtl_available || !ptr || blen == 0) return -1;\n\
+         \x20   if ((((uintptr_t)ptr & (pyr_mtl_page_sz - 1)) != 0) || ((blen & (pyr_mtl_page_sz - 1)) != 0)) return -2;\n\
+         \x20   uint64_t pin_id = 0;\n\
+         \x20   @autoreleasepool {{\n\
+         \x20       pthread_mutex_lock(&pyr_mtl_pin_mu);\n\
+         \x20       for (int i = 0; i < pyr_mtl_pins_n; i++) {{\n\
+         \x20           if (pyr_mtl_pins[i].host_ptr == ptr && pyr_mtl_pins[i].byte_len == blen) {{\n\
+         \x20               pyr_mtl_pins[i].refcount++;\n\
+         \x20               pin_id = pyr_mtl_pins[i].id;\n\
+         \x20               break;\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       if (pin_id == 0) {{\n\
+         \x20           if (pyr_mtl_pins_n >= pyr_mtl_pins_cap) {{\n\
+         \x20               int new_cap = pyr_mtl_pins_cap ? pyr_mtl_pins_cap * 2 : 64;\n\
+         \x20               PyrMtlPinBuf *grown = (PyrMtlPinBuf *)realloc(pyr_mtl_pins, (size_t)new_cap * sizeof(PyrMtlPinBuf));\n\
+         \x20               if (grown) {{ pyr_mtl_pins = grown; pyr_mtl_pins_cap = new_cap; }}\n\
+         \x20           }}\n\
+         \x20           if (pyr_mtl_pins_n < pyr_mtl_pins_cap) {{\n\
+         \x20               id<MTLBuffer> b = [pyr_mtl_dev newBufferWithBytesNoCopy:(void *)ptr length:blen options:MTLResourceStorageModeShared deallocator:nil];\n\
+         \x20               if (b) {{\n\
+         \x20                   PYR_MTL_INC(pyr_mtl_zero_copy_binds);\n\
+         \x20                   int idx = pyr_mtl_pins_n++;\n\
+         \x20                   pin_id = pyr_mtl_next_pin_id++;\n\
+         \x20                   pyr_mtl_pins[idx].id = pin_id;\n\
+         \x20                   pyr_mtl_pins[idx].host_ptr = (void *)ptr;\n\
+         \x20                   pyr_mtl_pins[idx].byte_len = blen;\n\
+         \x20                   pyr_mtl_pins[idx].buf_cf = (__bridge_retained CFTypeRef)b;\n\
+         \x20                   pyr_mtl_pins[idx].zero_copy = 1;\n\
+         \x20                   pyr_mtl_pins[idx].refcount = 1;\n\
+         \x20               }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20       pthread_mutex_unlock(&pyr_mtl_pin_mu);\n\
+         \x20   }}\n\
+         \x20   return pin_id != 0 ? 0 : -3;\n\
+         #else\n\
+         \x20   (void)ptr; (void)blen;\n\
+         \x20   return -1;\n\
+         #endif\n\
+         }}\n\n\
+         static size_t pyr_mtl_native_unpin_all(void) {{\n\
+         #ifdef __APPLE__\n\
+         \x20   if (!pyr_mtl_available) return 0;\n\
+         \x20   size_t freed = 0;\n\
+         \x20   @autoreleasepool {{\n\
+         \x20       PyrMtlThreadBatch *tb = pyr_mtl_get_tls(0);\n\
+         \x20       if (tb) pyr_mtl_thread_batch_flush(tb);\n\
+         \x20       pthread_mutex_lock(&pyr_mtl_pin_mu);\n\
+         \x20       int n = pyr_mtl_pins_n;\n\
+         \x20       PyrMtlPinBuf *old = pyr_mtl_pins;\n\
+         \x20       pyr_mtl_pins = NULL;\n\
+         \x20       pyr_mtl_pins_n = 0;\n\
+         \x20       pyr_mtl_pins_cap = 0;\n\
+         \x20       pthread_mutex_unlock(&pyr_mtl_pin_mu);\n\
+         \x20       for (int i = 0; i < n; i++) {{\n\
+         \x20           if (old[i].buf_cf) CFRelease(old[i].buf_cf);\n\
+         \x20           freed++;\n\
+         \x20       }}\n\
+         \x20       free(old);\n\
+         \x20   }}\n\
+         \x20   return freed;\n\
+         #else\n\
+         \x20   return 0;\n\
+         #endif\n\
+         }}\n\n\
+         static void pyr_mtl_native_batch_begin(void) {{\n\
+         #ifdef __APPLE__\n\
+         \x20   pyr_mtl_init();\n\
+         \x20   if (pyr_mtl_available) {{\n\
+         \x20       PyrMtlThreadBatch *tb = pyr_mtl_get_tls(1);\n\
+         \x20       if (tb) tb->depth++;\n\
+         \x20   }}\n\
+         #endif\n\
+         }}\n\n\
+         static void pyr_mtl_native_batch_end(void) {{\n\
+         #ifdef __APPLE__\n\
+         \x20   if (pyr_mtl_available) {{\n\
+         \x20       PyrMtlThreadBatch *tb = pyr_mtl_get_tls(0);\n\
+         \x20       if (tb) {{\n\
+         \x20           if (tb->depth > 0) tb->depth--;\n\
+         \x20           if (tb->depth == 0) {{\n\
+         \x20               @autoreleasepool {{ pyr_mtl_thread_batch_flush(tb); }}\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         #endif\n\
+         }}\n\n\
+         static void pyr_mtl_native_get_info(nytro_gpu_info_t *info) {{\n\
+         \x20   if (!info) return;\n\
+         \x20   pyr_mtl_init();\n\
+         \x20   memset(info, 0, sizeof(*info));\n\
+         \x20   info->available = pyr_mtl_available;\n\
+         \x20   info->backend = \"metal\";\n\
+         \x20   info->device = pyr_mtl_device_name;\n\
+         \x20   info->last_error = pyr_mtl_last_error;\n\
+         \x20   info->shader_sha256 = PYR_MTL_SHA256;\n\
+         \x20   info->shader_bytes = PYR_MTL_BYTES;\n\
+         \x20   info->dispatches = PYR_MTL_LOAD(pyr_mtl_dispatches);\n\
+         \x20   info->cpu_fallbacks = PYR_MTL_LOAD(pyr_mtl_cpu_fallbacks);\n\
+         \x20   info->zero_copy_binds = PYR_MTL_LOAD(pyr_mtl_zero_copy_binds);\n\
+         #ifdef __APPLE__\n\
+         \x20   pthread_mutex_lock(&pyr_mtl_pin_mu);\n\
+         \x20   info->pinned_buffers = (uint64_t)pyr_mtl_pins_n;\n\
+         \x20   uint64_t _pb = 0;\n\
+         \x20   for (int i = 0; i < pyr_mtl_pins_n; i++) _pb += (uint64_t)pyr_mtl_pins[i].byte_len;\n\
+         \x20   info->pinned_bytes = _pb;\n\
+         \x20   pthread_mutex_unlock(&pyr_mtl_pin_mu);\n\
+         #endif\n\
+         \x20   info->batch_commits = PYR_MTL_LOAD(pyr_mtl_batch_commits);\n\
+         \x20   info->graphs_supported = 0;\n\
+         \x20   info->kernel_count = {n_gpu};\n\
+         }}\n\
+         #endif /* NYTRO_NATIVE_NO_PYTHON */\n"
     );
 
     let _ = module;
