@@ -15,8 +15,8 @@ use std::time::Instant;
 use nytro_checker::sha256::sha256_hex;
 use nytro_checker::verify_certificate;
 use nytro_cli::{
-    CodegenBackend, compile_python_file_with_options, detect_python_include, detect_runtime_lib,
-    frontend, vm,
+    CodegenBackend, compile_native_library, compile_python_file_with_options,
+    detect_python_include, detect_runtime_lib, frontend, vm,
 };
 
 fn main() {
@@ -26,7 +26,7 @@ fn main() {
     }
     if args.len() < 2 || args[0] == "-h" || args[0] == "--help" {
         eprintln!(
-            "Usage:\n  nytro verify <file.py> [--out-dir <dir>]\n  nytro build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda] [--runtime-lib <path>] [--python-include <dir>]\n  nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  nytro bundle <build_dir>/<module>\n  nytro lsp"
+            "Usage:\n  nytro verify <file.py> [--out-dir <dir>]\n  nytro build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda] [--strict-fp] [--emit-c-lib] [--emit-rust-crate] [--runtime-lib <path>] [--python-include <dir>]\n  nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  nytro bundle <build_dir>/<module>\n  nytro lsp"
         );
         process::exit(1);
     }
@@ -62,6 +62,8 @@ fn main() {
     let mut strict_fp = env::var("NYTRO_STRICT_FP")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
+    let mut emit_c_lib = false;
+    let mut emit_rust_crate = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -88,6 +90,12 @@ fn main() {
             "--strict-fp" => {
                 strict_fp = true;
             }
+            "--emit-c-lib" => {
+                emit_c_lib = true;
+            }
+            "--emit-rust-crate" => {
+                emit_rust_crate = true;
+            }
             other => {
                 eprintln!("Unknown flag `{other}`");
                 process::exit(2);
@@ -97,6 +105,41 @@ fn main() {
     }
 
     let t0 = Instant::now();
+    if !verify_only && (emit_c_lib || emit_rust_crate) {
+        match compile_native_library(&input_py, &out_dir, strict_fp, emit_rust_crate) {
+            Ok(rep) => {
+                let ms = t0.elapsed().as_millis();
+                println!(
+                    "BUILT NATIVE LIB `{}` [zero-python c11/c++20{}]: {} obligations proved & self-checked (strict_fp={}) | sha256={}..{} ({ms} ms)\n  header:   {}\n  static:   {} (sha256={}..{})\n  shared:   {} (sha256={}..{})\n  cmake:    {}\n  manifest: {}\n  pyrcert:  {}\n  pyvir:    {}",
+                    rep.module_name,
+                    if rep.rust_crate_dir.is_some() { "+rust" } else { "" },
+                    rep.obligations_verified,
+                    rep.strict_fp,
+                    &rep.pyvir_sha256[..12],
+                    &rep.pyvir_sha256[52..],
+                    rep.header_path.display(),
+                    rep.static_lib_path.display(),
+                    &rep.static_lib_sha256[..12],
+                    &rep.static_lib_sha256[52..],
+                    rep.shared_lib_path.display(),
+                    &rep.shared_lib_sha256[..12],
+                    &rep.shared_lib_sha256[52..],
+                    rep.cmake_path.display(),
+                    rep.manifest_path.display(),
+                    rep.cert_path.display(),
+                    rep.pyvir_path.display(),
+                );
+                if let Some(rs_dir) = &rep.rust_crate_dir {
+                    println!("  rust:     {}", rs_dir.display());
+                }
+                return;
+            }
+            Err(e) => {
+                eprintln!("NYTRO REJECTED `{}`:\n{e}", input_py.display());
+                process::exit(1);
+            }
+        }
+    }
     let rt_path = if !verify_only && backend == CodegenBackend::Rust {
         runtime_lib.unwrap_or_else(detect_runtime_lib)
     } else {

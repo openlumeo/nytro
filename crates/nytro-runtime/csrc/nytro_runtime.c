@@ -35,7 +35,11 @@
 
 #ifdef NYTRO_EMBEDDED_RUNTIME
 #define PYR_RT_API static
+#ifdef NYTRO_NATIVE_NO_PYTHON
+typedef ptrdiff_t pyr_ssize_t;
+#else
 typedef Py_ssize_t pyr_ssize_t;
+#endif
 #elif defined(_WIN32)
 #define PYR_RT_API
 typedef ptrdiff_t pyr_ssize_t;
