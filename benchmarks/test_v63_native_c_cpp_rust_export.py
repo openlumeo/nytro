@@ -35,6 +35,10 @@ sys.path.insert(0, str(ROOT / "python"))
 import nytro  # noqa: E402
 from nytro import MutSlice, Slice, f64, i64, prange, requires, verified  # noqa: E402
 from nytro.native_export import export_native_lib  # noqa: E402
+from nytro.translation_validation import (  # noqa: E402
+    TranslationValidationError,
+    validate_pyvir_to_c11,
+)
 
 QUANT_DESK_PY = '''
 from nytro import Slice, MutSlice, f64, i64, Tuple, requires, prange, verified
@@ -606,7 +610,75 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         assert bnd.returncode == 0, f"Import boundary check failed:\n{bnd.stderr}\n{bnd.stdout}"
         print(f"  PASS: {bnd.stdout.strip()}")
 
-    print("\nALL 6/6 P0 ZERO-PYTHON NATIVE C11 / C++20 / RUST EXPORT GATES PASSED!")
+        # ------------------------------------------------------------------
+        # Gate 7: Direct Z3 PyVIR -> `_native.c` Translation Validation + `nytro-mcp` Native Build
+        # ------------------------------------------------------------------
+        print("[Gate 7/7] Direct Z3 Translation Validation on `quant_desk_native.c` + `nytro-mcp` native export...")
+        native_c_path = out_dir / "quant_desk_native.c"
+        assert native_c_path.is_file(), "quant_desk_native.c missing"
+        if shutil.which("z3"):
+            tv_rep = validate_pyvir_to_c11(str(pyvir_path), str(native_c_path))
+            assert tv_rep.functions_validated == 4, f"Expected 4 funcs validated, got {tv_rep.functions_validated}"
+            assert tv_rep.expressions_proved_unsat >= 10, f"Expected >=10 VCs proved unsat, got {tv_rep.expressions_proved_unsat}"
+            # Red-team: tamper 1 operator in `_native.c` (`*` -> `+` in pretrade_check notional) -> MUST catch!
+            orig_c = native_c_path.read_text(encoding="utf-8")
+            tampered_c = orig_c.replace("((price_ticks) * (qty))", "((price_ticks) + (qty))", 1)
+            assert tampered_c != orig_c, "Could not locate pretrade_check notional expression in _native.c"
+            tampered_c_path = tmp / "quant_desk_native_tampered.c"
+            tampered_c_path.write_text(tampered_c, encoding="utf-8")
+            caught_tv = False
+            try:
+                validate_pyvir_to_c11(str(pyvir_path), str(tampered_c_path))
+            except TranslationValidationError as exc:
+                caught_tv = "TRANSLATION_MISMATCH" in str(exc)
+            assert caught_tv, "Z3 TV failed to catch 1-op tamper in quant_desk_native.c!"
+            tv_msg = f"Z3 TV `_native.c`: {tv_rep.functions_validated} funcs, {tv_rep.expressions_proved_unsat} VCs unsat + 1-op tamper caught"
+        else:
+            tv_msg = "Z3 absent on host (skipped TV)"
+
+        # Live JSON-RPC `nytro-mcp` -> `nytro_build(emit_c_lib=True, emit_rust_crate=True, strict_fp=True)`
+        mcp_bin = nytro._bin_path("nytro-mcp")
+        mcp_out = tmp / "mcp_native_out"
+        req_lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "v63-test", "version": "1.0"}}}),
+            json.dumps({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "nytro_build",
+                    "arguments": {
+                        "file_path": str(src_py),
+                        "out_dir": str(mcp_out),
+                        "strict_fp": True,
+                        "emit_c_lib": True,
+                        "emit_rust_crate": True,
+                    },
+                },
+            }),
+        ]
+        mcp_proc = subprocess.run(
+            [mcp_bin],
+            input="\n".join(req_lines) + "\n",
+            capture_output=True,
+            text=True,
+        )
+        assert mcp_proc.returncode == 0, f"nytro-mcp failed:\n{mcp_proc.stderr}\n{mcp_proc.stdout}"
+        responses = [json.loads(ln) for ln in mcp_proc.stdout.splitlines() if ln.strip()]
+        build_resp = next(r for r in responses if r.get("id") == 2)
+        assert not build_resp["result"].get("isError"), f"nytro_build MCP error: {build_resp}"
+        mcp_payload = json.loads(build_resp["result"]["content"][0]["text"])
+        assert mcp_payload["status"] == "BUILT_NATIVE"
+        assert mcp_payload["python_dependency"] is False
+        assert mcp_payload["strict_fp"] is True
+        assert Path(mcp_payload["header_path"]).is_file()
+        assert Path(mcp_payload["static_lib_path"]).is_file()
+        assert Path(mcp_payload["shared_lib_path"]).is_file()
+        assert Path(mcp_payload["rust_crate_dir"]).is_dir()
+        assert mcp_payload["pyvir_sha256"] == manifest["pyvir_sha256"]
+        print(f"  PASS: {tv_msg} | `nytro-mcp` `nytro_build(emit_c_lib, emit_rust_crate)` verified")
+
+    print("\nALL 7/7 P0 ZERO-PYTHON NATIVE C11 / C++20 / RUST EXPORT GATES PASSED!")
 
 
 if __name__ == "__main__":
