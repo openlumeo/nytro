@@ -190,7 +190,7 @@
     },
     {
       "name": "nytro_build",
-      "description": "No-Proof-No-Binary builder: verify, anti-gaming audit, check cert, and compile either a CPython abi3 .abi3.so extension (C11, Apple Metal, NVIDIA CUDA PTX, or Rust) or a standalone zero-Python C11/C++20 static+shared library and optional safe Rust crate (`emit_c_lib` / `emit_rust_crate`). Accepts `source` or `file_path`.",
+      "description": "No-Proof-No-Binary builder: verify, anti-gaming audit, check cert, and compile either a CPython abi3 .abi3.so extension (C11, Apple Metal, NVIDIA CUDA PTX, or Rust) or a standalone zero-Python C11/C++20 static+shared library and optional safe Rust crate (`emit_c_lib` / `emit_rust_crate` / `hard_realtime` / `emit_header_only`). Accepts `source` or `file_path`.",
       "annotations": {
         "readOnlyHint": false,
         "idempotentHint": true
@@ -231,6 +231,14 @@
           "emit_rust_crate": {
             "type": "boolean",
             "description": "Emit a self-contained zero-dependency safe Rust crate wrapping the verified zero-Python static library"
+          },
+          "hard_realtime": {
+            "type": "boolean",
+            "description": "Enable zero-malloc, zero-realloc, zero-lazy-thread-spawn hard-realtime HFT mode (NYTRO_HARD_REALTIME)"
+          },
+          "emit_header_only": {
+            "type": "boolean",
+            "description": "Emit a self-contained single-header inline C11/C++20 hot-path header (<mod>_inline.hpp) with zero cross-TU call overhead"
           },
           "runtime_lib": {
             "type": "string"

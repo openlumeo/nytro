@@ -42,8 +42,15 @@
 typedef volatile char pyr_atomic_u8_t;
 typedef volatile long pyr_atomic_i32_t;
 typedef volatile long long pyr_atomic_i64_t;
+typedef volatile long long pyr_atomic_u64_t;
 static inline void pyr_atomic_init_i64(pyr_atomic_i64_t *p, int64_t v) { *p = (long long)v; }
 static inline void pyr_atomic_init_i32(pyr_atomic_i32_t *p, int v) { *p = (long)v; }
+static inline uint64_t pyr_atomic_load_u64_acq(pyr_atomic_u64_t *p) {
+    return (uint64_t)InterlockedOr64(p, 0);
+}
+static inline void pyr_atomic_store_u64_rel(pyr_atomic_u64_t *p, uint64_t v) {
+    InterlockedExchange64(p, (long long)v);
+}
 static inline int pyr_atomic_cas_u8_acq(pyr_atomic_u8_t *p, uint8_t *expected, uint8_t desired) {
     char prev = _InterlockedCompareExchange8(p, (char)desired, (char)(*expected));
     if ((uint8_t)prev == *expected) return 1;
@@ -81,8 +88,15 @@ static inline unsigned pyr_ctz64(uint64_t mask) {
 typedef atomic_uint_fast8_t pyr_atomic_u8_t;
 typedef atomic_int pyr_atomic_i32_t;
 typedef atomic_int_least64_t pyr_atomic_i64_t;
+typedef atomic_uint_least64_t pyr_atomic_u64_t;
 static inline void pyr_atomic_init_i64(pyr_atomic_i64_t *p, int64_t v) { atomic_init(p, v); }
 static inline void pyr_atomic_init_i32(pyr_atomic_i32_t *p, int v) { atomic_init(p, v); }
+static inline uint64_t pyr_atomic_load_u64_acq(pyr_atomic_u64_t *p) {
+    return (uint64_t)atomic_load_explicit(p, memory_order_acquire);
+}
+static inline void pyr_atomic_store_u64_rel(pyr_atomic_u64_t *p, uint64_t v) {
+    atomic_store_explicit(p, (uint_least64_t)v, memory_order_release);
+}
 static inline int pyr_atomic_cas_u8_acq(pyr_atomic_u8_t *p, uint8_t *expected, uint8_t desired) {
     uint_fast8_t exp = (uint_fast8_t)(*expected);
     int ok = atomic_compare_exchange_weak_explicit(p, &exp, (uint_fast8_t)desired, memory_order_acquire, memory_order_relaxed);
@@ -139,7 +153,11 @@ typedef ssize_t pyr_ssize_t;
 
 #define PYR_NUM_SHARDS 64u
 #define PYR_BUCKET_SHIFT 21u
+#ifdef NYTRO_HARD_REALTIME
+#define PYR_INLINE_SLOTS 64u
+#else
 #define PYR_INLINE_SLOTS 16u
+#endif
 
 typedef struct {
     uintptr_t lo;
@@ -151,9 +169,11 @@ typedef struct {
 typedef struct {
     PyrBorrowEntry inline_slots[PYR_INLINE_SLOTS];
     size_t inline_len;
+#ifndef NYTRO_HARD_REALTIME
     PyrBorrowEntry *overflow;
     size_t overflow_len;
     size_t overflow_cap;
+#endif
 } PyrShardInner;
 
 typedef struct {
@@ -206,12 +226,14 @@ static inline bool pyr_inner_has_conflict(
             return true;
         }
     }
+#ifndef NYTRO_HARD_REALTIME
     for (size_t i = 0; i < in->overflow_len; i++) {
         const PyrBorrowEntry *e = &in->overflow[i];
         if (pyr_entry_overlaps(e, lo, hi) && (is_mut || e->is_mut)) {
             return true;
         }
     }
+#endif
     return false;
 }
 
@@ -226,6 +248,7 @@ static inline bool pyr_inner_insert(
                 return true;
             }
         }
+#ifndef NYTRO_HARD_REALTIME
         for (size_t i = 0; i < in->overflow_len; i++) {
             PyrBorrowEntry *e = &in->overflow[i];
             if (!e->is_mut && e->lo == lo && e->hi == hi) {
@@ -233,6 +256,7 @@ static inline bool pyr_inner_insert(
                 return true;
             }
         }
+#endif
     }
     PyrBorrowEntry entry;
     entry.lo = lo;
@@ -244,6 +268,10 @@ static inline bool pyr_inner_insert(
         in->inline_slots[in->inline_len++] = entry;
         return true;
     }
+#ifdef NYTRO_HARD_REALTIME
+    /* Hard real-time mode: strictly zero malloc/realloc on hot path! */
+    return false;
+#else
     if (in->overflow_len == in->overflow_cap) {
         size_t new_cap = in->overflow_cap == 0 ? 16 : in->overflow_cap * 2;
         PyrBorrowEntry *nb = (PyrBorrowEntry *)realloc(in->overflow, new_cap * sizeof(PyrBorrowEntry));
@@ -253,6 +281,7 @@ static inline bool pyr_inner_insert(
     }
     in->overflow[in->overflow_len++] = entry;
     return true;
+#endif
 }
 
 static inline void pyr_inner_remove(
@@ -271,6 +300,7 @@ static inline void pyr_inner_remove(
             return;
         }
     }
+#ifndef NYTRO_HARD_REALTIME
     for (size_t i = 0; i < in->overflow_len; i++) {
         PyrBorrowEntry *e = &in->overflow[i];
         if (e->lo == lo && e->hi == hi && e->is_mut == mut_flag) {
@@ -283,6 +313,7 @@ static inline void pyr_inner_remove(
             return;
         }
     }
+#endif
 }
 
 static inline uint64_t pyr_touched_shard_mask(uintptr_t lo, uintptr_t hi) {
@@ -601,6 +632,7 @@ PYR_RT_API int32_t nytro_strided_guard(
 
 typedef void (*PyrParFn)(int64_t chunk_start, int64_t chunk_end, void *ctx);
 
+#ifndef NYTRO_HARD_REALTIME
 #define PYR_MAX_THREADS 32
 
 typedef struct {
@@ -783,6 +815,32 @@ static void pyr_pool_init(void) {
     }
 }
 #endif
+#endif /* !NYTRO_HARD_REALTIME */
+
+#ifdef NYTRO_HARD_REALTIME
+PYR_RT_API void nytro_runtime_pool_warmup(void) {}
+
+PYR_RT_API void nytro_parallel_for(
+    int64_t start,
+    int64_t end,
+    int64_t step,
+    int64_t align,
+    PyrParFn fn,
+    void *ctx
+) {
+    (void)align;
+    if (end <= start || step <= 0) return;
+    /* Hard real-time mode: deterministic zero-jitter inline execution on caller's pinned core (0 thread spawns!) */
+    fn(start, end, ctx);
+}
+#else
+PYR_RT_API void nytro_runtime_pool_warmup(void) {
+#ifdef _WIN32
+    InitOnceExecuteOnce(&pyr_pool_once, pyr_pool_init_win, NULL, NULL);
+#else
+    pthread_once(&pyr_pool_once, pyr_pool_init);
+#endif
+}
 
 PYR_RT_API void nytro_parallel_for(
     int64_t start,
@@ -800,11 +858,7 @@ PYR_RT_API void nytro_parallel_for(
         return;
     }
 
-#ifdef _WIN32
-    InitOnceExecuteOnce(&pyr_pool_once, pyr_pool_init_win, NULL, NULL);
-#else
-    pthread_once(&pyr_pool_once, pyr_pool_init);
-#endif
+    nytro_runtime_pool_warmup();
     int nt = pyr_pool.n_threads;
     int64_t total_units = (total_iters + align - 1) / align;
     if (nt <= 1 || total_units <= 1) {
@@ -888,3 +942,4 @@ PYR_RT_API void nytro_parallel_for(
     pthread_mutex_unlock(&pyr_pool.dispatch_mu);
 #endif
 }
+#endif /* NYTRO_HARD_REALTIME */

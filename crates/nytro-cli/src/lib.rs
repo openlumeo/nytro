@@ -631,10 +631,12 @@ pub struct NativeBuildReport {
     pub obligations_verified: usize,
     pub simd_loops_certified: usize,
     pub strict_fp: bool,
+    pub hard_realtime: bool,
     pub pyvir_path: PathBuf,
     pub cert_path: PathBuf,
     pub smt2_path: PathBuf,
     pub header_path: PathBuf,
+    pub inline_header_path: Option<PathBuf>,
     pub c_source_path: PathBuf,
     pub static_lib_path: PathBuf,
     pub shared_lib_path: PathBuf,
@@ -677,6 +679,27 @@ pub fn compile_native_library_with_backend(
     strict_fp: bool,
     emit_rust_crate: bool,
     backend: CodegenBackend,
+) -> Result<NativeBuildReport, String> {
+    compile_native_library_with_options(
+        input_py,
+        out_dir,
+        strict_fp,
+        emit_rust_crate,
+        backend,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn compile_native_library_with_options(
+    input_py: &Path,
+    out_dir: &Path,
+    strict_fp: bool,
+    emit_rust_crate: bool,
+    backend: CodegenBackend,
+    hard_realtime: bool,
+    emit_header_only: bool,
 ) -> Result<NativeBuildReport, String> {
     let gpu_backend = match backend {
         CodegenBackend::Cuda => codegen_c_native::NativeGpuBackend::Cuda,
@@ -801,7 +824,7 @@ pub fn compile_native_library_with_backend(
         gpu_backend,
     );
     let cert_sha256 = nytro_checker::sha256::sha256_hex(verified.pyrcert_text.as_bytes());
-    let c_src = codegen_c_native::emit_native_c_source_with_gpu(
+    let c_src = codegen_c_native::emit_native_c_source_with_options(
         &module,
         &verified.pyvir_sha256,
         &cert_sha256,
@@ -809,7 +832,22 @@ pub fn compile_native_library_with_backend(
         &c_kernels,
         gpu_backend,
         gpu_runtime.as_deref(),
+        hard_realtime,
     );
+    let inline_header_path = if emit_header_only {
+        let inl_src = codegen_c_native::emit_native_inline_header(
+            &module,
+            &verified.pyvir_sha256,
+            &cert_sha256,
+            strict_fp,
+            &c_kernels,
+        );
+        let inl_path = out_dir.join(format!("{module_name}_inline.hpp"));
+        fs::write(&inl_path, &inl_src).map_err(|e| e.to_string())?;
+        Some(inl_path)
+    } else {
+        None
+    };
     let cmake_src = codegen_c_native::emit_cmake_lists_with_gpu(&module, gpu_backend);
     let pc_src = codegen_c_native::emit_pkg_config_with_gpu(
         &module,
@@ -1083,6 +1121,10 @@ pub fn compile_native_library_with_backend(
         Some(p) => format!("\"{}\"", p.file_name().and_then(|s| s.to_str()).unwrap_or("")),
         None => "null".to_string(),
     };
+    let inline_header_json = match &inline_header_path {
+        Some(p) => format!("\"{}\"", p.file_name().and_then(|s| s.to_str()).unwrap_or("")),
+        None => "null".to_string(),
+    };
     let static_lib_name = static_lib_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -1100,6 +1142,7 @@ pub fn compile_native_library_with_backend(
          \x20 \"toolchain\": \"{toolchain}\",\n\
          \x20 \"python_dependency\": false,\n\
          \x20 \"strict_fp\": {strict_fp},\n\
+         \x20 \"hard_realtime\": {hard_realtime},\n\
          \x20 \"obligations_verified\": {},\n\
          \x20 \"functions\": [{}],\n\
          \x20 \"gpu_kernels\": [{}],\n\
@@ -1108,6 +1151,7 @@ pub fn compile_native_library_with_backend(
          \x20 \"pyrcert_sha256\": \"{cert_sha256}\",\n\
          \x20 \"header\": \"{module_name}.h\",\n\
          \x20 \"header_sha256\": \"{header_sha256}\",\n\
+         \x20 \"inline_header\": {inline_header_json},\n\
          \x20 \"static_lib\": \"{static_lib_name}\",\n\
          \x20 \"static_lib_sha256\": \"{static_lib_sha256}\",\n\
          \x20 \"shared_lib\": \"{shared_lib_name}\",\n\
@@ -1133,10 +1177,12 @@ pub fn compile_native_library_with_backend(
         obligations_verified: verified.total_obligations,
         simd_loops_certified: effective_simd_loops.len(),
         strict_fp,
+        hard_realtime,
         pyvir_path,
         cert_path,
         smt2_path,
         header_path,
+        inline_header_path,
         c_source_path,
         static_lib_path,
         shared_lib_path,
