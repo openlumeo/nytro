@@ -157,5 +157,7 @@ jobs:
       - name: Build Nytro CLI + TCB Checker + MCP Server on Windows MSVC
         run: cargo build --release --workspace --locked
 
-      - name: Run full 8-gate Windows MSVC native .lib/.dll + C++20 SoA + Rust crate test
-        run: python benchmarks/test_v63_native_c_cpp_rust_export.py
+      - name: Run full 9-gate P0 + 5-gate P1 Windows MSVC native .lib/.dll + C++20 SoA/Structs + Rust crate tests
+        run: |
+          python benchmarks/test_v63_native_c_cpp_rust_export.py
+          python benchmarks/test_v64_verified_structs_hft_state.py

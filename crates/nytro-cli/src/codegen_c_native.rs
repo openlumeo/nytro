@@ -11,7 +11,7 @@
 
 use std::fmt::Write;
 
-use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Ty, UnaryOp};
+use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, StructDef, StructParamGroup, Ty, UnaryOp};
 
 const EMBEDDED_C11_RUNTIME: &str = include_str!("../../nytro-runtime/csrc/nytro_runtime.c");
 
@@ -141,6 +141,9 @@ pub fn emit_native_c_header_with_gpu(
         );
     }
 
+    // Verified `#[repr(C)]` C11 structs (`@verified_struct` / `@dataclass`)
+    emit_c11_struct_typedefs(&mut out, &m, &module.structs);
+
     let _ = writeln!(&mut out, "#ifdef __cplusplus\nextern \"C\" {{\n#endif\n");
 
     // Provenance, tamper verification & O(1) read-only buffer attestation API
@@ -199,7 +202,7 @@ pub fn emit_native_c_header_with_gpu(
         );
     }
 
-    // Exported verified kernel declarations + C11 SoA + Zero-Lock Hard-Realtime (`_rt`) bindings
+    // Exported verified kernel declarations + C11 SoA + Zero-Lock Hard-Realtime (`_rt`) + Struct/Stateful bindings
     for f in &module.functions {
         let sig = native_c_signature(&m, f);
         let sig_rt = native_c_signature_suffix(&m, f, "_rt");
@@ -207,6 +210,9 @@ pub fn emit_native_c_header_with_gpu(
         let _ = writeln!(&mut out, "NYTRO_API {sig_rt};");
         if has_soa_1d_columns(f) {
             emit_c11_soa_decl(&mut out, &m, f);
+        }
+        if has_struct_abi(f) {
+            emit_c11_struct_fn_decls(&mut out, &m, f, &module.structs);
         }
     }
 
@@ -220,6 +226,14 @@ pub fn emit_native_c_header_with_gpu(
     let _ = writeln!(&mut out, "#include <string_view>");
     let _ = writeln!(&mut out, "#include <tuple>\n");
     let _ = writeln!(&mut out, "namespace nytro::{m} {{\n");
+    for sd in &module.structs {
+        let st_c = c11_struct_type(&m, &sd.name);
+        let st_cpp = c_ident(&sd.name);
+        let _ = writeln!(&mut out, "using {st_cpp} = ::{st_c};");
+    }
+    if !module.structs.is_empty() {
+        let _ = writeln!(&mut out);
+    }
     let _ = writeln!(
         &mut out,
         "inline std::string_view pyvir_sha256() noexcept {{ return ::{m}_pyvir_sha256(); }}\n\
@@ -386,6 +400,9 @@ pub fn emit_native_c_header_with_gpu(
         if has_soa_1d_columns(f) {
             emit_cpp20_soa_wrapper(&mut out, &m, f, "");
         }
+        if has_struct_abi(f) {
+            emit_cpp20_struct_wrappers(&mut out, &m, f, &module.structs, "");
+        }
     }
 
     // Zero-Lock Hard-Realtime C++20 namespace (`nytro::<mod>::rt::*`):
@@ -395,6 +412,9 @@ pub fn emit_native_c_header_with_gpu(
         emit_cpp20_wrapper(&mut out, &m, f, "_rt");
         if has_soa_1d_columns(f) {
             emit_cpp20_soa_rt_overload(&mut out, &m, f);
+        }
+        if has_struct_abi(f) {
+            emit_cpp20_struct_wrappers(&mut out, &m, f, &module.structs, "_rt");
         }
     }
     let _ = writeln!(&mut out, "}} // namespace rt");
@@ -864,12 +884,15 @@ pub fn emit_native_c_source_with_options(
         NativeGpuBackend::Cpu => {}
     }
 
-    // Emit safe C wrappers, zero-lock hard-realtime (`_rt`) wrappers, and C11 SoA wrappers
+    // Emit safe C wrappers, zero-lock hard-realtime (`_rt`) wrappers, C11 SoA & Struct/Stateful wrappers
     for f in &module.functions {
         emit_native_c_wrapper(&mut out, &m, f);
         emit_native_c_rt_wrapper(&mut out, &m, f, false);
         if has_soa_1d_columns(f) {
             emit_c11_soa_impl(&mut out, &m, f);
+        }
+        if has_struct_abi(f) {
+            emit_c11_struct_fn_impls(&mut out, &m, f, &module.structs, false);
         }
     }
 
@@ -927,8 +950,12 @@ pub fn emit_native_inline_header(
          #ifndef NYTRO_F16_T_DEFINED\n\
          #define NYTRO_F16_T_DEFINED\n\
          typedef uint16_t nytro_f16_bits_t;\n\
-         #endif\n\n\
-         #ifdef __cplusplus\n\
+         #endif\n"
+    );
+    emit_c11_struct_typedefs(&mut out, &m, &module.structs);
+    let _ = writeln!(
+        &mut out,
+        "#ifdef __cplusplus\n\
          #  if defined(_MSC_VER)\n\
          #    define NYTRO_INLINE_RESTRICT __restrict\n\
          #  else\n\
@@ -1025,9 +1052,12 @@ pub fn emit_native_inline_header(
         .replace(&format!("static int8_t nytro_inl_{m}_fn_"), &format!("static inline int8_t nytro_inl_{m}_fn_"));
     let _ = writeln!(&mut out, "{inline_kernels}\n");
 
-    // Emit `static inline` zero-lock wrappers for every `@verified` function
+    // Emit `static inline` zero-lock wrappers + struct/stateful mutators for every `@verified` function
     for f in &module.functions {
         emit_native_c_rt_wrapper(&mut out, &m, f, true);
+        if has_struct_abi(f) {
+            emit_c11_struct_fn_impls(&mut out, &m, f, &module.structs, true);
+        }
     }
 
     let _ = writeln!(
@@ -1051,8 +1081,16 @@ pub fn emit_native_inline_header(
          inline constexpr bool strict_fp = {};\n",
         if strict_fp { "true" } else { "false" }
     );
+    for sd in &module.structs {
+        let st_c = c11_struct_type(&m, &sd.name);
+        let st_cpp = c_ident(&sd.name);
+        let _ = writeln!(&mut out, "using {st_cpp} = ::{st_c};");
+    }
     for f in &module.functions {
         emit_cpp20_wrapper(&mut out, &m, f, "_inline");
+        if has_struct_abi(f) {
+            emit_cpp20_struct_wrappers(&mut out, &m, f, &module.structs, "_inline");
+        }
     }
     let _ = writeln!(&mut out, "}} // namespace nytro::{m}::inline_rt");
     let _ = writeln!(&mut out, "#endif /* C++20 */");
@@ -2260,9 +2298,29 @@ pub fn emit_rust_crate_with_gpu(
          \x20       8 => Err(NytroError::Gpu),\n\
          \x20       other => Err(NytroError::Unknown(other)),\n\
          \x20   }}\n\
-         }}\n\n\
-         mod ffi {{\n\
-         \x20   use std::os::raw::{{c_char, c_int, c_void}};\n"
+         }}\n"
+    );
+
+    // Verified `#[repr(C)]` Rust structs (`@verified_struct` / `@dataclass`)
+    for sd in &module.structs {
+        let sname = rs_ident(&sd.name);
+        let _ = writeln!(
+            &mut lib_rs,
+            "#[repr(C)]\n\
+             #[derive(Clone, Copy, Debug, Default, PartialEq)]\n\
+             pub struct {sname} {{"
+        );
+        for (fname, fty) in &sd.fields {
+            let rf = rs_ident(fname);
+            let _ = writeln!(&mut lib_rs, "    pub {rf}: {},", rs_scalar(*fty));
+        }
+        let _ = writeln!(&mut lib_rs, "}}\n");
+    }
+
+    let _ = writeln!(
+        &mut lib_rs,
+        "mod ffi {{\n\
+         \x20   use std::os::raw::{{c_char, c_int, c_void}};"
     );
 
     if gpu != NativeGpuBackend::Cpu {
@@ -2385,6 +2443,9 @@ pub fn emit_rust_crate_with_gpu(
             "        pub fn {m}_{fname}_rt({}) -> c_int;",
             params.join(", ")
         );
+        if has_struct_abi(f) {
+            emit_rust_ffi_struct_decls(&mut lib_rs, &m, f);
+        }
     }
 
     let _ = writeln!(&mut lib_rs, "    }}\n}}\n");
@@ -2526,6 +2587,9 @@ pub fn emit_rust_crate_with_gpu(
         if has_soa_1d_columns(f) {
             emit_rust_soa_wrapper(&mut lib_rs, &m, f, false);
         }
+        if has_struct_abi(f) {
+            emit_rust_struct_wrappers(&mut lib_rs, &m, f, false);
+        }
     }
 
     // Zero-lock Hard-Realtime Rust module (`nytro_<mod>::rt::*`)
@@ -2534,6 +2598,9 @@ pub fn emit_rust_crate_with_gpu(
         emit_rust_safe_wrapper(&mut lib_rs, &m, f, "_rt", "ffi::");
         if has_soa_1d_columns(f) {
             emit_rust_soa_wrapper(&mut lib_rs, &m, f, true);
+        }
+        if has_struct_abi(f) {
+            emit_rust_struct_wrappers(&mut lib_rs, &m, f, true);
         }
     }
     let _ = writeln!(&mut lib_rs, "}}");
@@ -2811,6 +2878,703 @@ fn emit_rust_soa_wrapper(out: &mut String, mod_ident: &str, f: &Function, in_rt_
 
 fn native_c_signature(mod_ident: &str, f: &Function) -> String {
     native_c_signature_suffix(mod_ident, f, "")
+}
+
+// =========================================================================
+// Verified `#[repr(C)]` Structs & Stateful Tick-by-Tick (`_inplace`) Emitters
+// =========================================================================
+
+fn snake_ident(name: &str) -> String {
+    let mut out = String::new();
+    let mut prev_lower_or_digit = false;
+    for ch in name.chars() {
+        if ch.is_ascii_uppercase() {
+            if prev_lower_or_digit && !out.is_empty() && !out.ends_with('_') {
+                out.push('_');
+            }
+            out.push(ch.to_ascii_lowercase());
+            prev_lower_or_digit = false;
+        } else if ch == '-' {
+            out.push('_');
+            prev_lower_or_digit = false;
+        } else {
+            out.push(ch);
+            prev_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        }
+    }
+    c_ident(&out)
+}
+
+fn c11_struct_type(mod_ident: &str, struct_name: &str) -> String {
+    format!("{mod_ident}_{}_t", snake_ident(struct_name))
+}
+
+fn has_struct_abi(f: &Function) -> bool {
+    !f.struct_params.is_empty() || f.ret_struct.is_some()
+}
+
+fn inplace_state_group(f: &Function) -> Option<&StructParamGroup> {
+    let first = f.struct_params.first()?;
+    if first.start_param_idx == 0 && f.ret_struct.as_deref() == Some(first.struct_name.as_str()) {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+fn find_struct_def<'a>(structs: &'a [StructDef], name: &str) -> Option<&'a StructDef> {
+    structs.iter().find(|s| s.name == name)
+}
+
+fn emit_c11_struct_typedefs(out: &mut String, mod_ident: &str, structs: &[StructDef]) {
+    for sd in structs {
+        let snake = snake_ident(&sd.name);
+        let c_ty = c11_struct_type(mod_ident, &sd.name);
+        let guard = format!(
+            "NYTRO_STRUCT_{}_{}_DEFINED",
+            mod_ident.to_ascii_uppercase(),
+            snake.to_ascii_uppercase()
+        );
+        let _ = writeln!(out, "#ifndef {guard}\n#define {guard}\ntypedef struct {{");
+        for (fname, fty) in &sd.fields {
+            let cf = c_ident(fname);
+            let _ = writeln!(out, "    {} {cf};", c_public_scalar(*fty));
+        }
+        let _ = writeln!(out, "}} {c_ty};\n#endif\n");
+    }
+}
+
+/// Build the C parameter list for the typed struct wrapper (`_s` / `_s_rt` / `_s_inline`)
+/// or transactional in-place mutator (`_inplace` / `_inplace_rt` / `_inplace_inline`).
+fn build_c_struct_sig_params(
+    mod_ident: &str,
+    f: &Function,
+    inplace: bool,
+) -> Vec<String> {
+    let mut params = Vec::new();
+    let mut idx = 0usize;
+    while idx < f.params.len() {
+        if let Some(grp) = f.struct_params.iter().find(|g| g.start_param_idx == idx) {
+            let c_ty = c11_struct_type(mod_ident, &grp.struct_name);
+            let pname = c_ident(&grp.param_name);
+            if inplace && idx == 0 {
+                params.push(format!("{c_ty} *{pname}"));
+            } else {
+                params.push(format!("const {c_ty} *{pname}"));
+            }
+            idx += grp.field_count;
+            continue;
+        }
+        let p = &f.params[idx];
+        let pname = c_ident(&p.name);
+        match p.ty {
+            Ty::Slice(e) => {
+                params.push(format!("const {} *{pname}_ptr", c_public_elem(e)));
+                params.push(format!("size_t {pname}_len"));
+            }
+            Ty::MutSlice(e) => {
+                params.push(format!("{} *{pname}_ptr", c_public_elem(e)));
+                params.push(format!("size_t {pname}_len"));
+            }
+            Ty::Slice2D(e) => {
+                params.push(format!("const {} *{pname}_ptr", c_public_elem(e)));
+                params.push(format!("size_t {pname}_rows"));
+                params.push(format!("size_t {pname}_cols"));
+            }
+            Ty::MutSlice2D(e) => {
+                params.push(format!("{} *{pname}_ptr", c_public_elem(e)));
+                params.push(format!("size_t {pname}_rows"));
+                params.push(format!("size_t {pname}_cols"));
+            }
+            Ty::Slice3D(e) => {
+                params.push(format!("const {} *{pname}_ptr", c_public_elem(e)));
+                params.push(format!("size_t {pname}_d0"));
+                params.push(format!("size_t {pname}_d1"));
+                params.push(format!("size_t {pname}_d2"));
+            }
+            Ty::MutSlice3D(e) => {
+                params.push(format!("{} *{pname}_ptr", c_public_elem(e)));
+                params.push(format!("size_t {pname}_d0"));
+                params.push(format!("size_t {pname}_d1"));
+                params.push(format!("size_t {pname}_d2"));
+            }
+            Ty::Void => {}
+            t => params.push(format!("{} {pname}", c_public_scalar(t))),
+        }
+        idx += 1;
+    }
+    if !inplace {
+        if let Some(ref rs_name) = f.ret_struct {
+            let c_ty = c11_struct_type(mod_ident, rs_name);
+            params.push(format!("{c_ty} *out_ret"));
+        } else if !f.ret_tuple.is_empty() {
+            for (ridx, &rt) in f.ret_tuple.iter().enumerate() {
+                params.push(format!("{} *out_ret_{ridx}", c_public_scalar(rt)));
+            }
+        } else if f.ret_ty != Ty::Void {
+            params.push(format!("{} *out_ret", c_public_scalar(f.ret_ty)));
+        }
+    }
+    params
+}
+
+fn emit_c11_struct_fn_decls(
+    out: &mut String,
+    mod_ident: &str,
+    f: &Function,
+    _structs: &[StructDef],
+) {
+    let fname = c_ident(&f.name);
+    let s_params = build_c_struct_sig_params(mod_ident, f, false);
+    let s_pstr = if s_params.is_empty() { "void".to_string() } else { s_params.join(", ") };
+    let _ = writeln!(out, "NYTRO_API nytro_status_t {mod_ident}_{fname}_s({s_pstr});");
+    let _ = writeln!(out, "NYTRO_API nytro_status_t {mod_ident}_{fname}_s_rt({s_pstr});");
+    if inplace_state_group(f).is_some() {
+        let inp_params = build_c_struct_sig_params(mod_ident, f, true);
+        let inp_pstr = inp_params.join(", ");
+        let _ = writeln!(out, "NYTRO_API nytro_status_t {mod_ident}_{fname}_inplace({inp_pstr});");
+        let _ = writeln!(out, "NYTRO_API nytro_status_t {mod_ident}_{fname}_inplace_rt({inp_pstr});");
+    }
+}
+
+fn emit_c11_struct_fn_impls(
+    out: &mut String,
+    mod_ident: &str,
+    f: &Function,
+    structs: &[StructDef],
+    inline_mode: bool,
+) {
+    let fname = c_ident(&f.name);
+    let s_params = build_c_struct_sig_params(mod_ident, f, false);
+    let s_pstr = if s_params.is_empty() { "void".to_string() } else { s_params.join(", ") };
+    let suffixes: &[&str] = if inline_mode { &["_inline"] } else { &["", "_rt"] };
+    let qual = if inline_mode { "static inline" } else { "NYTRO_API" };
+
+    for &suf in suffixes {
+        let _ = writeln!(out, "{qual} nytro_status_t {mod_ident}_{fname}_s{suf}({s_pstr}) {{");
+        let mut flat_args = Vec::new();
+        let mut idx = 0usize;
+        while idx < f.params.len() {
+            if let Some(grp) = f.struct_params.iter().find(|g| g.start_param_idx == idx) {
+                let pname = c_ident(&grp.param_name);
+                let _ = writeln!(out, "    if (!{pname}) return NYTRO_ERR_NULL_PTR;");
+                if let Some(sd) = find_struct_def(structs, &grp.struct_name) {
+                    for (field_name, _) in &sd.fields {
+                        flat_args.push(format!("{pname}->{}", c_ident(field_name)));
+                    }
+                }
+                idx += grp.field_count;
+                continue;
+            }
+            let p = &f.params[idx];
+            let pname = c_ident(&p.name);
+            match p.ty {
+                Ty::Slice(_) | Ty::MutSlice(_) => {
+                    flat_args.push(format!("{pname}_ptr"));
+                    flat_args.push(format!("{pname}_len"));
+                }
+                Ty::Slice2D(_) | Ty::MutSlice2D(_) => {
+                    flat_args.push(format!("{pname}_ptr"));
+                    flat_args.push(format!("{pname}_rows"));
+                    flat_args.push(format!("{pname}_cols"));
+                }
+                Ty::Slice3D(_) | Ty::MutSlice3D(_) => {
+                    flat_args.push(format!("{pname}_ptr"));
+                    flat_args.push(format!("{pname}_d0"));
+                    flat_args.push(format!("{pname}_d1"));
+                    flat_args.push(format!("{pname}_d2"));
+                }
+                Ty::Void => {}
+                _ => flat_args.push(pname),
+            }
+            idx += 1;
+        }
+        if let Some(ref rs_name) = f.ret_struct {
+            let _ = writeln!(out, "    if (!out_ret) return NYTRO_ERR_NULL_PTR;");
+            if let Some(sd) = find_struct_def(structs, rs_name) {
+                for (field_name, _) in &sd.fields {
+                    flat_args.push(format!("&out_ret->{}", c_ident(field_name)));
+                }
+            }
+        } else if !f.ret_tuple.is_empty() {
+            for ridx in 0..f.ret_tuple.len() {
+                flat_args.push(format!("out_ret_{ridx}"));
+            }
+        } else if f.ret_ty != Ty::Void {
+            flat_args.push("out_ret".to_string());
+        }
+        let _ = writeln!(
+            out,
+            "    return {mod_ident}_{fname}{suf}({});\n}}\n",
+            flat_args.join(", ")
+        );
+    }
+
+    // Transactional in-place stateful mutator (`*state` only updated on `NYTRO_OK`!)
+    if let Some(grp) = inplace_state_group(f) {
+        let st_c = c11_struct_type(mod_ident, &grp.struct_name);
+        let st_param = c_ident(&grp.param_name);
+        let inp_params = build_c_struct_sig_params(mod_ident, f, true);
+        let inp_pstr = inp_params.join(", ");
+        let mut fwd_args = vec![st_param.clone()];
+        let mut idx = grp.field_count;
+        while idx < f.params.len() {
+            if let Some(g2) = f.struct_params.iter().find(|g| g.start_param_idx == idx) {
+                fwd_args.push(c_ident(&g2.param_name));
+                idx += g2.field_count;
+                continue;
+            }
+            let p = &f.params[idx];
+            let pname = c_ident(&p.name);
+            match p.ty {
+                Ty::Slice(_) | Ty::MutSlice(_) => {
+                    fwd_args.push(format!("{pname}_ptr"));
+                    fwd_args.push(format!("{pname}_len"));
+                }
+                Ty::Slice2D(_) | Ty::MutSlice2D(_) => {
+                    fwd_args.push(format!("{pname}_ptr"));
+                    fwd_args.push(format!("{pname}_rows"));
+                    fwd_args.push(format!("{pname}_cols"));
+                }
+                Ty::Slice3D(_) | Ty::MutSlice3D(_) => {
+                    fwd_args.push(format!("{pname}_ptr"));
+                    fwd_args.push(format!("{pname}_d0"));
+                    fwd_args.push(format!("{pname}_d1"));
+                    fwd_args.push(format!("{pname}_d2"));
+                }
+                Ty::Void => {}
+                _ => fwd_args.push(pname),
+            }
+            idx += 1;
+        }
+        fwd_args.push("&_tmp_next".to_string());
+        for &suf in suffixes {
+            let _ = writeln!(
+                out,
+                "{qual} nytro_status_t {mod_ident}_{fname}_inplace{suf}({inp_pstr}) {{\n\
+                 \x20   if (!{st_param}) return NYTRO_ERR_NULL_PTR;\n\
+                 \x20   {st_c} _tmp_next;\n\
+                 \x20   nytro_status_t _st = {mod_ident}_{fname}_s{suf}({});\n\
+                 \x20   if (_st == NYTRO_OK) *{st_param} = _tmp_next;\n\
+                 \x20   return _st;\n\
+                 }}\n",
+                fwd_args.join(", ")
+            );
+        }
+    }
+}
+
+fn emit_cpp20_struct_wrappers(
+    out: &mut String,
+    mod_ident: &str,
+    f: &Function,
+    _structs: &[StructDef],
+    c_suffix: &str,
+) {
+    let fname = c_ident(&f.name);
+    let mut cpp_params = Vec::new();
+    let mut c_args = Vec::new();
+    let mut span_guards = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < f.params.len() {
+        if let Some(grp) = f.struct_params.iter().find(|g| g.start_param_idx == idx) {
+            let st_c = c11_struct_type(mod_ident, &grp.struct_name);
+            let pname = c_ident(&grp.param_name);
+            cpp_params.push(format!("const ::{st_c} &{pname}"));
+            c_args.push(format!("&{pname}"));
+            idx += grp.field_count;
+            continue;
+        }
+        let p = &f.params[idx];
+        let pname = c_ident(&p.name);
+        match p.ty {
+            Ty::Slice(e) => {
+                cpp_params.push(format!("std::span<const {}> {pname}", c_public_elem(e)));
+                c_args.push(format!("{pname}.data()"));
+                c_args.push(format!("{pname}.size()"));
+            }
+            Ty::MutSlice(e) => {
+                cpp_params.push(format!("std::span<{}> {pname}", c_public_elem(e)));
+                c_args.push(format!("{pname}.data()"));
+                c_args.push(format!("{pname}.size()"));
+            }
+            Ty::Slice2D(e) => {
+                cpp_params.push(format!("std::span<const {}> {pname}", c_public_elem(e)));
+                cpp_params.push(format!("size_t {pname}_rows"));
+                cpp_params.push(format!("size_t {pname}_cols"));
+                span_guards.push(format!(
+                    "    if ({pname}_rows != 0 && {pname}_cols > (static_cast<size_t>(-1) / {pname}_rows)) return NYTRO_ERR_OVERFLOW;\n\
+                     \x20   if ({pname}.size() != {pname}_rows * {pname}_cols) return NYTRO_ERR_PRECONDITION;"
+                ));
+                c_args.push(format!("{pname}.data()"));
+                c_args.push(format!("{pname}_rows"));
+                c_args.push(format!("{pname}_cols"));
+            }
+            Ty::MutSlice2D(e) => {
+                cpp_params.push(format!("std::span<{}> {pname}", c_public_elem(e)));
+                cpp_params.push(format!("size_t {pname}_rows"));
+                cpp_params.push(format!("size_t {pname}_cols"));
+                span_guards.push(format!(
+                    "    if ({pname}_rows != 0 && {pname}_cols > (static_cast<size_t>(-1) / {pname}_rows)) return NYTRO_ERR_OVERFLOW;\n\
+                     \x20   if ({pname}.size() != {pname}_rows * {pname}_cols) return NYTRO_ERR_PRECONDITION;"
+                ));
+                c_args.push(format!("{pname}.data()"));
+                c_args.push(format!("{pname}_rows"));
+                c_args.push(format!("{pname}_cols"));
+            }
+            Ty::Slice3D(e) => {
+                cpp_params.push(format!("std::span<const {}> {pname}", c_public_elem(e)));
+                cpp_params.push(format!("size_t {pname}_d0"));
+                cpp_params.push(format!("size_t {pname}_d1"));
+                cpp_params.push(format!("size_t {pname}_d2"));
+                span_guards.push(format!(
+                    "    if ({pname}_d1 != 0 && {pname}_d2 > (static_cast<size_t>(-1) / {pname}_d1)) return NYTRO_ERR_OVERFLOW;\n\
+                     \x20   size_t _p12_{pname} = {pname}_d1 * {pname}_d2;\n\
+                     \x20   if ({pname}_d0 != 0 && _p12_{pname} > (static_cast<size_t>(-1) / {pname}_d0)) return NYTRO_ERR_OVERFLOW;\n\
+                     \x20   if ({pname}.size() != {pname}_d0 * _p12_{pname}) return NYTRO_ERR_PRECONDITION;"
+                ));
+                c_args.push(format!("{pname}.data()"));
+                c_args.push(format!("{pname}_d0"));
+                c_args.push(format!("{pname}_d1"));
+                c_args.push(format!("{pname}_d2"));
+            }
+            Ty::MutSlice3D(e) => {
+                cpp_params.push(format!("std::span<{}> {pname}", c_public_elem(e)));
+                cpp_params.push(format!("size_t {pname}_d0"));
+                cpp_params.push(format!("size_t {pname}_d1"));
+                cpp_params.push(format!("size_t {pname}_d2"));
+                span_guards.push(format!(
+                    "    if ({pname}_d1 != 0 && {pname}_d2 > (static_cast<size_t>(-1) / {pname}_d1)) return NYTRO_ERR_OVERFLOW;\n\
+                     \x20   size_t _p12_{pname} = {pname}_d1 * {pname}_d2;\n\
+                     \x20   if ({pname}_d0 != 0 && _p12_{pname} > (static_cast<size_t>(-1) / {pname}_d0)) return NYTRO_ERR_OVERFLOW;\n\
+                     \x20   if ({pname}.size() != {pname}_d0 * _p12_{pname}) return NYTRO_ERR_PRECONDITION;"
+                ));
+                c_args.push(format!("{pname}.data()"));
+                c_args.push(format!("{pname}_d0"));
+                c_args.push(format!("{pname}_d1"));
+                c_args.push(format!("{pname}_d2"));
+            }
+            Ty::Void => {}
+            t => {
+                cpp_params.push(format!("{} {pname}", c_public_scalar(t)));
+                c_args.push(pname);
+            }
+        }
+        idx += 1;
+    }
+
+    let mut out_cpp_params = cpp_params.clone();
+    let mut out_c_args = c_args.clone();
+    if let Some(ref rs_name) = f.ret_struct {
+        let st_c = c11_struct_type(mod_ident, rs_name);
+        out_cpp_params.push(format!("::{st_c} &nytro_out_ret"));
+        out_c_args.push("&nytro_out_ret".to_string());
+    } else if !f.ret_tuple.is_empty() {
+        let tuple_tys: Vec<&str> = f.ret_tuple.iter().map(|&t| c_public_scalar(t)).collect();
+        out_cpp_params.push(format!("std::tuple<{}> &nytro_out_ret", tuple_tys.join(", ")));
+        for ridx in 0..f.ret_tuple.len() {
+            out_c_args.push(format!("&std::get<{ridx}>(nytro_out_ret)"));
+        }
+    } else if f.ret_ty != Ty::Void {
+        out_cpp_params.push(format!("{} &nytro_out_ret", c_public_scalar(f.ret_ty)));
+        out_c_args.push("&nytro_out_ret".to_string());
+    }
+
+    let _ = writeln!(
+        out,
+        "inline nytro_status_t {fname}({}) noexcept {{",
+        out_cpp_params.join(", ")
+    );
+    for g in &span_guards {
+        let _ = writeln!(out, "{g}");
+    }
+    let _ = writeln!(
+        out,
+        "    return ::{mod_ident}_{fname}_s{c_suffix}({});\n}}\n",
+        out_c_args.join(", ")
+    );
+
+    // Transactional in-place stateful mutator (`on_tick_inplace(state, ...)`)
+    if let Some(grp) = inplace_state_group(f) {
+        let st_c = c11_struct_type(mod_ident, &grp.struct_name);
+        let pname = c_ident(&grp.param_name);
+        let mut inp_cpp = cpp_params;
+        inp_cpp[0] = format!("::{st_c} &{pname}");
+        let _ = writeln!(
+            out,
+            "inline nytro_status_t {fname}_inplace({}) noexcept {{",
+            inp_cpp.join(", ")
+        );
+        for g in &span_guards {
+            let _ = writeln!(out, "{g}");
+        }
+        let _ = writeln!(
+            out,
+            "    return ::{mod_ident}_{fname}_inplace{c_suffix}({});\n}}\n",
+            c_args.join(", ")
+        );
+    }
+}
+
+fn build_rust_ffi_struct_params(f: &Function, inplace: bool) -> Vec<String> {
+    let mut params = Vec::new();
+    let mut idx = 0usize;
+    while idx < f.params.len() {
+        if let Some(grp) = f.struct_params.iter().find(|g| g.start_param_idx == idx) {
+            let pname = rs_ident(&grp.param_name);
+            let sname = rs_ident(&grp.struct_name);
+            if inplace && idx == 0 {
+                params.push(format!("{pname}: *mut super::{sname}"));
+            } else {
+                params.push(format!("{pname}: *const super::{sname}"));
+            }
+            idx += grp.field_count;
+            continue;
+        }
+        let p = &f.params[idx];
+        let pname = rs_ident(&p.name);
+        match p.ty {
+            Ty::Slice(e) => {
+                params.push(format!("{pname}_ptr: *const {}", rs_elem(e)));
+                params.push(format!("{pname}_len: usize"));
+            }
+            Ty::MutSlice(e) => {
+                params.push(format!("{pname}_ptr: *mut {}", rs_elem(e)));
+                params.push(format!("{pname}_len: usize"));
+            }
+            Ty::Slice2D(e) => {
+                params.push(format!("{pname}_ptr: *const {}", rs_elem(e)));
+                params.push(format!("{pname}_rows: usize"));
+                params.push(format!("{pname}_cols: usize"));
+            }
+            Ty::MutSlice2D(e) => {
+                params.push(format!("{pname}_ptr: *mut {}", rs_elem(e)));
+                params.push(format!("{pname}_rows: usize"));
+                params.push(format!("{pname}_cols: usize"));
+            }
+            Ty::Slice3D(e) => {
+                params.push(format!("{pname}_ptr: *const {}", rs_elem(e)));
+                params.push(format!("{pname}_d0: usize"));
+                params.push(format!("{pname}_d1: usize"));
+                params.push(format!("{pname}_d2: usize"));
+            }
+            Ty::MutSlice3D(e) => {
+                params.push(format!("{pname}_ptr: *mut {}", rs_elem(e)));
+                params.push(format!("{pname}_d0: usize"));
+                params.push(format!("{pname}_d1: usize"));
+                params.push(format!("{pname}_d2: usize"));
+            }
+            Ty::Void => {}
+            t => params.push(format!("{pname}: {}", rs_scalar(t))),
+        }
+        idx += 1;
+    }
+    if !inplace {
+        if let Some(ref rs_name) = f.ret_struct {
+            params.push(format!("out_ret: *mut super::{}", rs_ident(rs_name)));
+        } else if !f.ret_tuple.is_empty() {
+            for (ridx, &rt) in f.ret_tuple.iter().enumerate() {
+                params.push(format!("out_ret_{ridx}: *mut {}", rs_scalar(rt)));
+            }
+        } else if f.ret_ty != Ty::Void {
+            params.push(format!("out_ret: *mut {}", rs_scalar(f.ret_ty)));
+        }
+    }
+    params
+}
+
+fn emit_rust_ffi_struct_decls(out: &mut String, mod_ident: &str, f: &Function) {
+    let fname = c_ident(&f.name);
+    let s_params = build_rust_ffi_struct_params(f, false).join(", ");
+    let _ = writeln!(out, "        pub fn {mod_ident}_{fname}_s({s_params}) -> c_int;");
+    let _ = writeln!(out, "        pub fn {mod_ident}_{fname}_s_rt({s_params}) -> c_int;");
+    if inplace_state_group(f).is_some() {
+        let inp_params = build_rust_ffi_struct_params(f, true).join(", ");
+        let _ = writeln!(out, "        pub fn {mod_ident}_{fname}_inplace({inp_params}) -> c_int;");
+        let _ = writeln!(out, "        pub fn {mod_ident}_{fname}_inplace_rt({inp_params}) -> c_int;");
+    }
+}
+
+fn emit_rust_struct_wrappers(out: &mut String, mod_ident: &str, f: &Function, in_rt_mod: bool) {
+    let fname = rs_ident(&f.name);
+    let c_fname = c_ident(&f.name);
+    let c_suffix = if in_rt_mod { "_rt" } else { "" };
+    let st_prefix = if in_rt_mod { "super::" } else { "" };
+
+    let mut rs_params = Vec::new();
+    let mut ffi_args = Vec::new();
+    let mut guards = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < f.params.len() {
+        if let Some(grp) = f.struct_params.iter().find(|g| g.start_param_idx == idx) {
+            let pname = rs_ident(&grp.param_name);
+            let sname = rs_ident(&grp.struct_name);
+            rs_params.push(format!("{pname}: &{st_prefix}{sname}"));
+            ffi_args.push(format!("{pname} as *const {st_prefix}{sname}"));
+            idx += grp.field_count;
+            continue;
+        }
+        let p = &f.params[idx];
+        let pname = rs_ident(&p.name);
+        match p.ty {
+            Ty::Slice(e) => {
+                rs_params.push(format!("{pname}: &[{}]", rs_elem(e)));
+                ffi_args.push(format!("{pname}.as_ptr()"));
+                ffi_args.push(format!("{pname}.len()"));
+            }
+            Ty::MutSlice(e) => {
+                rs_params.push(format!("{pname}: &mut [{}]", rs_elem(e)));
+                ffi_args.push(format!("{pname}.as_mut_ptr()"));
+                ffi_args.push(format!("{pname}.len()"));
+            }
+            Ty::Slice2D(e) => {
+                rs_params.push(format!("{pname}: &[{}]", rs_elem(e)));
+                rs_params.push(format!("{pname}_rows: usize"));
+                rs_params.push(format!("{pname}_cols: usize"));
+                guards.push(format!(
+                    "    let _exp = {pname}_rows.checked_mul({pname}_cols).ok_or(NytroError::Overflow)?;\n\
+                     \x20   if {pname}.len() != _exp {{ return Err(NytroError::Precondition); }}"
+                ));
+                ffi_args.push(format!("{pname}.as_ptr()"));
+                ffi_args.push(format!("{pname}_rows"));
+                ffi_args.push(format!("{pname}_cols"));
+            }
+            Ty::MutSlice2D(e) => {
+                rs_params.push(format!("{pname}: &mut [{}]", rs_elem(e)));
+                rs_params.push(format!("{pname}_rows: usize"));
+                rs_params.push(format!("{pname}_cols: usize"));
+                guards.push(format!(
+                    "    let _exp = {pname}_rows.checked_mul({pname}_cols).ok_or(NytroError::Overflow)?;\n\
+                     \x20   if {pname}.len() != _exp {{ return Err(NytroError::Precondition); }}"
+                ));
+                ffi_args.push(format!("{pname}.as_mut_ptr()"));
+                ffi_args.push(format!("{pname}_rows"));
+                ffi_args.push(format!("{pname}_cols"));
+            }
+            Ty::Slice3D(e) => {
+                rs_params.push(format!("{pname}: &[{}]", rs_elem(e)));
+                rs_params.push(format!("{pname}_d0: usize"));
+                rs_params.push(format!("{pname}_d1: usize"));
+                rs_params.push(format!("{pname}_d2: usize"));
+                guards.push(format!(
+                    "    let _exp = {pname}_d0.checked_mul({pname}_d1).and_then(|v| v.checked_mul({pname}_d2)).ok_or(NytroError::Overflow)?;\n\
+                     \x20   if {pname}.len() != _exp {{ return Err(NytroError::Precondition); }}"
+                ));
+                ffi_args.push(format!("{pname}.as_ptr()"));
+                ffi_args.push(format!("{pname}_d0"));
+                ffi_args.push(format!("{pname}_d1"));
+                ffi_args.push(format!("{pname}_d2"));
+            }
+            Ty::MutSlice3D(e) => {
+                rs_params.push(format!("{pname}: &mut [{}]", rs_elem(e)));
+                rs_params.push(format!("{pname}_d0: usize"));
+                rs_params.push(format!("{pname}_d1: usize"));
+                rs_params.push(format!("{pname}_d2: usize"));
+                guards.push(format!(
+                    "    let _exp = {pname}_d0.checked_mul({pname}_d1).and_then(|v| v.checked_mul({pname}_d2)).ok_or(NytroError::Overflow)?;\n\
+                     \x20   if {pname}.len() != _exp {{ return Err(NytroError::Precondition); }}"
+                ));
+                ffi_args.push(format!("{pname}.as_mut_ptr()"));
+                ffi_args.push(format!("{pname}_d0"));
+                ffi_args.push(format!("{pname}_d1"));
+                ffi_args.push(format!("{pname}_d2"));
+            }
+            Ty::Void => {}
+            t => {
+                rs_params.push(format!("{pname}: {}", rs_scalar(t)));
+                ffi_args.push(pname);
+            }
+        }
+        idx += 1;
+    }
+
+    // 1. Functional typed-struct wrapper: `<fn>_struct(...) -> Result<RetStruct, NytroError>`
+    let ret_rs = if let Some(ref rs_name) = f.ret_struct {
+        format!("{st_prefix}{}", rs_ident(rs_name))
+    } else if !f.ret_tuple.is_empty() {
+        let tys: Vec<&str> = f.ret_tuple.iter().map(|&t| rs_scalar(t)).collect();
+        format!("({})", tys.join(", "))
+    } else if f.ret_ty == Ty::Void {
+        "()".to_string()
+    } else {
+        rs_scalar(f.ret_ty).to_string()
+    };
+
+    let _ = writeln!(
+        out,
+        "pub fn {fname}_struct({}) -> Result<{ret_rs}, NytroError> {{",
+        rs_params.join(", ")
+    );
+    for g in &guards {
+        let _ = writeln!(out, "{g}");
+    }
+    let mut call_args = ffi_args.clone();
+    if let Some(ref rs_name) = f.ret_struct {
+        let sname = rs_ident(rs_name);
+        let _ = writeln!(out, "    let mut _ret = {st_prefix}{sname}::default();");
+        call_args.push("&mut _ret as *mut _".to_string());
+        let _ = writeln!(
+            out,
+            "    map_status(unsafe {{ ffi::{mod_ident}_{c_fname}_s{c_suffix}({}) }})?;\n\
+             \x20   Ok(_ret)\n}}\n",
+            call_args.join(", ")
+        );
+    } else if !f.ret_tuple.is_empty() {
+        let mut rnames = Vec::new();
+        for (ridx, &rt) in f.ret_tuple.iter().enumerate() {
+            let _ = writeln!(out, "    let mut _ret_{ridx}: {} = {};", rs_scalar(rt), rs_default(rt));
+            call_args.push(format!("&mut _ret_{ridx}"));
+            rnames.push(format!("_ret_{ridx}"));
+        }
+        let _ = writeln!(
+            out,
+            "    map_status(unsafe {{ ffi::{mod_ident}_{c_fname}_s{c_suffix}({}) }})?;\n\
+             \x20   Ok(({}))\n}}\n",
+            call_args.join(", "),
+            rnames.join(", ")
+        );
+    } else if f.ret_ty == Ty::Void {
+        let _ = writeln!(
+            out,
+            "    map_status(unsafe {{ ffi::{mod_ident}_{c_fname}_s{c_suffix}({}) }})?;\n\
+             \x20   Ok(())\n}}\n",
+            call_args.join(", ")
+        );
+    } else {
+        let _ = writeln!(out, "    let mut _ret: {} = {};", rs_scalar(f.ret_ty), rs_default(f.ret_ty));
+        call_args.push("&mut _ret".to_string());
+        let _ = writeln!(
+            out,
+            "    map_status(unsafe {{ ffi::{mod_ident}_{c_fname}_s{c_suffix}({}) }})?;\n\
+             \x20   Ok(_ret)\n}}\n",
+            call_args.join(", ")
+        );
+    }
+
+    // 2. Transactional in-place stateful mutator: `<fn>_inplace(state: &mut S, ...) -> Result<(), NytroError>`
+    if let Some(grp) = inplace_state_group(f) {
+        let pname = rs_ident(&grp.param_name);
+        let sname = rs_ident(&grp.struct_name);
+        let mut inp_params = rs_params;
+        let mut inp_args = ffi_args;
+        inp_params[0] = format!("{pname}: &mut {st_prefix}{sname}");
+        inp_args[0] = format!("{pname} as *mut {st_prefix}{sname}");
+        let _ = writeln!(
+            out,
+            "pub fn {fname}_inplace({}) -> Result<(), NytroError> {{",
+            inp_params.join(", ")
+        );
+        for g in &guards {
+            let _ = writeln!(out, "{g}");
+        }
+        let _ = writeln!(
+            out,
+            "    map_status(unsafe {{ ffi::{mod_ident}_{c_fname}_inplace{c_suffix}({}) }})\n}}\n",
+            inp_args.join(", ")
+        );
+    }
 }
 
 fn native_c_signature_suffix(mod_ident: &str, f: &Function, suffix: &str) -> String {

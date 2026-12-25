@@ -6,7 +6,10 @@
 
 use std::collections::HashMap;
 
-use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Param, Span, Stmt, Ty, UnaryOp};
+use crate::pyvir::{
+    BinOp, ElemTy, Expr, Function, Module, Param, Span, Stmt, StructDef, StructParamGroup, Ty,
+    UnaryOp,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 enum TokKind {
@@ -76,6 +79,7 @@ pub fn parse_python_module(module_name: &str, src: &str) -> Result<Module, Parse
         tokens,
         pos: 0,
         struct_defs: HashMap::new(),
+        struct_order: Vec::new(),
         local_structs: HashMap::new(),
         struct_slices: HashMap::new(),
         current_ret_struct: None,
@@ -384,6 +388,7 @@ fn tokenize(src: &str) -> Result<Vec<Token>, ParseError> {
 enum DecoratorKind {
     Verified,
     VerifiedStruct,
+    Dataclass,
     Other,
 }
 
@@ -411,6 +416,7 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     struct_defs: HashMap<String, Vec<(String, Ty)>>,
+    struct_order: Vec<String>,
     local_structs: HashMap<String, String>,
     struct_slices: HashMap<String, StructSliceMeta>,
     current_ret_struct: Option<String>,
@@ -483,6 +489,13 @@ impl Parser {
                     DecoratorKind::VerifiedStruct if self.is_kw("class") => {
                         self.parse_verified_struct()?;
                     }
+                    DecoratorKind::Dataclass if self.is_kw("class") => {
+                        let saved_pos = self.pos;
+                        if self.parse_verified_struct().is_err() {
+                            self.pos = saved_pos;
+                            self.skip_top_level_item();
+                        }
+                    }
                     _ => {
                         self.skip_top_level_item();
                     }
@@ -498,9 +511,20 @@ impl Parser {
                 message: "no `@verified` or `@nytro.verified` functions found in module".into(),
             });
         }
+        let structs = self
+            .struct_order
+            .iter()
+            .filter_map(|name| {
+                self.struct_defs.get(name).map(|fields| StructDef {
+                    name: name.clone(),
+                    fields: fields.clone(),
+                })
+            })
+            .collect();
         Ok(Module {
             name: module_name.to_string(),
             functions,
+            structs,
         })
     }
 
@@ -531,6 +555,7 @@ impl Parser {
         match name.as_str() {
             "verified" | "nytro.verified" => Ok(DecoratorKind::Verified),
             "verified_struct" | "nytro.verified_struct" => Ok(DecoratorKind::VerifiedStruct),
+            "dataclass" | "dataclasses.dataclass" => Ok(DecoratorKind::Dataclass),
             _ => Ok(DecoratorKind::Other),
         }
     }
@@ -600,6 +625,7 @@ impl Parser {
                 message: format!("duplicate @verified_struct `{sname}`"),
             });
         }
+        self.struct_order.push(sname.clone());
         self.struct_defs.insert(sname, fields);
         Ok(())
     }
@@ -635,6 +661,7 @@ impl Parser {
         let (name, _) = self.expect_ident()?;
         self.expect(TokKind::LParen)?;
         let mut params = Vec::new();
+        let mut struct_params: Vec<StructParamGroup> = Vec::new();
         let mut auto_requires: Vec<(Expr, Span)> = Vec::new();
         while !matches!(self.peek().kind, TokKind::RParen | TokKind::Eof) {
             let (pname, pspan) = self.expect_ident()?;
@@ -742,7 +769,9 @@ impl Parser {
                 };
                 if let Some((sname, fields)) = struct_param {
                     self.bump();
-                    self.local_structs.insert(pname.clone(), sname);
+                    self.local_structs.insert(pname.clone(), sname.clone());
+                    let start_idx = params.len();
+                    let field_count = fields.len();
                     for (fname, fty) in fields {
                         params.push(Param {
                             name: format!("{pname}__{fname}"),
@@ -751,6 +780,12 @@ impl Parser {
                             span: pspan,
                         });
                     }
+                    struct_params.push(StructParamGroup {
+                        param_name: pname,
+                        struct_name: sname,
+                        start_param_idx: start_idx,
+                        field_count,
+                    });
                 } else if matches!(&self.peek().kind, TokKind::Ident(s) if s == "Secret") {
                     self.bump();
                     self.expect(TokKind::LBracket)?;
@@ -850,6 +885,8 @@ impl Parser {
             params,
             ret_ty,
             ret_tuple,
+            struct_params,
+            ret_struct: self.current_ret_struct.clone(),
             requires,
             ensures,
             body,

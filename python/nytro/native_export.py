@@ -51,6 +51,7 @@ class NativeLibReport:
     import_lib_path: Optional[Path] = None
     hard_realtime: bool = False
     inline_header_path: Optional[Path] = None
+    structs: Optional[List[str]] = None
 
 
 def _extract_verified_source(target: Any) -> str:
@@ -200,6 +201,7 @@ def export_native_lib(
             import_lib_path=import_lib_path,
             hard_realtime=bool(data.get("hard_realtime", False)),
             inline_header_path=inline_header_path,
+            structs=list(data.get("structs") or []),
         )
     finally:
         if tmp_dir_ctx is not None:
