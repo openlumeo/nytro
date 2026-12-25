@@ -1336,6 +1336,7 @@ def export_native_lib(
     *,
     strict_fp: bool = False,
     emit_rust_crate: bool = False,
+    backend: str = "c",
     module_name: Optional[str] = None,
 ) -> Any:
     """Export a verified Python file, source, or `@verified` function to a zero-Python C11/C++20 library (+ optional Rust crate)."""
@@ -1346,6 +1347,7 @@ def export_native_lib(
         out_dir,
         strict_fp=strict_fp,
         emit_rust_crate=emit_rust_crate,
+        backend=backend,
         module_name=module_name,
     )
 
