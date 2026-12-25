@@ -15,8 +15,8 @@ use nytro_checker::sha256::sha256_hex;
 use nytro_checker::{MAX_CERT_BYTES, MAX_PYVIR_BYTES, verify_certificate};
 use nytro_cli::audit::{attempt_cegis_repair, audit_python_source, explain_python_source, json_esc};
 use nytro_cli::{
-    CodegenBackend, compile_native_library, compile_python_file_with_options, detect_python_include,
-    detect_runtime_lib,
+    CodegenBackend, compile_native_library_with_backend, compile_python_file_with_options,
+    detect_python_include, detect_runtime_lib,
 };
 
 const SERVER_NAME: &str = "nytro-mcp";
@@ -937,20 +937,38 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                 return (true, format!("{{\"status\":\"IO_ERROR\",\"message\":\"{}\"}}", json_esc(&e.to_string())));
             }
             if emit_c_lib || emit_rust_crate {
-                return match compile_native_library(&py_tmp, &out_dir, strict_fp, emit_rust_crate) {
+                return match compile_native_library_with_backend(
+                    &py_tmp,
+                    &out_dir,
+                    strict_fp,
+                    emit_rust_crate,
+                    backend,
+                ) {
                     Ok(rep) => {
                         let rs_json = match &rep.rust_crate_dir {
                             Some(p) => format!("\"{}\"", json_esc(&p.display().to_string())),
                             None => "null".to_string(),
                         };
+                        let gpu_art_json = match &rep.gpu_artifact_path {
+                            Some(p) => format!("\"{}\"", json_esc(&p.display().to_string())),
+                            None => "null".to_string(),
+                        };
+                        let gpu_k_json: Vec<String> = rep
+                            .gpu_kernels
+                            .iter()
+                            .map(|k| format!("\"{}\"", json_esc(k)))
+                            .collect();
                         (
                             false,
                             format!(
-                                "{{\"status\":\"BUILT_NATIVE\",\"module\":\"{}\",\"python_dependency\":false,\"strict_fp\":{},\"obligations_verified\":{},\"pyvir_sha256\":\"{}\",\"header_path\":\"{}\",\"c_source_path\":\"{}\",\"static_lib_path\":\"{}\",\"static_lib_sha256\":\"{}\",\"shared_lib_path\":\"{}\",\"shared_lib_sha256\":\"{}\",\"cmake_path\":\"{}\",\"pkgconfig_path\":\"{}\",\"manifest_path\":\"{}\",\"rust_crate_dir\":{rs_json},\"cert_path\":\"{}\",\"pyvir_path\":\"{}\",\"smt2_path\":\"{}\"}}",
+                                "{{\"status\":\"BUILT_NATIVE\",\"module\":\"{}\",\"backend\":\"{}\",\"toolchain\":\"{}\",\"python_dependency\":false,\"strict_fp\":{},\"obligations_verified\":{},\"pyvir_sha256\":\"{}\",\"gpu_artifact_path\":{gpu_art_json},\"gpu_kernels\":[{}],\"header_path\":\"{}\",\"c_source_path\":\"{}\",\"static_lib_path\":\"{}\",\"static_lib_sha256\":\"{}\",\"shared_lib_path\":\"{}\",\"shared_lib_sha256\":\"{}\",\"cmake_path\":\"{}\",\"pkgconfig_path\":\"{}\",\"manifest_path\":\"{}\",\"rust_crate_dir\":{rs_json},\"cert_path\":\"{}\",\"pyvir_path\":\"{}\",\"smt2_path\":\"{}\"}}",
                                 json_esc(&rep.module_name),
+                                rep.backend.as_str(),
+                                json_esc(&rep.toolchain),
                                 rep.strict_fp,
                                 rep.obligations_verified,
                                 rep.pyvir_sha256,
+                                gpu_k_json.join(","),
                                 json_esc(&rep.header_path.display().to_string()),
                                 json_esc(&rep.c_source_path.display().to_string()),
                                 json_esc(&rep.static_lib_path.display().to_string()),

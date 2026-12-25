@@ -15,7 +15,7 @@ use std::time::Instant;
 use nytro_checker::sha256::sha256_hex;
 use nytro_checker::verify_certificate;
 use nytro_cli::{
-    CodegenBackend, compile_native_library, compile_python_file_with_options,
+    CodegenBackend, compile_native_library_with_backend, compile_python_file_with_options,
     detect_python_include, detect_runtime_lib, frontend, vm,
 };
 
@@ -106,13 +106,21 @@ fn main() {
 
     let t0 = Instant::now();
     if !verify_only && (emit_c_lib || emit_rust_crate) {
-        match compile_native_library(&input_py, &out_dir, strict_fp, emit_rust_crate) {
+        match compile_native_library_with_backend(
+            &input_py,
+            &out_dir,
+            strict_fp,
+            emit_rust_crate,
+            backend,
+        ) {
             Ok(rep) => {
                 let ms = t0.elapsed().as_millis();
                 println!(
-                    "BUILT NATIVE LIB `{}` [zero-python c11/c++20{}]: {} obligations proved & self-checked (strict_fp={}) | sha256={}..{} ({ms} ms)\n  header:   {}\n  static:   {} (sha256={}..{})\n  shared:   {} (sha256={}..{})\n  cmake:    {}\n  manifest: {}\n  pyrcert:  {}\n  pyvir:    {}",
+                    "BUILT NATIVE LIB `{}` [zero-python {}/c++20{} | {}]: {} obligations proved & self-checked (strict_fp={}) | sha256={}..{} ({ms} ms)\n  header:   {}\n  static:   {} (sha256={}..{})\n  shared:   {} (sha256={}..{})\n  cmake:    {}\n  manifest: {}\n  pyrcert:  {}\n  pyvir:    {}",
                     rep.module_name,
+                    rep.backend.as_str(),
                     if rep.rust_crate_dir.is_some() { "+rust" } else { "" },
+                    rep.toolchain,
                     rep.obligations_verified,
                     rep.strict_fp,
                     &rep.pyvir_sha256[..12],
@@ -129,6 +137,14 @@ fn main() {
                     rep.cert_path.display(),
                     rep.pyvir_path.display(),
                 );
+                if let Some(gpu_art) = &rep.gpu_artifact_path {
+                    println!(
+                        "  gpu:      {} ({} kernels: [{}])",
+                        gpu_art.display(),
+                        rep.gpu_kernels.len(),
+                        rep.gpu_kernels.join(", ")
+                    );
+                }
                 if let Some(rs_dir) = &rep.rust_crate_dir {
                     println!("  rust:     {}", rs_dir.display());
                 }

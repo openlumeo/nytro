@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Nytro v63 (P0): Zero-Python Native C11 / C++20 / Rust Library Export Gate.
+"""Nytro v63 (P0): Zero-Python Native C11 / C++20 / Rust / GPU / MSVC Library Export Gate.
 
-Proves end-to-end that Quant Researchers can write `@verified(strict_fp=True)` Python
-once and hand Production C++20 / C11 / Rust trading engines a standalone, verified,
-tamper-checked native library with ZERO `libpython` dependency and bit-exact IEEE-754
-parity with Python:
+Proves end-to-end that Quant & ML engineers can write `@verified` Python once and hand
+Production C++20 / C11 / Rust engines a standalone, verified, tamper-checked native
+library with ZERO `libpython` dependency:
 
-  [Gate 1/6] Zero-Python export (`--emit-c-lib --emit-rust-crate --strict-fp`) + `nytro-check` + zero `libpython` audit
-  [Gate 2/6] Standalone C11 binary: correctness, aliasing block, precondition block, 1-bit `.pyvir` & `.a` tamper block
-  [Gate 3/6] Standalone C++20 (`std::span` / `std::tuple`) binary + 100% bit-exact IEEE-754 hex parity vs Python + live latency
-  [Gate 4/6] Standalone safe zero-dependency Rust crate (`quant_desk_rs`) compiling & passing against `libquant_desk.a`
-  [Gate 5/6] Gate-teeth: unsafe OOB Python rejected cold by `--emit-c-lib` (zero `.h`/`.a`/`.so`/`.dylib` emitted)
-  [Gate 6/6] Python `nytro.export_native_lib(fn_or_source, ...)` API + strict import-boundary audit
+  [Gate 1/8] Zero-Python export (`--emit-c-lib --emit-rust-crate --strict-fp`) + `nytro-check` + zero `libpython` audit
+  [Gate 2/8] Standalone C11 binary: correctness, C11 SoA struct, aliasing/precondition/attestation/1-bit tamper blocks
+  [Gate 3/8] Standalone C++20 binary: `std::span`, `SoAView`, `SoAAttestedGuard`, bit-exact IEEE-754 parity & HFT latency
+  [Gate 4/8] Standalone safe zero-dependency Rust crate (`quant_desk_rs`): flat + SoA structs + `AttestedGuard`
+  [Gate 5/8] Gate-teeth: unsafe OOB Python rejected cold by `--emit-c-lib` (zero artifacts emitted)
+  [Gate 6/8] Python `nytro.export_native_lib(...)` API + strict import-boundary audit
+  [Gate 7/8] Direct Z3 PyVIR -> `_native.c` Translation Validation + `nytro-mcp` native build
+  [Gate 8/8] Native C++20 & Rust GPU Export (`--emit-c-lib --backend metal` & `--backend cuda`) + live GPU dispatch/fallback
 """
 
 from __future__ import annotations
@@ -112,6 +113,42 @@ def oob_bug(a: Slice[i64]) -> i64:
     return s
 '''
 
+GPU_DESK_PY = '''
+from nytro import Slice, MutSlice, f32, i64, requires, prange, verified
+
+@verified
+def gpu_swiglu_f32(gate: Slice[f32], up: Slice[f32], out: MutSlice[f32]) -> i64:
+    requires(len(gate) >= 1)
+    requires(len(up) == len(gate))
+    requires(len(out) == len(gate))
+    requires(finite(gate))
+    requires(finite(up))
+    n: i64 = len(gate)
+    one: f32 = f32(1.0)
+    for i in prange(0, n):
+        g: f32 = gate[i]
+        sig: f32 = one / (one + exp(-g))
+        out[i] = g * sig * up[i]
+    return n
+
+@verified
+def gpu_axpy_f32(x: Slice[f32], y: Slice[f32], out: MutSlice[f32], alpha: f32) -> i64:
+    requires(len(x) >= 1)
+    requires(len(y) == len(x))
+    requires(len(out) == len(x))
+    requires(finite(x))
+    requires(finite(y))
+    requires(finite(alpha))
+    n: i64 = len(x)
+    for i in prange(0, n):
+        out[i] = x[i] * alpha + y[i]
+    return n
+'''
+
+
+def _c_path(p: Path) -> str:
+    return str(p).replace("\\", "/")
+
 
 def _find_cc() -> str:
     cc = os.environ.get("CC", "").strip()
@@ -153,7 +190,8 @@ def run_all() -> None:
         # ------------------------------------------------------------------
         # Gate 1: Zero-Python Export + Independent TCB Check + Zero libpython
         # ------------------------------------------------------------------
-        print("[Gate 1/6] Zero-Python export (`--emit-c-lib --emit-rust-crate --strict-fp`) & zero-libpython audit...")
+        is_win = platform.system() == "Windows"
+        print("[Gate 1/8] Zero-Python export (`--emit-c-lib --emit-rust-crate --strict-fp`) & zero-libpython audit...")
         env = os.environ.copy()
         # Explicitly poison Python include env var to prove ZERO Python.h is ever touched!
         env["NYTRO_PYTHON_INCLUDE"] = "/nonexistent_python_headers_must_not_be_used"
@@ -185,11 +223,14 @@ def run_all() -> None:
         header_path = out_dir / manifest["header"]
         static_lib = out_dir / manifest["static_lib"]
         shared_lib = out_dir / manifest["shared_lib"]
+        import_lib = (out_dir / manifest["import_lib"]) if manifest.get("import_lib") else None
         pyvir_path = out_dir / "quant_desk.pyvir"
         cert_path = out_dir / "quant_desk.pyrcert"
         rs_dir = out_dir / manifest["rust_crate"]
         for p in [header_path, static_lib, shared_lib, pyvir_path, cert_path, out_dir / "CMakeLists.txt", rs_dir / "Cargo.toml"]:
             assert p.is_file(), f"missing expected artifact: {p}"
+        if is_win:
+            assert import_lib is not None and import_lib.is_file(), "missing MSVC DLL import library (.lib)"
 
         # Independent 384 KiB TCB verification
         chk = subprocess.run(
@@ -202,26 +243,35 @@ def run_all() -> None:
         # Verify ZERO Python / libpython linkage in shared lib and static archive
         if platform.system() == "Darwin":
             deps = subprocess.run(["otool", "-L", str(shared_lib)], capture_output=True, text=True, check=True).stdout
+            assert "python" not in deps.lower(), f"Shared library unexpectedly links Python:\n{deps}"
+            syms = subprocess.run(["nm", str(static_lib)], capture_output=True, text=True, check=True).stdout
+        elif is_win:
+            if shutil.which("dumpbin"):
+                deps = subprocess.run(["dumpbin", "/DEPENDENTS", str(shared_lib)], capture_output=True, text=True, check=True).stdout
+                assert "python" not in deps.lower(), f"Windows DLL unexpectedly links Python:\n{deps}"
+                syms = subprocess.run(["dumpbin", "/SYMBOLS", str(static_lib)], capture_output=True, text=True, check=True).stdout
+            else:
+                syms = ""
         else:
             deps = subprocess.run(["ldd", str(shared_lib)], capture_output=True, text=True, check=True).stdout
-        assert "python" not in deps.lower(), f"Shared library unexpectedly links Python:\n{deps}"
+            assert "python" not in deps.lower(), f"Shared library unexpectedly links Python:\n{deps}"
+            syms = subprocess.run(["nm", str(static_lib)], capture_output=True, text=True, check=True).stdout
 
-        syms = subprocess.run(["nm", str(static_lib)], capture_output=True, text=True, check=True).stdout
         for forbidden in ("PyInit_", "PyObject_", "PyErr_", "PyLong_"):
             assert forbidden not in syms, f"Static archive contains forbidden Python symbol `{forbidden}`"
 
         print(
             f"  PASS: Exported zero-Python static ({static_lib.stat().st_size // 1024} KiB) + shared "
-            f"({shared_lib.stat().st_size // 1024} KiB) + C++20 header + Rust crate | "
+            f"({shared_lib.stat().st_size // 1024} KiB) + C++20 header + Rust crate [{manifest.get('toolchain')}] | "
             f"obligations={manifest['obligations_verified']} | 0 Python symbols"
         )
 
         # ------------------------------------------------------------------
-        # Gate 2: Standalone C11 Binary — Correctness, Aliasing, Precondition & 1-Bit Tamper
+        # Gate 2: Standalone C11 Binary — Correctness, SoA, Aliasing, Precondition & 1-Bit Tamper
         # ------------------------------------------------------------------
-        print("[Gate 2/6] Standalone C11 binary: safety guards, aliasing rejection & 1-bit tamper check...")
+        print("[Gate 2/8] Standalone C11 binary: correctness, C11 SoA, aliasing, attestation & 1-bit tamper...")
         c_test = tmp / "test_c11.c"
-        c_bin = tmp / "test_c11"
+        c_bin = tmp / ("test_c11.exe" if is_win else "test_c11")
         c_test.write_text(
             f"""
 #include "quant_desk.h"
@@ -234,15 +284,19 @@ int main(void) {{
     /* 1. Metadata & proof verification */
     assert(quant_desk_strict_fp() == 1);
     assert(strlen(quant_desk_pyvir_sha256()) == 64);
-    assert(quant_desk_verify_proof_files("{pyvir_path}", "{cert_path}") == NYTRO_OK);
-    assert(quant_desk_verify_binary_sha256("{static_lib}", "{manifest['static_lib_sha256']}") == NYTRO_OK);
+    assert(quant_desk_verify_proof_files("{_c_path(pyvir_path)}", "{_c_path(cert_path)}") == NYTRO_OK);
+    assert(quant_desk_verify_binary_sha256("{_c_path(static_lib)}", "{manifest['static_lib_sha256']}") == NYTRO_OK);
 
-    /* 2. Normal verified calls */
+    /* 2. Normal verified calls + C11 Struct-of-Arrays (SoA) binding */
     int64_t prices[3] = {{10000, 10050, 9990}};
     int64_t qtys[3] = {{100, 50, 200}};
-    int64_t vwap = 0;
+    int64_t vwap = 0, vwap_soa = 0;
     assert(quant_desk_vwap_fixed(prices, 3, qtys, 3, &vwap) == NYTRO_OK);
     assert(vwap == (10000LL*100 + 10050LL*50 + 9990LL*200) / 350LL);
+    quant_desk_vwap_fixed_soa_t book = {{ prices, qtys, 3 }};
+    assert(quant_desk_vwap_fixed_soa(&book, &vwap_soa) == NYTRO_OK);
+    assert(vwap_soa == vwap);
+    assert(quant_desk_vwap_fixed_soa(NULL, &vwap_soa) == NYTRO_ERR_NULL_PTR);
 
     double eq[5] = {{100.0, 120.0, 90.0, 110.0, 96.0}};
     double mdd = -1.0;
@@ -286,10 +340,10 @@ int main(void) {{
     assert(quant_desk_attest_revoke(out) == NYTRO_OK);
     assert(quant_desk_scale_signal(x, 4, out, 4, 2.0, &n_out) == NYTRO_OK);
 
-    /* 6. 1-bit tamper rejection on .pyvir, .pyrcert, and libquant_desk.a */
-    assert(quant_desk_verify_proof_files("{tmp / 'tampered.pyvir'}", "{cert_path}") == NYTRO_ERR_TAMPERED);
-    assert(quant_desk_verify_proof_files("{pyvir_path}", "{tmp / 'tampered.pyrcert'}") == NYTRO_ERR_CERT_MISMATCH);
-    assert(quant_desk_verify_binary_sha256("{tmp / 'tampered.a'}", "{manifest['static_lib_sha256']}") == NYTRO_ERR_TAMPERED);
+    /* 6. 1-bit tamper rejection on .pyvir, .pyrcert, and static lib */
+    assert(quant_desk_verify_proof_files("{_c_path(tmp / 'tampered.pyvir')}", "{_c_path(cert_path)}") == NYTRO_ERR_TAMPERED);
+    assert(quant_desk_verify_proof_files("{_c_path(pyvir_path)}", "{_c_path(tmp / 'tampered.pyrcert')}") == NYTRO_ERR_CERT_MISMATCH);
+    assert(quant_desk_verify_binary_sha256("{_c_path(tmp / 'tampered.a')}", "{manifest['static_lib_sha256']}") == NYTRO_ERR_TAMPERED);
 
     printf("C11_OK\\n");
     return 0;
@@ -298,7 +352,7 @@ int main(void) {{
             encoding="utf-8",
         )
 
-        # Create 1-bit-flipped copies of .pyvir, .pyrcert, and libquant_desk.a
+        # Create 1-bit-flipped copies of .pyvir, .pyrcert, and static lib
         pv_bytes = bytearray(pyvir_path.read_bytes())
         pv_bytes[len(pv_bytes) // 2] ^= 0x01
         (tmp / "tampered.pyvir").write_bytes(pv_bytes)
@@ -311,44 +365,62 @@ int main(void) {{
         ar_bytes[len(ar_bytes) // 2] ^= 0x01
         (tmp / "tampered.a").write_bytes(ar_bytes)
 
-        c_cmd = [cc, "-std=c11", "-O3", f"-I{out_dir}", str(c_test), str(static_lib), "-lm"]
-        if platform.system() != "Darwin":
-            c_cmd.append("-lpthread")
-        c_cmd.extend(["-o", str(c_bin)])
-        cc_res = subprocess.run(c_cmd, capture_output=True, text=True)
-        assert cc_res.returncode == 0, f"C11 compile failed:\n{cc_res.stderr}"
+        if is_win:
+            c_cmd = ["cl.exe", "/nologo", "/std:c11", "/O2", "/MD", f"/I{out_dir}", str(c_test), str(static_lib), f"/Fe{c_bin}"]
+        else:
+            c_cmd = [cc, "-std=c11", "-O3", f"-I{out_dir}", str(c_test), str(static_lib), "-lm"]
+            if platform.system() != "Darwin":
+                c_cmd.append("-lpthread")
+            c_cmd.extend(["-o", str(c_bin)])
+        cc_res = subprocess.run(c_cmd, capture_output=True, text=True, cwd=str(tmp))
+        assert cc_res.returncode == 0, f"C11 compile failed:\n{cc_res.stdout}\n{cc_res.stderr}"
         run_c = subprocess.run([str(c_bin)], capture_output=True, text=True)
         assert run_c.returncode == 0 and "C11_OK" in run_c.stdout, f"C11 test failed:\n{run_c.stdout}\n{run_c.stderr}"
-        print("  PASS: Pure C11 binary passed correctness, Borrow Registry aliasing block, NaN/bounds block & 1-bit tamper block")
+        print("  PASS: Pure C11 binary passed correctness, C11 SoA, Borrow Registry aliasing, NaN/bounds & 1-bit tamper block")
 
         # ------------------------------------------------------------------
-        # Gate 3: Idiomatic C++20 Binary (`std::span`, `std::tuple`) + Bit-Exact Parity vs Python
+        # Gate 3: Idiomatic C++20 Binary (`std::span`, SoA Views, `SoAAttestedGuard`) + Bit-Exact Parity vs Python
         # ------------------------------------------------------------------
-        print("[Gate 3/6] Standalone C++20 (`std::span`) binary + bit-exact IEEE-754 parity vs Python...")
-        # Build Python `@verified(strict_fp=True)` reference on the exact same 100K-tick dataset
+        print("[Gate 3/8] Standalone C++20 (`std::span` + SoA Views) binary + bit-exact IEEE-754 parity vs Python...")
+        # Build Python reference on the exact same 100K-tick dataset
         n_ticks = 100_000
         py_prices = array("q", [10_000 + ((i * 37) % 500) for i in range(n_ticks)])
         py_qtys = array("q", [10 + ((i * 13) % 250) for i in range(n_ticks)])
         py_eq = array("d", [1000.0 + math.sin(i * 0.017) * 185.5 - (i % 97) * 0.3125 for i in range(n_ticks)])
 
-        @verified(backend="c", strict_fp=True)
-        def py_max_drawdown(equity: Slice[f64]) -> f64:
-            requires(len(equity) >= 1)
-            requires(finite(equity))
-            peak: f64 = equity[0]
-            mdd: f64 = 0.0
-            n: i64 = len(equity)
-            for i in range(0, n):
-                v: f64 = equity[i]
+        def _py_ref_mdd(equity: array) -> float:
+            peak = equity[0]
+            mdd = 0.0
+            for v in equity:
                 if v > peak:
                     peak = v
                 if peak > 0.0:
-                    dd: f64 = (peak - v) / peak
+                    dd = (peak - v) / peak
                     if dd > mdd:
                         mdd = dd
             return mdd
 
-        py_mdd = float(py_max_drawdown(py_eq))
+        if is_win:
+            py_mdd = _py_ref_mdd(py_eq)
+        else:
+            @verified(backend="c", strict_fp=True)
+            def py_max_drawdown(equity: Slice[f64]) -> f64:
+                requires(len(equity) >= 1)
+                requires(finite(equity))
+                peak: f64 = equity[0]
+                mdd: f64 = 0.0
+                n: i64 = len(equity)
+                for i in range(0, n):
+                    v: f64 = equity[i]
+                    if v > peak:
+                        peak = v
+                    if peak > 0.0:
+                        dd: f64 = (peak - v) / peak
+                        if dd > mdd:
+                            mdd = dd
+                return mdd
+
+            py_mdd = float(py_max_drawdown(py_eq))
         py_mdd_hex = _f64_hex(py_mdd)
 
         # Pure Python timing reference for 100K VWAP
@@ -370,7 +442,7 @@ int main(void) {{
         qtys_bin_path.write_bytes(py_qtys.tobytes())
 
         cpp_test = tmp / "test_cpp20.cpp"
-        cpp_bin = tmp / "test_cpp20"
+        cpp_bin = tmp / ("test_cpp20.exe" if is_win else "test_cpp20")
         cpp_test.write_text(
             f"""
 #include "quant_desk.h"
@@ -397,48 +469,58 @@ static std::vector<T> load_vec(const char *path, size_t n) {{
 int main() {{
     namespace qd = nytro::quant_desk;
     assert(qd::strict_fp());
-    assert(qd::verify_proof_files("{pyvir_path}", "{cert_path}") == NYTRO_OK);
+    assert(qd::verify_proof_files("{_c_path(pyvir_path)}", "{_c_path(cert_path)}") == NYTRO_OK);
 
     const size_t N = {n_ticks};
-    auto eq = load_vec<double>("{eq_bin_path}", N);
-    auto prices = load_vec<int64_t>("{prices_bin_path}", N);
-    auto qtys = load_vec<int64_t>("{qtys_bin_path}", N);
+    auto eq = load_vec<double>("{_c_path(eq_bin_path)}", N);
+    auto prices = load_vec<int64_t>("{_c_path(prices_bin_path)}", N);
+    auto qtys = load_vec<int64_t>("{_c_path(qtys_bin_path)}", N);
 
     double mdd = 0.0;
     assert(qd::max_drawdown(eq, mdd) == NYTRO_OK);
 
-    uint64_t mdd_bits = 0;
-    std::memcpy(&mdd_bits, &mdd, sizeof(mdd_bits));
-
     int64_t vwap = 0;
     assert(qd::vwap_fixed(prices, qtys, vwap) == NYTRO_OK);
+
+    // C++20 Struct-of-Arrays (SoA) view + length-mismatch rejection + SoAAttestedGuard
+    qd::VwapFixedSoAView book_view{{ prices, qtys }};
+    assert(book_view.size() == N && !book_view.empty() && book_view.lengths_equal());
+    int64_t vwap_soa = 0;
+    assert(qd::vwap_fixed(book_view, vwap_soa) == NYTRO_OK);
+    assert(vwap_soa == vwap);
+
+    // Mismatched SoA column lengths rejected cleanly
+    qd::VwapFixedSoAView bad_book{{ prices, std::span<const int64_t>(qtys.data(), N - 1) }};
+    assert(!bad_book.lengths_equal());
+    assert(qd::vwap_fixed(bad_book, vwap_soa) == NYTRO_ERR_PRECONDITION);
 
     // Unattested baseline (200 calls with full O(N) all_in scans each call)
     auto t0_u = std::chrono::steady_clock::now();
     for (int r = 0; r < 200; r++) {{
-        auto st = qd::vwap_fixed(prices, qtys, vwap);
+        auto st = qd::vwap_fixed(book_view, vwap);
         assert(st == NYTRO_OK);
     }}
     auto t1_u = std::chrono::steady_clock::now();
     double vwap_unattested_us = std::chrono::duration<double, std::micro>(t1_u - t0_u).count() / 200.0;
 
-    // O(1) Attested HFT fast path via RAII AttestedGuard (verifies once, O(1) lookup per call!)
+    // O(1) Attested HFT fast path via RAII SoAAttestedGuard (multi-column atomic attest + auto-revoke!)
     double vwap_attested_us = 0.0;
     {{
-        auto g_prices = qd::AttestedGuard::bounds(prices, 1, 100000000);
-        auto g_qtys = qd::AttestedGuard::bounds(qtys, 1, 1000000);
-        auto g_eq = qd::AttestedGuard::finite(eq);
-        assert(g_prices && g_qtys && g_eq);
+        qd::SoAAttestedGuard soa_guard;
+        assert(soa_guard.add_bounds(prices, 1, 100000000) == NYTRO_OK);
+        assert(soa_guard.add_bounds(qtys, 1, 1000000) == NYTRO_OK);
+        assert(soa_guard.add_finite(eq) == NYTRO_OK);
+        assert(soa_guard && soa_guard.count() == 3);
 
         // Warmup + measure median across 1,000 calls (standard HFT p50 latency)
         for (int w = 0; w < 50; w++) {{
-            assert(qd::vwap_fixed(prices, qtys, vwap) == NYTRO_OK);
+            assert(qd::vwap_fixed(book_view, vwap) == NYTRO_OK);
         }}
         std::vector<double> samples;
         samples.reserve(1000);
         for (int r = 0; r < 1000; r++) {{
             auto ts0 = std::chrono::steady_clock::now();
-            auto st = qd::vwap_fixed(prices, qtys, vwap);
+            auto st = qd::vwap_fixed(book_view, vwap);
             auto ts1 = std::chrono::steady_clock::now();
             assert(st == NYTRO_OK);
             samples.push_back(std::chrono::duration<double, std::micro>(ts1 - ts0).count());
@@ -446,7 +528,6 @@ int main() {{
         std::sort(samples.begin(), samples.end());
         vwap_attested_us = samples[500];
 
-        // Attested finite max_drawdown matches bit-exact
         double mdd_att = 0.0;
         assert(qd::max_drawdown(eq, mdd_att) == NYTRO_OK);
         assert(mdd_att == mdd);
@@ -460,10 +541,10 @@ int main() {{
 
     std::vector<double> out(N, 0.0);
     int64_t n_out = 0;
-    assert(qd::scale_signal(eq, out, 0.5, n_out) == NYTRO_OK);
+    qd::ScaleSignalSoAView sig_view{{ eq, out }};
+    assert(qd::scale_signal(sig_view, 0.5, n_out) == NYTRO_OK);
     assert(n_out == static_cast<int64_t>(N));
 
-    // Print little-endian hex bytes matching Python struct.pack("<d", mdd).hex()
     uint8_t b[8];
     std::memcpy(b, &mdd, 8);
     std::printf("CPP20_RESULT vwap=%lld mdd_hex=%02x%02x%02x%02x%02x%02x%02x%02x vwap_unattested_us=%.2f vwap_attested_us=%.2f\\n",
@@ -474,13 +555,20 @@ int main() {{
 """,
             encoding="utf-8",
         )
-        cpp_cmd = [cxx, "-std=c++20", "-O3", f"-I{out_dir}", str(cpp_test), str(static_lib), "-lm"]
-        if platform.system() != "Darwin":
-            cpp_cmd.append("-lpthread")
-        cpp_cmd.extend(["-o", str(cpp_bin)])
-        cxx_res = subprocess.run(cpp_cmd, capture_output=True, text=True)
-        assert cxx_res.returncode == 0, f"C++20 compile failed:\n{cxx_res.stderr}"
-        run_cpp = subprocess.run([str(cpp_bin)], capture_output=True, text=True)
+        if is_win:
+            # Link against the DLL import library (.lib) + NYTRO_USE_DLL to prove BOTH .lib AND .dll work on MSVC!
+            cpp_cmd = ["cl.exe", "/nologo", "/std:c++20", "/EHsc", "/O2", "/MD", "/DNYTRO_USE_DLL", f"/I{out_dir}", str(cpp_test), str(import_lib), f"/Fe{cpp_bin}"]
+        else:
+            cpp_cmd = [cxx, "-std=c++20", "-O3", f"-I{out_dir}", str(cpp_test), str(static_lib), "-lm"]
+            if platform.system() != "Darwin":
+                cpp_cmd.append("-lpthread")
+            cpp_cmd.extend(["-o", str(cpp_bin)])
+        cxx_res = subprocess.run(cpp_cmd, capture_output=True, text=True, cwd=str(tmp))
+        assert cxx_res.returncode == 0, f"C++20 compile failed:\n{cxx_res.stdout}\n{cxx_res.stderr}"
+        run_env = os.environ.copy()
+        if is_win:
+            run_env["PATH"] = f"{out_dir};{run_env.get('PATH', '')}"
+        run_cpp = subprocess.run([str(cpp_bin)], capture_output=True, text=True, env=run_env)
         assert run_cpp.returncode == 0 and "CPP20_RESULT" in run_cpp.stdout, f"C++20 run failed:\n{run_cpp.stdout}\n{run_cpp.stderr}"
 
         line = [ln for ln in run_cpp.stdout.splitlines() if ln.startswith("CPP20_RESULT")][0]
@@ -494,15 +582,15 @@ int main() {{
             f"Expected O(1) attested C++20 ({cpp_attested_us:.2f} us) to beat unattested ({cpp_unattested_us:.2f} us)"
         )
         print(
-            f"  PASS: C++20 `std::span` bit-exact IEEE-754 parity ({py_mdd_hex}) | "
+            f"  PASS: C++20 `std::span` + SoA Views bit-exact IEEE-754 parity ({py_mdd_hex}) | "
             f"100K VWAP: C++20 attested={cpp_attested_us:.2f} us (unattested={cpp_unattested_us:.2f} us) "
             f"vs Pure Python={py_vwap_us:.0f} us ({speedup:.0f}x faster)"
         )
 
         # ------------------------------------------------------------------
-        # Gate 4: Standalone Safe Zero-Dependency Rust Crate (`quant_desk_rs`)
+        # Gate 4: Standalone Safe Zero-Dependency Rust Crate (`quant_desk_rs`) + SoA
         # ------------------------------------------------------------------
-        print("[Gate 4/6] Standalone safe zero-dependency Rust crate linking `libquant_desk.a`...")
+        print("[Gate 4/8] Standalone safe zero-dependency Rust crate (flat + SoA + AttestedGuard)...")
         if shutil.which("cargo"):
             rs_test_dir = rs_dir / "tests"
             rs_test_dir.mkdir(exist_ok=True)
@@ -515,11 +603,11 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
     assert!(nytro_quant_desk::strict_fp());
     assert_eq!(nytro_quant_desk::pyvir_sha256().len(), 64);
     nytro_quant_desk::verify_proof_files(
-        Path::new("{pyvir_path}"),
-        Path::new("{cert_path}"),
+        Path::new("{_c_path(pyvir_path)}"),
+        Path::new("{_c_path(cert_path)}"),
     ).expect("proof files valid");
     nytro_quant_desk::verify_binary_sha256(
-        Path::new("{static_lib}"),
+        Path::new("{_c_path(static_lib)}"),
         "{manifest['static_lib_sha256']}",
     ).expect("binary hash valid");
 
@@ -527,6 +615,13 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
     let qtys = [100_i64, 50, 200];
     let v = nytro_quant_desk::vwap_fixed(&prices, &qtys).expect("vwap ok");
     assert_eq!(v, (10_000 * 100 + 10_050 * 50 + 9_990 * 200) / 350);
+
+    // Rust Struct-of-Arrays (SoA) wrapper + length mismatch rejection
+    let book = nytro_quant_desk::VwapFixedSoA {{ prices: &prices, qtys: &qtys }};
+    assert!(book.lengths_equal() && book.len() == 3);
+    assert_eq!(nytro_quant_desk::vwap_fixed_soa(&book).expect("soa ok"), v);
+    let bad_book = nytro_quant_desk::VwapFixedSoA {{ prices: &prices, qtys: &qtys[..2] }};
+    assert_eq!(nytro_quant_desk::vwap_fixed_soa(&bad_book), Err(nytro_quant_desk::NytroError::Precondition));
 
     let (allowed, notional) = nytro_quant_desk::pretrade_check(10_500, 200, 5_000_000).expect("risk ok");
     assert_eq!((allowed, notional), (1, 2_100_000));
@@ -539,7 +634,7 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
     );
 
     // Bit-exact IEEE-754 parity + lifetime-bound RAII AttestedGuard on 100K-tick equity curve
-    let raw = std::fs::read("{eq_bin_path}").expect("read eq bin");
+    let raw = std::fs::read("{_c_path(eq_bin_path)}").expect("read eq bin");
     let eq: Vec<f64> = raw
         .chunks_exact(8)
         .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
@@ -561,14 +656,14 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
                 text=True,
             )
             assert cargo_res.returncode == 0, f"Rust crate cargo test failed:\n{cargo_res.stderr}\n{cargo_res.stdout}"
-            print(f"  PASS: Zero-dependency Rust crate `nytro_quant_desk` passed cargo test & bit-exact parity ({py_mdd_hex})")
+            print(f"  PASS: Zero-dependency Rust crate `nytro_quant_desk` passed cargo test (flat + SoA) & bit-exact parity ({py_mdd_hex})")
         else:
             print("  [SKIP] cargo not on PATH; Rust crate files verified structurally")
 
         # ------------------------------------------------------------------
         # Gate 5: No-Proof-No-Binary Gate Teeth on `--emit-c-lib`
         # ------------------------------------------------------------------
-        print("[Gate 5/6] Gate-teeth: unsafe OOB Python rejected cold by `--emit-c-lib`...")
+        print("[Gate 5/8] Gate-teeth: unsafe OOB Python rejected cold by `--emit-c-lib`...")
         bad_py = tmp / "oob_bug.py"
         bad_py.write_text(UNSAFE_BUGGY_PY, encoding="utf-8")
         bad_out = tmp / "bad_dist"
@@ -586,7 +681,7 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         # ------------------------------------------------------------------
         # Gate 6: Python `nytro.export_native_lib(...)` API + Import Boundaries
         # ------------------------------------------------------------------
-        print("[Gate 6/6] Python `nytro.export_native_lib` API + strict AST import boundaries...")
+        print("[Gate 6/8] Python `nytro.export_native_lib` API + strict AST import boundaries...")
         py_out = tmp / "py_api_export"
         rep = export_native_lib(src_py, py_out, strict_fp=True, emit_rust_crate=True)
         assert rep.python_dependency is False
@@ -597,10 +692,11 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         assert rep.rust_crate_dir is not None and (rep.rust_crate_dir / "Cargo.toml").is_file()
         assert rep.pyvir_sha256 == manifest["pyvir_sha256"]
 
-        # Also test direct export from a live `@verified` function object
-        fn_out = tmp / "py_fn_export"
-        rep_fn = nytro.export_native_lib(py_max_drawdown, fn_out, strict_fp=True)
-        assert rep_fn.static_lib_path.is_file() and rep_fn.python_dependency is False
+        # Also test direct export from a live `@verified` function object on Unix
+        if not is_win:
+            fn_out = tmp / "py_fn_export"
+            rep_fn = nytro.export_native_lib(py_max_drawdown, fn_out, strict_fp=True)
+            assert rep_fn.static_lib_path.is_file() and rep_fn.python_dependency is False
 
         bnd = subprocess.run(
             [sys.executable, str(ROOT / "scripts" / "check_import_boundaries.py")],
@@ -613,7 +709,7 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         # ------------------------------------------------------------------
         # Gate 7: Direct Z3 PyVIR -> `_native.c` Translation Validation + `nytro-mcp` Native Build
         # ------------------------------------------------------------------
-        print("[Gate 7/7] Direct Z3 Translation Validation on `quant_desk_native.c` + `nytro-mcp` native export...")
+        print("[Gate 7/8] Direct Z3 Translation Validation on `quant_desk_native.c` + `nytro-mcp` native export...")
         native_c_path = out_dir / "quant_desk_native.c"
         assert native_c_path.is_file(), "quant_desk_native.c missing"
         if shutil.which("z3"):
@@ -678,7 +774,158 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         assert mcp_payload["pyvir_sha256"] == manifest["pyvir_sha256"]
         print(f"  PASS: {tv_msg} | `nytro-mcp` `nytro_build(emit_c_lib, emit_rust_crate)` verified")
 
-    print("\nALL 7/7 P0 ZERO-PYTHON NATIVE C11 / C++20 / RUST EXPORT GATES PASSED!")
+        # ------------------------------------------------------------------
+        # Gate 8: Native C++20 & Rust GPU Export (`--emit-c-lib --backend metal` & `--backend cuda`)
+        # ------------------------------------------------------------------
+        print("[Gate 8/8] Zero-Python Native GPU Export (`--backend metal` & `--backend cuda`) + C++20/Rust dispatch...")
+        gpu_py = tmp / "gpu_desk.py"
+        gpu_py.write_text(GPU_DESK_PY, encoding="utf-8")
+
+        gpu_summaries = []
+        for g_backend, art_ext in [("metal", ".metal"), ("cuda", ".ptx")]:
+            g_out = tmp / f"dist_native_{g_backend}"
+            g_rep = export_native_lib(gpu_py, g_out, emit_rust_crate=True, backend=g_backend)
+            assert g_rep.python_dependency is False
+            assert g_rep.backend == g_backend
+            assert g_rep.gpu_artifact_path is not None and g_rep.gpu_artifact_path.is_file()
+            assert g_rep.gpu_artifact_path.suffix == art_ext
+            assert g_rep.gpu_kernels and "gpu_swiglu_f32" in g_rep.gpu_kernels
+
+            # Zero libpython check on GPU shared lib
+            if platform.system() == "Darwin":
+                g_deps = subprocess.run(["otool", "-L", str(g_rep.shared_lib_path)], capture_output=True, text=True, check=True).stdout
+                assert "python" not in g_deps.lower()
+                if g_backend == "metal":
+                    assert "Metal.framework" in g_deps, f"Expected Metal.framework linkage:\n{g_deps}"
+            elif not is_win:
+                g_deps = subprocess.run(["ldd", str(g_rep.shared_lib_path)], capture_output=True, text=True, check=True).stdout
+                assert "python" not in g_deps.lower()
+
+            # Build & run standalone C++20 consumer exercising GPU info, GpuBatchGuard, SoAView & numerical parity
+            g_cpp = tmp / f"test_gpu_{g_backend}.cpp"
+            g_bin = tmp / (f"test_gpu_{g_backend}.exe" if is_win else f"test_gpu_{g_backend}")
+            g_cpp.write_text(
+                f"""
+#include "gpu_desk.h"
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+int main() {{
+    namespace gd = nytro::gpu_desk;
+    auto info0 = gd::gpu_info();
+    assert(std::strcmp(info0.backend, "{g_backend}") == 0);
+    assert(info0.shader_bytes > 0 && std::strlen(info0.shader_sha256) == 64);
+    assert(info0.kernel_count >= 2);
+
+    const size_t N = 65536;
+    std::vector<float> gate(N), up(N), out(N, 0.0f), out2(N, 0.0f);
+    for (size_t i = 0; i < N; i++) {{
+        gate[i] = static_cast<float>((static_cast<int>(i % 200) - 100) * 0.05);
+        up[i] = static_cast<float>((static_cast<int>(i % 97) - 48) * 0.03);
+    }}
+
+    int64_t n_done = 0;
+    {{
+        gd::GpuBatchGuard batch;
+        gd::GpuSwigluF32SoAView sw_view{{ gate, up, out }};
+        assert(gd::gpu_swiglu_f32(sw_view, n_done) == NYTRO_OK);
+        assert(n_done == static_cast<int64_t>(N));
+
+        gd::GpuAxpyF32SoAView ax_view{{ gate, up, out2 }};
+        assert(gd::gpu_axpy_f32(ax_view, 1.5f, n_done) == NYTRO_OK);
+        assert(n_done == static_cast<int64_t>(N));
+    }}
+
+    // Verify numerical accuracy against analytical CPU reference
+    double max_err_sw = 0.0, max_err_ax = 0.0;
+    for (size_t i = 0; i < N; i++) {{
+        double g = static_cast<double>(gate[i]);
+        double u = static_cast<double>(up[i]);
+        double ref_sw = (g / (1.0 + std::exp(-g))) * u;
+        double ref_ax = g * 1.5 + u;
+        double e1 = std::fabs(static_cast<double>(out[i]) - ref_sw);
+        double e2 = std::fabs(static_cast<double>(out2[i]) - ref_ax);
+        if (e1 > max_err_sw) max_err_sw = e1;
+        if (e2 > max_err_ax) max_err_ax = e2;
+    }}
+    assert(max_err_sw < 1e-4);
+    assert(max_err_ax < 1e-5);
+
+    auto info1 = gd::gpu_info();
+    assert((info1.dispatches + info1.cpu_fallbacks) >= 2);
+    gd::gpu_unpin_all();
+    std::printf("GPU_OK backend=%s avail=%d device=%s dispatches=%llu fallbacks=%llu max_err=%.2e\\n",
+                info1.backend, info1.available, info1.device,
+                static_cast<unsigned long long>(info1.dispatches),
+                static_cast<unsigned long long>(info1.cpu_fallbacks),
+                max_err_sw);
+    return 0;
+}}
+""",
+                encoding="utf-8",
+            )
+            if is_win:
+                g_cmd = ["cl.exe", "/nologo", "/std:c++20", "/EHsc", "/O2", "/MD", f"/I{g_out}", str(g_cpp), str(g_rep.static_lib_path), f"/Fe{g_bin}"]
+            else:
+                g_cmd = [cxx, "-std=c++20", "-O3", f"-I{g_out}", str(g_cpp), str(g_rep.static_lib_path), "-lm"]
+                if platform.system() == "Darwin":
+                    if g_backend == "metal":
+                        g_cmd.extend(["-framework", "Metal", "-framework", "Foundation"])
+                else:
+                    g_cmd.append("-lpthread")
+                    if g_backend == "cuda":
+                        g_cmd.append("-ldl")
+                g_cmd.extend(["-o", str(g_bin)])
+            g_cc = subprocess.run(g_cmd, capture_output=True, text=True, cwd=str(tmp))
+            assert g_cc.returncode == 0, f"Native GPU ({g_backend}) C++20 compile failed:\n{g_cc.stdout}\n{g_cc.stderr}"
+            g_run = subprocess.run([str(g_bin)], capture_output=True, text=True)
+            assert g_run.returncode == 0 and "GPU_OK" in g_run.stdout, f"Native GPU ({g_backend}) C++20 run failed:\n{g_run.stdout}\n{g_run.stderr}"
+            g_line = [ln for ln in g_run.stdout.splitlines() if ln.startswith("GPU_OK")][0]
+            if "avail=1" in g_line:
+                assert "dispatches=2" in g_line and "fallbacks=0" in g_line, (
+                    f"GPU reported available but fell back to CPU: {g_line}"
+                )
+
+            # Verify generated GPU Rust crate builds & passes cargo test
+            if shutil.which("cargo") and g_rep.rust_crate_dir is not None:
+                grs_tests = g_rep.rust_crate_dir / "tests"
+                grs_tests.mkdir(exist_ok=True)
+                (grs_tests / "gpu_integration.rs").write_text(
+                    f"""
+#[test]
+fn native_gpu_rust_crate_works() {{
+    let info0 = nytro_gpu_desk::gpu_info().expect("gpu_info ok");
+    assert_eq!(info0.backend, "{g_backend}");
+    assert!(info0.shader_bytes > 0);
+    let gate = vec![1.0_f32; 1024];
+    let up = vec![2.0_f32; 1024];
+    let mut out = vec![0.0_f32; 1024];
+    let mut soa = nytro_gpu_desk::GpuSwigluF32SoA {{ gate: &gate, up: &up, out: &mut out }};
+    let n = nytro_gpu_desk::gpu_swiglu_f32_soa(&mut soa).expect("swiglu ok");
+    assert_eq!(n, 1024);
+    let expected = (1.0_f32 / (1.0_f32 + (-1.0_f32).exp())) * 2.0_f32;
+    assert!((out[0] - expected).abs() < 1e-4);
+    let info1 = nytro_gpu_desk::gpu_info().expect("gpu_info ok");
+    assert!(info1.dispatches + info1.cpu_fallbacks >= 1);
+}}
+""",
+                    encoding="utf-8",
+                )
+                grs_res = subprocess.run(
+                    ["cargo", "test", "--manifest-path", str(g_rep.rust_crate_dir / "Cargo.toml")],
+                    capture_output=True,
+                    text=True,
+                )
+                assert grs_res.returncode == 0, f"GPU ({g_backend}) Rust crate failed:\n{grs_res.stderr}\n{grs_res.stdout}"
+            gpu_summaries.append(g_line)
+
+        for gs in gpu_summaries:
+            print(f"  PASS: {gs}")
+
+    print("\nALL 8/8 P0 ZERO-PYTHON NATIVE C11 / C++20 / RUST / GPU / MSVC EXPORT GATES PASSED!")
 
 
 if __name__ == "__main__":
