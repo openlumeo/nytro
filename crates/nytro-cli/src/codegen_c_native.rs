@@ -1072,6 +1072,7 @@ pub fn emit_native_inline_header(
     let _ = writeln!(
         &mut out,
         "#if (defined(__cplusplus) && __cplusplus >= 202002L) || (defined(_MSVC_LANG) && _MSVC_LANG >= 202002L)\n\
+         #include <array>\n\
          #include <span>\n\
          #include <string_view>\n\
          #include <tuple>\n\n\
