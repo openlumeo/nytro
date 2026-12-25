@@ -1105,6 +1105,11 @@ pub fn compile_native_library_with_options(
         .iter()
         .map(|f| format!("\"{}\"", f.name))
         .collect();
+    let struct_names_json: Vec<String> = module
+        .structs
+        .iter()
+        .map(|s| format!("\"{}\"", s.name))
+        .collect();
     let gpu_kernels_json: Vec<String> = gpu_kernels
         .iter()
         .map(|k| format!("\"{k}\""))
@@ -1145,6 +1150,7 @@ pub fn compile_native_library_with_options(
          \x20 \"hard_realtime\": {hard_realtime},\n\
          \x20 \"obligations_verified\": {},\n\
          \x20 \"functions\": [{}],\n\
+         \x20 \"structs\": [{}],\n\
          \x20 \"gpu_kernels\": [{}],\n\
          \x20 \"gpu_artifact\": {gpu_artifact_json},\n\
          \x20 \"pyvir_sha256\": \"{}\",\n\
@@ -1164,6 +1170,7 @@ pub fn compile_native_library_with_options(
         gpu_backend.as_str(),
         verified.total_obligations,
         fn_names_json.join(", "),
+        struct_names_json.join(", "),
         gpu_kernels_json.join(", "),
         verified.pyvir_sha256
     );

@@ -382,12 +382,28 @@ pub struct Param {
     pub span: Span,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructDef {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructParamGroup {
+    pub param_name: String,
+    pub struct_name: String,
+    pub start_param_idx: usize,
+    pub field_count: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Function {
     pub name: String,
     pub params: Vec<Param>,
     pub ret_ty: Ty,
     pub ret_tuple: Vec<Ty>,
+    pub struct_params: Vec<StructParamGroup>,
+    pub ret_struct: Option<String>,
     pub requires: Vec<(Expr, Span)>,
     pub ensures: Vec<(Expr, Span)>,
     pub body: Vec<Stmt>,
@@ -423,6 +439,7 @@ impl Function {
 pub struct Module {
     pub name: String,
     pub functions: Vec<Function>,
+    pub structs: Vec<StructDef>,
 }
 
 impl Module {
