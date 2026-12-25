@@ -42,6 +42,10 @@ def main_cli() -> None:
         from nytro.llm.gguf_export import main as export_main
 
         raise SystemExit(export_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "bench-rt":
+        from nytro.bench_rt import main as bench_rt_main
+
+        raise SystemExit(bench_rt_main(sys.argv[2:]))
     _exec_bin("nytro")
 
 

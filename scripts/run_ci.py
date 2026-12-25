@@ -177,7 +177,9 @@ def main() -> None:
         ("65/67 v61 `nytro.patch_training` & Verified SwiGLU/RoPE/GRPO/DPO", "benchmarks/test_v61_patch_training.py"),
         ("66/68 v62 Zero-Copy MLX Bridge, `nytro export gguf` & Homebrew Tap", "benchmarks/test_v62_mlx_gguf_homebrew.py"),
         ("67/69 v63 Zero-Python Native C11 / C++20 / Rust Library Export", "benchmarks/test_v63_native_c_cpp_rust_export.py"),
-        ("68/69 v64 P1 Verified #[repr(C)] Structs & Stateful HFT Contexts", "benchmarks/test_v64_verified_structs_hft_state.py"),
+        ("68/71 v64 P1 Verified #[repr(C)] Structs & Stateful HFT Contexts", "benchmarks/test_v64_verified_structs_hft_state.py"),
+        ("69/71 v65 Step 2 Verified Zero-Copy Exchange Wire Decoders (ITCH/SBE/FIX)", "benchmarks/test_v65_verified_exchange_wire_decoders.py"),
+        ("70/71 v66 Step 3 Hardware-Counter `nytro bench-rt` & `std::array` Harness", "benchmarks/test_v66_bench_rt_harness.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
