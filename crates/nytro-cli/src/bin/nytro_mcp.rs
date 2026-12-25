@@ -15,7 +15,7 @@ use nytro_checker::sha256::sha256_hex;
 use nytro_checker::{MAX_CERT_BYTES, MAX_PYVIR_BYTES, verify_certificate};
 use nytro_cli::audit::{attempt_cegis_repair, audit_python_source, explain_python_source, json_esc};
 use nytro_cli::{
-    CodegenBackend, compile_native_library_with_backend, compile_python_file_with_options,
+    CodegenBackend, compile_native_library_with_options, compile_python_file_with_options,
     detect_python_include, detect_runtime_lib,
 };
 
@@ -246,7 +246,7 @@ fn tools_list_json() -> &'static str {
      {\"name\":\"nytro_repair\",\"description\":\"Multi-step Counterexample-Guided (CEGIS) repair: diagnose failing @verified Python code with Z3 concrete models, synthesize a sound patch, and re-verify + audit. Accepts `source` or `file_path`.\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"module_name\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"}}}},\
      {\"name\":\"nytro_explain\",\"description\":\"Explain a @verified Python failure with Rust-style caret diagnostics, Z3 concrete counterexample models, 1-line fix-it suggestions, and an optional verified candidate patch. Accepts `source` or `file_path`.\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"module_name\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"}}}},\
      {\"name\":\"nytro_check_cert\",\"description\":\"Run the standalone zero-compiler-trust nytro-checker TCB on a .pyrcert + .pyvir pair (and optional .abi3.so SHA-256 digest).\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cert_path\":{\"type\":\"string\"},\"pyvir_path\":{\"type\":\"string\"},\"so_path\":{\"type\":\"string\",\"description\":\"Optional compiled .abi3.so path to compute SHA-256 digest\"}},\"required\":[\"cert_path\",\"pyvir_path\"]}},\
-     {\"name\":\"nytro_build\",\"description\":\"No-Proof-No-Binary builder: verify, anti-gaming audit, check cert, and compile either a CPython abi3 .abi3.so extension (C11, Apple Metal, NVIDIA CUDA PTX, or Rust) or a standalone zero-Python C11/C++20 static+shared library and optional safe Rust crate (`emit_c_lib` / `emit_rust_crate`). Accepts `source` or `file_path`.\",\"annotations\":{\"readOnlyHint\":false,\"idempotentHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"module_name\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"},\"out_dir\":{\"type\":\"string\"},\"backend\":{\"type\":\"string\",\"enum\":[\"c\",\"c11\",\"metal\",\"cuda\",\"rust\"]},\"strict_fp\":{\"type\":\"boolean\",\"description\":\"Enable bit-exact cross-arch FP replay (-ffp-contract=off, zero FP reassociation)\"},\"emit_c_lib\":{\"type\":\"boolean\",\"description\":\"Emit a standalone zero-Python C11/C++20 static+shared library, header, CMakeLists.txt, and manifest (no Python.h/libpython)\"},\"emit_rust_crate\":{\"type\":\"boolean\",\"description\":\"Emit a self-contained zero-dependency safe Rust crate wrapping the verified zero-Python static library\"},\"runtime_lib\":{\"type\":\"string\"},\"python_include\":{\"type\":\"string\"}},\"required\":[\"out_dir\"]}},\
+     {\"name\":\"nytro_build\",\"description\":\"No-Proof-No-Binary builder: verify, anti-gaming audit, check cert, and compile either a CPython abi3 .abi3.so extension (C11, Apple Metal, NVIDIA CUDA PTX, or Rust) or a standalone zero-Python C11/C++20 static+shared library and optional safe Rust crate (`emit_c_lib` / `emit_rust_crate` / `hard_realtime` / `emit_header_only`). Accepts `source` or `file_path`.\",\"annotations\":{\"readOnlyHint\":false,\"idempotentHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"module_name\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"},\"out_dir\":{\"type\":\"string\"},\"backend\":{\"type\":\"string\",\"enum\":[\"c\",\"c11\",\"metal\",\"cuda\",\"rust\"]},\"strict_fp\":{\"type\":\"boolean\",\"description\":\"Enable bit-exact cross-arch FP replay (-ffp-contract=off, zero FP reassociation)\"},\"emit_c_lib\":{\"type\":\"boolean\",\"description\":\"Emit a standalone zero-Python C11/C++20 static+shared library, header, CMakeLists.txt, and manifest (no Python.h/libpython)\"},\"emit_rust_crate\":{\"type\":\"boolean\",\"description\":\"Emit a self-contained zero-dependency safe Rust crate wrapping the verified zero-Python static library\"},\"hard_realtime\":{\"type\":\"boolean\",\"description\":\"Enable zero-malloc, zero-realloc, zero-lazy-thread-spawn hard-realtime HFT mode (NYTRO_HARD_REALTIME)\"},\"emit_header_only\":{\"type\":\"boolean\",\"description\":\"Emit a self-contained single-header inline C11/C++20 hot-path header (<mod>_inline.hpp) with zero cross-TU call overhead\"},\"runtime_lib\":{\"type\":\"string\"},\"python_include\":{\"type\":\"string\"}},\"required\":[\"out_dir\"]}},\
      {\"name\":\"nytro_doctor\",\"description\":\"Inspect local environment: OS, CPU architecture, C compiler, Z3/CVC5 SMT solver, Python headers, Apple Metal / NVIDIA CUDA availability, and supported Nytro backends.\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},\
      {\"name\":\"nytro_fuzz_oracle\",\"description\":\"Run Nytro's zero-unsafe PyVIR Reference VM Oracle on random contract-satisfying inputs to check runtime behavior and generate differential test vectors.\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"module_name\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"file_path\":{\"type\":\"string\"},\"fn_name\":{\"type\":\"string\",\"description\":\"Name of the @verified function to fuzz\"},\"cases\":{\"type\":\"integer\",\"description\":\"Number of oracle vectors to generate (1..2000, default 25)\"}},\"required\":[\"fn_name\"]}},\
      {\"name\":\"nytro_list_stdlib\",\"description\":\"List Nytro's built-in pre-verified drop-in modules and kernels (Quant/FinTech, Risk, Ledger, ML/PyTorch, Security/Codecs, Arrow/Polars UDFs) so agents can reuse proved primitives directly.\",\"annotations\":{\"readOnlyHint\":true,\"idempotentHint\":true},\"inputSchema\":{\"type\":\"object\",\"properties\":{\"category\":{\"type\":\"string\",\"enum\":[\"all\",\"finance\",\"risk\",\"ledger\",\"ml\",\"security\",\"data\"]}}}}\
@@ -916,6 +916,14 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                 .get("emit_rust_crate")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let hard_realtime = args
+                .get("hard_realtime")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let emit_header_only = args
+                .get("emit_header_only")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             // Gate 1: Enforce Anti-Gaming Audit BEFORE emitting any binary ("No Proof, No Binary")!
             let audit = audit_python_source(&mod_name, &src);
@@ -936,13 +944,15 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
             if let Err(e) = fs::write(&py_tmp, &src) {
                 return (true, format!("{{\"status\":\"IO_ERROR\",\"message\":\"{}\"}}", json_esc(&e.to_string())));
             }
-            if emit_c_lib || emit_rust_crate {
-                return match compile_native_library_with_backend(
+            if emit_c_lib || emit_rust_crate || emit_header_only {
+                return match compile_native_library_with_options(
                     &py_tmp,
                     &out_dir,
                     strict_fp,
                     emit_rust_crate,
                     backend,
+                    hard_realtime,
+                    emit_header_only,
                 ) {
                     Ok(rep) => {
                         let rs_json = match &rep.rust_crate_dir {
@@ -950,6 +960,10 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                             None => "null".to_string(),
                         };
                         let gpu_art_json = match &rep.gpu_artifact_path {
+                            Some(p) => format!("\"{}\"", json_esc(&p.display().to_string())),
+                            None => "null".to_string(),
+                        };
+                        let inl_json = match &rep.inline_header_path {
                             Some(p) => format!("\"{}\"", json_esc(&p.display().to_string())),
                             None => "null".to_string(),
                         };
@@ -961,11 +975,12 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                         (
                             false,
                             format!(
-                                "{{\"status\":\"BUILT_NATIVE\",\"module\":\"{}\",\"backend\":\"{}\",\"toolchain\":\"{}\",\"python_dependency\":false,\"strict_fp\":{},\"obligations_verified\":{},\"pyvir_sha256\":\"{}\",\"gpu_artifact_path\":{gpu_art_json},\"gpu_kernels\":[{}],\"header_path\":\"{}\",\"c_source_path\":\"{}\",\"static_lib_path\":\"{}\",\"static_lib_sha256\":\"{}\",\"shared_lib_path\":\"{}\",\"shared_lib_sha256\":\"{}\",\"cmake_path\":\"{}\",\"pkgconfig_path\":\"{}\",\"manifest_path\":\"{}\",\"rust_crate_dir\":{rs_json},\"cert_path\":\"{}\",\"pyvir_path\":\"{}\",\"smt2_path\":\"{}\"}}",
+                                "{{\"status\":\"BUILT_NATIVE\",\"module\":\"{}\",\"backend\":\"{}\",\"toolchain\":\"{}\",\"python_dependency\":false,\"strict_fp\":{},\"hard_realtime\":{},\"obligations_verified\":{},\"pyvir_sha256\":\"{}\",\"gpu_artifact_path\":{gpu_art_json},\"gpu_kernels\":[{}],\"header_path\":\"{}\",\"inline_header_path\":{inl_json},\"c_source_path\":\"{}\",\"static_lib_path\":\"{}\",\"static_lib_sha256\":\"{}\",\"shared_lib_path\":\"{}\",\"shared_lib_sha256\":\"{}\",\"cmake_path\":\"{}\",\"pkgconfig_path\":\"{}\",\"manifest_path\":\"{}\",\"rust_crate_dir\":{rs_json},\"cert_path\":\"{}\",\"pyvir_path\":\"{}\",\"smt2_path\":\"{}\"}}",
                                 json_esc(&rep.module_name),
                                 rep.backend.as_str(),
                                 json_esc(&rep.toolchain),
                                 rep.strict_fp,
+                                rep.hard_realtime,
                                 rep.obligations_verified,
                                 rep.pyvir_sha256,
                                 gpu_k_json.join(","),

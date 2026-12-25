@@ -15,7 +15,7 @@ use std::time::Instant;
 use nytro_checker::sha256::sha256_hex;
 use nytro_checker::verify_certificate;
 use nytro_cli::{
-    CodegenBackend, compile_native_library_with_backend, compile_python_file_with_options,
+    CodegenBackend, compile_native_library_with_options, compile_python_file_with_options,
     detect_python_include, detect_runtime_lib, frontend, vm,
 };
 
@@ -26,7 +26,7 @@ fn main() {
     }
     if args.len() < 2 || args[0] == "-h" || args[0] == "--help" {
         eprintln!(
-            "Usage:\n  nytro verify <file.py> [--out-dir <dir>]\n  nytro build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda] [--strict-fp] [--emit-c-lib] [--emit-rust-crate] [--runtime-lib <path>] [--python-include <dir>]\n  nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  nytro bundle <build_dir>/<module>\n  nytro lsp"
+            "Usage:\n  nytro verify <file.py> [--out-dir <dir>]\n  nytro build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda] [--strict-fp] [--emit-c-lib] [--emit-rust-crate] [--hard-realtime] [--emit-header-only] [--runtime-lib <path>] [--python-include <dir>]\n  nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  nytro bundle <build_dir>/<module>\n  nytro lsp"
         );
         process::exit(1);
     }
@@ -64,6 +64,10 @@ fn main() {
         .unwrap_or(false);
     let mut emit_c_lib = false;
     let mut emit_rust_crate = false;
+    let mut hard_realtime = env::var("NYTRO_HARD_REALTIME")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let mut emit_header_only = false;
 
     let mut i = 2;
     while i < args.len() {
@@ -96,6 +100,12 @@ fn main() {
             "--emit-rust-crate" => {
                 emit_rust_crate = true;
             }
+            "--hard-realtime" => {
+                hard_realtime = true;
+            }
+            "--emit-header-only" => {
+                emit_header_only = true;
+            }
             other => {
                 eprintln!("Unknown flag `{other}`");
                 process::exit(2);
@@ -105,24 +115,27 @@ fn main() {
     }
 
     let t0 = Instant::now();
-    if !verify_only && (emit_c_lib || emit_rust_crate) {
-        match compile_native_library_with_backend(
+    if !verify_only && (emit_c_lib || emit_rust_crate || emit_header_only) {
+        match compile_native_library_with_options(
             &input_py,
             &out_dir,
             strict_fp,
             emit_rust_crate,
             backend,
+            hard_realtime,
+            emit_header_only,
         ) {
             Ok(rep) => {
                 let ms = t0.elapsed().as_millis();
                 println!(
-                    "BUILT NATIVE LIB `{}` [zero-python {}/c++20{} | {}]: {} obligations proved & self-checked (strict_fp={}) | sha256={}..{} ({ms} ms)\n  header:   {}\n  static:   {} (sha256={}..{})\n  shared:   {} (sha256={}..{})\n  cmake:    {}\n  manifest: {}\n  pyrcert:  {}\n  pyvir:    {}",
+                    "BUILT NATIVE LIB `{}` [zero-python {}/c++20{} | {}]: {} obligations proved & self-checked (strict_fp={}, hard_realtime={}) | sha256={}..{} ({ms} ms)\n  header:   {}\n  static:   {} (sha256={}..{})\n  shared:   {} (sha256={}..{})\n  cmake:    {}\n  manifest: {}\n  pyrcert:  {}\n  pyvir:    {}",
                     rep.module_name,
                     rep.backend.as_str(),
                     if rep.rust_crate_dir.is_some() { "+rust" } else { "" },
                     rep.toolchain,
                     rep.obligations_verified,
                     rep.strict_fp,
+                    rep.hard_realtime,
                     &rep.pyvir_sha256[..12],
                     &rep.pyvir_sha256[52..],
                     rep.header_path.display(),
@@ -137,6 +150,9 @@ fn main() {
                     rep.cert_path.display(),
                     rep.pyvir_path.display(),
                 );
+                if let Some(inl) = &rep.inline_header_path {
+                    println!("  inline:   {}", inl.display());
+                }
                 if let Some(gpu_art) = &rep.gpu_artifact_path {
                     println!(
                         "  gpu:      {} ({} kernels: [{}])",

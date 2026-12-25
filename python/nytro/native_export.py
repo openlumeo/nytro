@@ -49,6 +49,8 @@ class NativeLibReport:
     gpu_artifact_path: Optional[Path] = None
     gpu_kernels: Optional[List[str]] = None
     import_lib_path: Optional[Path] = None
+    hard_realtime: bool = False
+    inline_header_path: Optional[Path] = None
 
 
 def _extract_verified_source(target: Any) -> str:
@@ -76,6 +78,8 @@ def export_native_lib(
     strict_fp: bool = False,
     emit_rust_crate: bool = False,
     backend: str = "c",
+    hard_realtime: bool = False,
+    emit_header_only: bool = False,
     module_name: Optional[str] = None,
 ) -> NativeLibReport:
     """Compile a verified Python file, source string, or `@verified` function
@@ -144,6 +148,10 @@ def export_native_lib(
             cmd.append("--emit-rust-crate")
         if strict_fp:
             cmd.append("--strict-fp")
+        if hard_realtime:
+            cmd.append("--hard-realtime")
+        if emit_header_only:
+            cmd.append("--emit-header-only")
 
         proc = subprocess.run(cmd, capture_output=True, text=True)
         if proc.returncode != 0:
@@ -160,6 +168,8 @@ def export_native_lib(
         gpu_artifact_path = (out_path / gpu_rel) if gpu_rel else None
         imp_rel = data.get("import_lib")
         import_lib_path = (out_path / imp_rel) if imp_rel else None
+        inl_rel = data.get("inline_header")
+        inline_header_path = (out_path / inl_rel) if inl_rel else None
 
         return NativeLibReport(
             module_name=data["module"],
@@ -188,6 +198,8 @@ def export_native_lib(
             gpu_artifact_path=gpu_artifact_path,
             gpu_kernels=list(data.get("gpu_kernels") or []),
             import_lib_path=import_lib_path,
+            hard_realtime=bool(data.get("hard_realtime", False)),
+            inline_header_path=inline_header_path,
         )
     finally:
         if tmp_dir_ctx is not None:

@@ -191,7 +191,7 @@ def run_all() -> None:
         # Gate 1: Zero-Python Export + Independent TCB Check + Zero libpython
         # ------------------------------------------------------------------
         is_win = platform.system() == "Windows"
-        print("[Gate 1/8] Zero-Python export (`--emit-c-lib --emit-rust-crate --strict-fp`) & zero-libpython audit...")
+        print("[Gate 1/9] Zero-Python export (`--emit-c-lib --emit-rust-crate --strict-fp`) & zero-libpython audit...")
         env = os.environ.copy()
         # Explicitly poison Python include env var to prove ZERO Python.h is ever touched!
         env["NYTRO_PYTHON_INCLUDE"] = "/nonexistent_python_headers_must_not_be_used"
@@ -269,7 +269,7 @@ def run_all() -> None:
         # ------------------------------------------------------------------
         # Gate 2: Standalone C11 Binary — Correctness, SoA, Aliasing, Precondition & 1-Bit Tamper
         # ------------------------------------------------------------------
-        print("[Gate 2/8] Standalone C11 binary: correctness, C11 SoA, aliasing, attestation & 1-bit tamper...")
+        print("[Gate 2/9] Standalone C11 binary: correctness, C11 SoA, aliasing, attestation & 1-bit tamper...")
         c_test = tmp / "test_c11.c"
         c_bin = tmp / ("test_c11.exe" if is_win else "test_c11")
         c_test.write_text(
@@ -381,7 +381,7 @@ int main(void) {{
         # ------------------------------------------------------------------
         # Gate 3: Idiomatic C++20 Binary (`std::span`, SoA Views, `SoAAttestedGuard`) + Bit-Exact Parity vs Python
         # ------------------------------------------------------------------
-        print("[Gate 3/8] Standalone C++20 (`std::span` + SoA Views) binary + bit-exact IEEE-754 parity vs Python...")
+        print("[Gate 3/9] Standalone C++20 (`std::span` + SoA Views) binary + bit-exact IEEE-754 parity vs Python...")
         # Build Python reference on the exact same 100K-tick dataset
         n_ticks = 100_000
         py_prices = array("q", [10_000 + ((i * 37) % 500) for i in range(n_ticks)])
@@ -590,7 +590,7 @@ int main() {{
         # ------------------------------------------------------------------
         # Gate 4: Standalone Safe Zero-Dependency Rust Crate (`quant_desk_rs`) + SoA
         # ------------------------------------------------------------------
-        print("[Gate 4/8] Standalone safe zero-dependency Rust crate (flat + SoA + AttestedGuard)...")
+        print("[Gate 4/9] Standalone safe zero-dependency Rust crate (flat + SoA + AttestedGuard)...")
         if shutil.which("cargo"):
             rs_test_dir = rs_dir / "tests"
             rs_test_dir.mkdir(exist_ok=True)
@@ -663,7 +663,7 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         # ------------------------------------------------------------------
         # Gate 5: No-Proof-No-Binary Gate Teeth on `--emit-c-lib`
         # ------------------------------------------------------------------
-        print("[Gate 5/8] Gate-teeth: unsafe OOB Python rejected cold by `--emit-c-lib`...")
+        print("[Gate 5/9] Gate-teeth: unsafe OOB Python rejected cold by `--emit-c-lib`...")
         bad_py = tmp / "oob_bug.py"
         bad_py.write_text(UNSAFE_BUGGY_PY, encoding="utf-8")
         bad_out = tmp / "bad_dist"
@@ -681,7 +681,7 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         # ------------------------------------------------------------------
         # Gate 6: Python `nytro.export_native_lib(...)` API + Import Boundaries
         # ------------------------------------------------------------------
-        print("[Gate 6/8] Python `nytro.export_native_lib` API + strict AST import boundaries...")
+        print("[Gate 6/9] Python `nytro.export_native_lib` API + strict AST import boundaries...")
         py_out = tmp / "py_api_export"
         rep = export_native_lib(src_py, py_out, strict_fp=True, emit_rust_crate=True)
         assert rep.python_dependency is False
@@ -709,7 +709,7 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         # ------------------------------------------------------------------
         # Gate 7: Direct Z3 PyVIR -> `_native.c` Translation Validation + `nytro-mcp` Native Build
         # ------------------------------------------------------------------
-        print("[Gate 7/8] Direct Z3 Translation Validation on `quant_desk_native.c` + `nytro-mcp` native export...")
+        print("[Gate 7/9] Direct Z3 Translation Validation on `quant_desk_native.c` + `nytro-mcp` native export...")
         native_c_path = out_dir / "quant_desk_native.c"
         assert native_c_path.is_file(), "quant_desk_native.c missing"
         if shutil.which("z3"):
@@ -749,6 +749,8 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
                         "strict_fp": True,
                         "emit_c_lib": True,
                         "emit_rust_crate": True,
+                        "hard_realtime": True,
+                        "emit_header_only": True,
                     },
                 },
             }),
@@ -767,17 +769,19 @@ fn verified_native_rust_bindings_work_and_match_python_bit_exact() {{
         assert mcp_payload["status"] == "BUILT_NATIVE"
         assert mcp_payload["python_dependency"] is False
         assert mcp_payload["strict_fp"] is True
+        assert mcp_payload["hard_realtime"] is True
         assert Path(mcp_payload["header_path"]).is_file()
+        assert Path(mcp_payload["inline_header_path"]).is_file()
         assert Path(mcp_payload["static_lib_path"]).is_file()
         assert Path(mcp_payload["shared_lib_path"]).is_file()
         assert Path(mcp_payload["rust_crate_dir"]).is_dir()
         assert mcp_payload["pyvir_sha256"] == manifest["pyvir_sha256"]
-        print(f"  PASS: {tv_msg} | `nytro-mcp` `nytro_build(emit_c_lib, emit_rust_crate)` verified")
+        print(f"  PASS: {tv_msg} | `nytro-mcp` `nytro_build(emit_c_lib, hard_realtime, emit_header_only)` verified")
 
         # ------------------------------------------------------------------
         # Gate 8: Native C++20 & Rust GPU Export (`--emit-c-lib --backend metal` & `--backend cuda`)
         # ------------------------------------------------------------------
-        print("[Gate 8/8] Zero-Python Native GPU Export (`--backend metal` & `--backend cuda`) + C++20/Rust dispatch...")
+        print("[Gate 8/9] Zero-Python Native GPU Export (`--backend metal` & `--backend cuda`) + C++20/Rust dispatch...")
         gpu_py = tmp / "gpu_desk.py"
         gpu_py.write_text(GPU_DESK_PY, encoding="utf-8")
 
@@ -925,7 +929,298 @@ fn native_gpu_rust_crate_works() {{
         for gs in gpu_summaries:
             print(f"  PASS: {gs}")
 
-    print("\nALL 8/8 P0 ZERO-PYTHON NATIVE C11 / C++20 / RUST / GPU / MSVC EXPORT GATES PASSED!")
+        # ------------------------------------------------------------------
+        # Gate 9: HFT Hard-Realtime (`--hard-realtime`, `--emit-header-only`, Zero-Lock `rt::*`,
+        #         Lock-Free Seqlock Attestation, Zero-Malloc Audit & p50/p99/p99.9/p99.99 Tail Latency)
+        # ------------------------------------------------------------------
+        print("[Gate 9/9] HFT Hard-Realtime (`--hard-realtime`, `--emit-header-only`, zero-malloc audit & tail latency)...")
+        rt_out = tmp / "dist_hard_rt"
+        rt_rep = export_native_lib(
+            src_py,
+            rt_out,
+            strict_fp=True,
+            emit_rust_crate=True,
+            hard_realtime=True,
+            emit_header_only=True,
+        )
+        assert rt_rep.hard_realtime is True
+        assert rt_rep.inline_header_path is not None and rt_rep.inline_header_path.is_file()
+
+        # Binary symbol audit: ZERO malloc/calloc/realloc/free and ZERO pthread_create in hard-realtime archive!
+        if not is_win:
+            nm_undef = subprocess.run(
+                ["nm", "-u", str(rt_rep.static_lib_path)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            undef_syms = set()
+            for ln in nm_undef.splitlines():
+                toks = ln.strip().split()
+                if toks:
+                    sym = toks[-1].lstrip("_")
+                    undef_syms.add(sym)
+            for banned in ("malloc", "calloc", "realloc", "free", "pthread_create"):
+                assert banned not in undef_syms, (
+                    f"Hard-realtime archive `{rt_rep.static_lib_path}` must NOT reference `{banned}`!\n{nm_undef}"
+                )
+
+        # 1. Pure single-header inline compile test (ZERO `.a`/`.lib` linkage!)
+        hdr_only_cpp = tmp / "test_header_only.cpp"
+        hdr_only_bin = tmp / ("test_header_only.exe" if is_win else "test_header_only")
+        hdr_only_cpp.write_text(
+            """
+#include "quant_desk_inline.hpp"
+#include <cassert>
+#include <cstdio>
+#include <tuple>
+#include <vector>
+
+int main() {
+    namespace inl = nytro::quant_desk::inline_rt;
+    static_assert(inl::strict_fp);
+    std::tuple<int64_t, int64_t> r{0, 0};
+    assert(inl::pretrade_check(10500, 200, 5000000, r) == NYTRO_OK);
+    assert(std::get<0>(r) == 1 && std::get<1>(r) == 2100000);
+    // Register-only pairwise disjointness blocks full & partial aliasing with zero locks!
+    std::vector<double> buf(64, 1.0);
+    int64_t n_out = 0;
+    assert(inl::scale_signal(buf, buf, 2.0, n_out) == NYTRO_ERR_ALIASING);
+    std::span<const double> s1(buf.data(), 32);
+    std::span<double> s2(buf.data() + 16, 32);
+    assert(inl::scale_signal(s1, s2, 2.0, n_out) == NYTRO_ERR_ALIASING);
+    std::span<double> s3(buf.data() + 32, 32);
+    assert(inl::scale_signal(s1, s3, 2.0, n_out) == NYTRO_OK);
+    assert(n_out == 32 && buf[32] == 2.0);
+    std::printf("HEADER_ONLY_OK\\n");
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        if is_win:
+            ho_cmd = ["cl.exe", "/nologo", "/std:c++20", "/EHsc", "/O2", "/MD", f"/I{rt_out}", str(hdr_only_cpp), f"/Fe{hdr_only_bin}"]
+        else:
+            ho_cmd = [cxx, "-std=c++20", "-O3", f"-I{rt_out}", str(hdr_only_cpp), "-lm", "-o", str(hdr_only_bin)]
+        ho_cc = subprocess.run(ho_cmd, capture_output=True, text=True, cwd=str(tmp))
+        assert ho_cc.returncode == 0, f"Header-only C++20 compile failed:\n{ho_cc.stdout}\n{ho_cc.stderr}"
+        ho_run = subprocess.run([str(hdr_only_bin)], capture_output=True, text=True)
+        assert ho_run.returncode == 0 and "HEADER_ONLY_OK" in ho_run.stdout, f"Header-only run failed:\n{ho_run.stdout}\n{ho_run.stderr}"
+
+        # 2. Full HFT Hard-Realtime Harness: zero-lock `rt::*`, lock-free seqlock 4-thread concurrency,
+        #    and institutional p50 / p99 / p99.9 / p99.99 tail-latency percentiles
+        rt_cpp = tmp / "test_hft_rt.cpp"
+        rt_bin = tmp / ("test_hft_rt.exe" if is_win else "test_hft_rt")
+        rt_cpp.write_text(
+            f"""
+#include "quant_desk.h"
+#include "quant_desk_inline.hpp"
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <fstream>
+#include <thread>
+#include <tuple>
+#include <vector>
+
+template <typename T>
+static std::vector<T> load_vec(const char *path, size_t n) {{
+    std::vector<T> v(n);
+    std::ifstream f(path, std::ios::binary);
+    assert(f.good());
+    f.read(reinterpret_cast<char *>(v.data()), static_cast<std::streamsize>(n * sizeof(T)));
+    assert(f.good());
+    return v;
+}}
+
+static double pct(const std::vector<double> &sorted, double p) {{
+    size_t idx = static_cast<size_t>(p * static_cast<double>(sorted.size() - 1));
+    return sorted[idx];
+}}
+
+int main() {{
+    namespace qd = nytro::quant_desk;
+    namespace inl = nytro::quant_desk::inline_rt;
+    assert(qd::hard_realtime());
+    assert(qd::runtime_warmup() == NYTRO_OK);
+
+    const size_t N = {n_ticks};
+    auto prices = load_vec<int64_t>("{_c_path(prices_bin_path)}", N);
+    auto qtys = load_vec<int64_t>("{_c_path(qtys_bin_path)}", N);
+
+    // Zero-lock `rt::scale_signal` aliasing rejection (full + partial overlap)
+    std::vector<double> buf(64, 1.5);
+    int64_t n_out = 0;
+    assert(qd::rt::scale_signal(buf, buf, 2.0, n_out) == NYTRO_ERR_ALIASING);
+    assert(qd::rt::scale_signal(std::span<const double>(buf.data(), 32), std::span<double>(buf.data() + 16, 32), 2.0, n_out) == NYTRO_ERR_ALIASING);
+    assert(qd::rt::scale_signal(std::span<const double>(buf.data(), 32), std::span<double>(buf.data() + 32, 32), 2.0, n_out) == NYTRO_OK);
+
+    // A) Single-header inline `pretrade_check` (100,000 calls in batches of 64 for sub-ns clock resolution)
+    volatile int64_t sink = 0;
+    std::tuple<int64_t, int64_t> risk{{0, 0}};
+    for (int w = 0; w < 1000; w++) {{
+        assert(inl::pretrade_check(10000 + (w & 511), 200, 5000000, risk) == NYTRO_OK);
+        sink += std::get<1>(risk);
+    }}
+    constexpr int BATCH = 64;
+    constexpr int NSAMP_INL = 1600; // 102,400 calls
+    std::vector<double> inl_ns;
+    inl_ns.reserve(NSAMP_INL);
+    for (int s = 0; s < NSAMP_INL; s++) {{
+        auto t0 = std::chrono::steady_clock::now();
+        int64_t acc = 0;
+        for (int k = 0; k < BATCH; k++) {{
+            auto st = inl::pretrade_check(10000 + ((s + k) & 511), 200, 5000000, risk);
+            assert(st == NYTRO_OK);
+            acc += std::get<1>(risk);
+        }}
+        auto t1 = std::chrono::steady_clock::now();
+        sink += acc;
+        inl_ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count() / static_cast<double>(BATCH));
+    }}
+    std::sort(inl_ns.begin(), inl_ns.end());
+
+    // B) Zero-lock `rt::vwap_fixed` on 64-tick HFT order-book window (10,000 single-call samples, attested via lock-free seqlock)
+    std::span<const int64_t> p64(prices.data(), 64);
+    std::span<const int64_t> q64(qtys.data(), 64);
+    qd::VwapFixedSoAView book64{{ p64, q64 }};
+    std::vector<double> rt64_ns;
+    rt64_ns.reserve(10000);
+    int64_t v64 = 0;
+    {{
+        qd::SoAAttestedGuard g64;
+        assert(g64.add_bounds(p64, 1, 100000000) == NYTRO_OK);
+        assert(g64.add_bounds(q64, 1, 1000000) == NYTRO_OK);
+        for (int w = 0; w < 200; w++) assert(qd::rt::vwap_fixed(book64, v64) == NYTRO_OK);
+        for (int r = 0; r < 10000; r++) {{
+            auto t0 = std::chrono::steady_clock::now();
+            auto st = qd::rt::vwap_fixed(book64, v64);
+            auto t1 = std::chrono::steady_clock::now();
+            assert(st == NYTRO_OK);
+            sink += v64;
+            rt64_ns.push_back(std::chrono::duration<double, std::nano>(t1 - t0).count());
+        }}
+    }}
+    std::sort(rt64_ns.begin(), rt64_ns.end());
+
+    // C) Zero-lock `rt::vwap_fixed` on 100K ticks (1,000 samples) + 4-thread concurrent seqlock stress test!
+    qd::VwapFixedSoAView book100k{{ prices, qtys }};
+    std::vector<double> rt100k_us;
+    rt100k_us.reserve(1000);
+    int64_t v100k = 0;
+    {{
+        qd::SoAAttestedGuard g100k;
+        assert(g100k.add_bounds(prices, 1, 100000000) == NYTRO_OK);
+        assert(g100k.add_bounds(qtys, 1, 1000000) == NYTRO_OK);
+        for (int w = 0; w < 50; w++) assert(qd::rt::vwap_fixed(book100k, v100k) == NYTRO_OK);
+        for (int r = 0; r < 1000; r++) {{
+            auto t0 = std::chrono::steady_clock::now();
+            auto st = qd::rt::vwap_fixed(book100k, v100k);
+            auto t1 = std::chrono::steady_clock::now();
+            assert(st == NYTRO_OK);
+            sink += v100k;
+            rt100k_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }}
+
+        // 4-thread concurrent lock-free seqlock stress test (3 reader threads + 1 writer mutating attestation table)
+        std::atomic<bool> stop_writer{{false}};
+        std::atomic<int> failures{{0}};
+        std::vector<int64_t> aux(128, 42);
+        std::thread writer([&]() {{
+            while (!stop_writer.load(std::memory_order_relaxed)) {{
+                if (qd::attest_bounds(aux, 1, 1000000) != NYTRO_OK) failures.fetch_add(1);
+                if (qd::attest_revoke(aux.data()) != NYTRO_OK) failures.fetch_add(1);
+            }}
+        }});
+        std::vector<std::thread> readers;
+        for (int t = 0; t < 3; t++) {{
+            readers.emplace_back([&]() {{
+                for (int k = 0; k < 2000; k++) {{
+                    int64_t out_v = 0;
+                    if (qd::rt::vwap_fixed(book64, out_v) != NYTRO_OK || out_v != v64) {{
+                        failures.fetch_add(1);
+                    }}
+                }}
+            }});
+        }}
+        for (auto &th : readers) th.join();
+        stop_writer.store(true, std::memory_order_relaxed);
+        writer.join();
+        assert(failures.load() == 0);
+    }}
+    assert(qd::attest_clear() == 0);
+    std::sort(rt100k_us.begin(), rt100k_us.end());
+
+    std::printf(
+        "HFT_RT_OK v100k=%lld inl_p50=%.2f inl_p99=%.2f inl_p999=%.2f inl_p9999=%.2f "
+        "rt64_p50=%.1f rt64_p99=%.1f rt64_p999=%.1f rt64_p9999=%.1f "
+        "rt100k_p50=%.2f rt100k_p99=%.2f rt100k_p999=%.2f rt100k_p9999=%.2f sink=%lld\\n",
+        static_cast<long long>(v100k),
+        pct(inl_ns, 0.50), pct(inl_ns, 0.99), pct(inl_ns, 0.999), pct(inl_ns, 0.9999),
+        pct(rt64_ns, 0.50), pct(rt64_ns, 0.99), pct(rt64_ns, 0.999), pct(rt64_ns, 0.9999),
+        pct(rt100k_us, 0.50), pct(rt100k_us, 0.99), pct(rt100k_us, 0.999), pct(rt100k_us, 0.9999),
+        static_cast<long long>(sink)
+    );
+    return 0;
+}}
+""",
+            encoding="utf-8",
+        )
+        if is_win:
+            rt_cmd = ["cl.exe", "/nologo", "/std:c++20", "/EHsc", "/O2", "/MD", f"/I{rt_out}", str(rt_cpp), str(rt_rep.static_lib_path), f"/Fe{rt_bin}"]
+        else:
+            rt_cmd = [cxx, "-std=c++20", "-O3", f"-I{rt_out}", str(rt_cpp), str(rt_rep.static_lib_path), "-lm"]
+            if platform.system() != "Darwin":
+                rt_cmd.append("-lpthread")
+            rt_cmd.extend(["-o", str(rt_bin)])
+        rt_cc = subprocess.run(rt_cmd, capture_output=True, text=True, cwd=str(tmp))
+        assert rt_cc.returncode == 0, f"HFT RT C++20 compile failed:\n{rt_cc.stdout}\n{rt_cc.stderr}"
+        rt_run = subprocess.run([str(rt_bin)], capture_output=True, text=True)
+        assert rt_run.returncode == 0 and "HFT_RT_OK" in rt_run.stdout, f"HFT RT run failed:\n{rt_run.stdout}\n{rt_run.stderr}"
+        rt_line = [ln for ln in rt_run.stdout.splitlines() if ln.startswith("HFT_RT_OK")][0]
+        rt_kv = dict(tok.split("=", 1) for tok in rt_line.split()[1:])
+        assert int(rt_kv["v100k"]) == py_vwap, f"RT VWAP mismatch: {rt_kv['v100k']} vs {py_vwap}"
+
+        # 3. Verify Rust crate `hard_realtime()`, `runtime_warmup()`, and zero-lock `rt::*` module
+        if shutil.which("cargo") and rt_rep.rust_crate_dir is not None:
+            rt_rs_tests = rt_rep.rust_crate_dir / "tests"
+            rt_rs_tests.mkdir(exist_ok=True)
+            (rt_rs_tests / "hft_rt.rs").write_text(
+                """
+#[test]
+fn hard_realtime_rust_rt_module_works() {
+    assert!(nytro_quant_desk::hard_realtime());
+    nytro_quant_desk::runtime_warmup().expect("warmup ok");
+    let prices = [10_000_i64, 10_050, 9_990];
+    let qtys = [100_i64, 50, 200];
+    let expected = (10_000 * 100 + 10_050 * 50 + 9_990 * 200) / 350;
+    assert_eq!(nytro_quant_desk::rt::vwap_fixed(&prices, &qtys).expect("rt vwap"), expected);
+    let book = nytro_quant_desk::VwapFixedSoA { prices: &prices, qtys: &qtys };
+    assert_eq!(nytro_quant_desk::rt::vwap_fixed_soa(&book).expect("rt soa"), expected);
+    let (ok, notional) = nytro_quant_desk::rt::pretrade_check(10_500, 200, 5_000_000).expect("rt risk");
+    assert_eq!((ok, notional), (1, 2_100_000));
+}
+""",
+                encoding="utf-8",
+            )
+            rt_cargo = subprocess.run(
+                ["cargo", "test", "--manifest-path", str(rt_rep.rust_crate_dir / "Cargo.toml")],
+                capture_output=True,
+                text=True,
+            )
+            assert rt_cargo.returncode == 0, f"Hard-RT Rust crate test failed:\n{rt_cargo.stderr}\n{rt_cargo.stdout}"
+
+        print(
+            f"  PASS: Zero-malloc/zero-pthread_create archive + standalone header-only inline + 4-thread lock-free seqlock\n"
+            f"        inline pretrade_check (ns): p50={rt_kv['inl_p50']}  p99={rt_kv['inl_p99']}  p99.9={rt_kv['inl_p999']}  p99.99={rt_kv['inl_p9999']}\n"
+            f"        rt::vwap_fixed 64-tick (ns): p50={rt_kv['rt64_p50']}  p99={rt_kv['rt64_p99']}  p99.9={rt_kv['rt64_p999']}  p99.99={rt_kv['rt64_p9999']}\n"
+            f"        rt::vwap_fixed 100K   (us): p50={rt_kv['rt100k_p50']}  p99={rt_kv['rt100k_p99']}  p99.9={rt_kv['rt100k_p999']}  p99.99={rt_kv['rt100k_p9999']}"
+        )
+
+    print("\nALL 9/9 P0 ZERO-PYTHON NATIVE C11 / C++20 / RUST / GPU / HARD-REALTIME HFT GATES PASSED!")
 
 
 if __name__ == "__main__":
