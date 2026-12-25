@@ -270,6 +270,9 @@ CPP_HARNESS_TEMPLATE = r"""
 #  include <pthread/qos.h>
 #  include <sys/mman.h>
 #elif defined(_WIN32)
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
 #  include <intrin.h>

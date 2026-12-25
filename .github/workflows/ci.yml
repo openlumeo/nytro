@@ -163,3 +163,4 @@ jobs:
           python benchmarks/test_v64_verified_structs_hft_state.py
           python benchmarks/test_v65_verified_exchange_wire_decoders.py
           python benchmarks/test_v66_bench_rt_harness.py
+          python benchmarks/test_v67_gpu_quant_a100_suite.py
