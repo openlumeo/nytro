@@ -66,6 +66,8 @@ ALL_14_EXAMPLES = [
     "verified_llm_finite",
     "verified_crypto_ct",
     "verified_quant_suite",
+    "exchange_wire_hft",
+    "gpu_quant_desk",
 ]
 
 MOCK_CUDA_DRIVER_C = r"""

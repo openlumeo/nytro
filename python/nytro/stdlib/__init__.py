@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import codecs, data, finance, ml, risk
+from . import codecs, data, exchange_wire, finance, ml, risk
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -74,9 +74,15 @@ def catalog() -> Dict[str, list[str]]:
             "apply_bps_fee",
             "mul_div_floor",
         ],
+        "exchange_wire": [
+            "decode_itch5_add_order",
+            "decode_cme_sbe_md_entry",
+            "scan_fix_order_fast",
+            "on_itch5_packet_tick",
+        ],
         "codecs": ["crc32", "validate_utf8", "tokenize_json", "deflate_decode_fixed", "scan_protobuf"],
         "data": ["nullable_sum_count", "nullable_zscore", "string_ascii_upper"],
     }
 
 
-__all__ = ["ml", "finance", "risk", "codecs", "data", "verify_stdlib", "catalog"]
+__all__ = ["ml", "finance", "risk", "exchange_wire", "codecs", "data", "verify_stdlib", "catalog"]

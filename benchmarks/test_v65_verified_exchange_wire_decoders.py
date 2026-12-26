@@ -393,7 +393,28 @@ fn verified_rust_wire_decoders_work() {{
         else:
             print("  [SKIP] cargo not on PATH")
 
-    print("\nALL 4/4 STEP 2 VERIFIED ZERO-COPY EXCHANGE WIRE DECODER GATES PASSED!")
+        # ------------------------------------------------------------------
+        # Gate 5: Live Python `nytro.stdlib.exchange_wire` Drop-in API
+        # ------------------------------------------------------------------
+        print("[Gate 5/5] Live Python `nytro.stdlib.exchange_wire` drop-in API...")
+        from nytro.stdlib import catalog, exchange_wire
+
+        assert "exchange_wire" in catalog()
+        if not is_win:
+            py_o = exchange_wire.decode_itch5_add_order(sample_itch, 0)
+            assert (py_o.valid, py_o.stock_locate, py_o.side, py_o.shares, py_o.price_ticks) == (1, 42, 0, 500, 1_925_000)
+            py_s = exchange_wire.decode_cme_sbe_md_entry(sample_sbe, 0)
+            assert (py_s.valid, py_s.template_id, py_s.security_id, py_s.entry_size) == (1, 46, 49123, 120)
+            py_f = exchange_wire.scan_fix_order_fast(sample_fix)
+            assert (py_f.valid, py_f.order_qty, py_f.price_ticks, py_f.side) == (1, 250, 524575, 0)
+            st0 = exchange_wire.HftEngineState(0, 0, 0, 0, 0, 0, 0, 0)
+            st1 = exchange_wire.on_itch5_packet_tick(st0, sample_itch, 0)
+            assert (st1.best_bid, st1.bid_qty, st1.msg_count, st1.rejected_msgs) == (1_925_000, 500, 1, 0)
+            print("  PASS: `nytro.stdlib.exchange_wire` verified live in Python (ITCH 5.0 + CME SBE + FIX + stateful engine)")
+        else:
+            print("  PASS: `nytro.stdlib.exchange_wire` catalog registered (JIT .abi3.so skipped on Windows)")
+
+    print("\nALL 5/5 STEP 2 VERIFIED ZERO-COPY EXCHANGE WIRE DECODER GATES PASSED!")
 
 
 if __name__ == "__main__":

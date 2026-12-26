@@ -192,10 +192,23 @@ int main() {{
         auto t1 = std::chrono::steady_clock::now();
         return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(REPS);
     }};
+    auto bench_batched_ms = [&](auto &&fn) -> double {{
+        auto t0 = std::chrono::steady_clock::now();
+        {{
+            gq::GpuBatchGuard batch;
+            for (int r = 0; r < REPS; r++) fn();
+        }}
+        auto t1 = std::chrono::steady_clock::now();
+        return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(REPS);
+    }};
     double bs_ms = bench_ms(run_bs);
     double mc_ms = bench_ms(run_mc);
     double amer_ms = bench_ms(run_amer);
     double cov_ms = bench_ms(run_cov);
+    double bs_batch_ms = bench_batched_ms(run_bs);
+    double mc_batch_ms = bench_batched_ms(run_mc);
+    double amer_batch_ms = bench_batched_ms(run_amer);
+    double cov_batch_ms = bench_batched_ms(run_cov);
 
     if (info0.available) {{
         gq::gpu_readback(std::span<double>(bs_px));
@@ -234,11 +247,14 @@ int main() {{
     std::printf(
         "GPU_QUANT_OK avail=%d device=%s dispatches=%llu fallbacks=%llu "
         "n_opt=%zu n_mc=%zu bs_ms=%.4f mc_ms=%.4f amer_ms=%.4f cov_ms=%.4f "
+        "bs_batch_ms=%.4f mc_batch_ms=%.4f amer_batch_ms=%.4f cov_batch_ms=%.4f "
         "max_cov_err=%.2e max_amer_err=%.2e\\n",
         info1.available, info1.device,
         static_cast<unsigned long long>(info1.dispatches),
         static_cast<unsigned long long>(info1.cpu_fallbacks),
-        N_OPT, N_MC, bs_ms, mc_ms, amer_ms, cov_ms, max_cov_err, max_amer_err
+        N_OPT, N_MC, bs_ms, mc_ms, amer_ms, cov_ms,
+        bs_batch_ms, mc_batch_ms, amer_batch_ms, cov_batch_ms,
+        max_cov_err, max_amer_err
     );
     return 0;
 }}

@@ -54,6 +54,8 @@ STABILITY_TIERS: Dict[str, str] = {
     "repair_hooks": "stable",
     "proof_events": "stable",
     "conformance": "stable",
+    "export_native_lib": "stable",
+    "bench_rt": "stable",
     "translation_validation": "experimental",
     "backend:cuda": "experimental",
     "backend:lean4": "experimental",
@@ -1353,6 +1355,27 @@ def export_native_lib(
         hard_realtime=hard_realtime,
         emit_header_only=emit_header_only,
         module_name=module_name,
+    )
+
+
+def run_bench_rt(
+    *,
+    ticks: int = 1_000_000,
+    pin_core: int = -1,
+    out_json: Optional[Any] = None,
+    out_csv: Optional[Any] = None,
+    quiet: bool = False,
+) -> Dict[str, Any]:
+    """Run Nytro's hardware-counter HFT tail-latency benchmark harness (`rdtscp` / `cntvct_el0`)."""
+    from pathlib import Path
+    from nytro.bench_rt import run_bench_rt as _run_bench_rt
+
+    return _run_bench_rt(
+        ticks=ticks,
+        pin_core=pin_core,
+        out_json=Path(out_json) if out_json is not None else None,
+        out_csv=Path(out_csv) if out_csv is not None else None,
+        quiet=quiet,
     )
 
 

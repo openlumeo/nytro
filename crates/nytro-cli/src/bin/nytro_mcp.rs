@@ -343,7 +343,14 @@ def fixed_vwap(prices: Slice[i64], qtys: Slice[i64]) -> i64:
              ## Built-in Verified Quant Modules (Ready to Import)\n\
              - `nytro.stdlib.finance`: `vwap`, `rolling_vwap`, `sharpe_ratio`, `sortino_ratio`, `weighted_mid_price`, `ewma_volatility`, `max_drawdown`, `black_scholes_price_greeks`, `implied_volatility_bisect`, `price_option_chain_f64`, `mc_var_cvar_f64`, `order_book_imbalance`, `match_order_book`\n\
              - `nytro.stdlib.risk`: pre-trade risk firewall (`check_pretrade_risk`, fat-finger collar, max notional, position & daily-loss kill switch)\n\
+             - `nytro.stdlib.exchange_wire`: zero-copy NASDAQ ITCH 5.0 (`decode_itch5_add_order`), CME MDP 3.0 SBE (`decode_cme_sbe_md_entry`), FIX 4.4 (`scan_fix_order_fast`), and stateful wire-to-book (`on_itch5_packet_tick`)\n\
              - `nytro.stdlib.ledger`: penny-exact `i64` basis-point fees, `mul_div_floor`, `pro_rata_allocate` (conservation of money proved)\n\
+             \n\
+             ## Zero-Python HFT C++20 / Rust / GPU Export (`nytro_build`)\n\
+             - Pass `emit_c_lib: true, hard_realtime: true, emit_header_only: true, strict_fp: true` (and optional `emit_rust_crate: true`) to emit zero-Python, zero-malloc, zero-lock C11/C++20/Rust libraries + standalone `<mod>_inline.hpp`.\n\
+             - Use `@verified_struct` (or `@dataclass`) to emit layout-identical `#[repr(C)]` C11/C++20/Rust structs and transactional `<fn>_inplace(state, ...)` tick-by-tick mutators.\n\
+             - Pass `backend: \"cuda\"` or `backend: \"metal\"` with `emit_c_lib: true` for zero-Python GPU pricing/risk (`CUdeviceptr` zero-copy + `GpuBatchGuard`).\n\
+             - Run `nytro bench-rt --ticks 10000000 --pin-core 0` for hardware-counter (`rdtscp` / `cntvct_el0`) tail-latency proof sheets.\n\
              \n\
              ## Bit-Exact Cross-Arch Replay & Compliance\n\
              - Pass `strict_fp: true` in `nytro_build` (or `NYTRO_STRICT_FP=1`) for bit-exact Apple ARM64 <-> Linux x86_64 replay.\n\
