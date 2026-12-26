@@ -103,6 +103,145 @@ pub fn detect_python_include() -> PathBuf {
     PathBuf::from("/usr/include/python3")
 }
 
+fn is_msvc_compiler(cc_bin: &str) -> bool {
+    let trimmed = cc_bin.trim().trim_matches('"').trim_matches('\'');
+    let file_name = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = file_name
+        .strip_suffix(".exe")
+        .or_else(|| file_name.strip_suffix(".EXE"))
+        .unwrap_or(file_name);
+    stem.eq_ignore_ascii_case("cl")
+}
+
+fn detect_c_compiler() -> String {
+    if let Ok(custom_cc) = env::var("CC") {
+        let trimmed = custom_cc.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if cfg!(target_os = "windows") {
+        "cl.exe".to_string()
+    } else if Path::new("/usr/bin/clang").is_file() {
+        "clang".to_string()
+    } else {
+        "cc".to_string()
+    }
+}
+
+fn msvc_supports_avx2() -> bool {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
+
+fn detect_python_libs_dir(python_include: &Path) -> Option<PathBuf> {
+    if let Some(libs) = python_include.parent().map(|p| p.join("libs")) {
+        if libs.is_dir() {
+            return Some(libs);
+        }
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    for var in ["NYTRO_PYTHON", "PYTHON"] {
+        if let Ok(p) = env::var(var) {
+            if !p.trim().is_empty() {
+                candidates.push(p);
+            }
+        }
+    }
+    candidates.push("python3".to_string());
+    candidates.push("python".to_string());
+    for py in &candidates {
+        if let Ok(out) = Command::new(py)
+            .args([
+                "-c",
+                "import os, sys; print(os.path.join(sys.base_prefix, 'libs'))",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !s.is_empty() {
+                    let pb = PathBuf::from(&s);
+                    if pb.is_dir() {
+                        return Some(pb);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn replace_file_atomic(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if dst.exists() {
+            let _ = fs::remove_file(dst);
+        }
+    }
+    fs::rename(src, dst).map_err(|e| e.to_string())
+}
+
+fn invoke_msvc_shared_build(
+    cc_bin: &str,
+    python_include: &Path,
+    src_path: &Path,
+    extra_libs: &[&Path],
+    out_path: &Path,
+    strict_fp: bool,
+    portable_mode: bool,
+    backend_label: &str,
+) -> Result<(), String> {
+    let obj_path = src_path.with_extension("obj");
+    let exp_path = out_path.with_extension("exp");
+    let lib_path = out_path.with_extension("lib");
+    let pdb_path = out_path.with_extension("pdb");
+
+    let mut cmd = Command::new(cc_bin);
+    cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/LD"]);
+    if strict_fp {
+        cmd.args(["/fp:precise", "/fp:contract-"]);
+    } else if !portable_mode && msvc_supports_avx2() {
+        cmd.arg("/arch:AVX2");
+    }
+    cmd.arg(format!("/I{}", python_include.display()))
+        .arg(src_path);
+    for lib in extra_libs {
+        cmd.arg(lib);
+    }
+    cmd.arg(format!("/Fo:{}", obj_path.display()));
+    // Always pass `/link /OUT:<exact_path>` so MSVC does not append `.dll` to `.abi3.so.tmp.<pid>`.
+    cmd.args(["/link", &format!("/OUT:{}", out_path.display())]);
+    if let Some(libs_dir) = detect_python_libs_dir(python_include) {
+        cmd.arg(format!("/LIBPATH:{}", libs_dir.display()));
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke {cc_bin}: {e}"));
+
+    let _ = fs::remove_file(&obj_path);
+    let _ = fs::remove_file(&exp_path);
+    let _ = fs::remove_file(&lib_path);
+    let _ = fs::remove_file(&pdb_path);
+
+    let out = out?;
+    if !out.status.success() {
+        let _ = fs::remove_file(out_path);
+        return Err(format!(
+            "{cc_bin} {backend_label} build failed:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
 /// Locates `libnytro_runtime.a` via env var, sibling of the running executable (bundled wheel `_bin/`),
 /// or workspace `target/release/`.
 pub fn detect_runtime_lib() -> PathBuf {
@@ -292,19 +431,7 @@ pub fn compile_python_file_with_options(
     let cert_fname = format!("{module_name}.pyrcert");
     let c_path = out_dir.join(format!("{module_name}_abi3.c"));
 
-    let cc_bin = if let Ok(custom_cc) = env::var("CC") {
-        if !custom_cc.trim().is_empty() {
-            custom_cc
-        } else if Path::new("/usr/bin/clang").is_file() {
-            "clang".to_string()
-        } else {
-            "cc".to_string()
-        }
-    } else if Path::new("/usr/bin/clang").is_file() {
-        "clang".to_string()
-    } else {
-        "cc".to_string()
-    };
+    let cc_bin = detect_c_compiler();
 
     let portable_mode = env::var("NYTRO_PORTABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
@@ -333,46 +460,59 @@ pub fn compile_python_file_with_options(
             );
             fs::write(&c_path, &c_src).map_err(|e| e.to_string())?;
 
-            let mut cc_cmd = Command::new(&cc_bin);
-            cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
-            if strict_fp {
-                cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
-            }
-            if !portable_mode {
-                if cfg!(target_arch = "aarch64") {
-                    cc_cmd.arg("-mcpu=native");
-                } else if cfg!(target_arch = "x86_64") {
-                    cc_cmd.arg("-march=native");
+            if is_msvc_compiler(&cc_bin) {
+                invoke_msvc_shared_build(
+                    &cc_bin,
+                    python_include,
+                    &c_path,
+                    &[],
+                    &so_tmp,
+                    strict_fp,
+                    portable_mode,
+                    "C11",
+                )?;
+            } else {
+                let mut cc_cmd = Command::new(&cc_bin);
+                cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
+                if strict_fp {
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                }
+                if !portable_mode {
+                    if cfg!(target_arch = "aarch64") {
+                        cc_cmd.arg("-mcpu=native");
+                    } else if cfg!(target_arch = "x86_64") {
+                        cc_cmd.arg("-march=native");
+                    }
+                }
+                if cfg!(target_os = "macos") {
+                    let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
+                    cc_cmd.args([
+                        "-undefined",
+                        "dynamic_lookup",
+                        "-Wl,-dead_strip",
+                        &export_sym,
+                    ]);
+                } else {
+                    cc_cmd.args(["-Wl,--gc-sections"]);
+                }
+                cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
+                if !cfg!(target_os = "macos") {
+                    cc_cmd.args(["-lpthread"]);
+                }
+                let cc_out = cc_cmd
+                    .arg("-o")
+                    .arg(&so_tmp)
+                    .output()
+                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                if !cc_out.status.success() {
+                    let _ = fs::remove_file(&so_tmp);
+                    return Err(format!(
+                        "{cc_bin} C11 build failed:\n{}",
+                        String::from_utf8_lossy(&cc_out.stderr)
+                    ));
                 }
             }
-            if cfg!(target_os = "macos") {
-                let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
-                cc_cmd.args([
-                    "-undefined",
-                    "dynamic_lookup",
-                    "-Wl,-dead_strip",
-                    &export_sym,
-                ]);
-            } else {
-                cc_cmd.args(["-Wl,--gc-sections"]);
-            }
-            cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
-            if !cfg!(target_os = "macos") {
-                cc_cmd.args(["-lpthread"]);
-            }
-            let cc_out = cc_cmd
-                .arg("-o")
-                .arg(&so_tmp)
-                .output()
-                .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
-            if !cc_out.status.success() {
-                let _ = fs::remove_file(&so_tmp);
-                return Err(format!(
-                    "{cc_bin} C11 build failed:\n{}",
-                    String::from_utf8_lossy(&cc_out.stderr)
-                ));
-            }
-            fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
+            replace_file_atomic(&so_tmp, &so_path)?;
         }
         CodegenBackend::Rust => {
             // Bounds-elided Rust staticlib + CPython abi3 C shim + nytro-runtime Borrow Registry
@@ -425,42 +565,55 @@ pub fn compile_python_file_with_options(
                 ));
             }
 
-            let mut cc_cmd = Command::new(&cc_bin);
-            cc_cmd.args(["-O3", "-fPIC", "-shared"]);
-            if cfg!(target_os = "macos") {
-                let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
-                cc_cmd.args([
-                    "-undefined",
-                    "dynamic_lookup",
-                    "-Wl,-dead_strip",
-                    &export_sym,
-                ]);
+            if is_msvc_compiler(&cc_bin) {
+                invoke_msvc_shared_build(
+                    &cc_bin,
+                    python_include,
+                    &c_path,
+                    &[lib_path.as_path(), runtime_staticlib],
+                    &so_tmp,
+                    strict_fp,
+                    portable_mode,
+                    "Rust link",
+                )?;
             } else {
-                cc_cmd.args(["-Wl,--gc-sections", "-Wl,--allow-multiple-definition"]);
+                let mut cc_cmd = Command::new(&cc_bin);
+                cc_cmd.args(["-O3", "-fPIC", "-shared"]);
+                if cfg!(target_os = "macos") {
+                    let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
+                    cc_cmd.args([
+                        "-undefined",
+                        "dynamic_lookup",
+                        "-Wl,-dead_strip",
+                        &export_sym,
+                    ]);
+                } else {
+                    cc_cmd.args(["-Wl,--gc-sections", "-Wl,--allow-multiple-definition"]);
+                }
+                cc_cmd
+                    .arg("-I")
+                    .arg(python_include)
+                    .arg(&c_path)
+                    .arg(&lib_path)
+                    .arg(runtime_staticlib)
+                    .arg("-lm");
+                if !cfg!(target_os = "macos") {
+                    cc_cmd.args(["-lpthread", "-ldl"]);
+                }
+                let cc_out = cc_cmd
+                    .arg("-o")
+                    .arg(&so_tmp)
+                    .output()
+                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                if !cc_out.status.success() {
+                    let _ = fs::remove_file(&so_tmp);
+                    return Err(format!(
+                        "{cc_bin} link failed:\n{}",
+                        String::from_utf8_lossy(&cc_out.stderr)
+                    ));
+                }
             }
-            cc_cmd
-                .arg("-I")
-                .arg(python_include)
-                .arg(&c_path)
-                .arg(&lib_path)
-                .arg(runtime_staticlib)
-                .arg("-lm");
-            if !cfg!(target_os = "macos") {
-                cc_cmd.args(["-lpthread", "-ldl"]);
-            }
-            let cc_out = cc_cmd
-                .arg("-o")
-                .arg(&so_tmp)
-                .output()
-                .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
-            if !cc_out.status.success() {
-                let _ = fs::remove_file(&so_tmp);
-                return Err(format!(
-                    "{cc_bin} link failed:\n{}",
-                    String::from_utf8_lossy(&cc_out.stderr)
-                ));
-            }
-            fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
+            replace_file_atomic(&so_tmp, &so_path)?;
         }
         CodegenBackend::Metal => {
             // Live Apple Silicon Metal GPU runtime + verified C11 CPU fallback + embedded Borrow Registry!
@@ -492,53 +645,66 @@ pub fn compile_python_file_with_options(
             };
             fs::write(&src_path, &shim_src).map_err(|e| e.to_string())?;
 
-            let mut cc_cmd = Command::new(&cc_bin);
-            if cfg!(target_os = "macos") {
-                cc_cmd.args(["-x", "objective-c", "-fobjc-arc"]);
-            }
-            cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
-            if strict_fp {
-                cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
-            }
-            if !portable_mode {
-                if cfg!(target_arch = "aarch64") {
-                    cc_cmd.arg("-mcpu=native");
-                } else if cfg!(target_arch = "x86_64") {
-                    cc_cmd.arg("-march=native");
+            if is_msvc_compiler(&cc_bin) {
+                invoke_msvc_shared_build(
+                    &cc_bin,
+                    python_include,
+                    &src_path,
+                    &[],
+                    &so_tmp,
+                    strict_fp,
+                    portable_mode,
+                    "Metal",
+                )?;
+            } else {
+                let mut cc_cmd = Command::new(&cc_bin);
+                if cfg!(target_os = "macos") {
+                    cc_cmd.args(["-x", "objective-c", "-fobjc-arc"]);
+                }
+                cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
+                if strict_fp {
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                }
+                if !portable_mode {
+                    if cfg!(target_arch = "aarch64") {
+                        cc_cmd.arg("-mcpu=native");
+                    } else if cfg!(target_arch = "x86_64") {
+                        cc_cmd.arg("-march=native");
+                    }
+                }
+                if cfg!(target_os = "macos") {
+                    let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
+                    cc_cmd.args([
+                        "-undefined",
+                        "dynamic_lookup",
+                        "-Wl,-dead_strip",
+                        &export_sym,
+                        "-framework",
+                        "Metal",
+                        "-framework",
+                        "Foundation",
+                    ]);
+                } else {
+                    cc_cmd.args(["-Wl,--gc-sections"]);
+                }
+                cc_cmd.arg("-I").arg(python_include).arg(&src_path).arg("-lm");
+                if !cfg!(target_os = "macos") {
+                    cc_cmd.args(["-lpthread"]);
+                }
+                let cc_out = cc_cmd
+                    .arg("-o")
+                    .arg(&so_tmp)
+                    .output()
+                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                if !cc_out.status.success() {
+                    let _ = fs::remove_file(&so_tmp);
+                    return Err(format!(
+                        "{cc_bin} Metal build failed:\n{}",
+                        String::from_utf8_lossy(&cc_out.stderr)
+                    ));
                 }
             }
-            if cfg!(target_os = "macos") {
-                let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
-                cc_cmd.args([
-                    "-undefined",
-                    "dynamic_lookup",
-                    "-Wl,-dead_strip",
-                    &export_sym,
-                    "-framework",
-                    "Metal",
-                    "-framework",
-                    "Foundation",
-                ]);
-            } else {
-                cc_cmd.args(["-Wl,--gc-sections"]);
-            }
-            cc_cmd.arg("-I").arg(python_include).arg(&src_path).arg("-lm");
-            if !cfg!(target_os = "macos") {
-                cc_cmd.args(["-lpthread"]);
-            }
-            let cc_out = cc_cmd
-                .arg("-o")
-                .arg(&so_tmp)
-                .output()
-                .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
-            if !cc_out.status.success() {
-                let _ = fs::remove_file(&so_tmp);
-                return Err(format!(
-                    "{cc_bin} Metal build failed:\n{}",
-                    String::from_utf8_lossy(&cc_out.stderr)
-                ));
-            }
-            fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
+            replace_file_atomic(&so_tmp, &so_path)?;
         }
         CodegenBackend::Cuda => {
             // Dynamic `libcuda` PTX GPU runtime + verified C11 CPU fallback + embedded Borrow Registry!
@@ -565,46 +731,59 @@ pub fn compile_python_file_with_options(
             );
             fs::write(&c_path, &shim_src).map_err(|e| e.to_string())?;
 
-            let mut cc_cmd = Command::new(&cc_bin);
-            cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
-            if strict_fp {
-                cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
-            }
-            if !portable_mode {
-                if cfg!(target_arch = "aarch64") {
-                    cc_cmd.arg("-mcpu=native");
-                } else if cfg!(target_arch = "x86_64") {
-                    cc_cmd.arg("-march=native");
+            if is_msvc_compiler(&cc_bin) {
+                invoke_msvc_shared_build(
+                    &cc_bin,
+                    python_include,
+                    &c_path,
+                    &[],
+                    &so_tmp,
+                    strict_fp,
+                    portable_mode,
+                    "CUDA",
+                )?;
+            } else {
+                let mut cc_cmd = Command::new(&cc_bin);
+                cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
+                if strict_fp {
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                }
+                if !portable_mode {
+                    if cfg!(target_arch = "aarch64") {
+                        cc_cmd.arg("-mcpu=native");
+                    } else if cfg!(target_arch = "x86_64") {
+                        cc_cmd.arg("-march=native");
+                    }
+                }
+                if cfg!(target_os = "macos") {
+                    let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
+                    cc_cmd.args([
+                        "-undefined",
+                        "dynamic_lookup",
+                        "-Wl,-dead_strip",
+                        &export_sym,
+                    ]);
+                } else {
+                    cc_cmd.args(["-Wl,--gc-sections"]);
+                }
+                cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
+                if !cfg!(target_os = "macos") {
+                    cc_cmd.args(["-lpthread", "-ldl"]);
+                }
+                let cc_out = cc_cmd
+                    .arg("-o")
+                    .arg(&so_tmp)
+                    .output()
+                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                if !cc_out.status.success() {
+                    let _ = fs::remove_file(&so_tmp);
+                    return Err(format!(
+                        "{cc_bin} CUDA build failed:\n{}",
+                        String::from_utf8_lossy(&cc_out.stderr)
+                    ));
                 }
             }
-            if cfg!(target_os = "macos") {
-                let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
-                cc_cmd.args([
-                    "-undefined",
-                    "dynamic_lookup",
-                    "-Wl,-dead_strip",
-                    &export_sym,
-                ]);
-            } else {
-                cc_cmd.args(["-Wl,--gc-sections"]);
-            }
-            cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
-            if !cfg!(target_os = "macos") {
-                cc_cmd.args(["-lpthread", "-ldl"]);
-            }
-            let cc_out = cc_cmd
-                .arg("-o")
-                .arg(&so_tmp)
-                .output()
-                .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
-            if !cc_out.status.success() {
-                let _ = fs::remove_file(&so_tmp);
-                return Err(format!(
-                    "{cc_bin} CUDA build failed:\n{}",
-                    String::from_utf8_lossy(&cc_out.stderr)
-                ));
-            }
-            fs::rename(&so_tmp, &so_path).map_err(|e| e.to_string())?;
+            replace_file_atomic(&so_tmp, &so_path)?;
         }
     }
 
@@ -895,6 +1074,8 @@ pub fn compile_native_library_with_options(
         st_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/c"]);
         if strict_fp {
             st_cmd.args(["/fp:precise", "/fp:contract-"]);
+        } else if !portable_mode && msvc_supports_avx2() {
+            st_cmd.arg("/arch:AVX2");
         }
         let st_out = st_cmd
             .arg(format!("/I{}", out_dir.display()))
@@ -929,6 +1110,8 @@ pub fn compile_native_library_with_options(
         dll_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/DNYTRO_BUILD_DLL", "/c"]);
         if strict_fp {
             dll_cmd.args(["/fp:precise", "/fp:contract-"]);
+        } else if !portable_mode && msvc_supports_avx2() {
+            dll_cmd.arg("/arch:AVX2");
         }
         let dll_out = dll_cmd
             .arg(format!("/I{}", out_dir.display()))
@@ -1203,4 +1386,101 @@ pub fn compile_native_library_with_options(
         static_lib_sha256,
         shared_lib_sha256,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msvc_compiler_detection_handles_paths_and_quotes() {
+        assert!(is_msvc_compiler("cl"));
+        assert!(is_msvc_compiler("cl.exe"));
+        assert!(is_msvc_compiler("CL.EXE"));
+        assert!(is_msvc_compiler("\"C:\\Program Files\\MSVC\\bin\\Hostx64\\x64\\cl.exe\""));
+        assert!(!is_msvc_compiler("clang"));
+        assert!(!is_msvc_compiler("/usr/bin/clang"));
+        assert!(!is_msvc_compiler("gcc"));
+        assert!(!is_msvc_compiler("cc"));
+    }
+
+    #[test]
+    fn verifier_and_tcb_accept_mul_ge_int_float_div_and_f32_literals() {
+        let py = r#"
+from nytro import verified, Slice, MutSlice, f32, f64, i64, requires
+
+@verified
+def mul_ge_and_int_div_f32(
+    x: Slice[f32], out: MutSlice[f32], rows: i64, cols: i64
+) -> f32:
+    requires(rows >= 1 and rows <= 128)
+    requires(cols >= 1 and cols <= 128)
+    requires(len(x) >= rows * cols)
+    requires(len(out) == len(x))
+    acc: f32 = f32(0.0)
+    for r in range(rows):
+        for c in range(cols):
+            idx: i64 = r * cols + c
+            v: f32 = max(x[idx], 0.0) + 1.0
+            out[idx] = v
+            acc = acc + v
+    total: i64 = rows * cols
+    return acc / total
+"#;
+        let module = frontend::parse_python_module("msvc_verifier_regression", py).expect("parse");
+        let ae_stats = aegraph::optimize_module(&mut module.clone());
+        let mut module = module;
+        let _ = aegraph::optimize_module(&mut module);
+        let verified = verifier::verify_module_with_aegraph(&module, Some(&ae_stats))
+            .expect("verifier must accept mul_ge + int float div + f32 literals");
+        let pyvir_text = module.to_canonical_pyvir();
+        let report = nytro_checker::verify_certificate(
+            &verified.pyrcert_text,
+            Some(&pyvir_text),
+        )
+        .expect("384 KiB nytro-checker TCB must independently accept mul_ge + int float div + f32 literals");
+        assert!(
+            report.pyvir_binding_verified
+                && report.completeness_audited
+                && report.semantic_witnesses_bound
+        );
+
+        // Confirm C11 codegen actually emits single-precision `pyr_max_f32` (not `pyr_max_f64`)!
+        let c_src = codegen_c_kernels::emit_c_kernels_module(
+            &module,
+            &verified.fn_var_types,
+            &verified.simd_reducible_loops,
+        );
+        let fn_body = c_src
+            .split("static float nytro_fn_mul_ge_and_int_div_f32")
+            .nth(1)
+            .expect("generated kernel function");
+        assert!(
+            fn_body.contains("pyr_max_f32") && fn_body.contains("((float)(1.0))"),
+            "expected f32 max + float literal lowering in C11 kernel body:\n{fn_body}"
+        );
+        assert!(
+            !fn_body.contains("pyr_max_f64") && !fn_body.contains("(double)"),
+            "unexpected f64 promotion in C11 kernel body:\n{fn_body}"
+        );
+    }
+
+    #[test]
+    fn huge_f64_literal_with_f32_promotes_to_f64_soundly() {
+        let py = r#"
+from nytro import verified, f32, f64, requires, finite
+
+@verified
+def huge_lit_promotes(x: f32) -> f64:
+    requires(finite(x))
+    return x + 1e100
+"#;
+        let mut module = frontend::parse_python_module("huge_lit_mod", py).expect("parse");
+        let ae_stats = aegraph::optimize_module(&mut module);
+        let verified = verifier::verify_module_with_aegraph(&module, Some(&ae_stats))
+            .expect("huge f64 literal must promote to f64 instead of overflowing f32");
+        let pyvir_text = module.to_canonical_pyvir();
+        nytro_checker::verify_certificate(&verified.pyrcert_text, Some(&pyvir_text))
+            .expect("nytro-checker must accept f64 promotion for 1e100");
+    }
 }

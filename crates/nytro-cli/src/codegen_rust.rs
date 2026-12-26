@@ -622,7 +622,7 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
                 return format!("(({ls}) {sym} ({rs}))");
             }
             if lt.is_float() || rt.is_float() {
-                let ft = if lt == Ty::F64 || rt == Ty::F64 { Ty::F64 } else { Ty::F32 };
+                let ft = crate::pyvir::float_binop_ty(lt, rt, lhs, rhs);
                 let lf = coerce_expr(&ls, lt, ft);
                 let rf = coerce_expr(&rs, rt, ft);
                 let sym = match op {
@@ -748,10 +748,8 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
             "min" | "max" => {
                 let lt = infer_expr_ty(&args[0], var_types);
                 let rt = infer_expr_ty(&args[1], var_types);
-                let tgt = if lt == Ty::F64 || rt == Ty::F64 {
-                    Ty::F64
-                } else if matches!(lt, Ty::F32 | Ty::F16) || matches!(rt, Ty::F32 | Ty::F16) {
-                    Ty::F32
+                let tgt = if lt.is_float() || rt.is_float() {
+                    crate::pyvir::float_binop_ty(lt, rt, &args[0], &args[1])
                 } else {
                     Ty::I64
                 };
@@ -798,10 +796,8 @@ fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty {
             } else {
                 let lt = infer_expr_ty(lhs, var_types);
                 let rt = infer_expr_ty(rhs, var_types);
-                if lt == Ty::F64 || rt == Ty::F64 {
-                    Ty::F64
-                } else if matches!(lt, Ty::F32 | Ty::F16) || matches!(rt, Ty::F32 | Ty::F16) {
-                    Ty::F32
+                if lt.is_float() || rt.is_float() {
+                    crate::pyvir::float_binop_ty(lt, rt, lhs, rhs)
                 } else {
                     Ty::I64
                 }
@@ -826,10 +822,8 @@ fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty {
             "min" | "max" if args.len() >= 2 => {
                 let lt = infer_expr_ty(&args[0], var_types);
                 let rt = infer_expr_ty(&args[1], var_types);
-                if lt == Ty::F64 || rt == Ty::F64 {
-                    Ty::F64
-                } else if matches!(lt, Ty::F32 | Ty::F16) || matches!(rt, Ty::F32 | Ty::F16) {
-                    Ty::F32
+                if lt.is_float() || rt.is_float() {
+                    crate::pyvir::float_binop_ty(lt, rt, &args[0], &args[1])
                 } else {
                     Ty::I64
                 }

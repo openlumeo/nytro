@@ -114,6 +114,34 @@ impl Ty {
     }
 }
 
+/// Returns `true` iff `expr` is an untyped float literal (or negated float literal)
+/// that converts cleanly to finite IEEE-754 `f32` (never overflowing to `+/-inf`).
+pub fn is_f32_safe_float_lit(expr: &Expr) -> bool {
+    match expr {
+        Expr::Float(v, _) => v.is_finite() && (*v as f32).is_finite(),
+        Expr::UnaryOp { op: UnaryOp::Neg, expr: inner, .. } => {
+            matches!(inner.as_ref(), Expr::Float(v, _) if v.is_finite() && ((*v) as f32).is_finite())
+        }
+        _ => false,
+    }
+}
+
+/// Shared float result type for binary ops and `min`/`max`:
+/// preserves `Ty::F32` when an `f32`/`f16` operand is paired with an `f32`-finite
+/// untyped float literal (e.g. `x_f32 + 1.0`, `max(x_f32, 0.0)`), while promoting
+/// huge literals (e.g. `1e100`) or explicit `f64` operands to `Ty::F64`.
+pub fn float_binop_ty(lt: Ty, rt: Ty, lhs: &Expr, rhs: &Expr) -> Ty {
+    if (matches!(lt, Ty::F32 | Ty::F16) && is_f32_safe_float_lit(rhs))
+        || (matches!(rt, Ty::F32 | Ty::F16) && is_f32_safe_float_lit(lhs))
+    {
+        Ty::F32
+    } else if lt == Ty::F64 || rt == Ty::F64 {
+        Ty::F64
+    } else {
+        Ty::F32
+    }
+}
+
 impl fmt::Display for Ty {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
