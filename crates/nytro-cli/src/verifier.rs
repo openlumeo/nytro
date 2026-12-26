@@ -2974,30 +2974,64 @@ impl<'a> FnVerifier<'a> {
             }
         }
 
-        // 4. 2D Row-Major Matrix Bounds Proof (`buf[row * cols + col]` under `shape_2d(buf, rows, cols)`):
-        //    `0 <= row < rows && 0 <= col < cols && cols >= 1 => 0 <= row * cols + col < rows * cols == len(buf)`!
-        if let Some((rows_v, cols_v)) = env.shapes_2d.get(buf) {
-            if let Some((r_var, c_stride, c_var)) = extract_2d_index(index) {
-                if c_stride == *cols_v {
-                    let (r_lo, _) = env.graph.interval(&r_var);
-                    let (c_lo, _) = env.graph.interval(&c_var);
-                    let (stride_lo, _) = env.graph.interval(cols_v);
-                    if let (Some(rd), Some(cd)) =
-                        (env.graph.max_diff(&r_var, rows_v), env.graph.max_diff(&c_var, cols_v))
+        // 4. 2D Row-Major Matrix Bounds Proof (`buf[row * cols + col]` or `idx = row * cols + col; buf[idx]`):
+        //    Works under `requires(shape_2d(buf, rows, cols))` OR `requires(len(buf) >= rows * cols)`
+        //    (including transitively via `len(out) == len(x) >= rows * cols`):
+        //    `0 <= row < rows && 0 <= col < cols && cols >= 1 => 0 <= row * cols + col < rows * cols <= len(buf)`!
+        if let Some((m_lhs, m_rhs, c_var)) = extract_2d_index_resolved(index, &env.expr_defs) {
+            let mut shape_candidates: Vec<(String, String)> = Vec::new();
+            if let Some((rv, cv)) = env.shapes_2d.get(buf) {
+                shape_candidates.push((rv.clone(), cv.clone()));
+            }
+            for (lhs, rhs, fac) in &env.graph.mul_ge {
+                if let MulFactor::Var(fv) = fac {
+                    if lhs == &len_node
+                        || env.graph.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
                     {
-                        let r_slack = -rd;
-                        let c_slack = -cd;
-                        if r_lo >= 0 && r_slack >= 1 && c_lo >= 0 && c_slack >= 1 && stride_lo >= 1 {
-                            self.rules.push(format!(
-                                "RULE BOUNDS_2D {buf} ROW_LO {r_lo} ROW_SLACK {r_slack} COL_LO {c_lo} COL_SLACK {c_slack} STRIDE_MIN {stride_lo}"
-                            ));
-                            let _ = writeln!(
-                                &mut self.smt2_buf,
-                                "; VC BOUNDS_2D {buf} at line {}\n(push 1) (declare-const _r Int) (declare-const _c Int) (assert (and (<= 0 _r) (< _r {rows_v}) (<= 0 _c) (< _c {cols_v}))) (assert (not (and (<= 0 (+ (* _r {cols_v}) _c)) (< (+ (* _r {cols_v}) _c) len_{buf})))) (check-sat) (pop 1)",
-                                span.line
-                            );
-                            return Ok(());
+                        shape_candidates.push((rhs.clone(), fv.clone()));
+                    }
+                }
+            }
+            for (lhs, rhs, fac, is_eq) in &env.graph.mul_le {
+                if *is_eq {
+                    if let MulFactor::Var(fv) = fac {
+                        if lhs == &len_node
+                            || env.graph.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
+                        {
+                            shape_candidates.push((rhs.clone(), fv.clone()));
+                            if fv != rhs {
+                                shape_candidates.push((fv.clone(), rhs.clone()));
+                            }
                         }
+                    }
+                }
+            }
+            let (c_lo, _) = env.graph.interval(&c_var);
+            for (rows_v, cols_v) in &shape_candidates {
+                let r_var = if m_rhs == *cols_v {
+                    &m_lhs
+                } else if m_lhs == *cols_v {
+                    &m_rhs
+                } else {
+                    continue;
+                };
+                let (r_lo, _) = env.graph.interval(r_var);
+                let (stride_lo, _) = env.graph.interval(cols_v);
+                if let (Some(rd), Some(cd)) =
+                    (env.graph.max_diff(r_var, rows_v), env.graph.max_diff(&c_var, cols_v))
+                {
+                    let r_slack = -rd;
+                    let c_slack = -cd;
+                    if r_lo >= 0 && r_slack >= 1 && c_lo >= 0 && c_slack >= 1 && stride_lo >= 1 {
+                        self.rules.push(format!(
+                            "RULE BOUNDS_2D {buf} ROW_LO {r_lo} ROW_SLACK {r_slack} COL_LO {c_lo} COL_SLACK {c_slack} STRIDE_MIN {stride_lo}"
+                        ));
+                        let _ = writeln!(
+                            &mut self.smt2_buf,
+                            "; VC BOUNDS_2D {buf} at line {}\n(push 1) (declare-const _r Int) (declare-const _c Int) (declare-const _rows Int) (declare-const _cols Int) (assert (and (>= _cols 1) (>= len_{buf} (* _rows _cols)) (<= 0 _r) (< _r _rows) (<= 0 _c) (< _c _cols))) (assert (not (and (<= 0 (+ (* _r _cols) _c)) (< (+ (* _r _cols) _c) len_{buf})))) (check-sat) (pop 1)",
+                            span.line
+                        );
+                        return Ok(());
                     }
                 }
             }
@@ -3807,13 +3841,25 @@ fn detect_pure_f64_sum_loop<'a>(
     Some((acc.as_str(), delta))
 }
 
-/// Matches `row * stride + col` (or `col + row * stride`) for 2D row-major matrix indexing.
-fn extract_2d_index(e: &Expr) -> Option<(String, String, String)> {
-    let Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } = e else {
+/// Matches `a * b + c` (or `c + a * b`) for 2D row-major matrix indexing, resolving pure `let`
+/// bindings (e.g., `idx = r * cols + c` or `row_off = r * cols; idx = row_off + c`) through `expr_defs`.
+fn extract_2d_index_resolved(
+    e: &Expr,
+    expr_defs: &HashMap<String, Expr>,
+) -> Option<(String, String, String)> {
+    let resolved = match e {
+        Expr::Var(v, _) => expr_defs.get(v).unwrap_or(e),
+        _ => e,
+    };
+    let Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } = resolved else {
         return None;
     };
     let match_mul = |m: &Expr| -> Option<(String, String)> {
-        if let Expr::BinOp { op: BinOp::Mul, lhs: a, rhs: b, .. } = m {
+        let m_res = match m {
+            Expr::Var(v, _) => expr_defs.get(v).unwrap_or(m),
+            _ => m,
+        };
+        if let Expr::BinOp { op: BinOp::Mul, lhs: a, rhs: b, .. } = m_res {
             if let (Expr::Var(u, _), Expr::Var(v, _)) = (a.as_ref(), b.as_ref()) {
                 return Some((u.clone(), v.clone()));
             }

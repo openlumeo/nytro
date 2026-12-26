@@ -3146,29 +3146,72 @@ fn bind_bounds(
                     ),
                 ));
             }
-            let entailed = (|| {
-                let (rows_v, cols_v) = env.shapes_2d.get(buf)?;
-                let (r_var, c_stride, c_var) = extract_2d_index(index)?;
-                if c_stride != *cols_v {
-                    return None;
-                }
-                let (act_r_lo, _) = env.dbm.interval(&r_var);
-                let (act_c_lo, _) = env.dbm.interval(&c_var);
-                let (act_s_lo, _) = env.dbm.interval(cols_v);
-                let act_r_slack = -env.dbm.max_diff(&r_var, rows_v)?;
-                let act_c_slack = -env.dbm.max_diff(&c_var, cols_v)?;
-                if act_r_lo >= *row_lo
-                    && act_r_slack >= *row_slack
-                    && act_c_lo >= *col_lo
-                    && act_c_slack >= *col_slack
-                    && act_s_lo >= *stride_min
-                {
-                    Some(())
-                } else {
+            let entailed = (*row_lo >= 0
+                && *row_slack >= 1
+                && *col_lo >= 0
+                && *col_slack >= 1
+                && *stride_min >= 1)
+                && (|| {
+                    let (m_lhs, m_rhs, c_var) =
+                        extract_2d_index_resolved(index, &env.expr_defs)?;
+                    let mut shape_candidates: Vec<(String, String)> = Vec::new();
+                    if let Some((rv, cv)) = env.shapes_2d.get(buf) {
+                        shape_candidates.push((rv.clone(), cv.clone()));
+                    }
+                    for (lhs, rhs, fac) in &env.dbm.mul_ge {
+                        if let MulFactor::Var(fv) = fac {
+                            if lhs == &len_node
+                                || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
+                            {
+                                shape_candidates.push((rhs.clone(), fv.clone()));
+                            }
+                        }
+                    }
+                    for (lhs, rhs, fac, is_eq) in &env.dbm.mul_le {
+                        if *is_eq {
+                            if let MulFactor::Var(fv) = fac {
+                                if lhs == &len_node
+                                    || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
+                                {
+                                    shape_candidates.push((rhs.clone(), fv.clone()));
+                                    if fv != rhs {
+                                        shape_candidates.push((fv.clone(), rhs.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let (act_c_lo, _) = env.dbm.interval(&c_var);
+                    for (rows_v, cols_v) in &shape_candidates {
+                        let r_var = if m_rhs == *cols_v {
+                            &m_lhs
+                        } else if m_lhs == *cols_v {
+                            &m_rhs
+                        } else {
+                            continue;
+                        };
+                        let (act_r_lo, _) = env.dbm.interval(r_var);
+                        let (act_s_lo, _) = env.dbm.interval(cols_v);
+                        let Some(rd) = env.dbm.max_diff(r_var, rows_v) else {
+                            continue;
+                        };
+                        let Some(cd) = env.dbm.max_diff(&c_var, cols_v) else {
+                            continue;
+                        };
+                        let act_r_slack = -rd;
+                        let act_c_slack = -cd;
+                        if act_r_lo >= *row_lo
+                            && act_r_slack >= *row_slack
+                            && act_c_lo >= *col_lo
+                            && act_c_slack >= *col_slack
+                            && act_s_lo >= *stride_min
+                        {
+                            return Some(());
+                        }
+                    }
                     None
-                }
-            })()
-            .is_some();
+                })()
+                .is_some();
             if !entailed {
                 return Err(err(
                     *rln,
@@ -4520,20 +4563,41 @@ fn extract_lin(e: &VExpr) -> Option<Lin> {
     }
 }
 
-fn extract_2d_index(e: &VExpr) -> Option<(String, String, String)> {
-    let VExpr::BinOp { op, lhs, rhs } = e else { return None };
+fn extract_2d_index_resolved(
+    e: &VExpr,
+    expr_defs: &HashMap<String, VExpr>,
+) -> Option<(String, String, String)> {
+    let resolved = match e {
+        VExpr::Var(v) => expr_defs.get(v).unwrap_or(e),
+        _ => e,
+    };
+    let VExpr::BinOp { op, lhs, rhs } = resolved else {
+        return None;
+    };
     if op != "+" {
         return None;
     }
-    let VExpr::Var(c_var) = rhs.as_ref() else { return None };
-    let VExpr::BinOp { op: mop, lhs: ml, rhs: mr } = lhs.as_ref() else { return None };
-    if mop != "*" {
-        return None;
-    }
-    let (VExpr::Var(r_var), VExpr::Var(cols_v)) = (ml.as_ref(), mr.as_ref()) else {
-        return None;
+    let match_mul = |m: &VExpr| -> Option<(String, String)> {
+        let m_res = match m {
+            VExpr::Var(v) => expr_defs.get(v).unwrap_or(m),
+            _ => m,
+        };
+        if let VExpr::BinOp { op: mop, lhs: a, rhs: b } = m_res {
+            if mop == "*" {
+                if let (VExpr::Var(u), VExpr::Var(v)) = (a.as_ref(), b.as_ref()) {
+                    return Some((u.clone(), v.clone()));
+                }
+            }
+        }
+        None
     };
-    Some((r_var.clone(), cols_v.clone(), c_var.clone()))
+    if let (Some((r, s)), VExpr::Var(c)) = (match_mul(lhs), rhs.as_ref()) {
+        return Some((r, s, c.clone()));
+    }
+    if let (VExpr::Var(c), Some((r, s))) = (lhs.as_ref(), match_mul(rhs)) {
+        return Some((r, s, c.clone()));
+    }
+    None
 }
 
 fn negate_cmp(e: &VExpr) -> Option<VExpr> {
