@@ -96,8 +96,14 @@ def main() -> None:
         smt_path = c_out / "verified_v11_expressiveness.smt2"
         cert_txt = cert_path.read_text()
         smt_rules = cert_txt.count("RULE BOUNDS_SMT ")
+        b2d_rules = cert_txt.count("RULE BOUNDS_2D ")
         term_rules = cert_txt.count("RULE WHILE_TERM ")
-        assert smt_rules == 2, f"Expected 2 RULE BOUNDS_SMT (ring + strided), got {smt_rules}"
+        # `ring_buffer_sum_smt` escalates modulo wraparound to Tier-1 `BOUNDS_SMT`;
+        # `strided_tile_sum_smt` (`len(buf) == n_rows * stride`, `r * stride + c`) now
+        # discharges in Tier-0 `BOUNDS_2D` (or Tier-1 `BOUNDS_SMT`).
+        assert smt_rules >= 1 and (smt_rules + b2d_rules) == 2, (
+            f"Expected 1+ RULE BOUNDS_SMT and 2 total (ring + strided), got smt={smt_rules} b2d={b2d_rules}"
+        )
         assert term_rules == 2, f"Expected 2 RULE WHILE_TERM (varint + utf8), got {term_rules}"
 
         chk = subprocess.run(
@@ -106,7 +112,9 @@ def main() -> None:
             text=True,
         )
         assert chk.returncode == 0, f"nytro-check failed:\n{chk.stdout}\n{chk.stderr}"
-        print(f"  PASS: {chk.stdout.strip()} ({smt_rules} BOUNDS_SMT + {term_rules} WHILE_TERM rules)")
+        print(
+            f"  PASS: {chk.stdout.strip()} ({smt_rules} BOUNDS_SMT + {b2d_rules} BOUNDS_2D + {term_rules} WHILE_TERM rules)"
+        )
 
         mod_c = load_so(c_out, "verified_v11_expressiveness")
         mod_r = load_so(r_out, "verified_v11_expressiveness")
