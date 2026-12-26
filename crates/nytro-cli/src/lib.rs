@@ -63,7 +63,16 @@ impl CodegenBackend {
     }
 }
 
-/// Locates the `Python.h` include directory across macOS, Linux, venvs, Homebrew, and Conda.
+/// Platform-native CPython extension suffix (`pyd` on Windows, `abi3.so` on macOS/Linux).
+pub fn python_ext_suffix() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "pyd"
+    } else {
+        "abi3.so"
+    }
+}
+
+/// Locates the `Python.h` include directory across macOS, Linux, Windows, venvs, Homebrew, and Conda.
 pub fn detect_python_include() -> PathBuf {
     if let Ok(p) = env::var("NYTRO_PYTHON_INCLUDE") {
         let pb = PathBuf::from(p);
@@ -71,7 +80,16 @@ pub fn detect_python_include() -> PathBuf {
             return pb;
         }
     }
-    for py in ["python3", "python3.11", "python"] {
+    let mut py_candidates: Vec<String> = Vec::new();
+    for var in ["NYTRO_PYTHON", "PYTHON"] {
+        if let Ok(p) = env::var(var) {
+            if !p.trim().is_empty() {
+                py_candidates.push(p);
+            }
+        }
+    }
+    py_candidates.extend(["python3".to_string(), "python3.11".to_string(), "python".to_string()]);
+    for py in &py_candidates {
         if let Ok(out) = Command::new(py)
             .args(["-c", "import sysconfig; print(sysconfig.get_path('include') or '')"])
             .output()
@@ -397,8 +415,9 @@ pub fn compile_python_file_with_options(
     let pyvir_path = out_dir.join(format!("{module_name}.pyvir"));
     let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
     let smt2_path = out_dir.join(format!("{module_name}.smt2"));
-    let so_path = out_dir.join(format!("{module_name}.abi3.so"));
-    let so_tmp = out_dir.join(format!("{module_name}.abi3.so.tmp.{}", std::process::id()));
+    let ext_suffix = python_ext_suffix();
+    let so_path = out_dir.join(format!("{module_name}.{ext_suffix}"));
+    let so_tmp = out_dir.join(format!("{module_name}.{ext_suffix}.tmp.{}", std::process::id()));
 
     fs::write(&pyvir_path, &pyvir_text).map_err(|e| e.to_string())?;
     fs::write(&cert_path, &pyrcert_text).map_err(|e| e.to_string())?;
@@ -1482,5 +1501,48 @@ def huge_lit_promotes(x: f32) -> f64:
         let pyvir_text = module.to_canonical_pyvir();
         nytro_checker::verify_certificate(&verified.pyrcert_text, Some(&pyvir_text))
             .expect("nytro-checker must accept f64 promotion for 1e100");
+    }
+
+    #[test]
+    fn rejects_unproven_zero_int_divisor_and_tampered_mul_ge_witness() {
+        // 1. Float division by `n >= 0` (could be 0!) MUST be rejected cold
+        let bad_div = r#"
+from nytro import verified, f32, i64, requires, finite
+
+@verified
+def bad_int_div(x: f32, n: i64) -> f32:
+    requires(finite(x) and n >= 0 and n <= 100)
+    return x / n
+"#;
+        let mut bad_mod = frontend::parse_python_module("bad_div_mod", bad_div).expect("parse");
+        let ae_bad = aegraph::optimize_module(&mut bad_mod);
+        assert!(
+            verifier::verify_module_with_aegraph(&bad_mod, Some(&ae_bad)).is_err(),
+            "divisor with n >= 0 must be rejected by DIV_NONZERO_F64"
+        );
+
+        // 2. Tampering a `mul_ge` witness in `.pyrcert` so `len_x < rows * cols` MUST be rejected by TCB
+        let good_mul_ge = r#"
+from nytro import verified, Slice, f32, i64, requires
+
+@verified
+def good_mul_ge(x: Slice[f32], rows: i64, cols: i64) -> f32:
+    requires(rows >= 2 and rows <= 64)
+    requires(cols >= 2 and cols <= 64)
+    requires(len(x) >= rows * cols)
+    return x[0]
+"#;
+        let mut gm = frontend::parse_python_module("good_mul_ge_mod", good_mul_ge).expect("parse");
+        let ae_gm = aegraph::optimize_module(&mut gm);
+        let verified = verifier::verify_module_with_aegraph(&gm, Some(&ae_gm)).expect("verify");
+        let pyvir_text = gm.to_canonical_pyvir();
+        assert!(nytro_checker::verify_certificate(&verified.pyrcert_text, Some(&pyvir_text)).is_ok());
+
+        let tampered = verified.pyrcert_text.replace("len_x=4", "len_x=3");
+        assert_ne!(tampered, verified.pyrcert_text, "expected len_x=4 in NON_VACUOUS witness");
+        assert!(
+            nytro_checker::verify_certificate(&tampered, Some(&pyvir_text)).is_err(),
+            "384 KiB nytro-checker TCB must reject tampered mul_ge witness len_x=3 < 2*2"
+        );
     }
 }

@@ -287,7 +287,12 @@ fn run_bundle(prefix: &str) {
         .and_then(|s| s.to_str())
         .expect("valid module prefix");
 
-    let so_file = format!("{module_name}.abi3.so");
+    let ext_suffix = nytro_cli::python_ext_suffix();
+    let so_file = if dir.join(format!("{module_name}.{ext_suffix}")).is_file() {
+        format!("{module_name}.{ext_suffix}")
+    } else {
+        format!("{module_name}.abi3.so")
+    };
     let cert_file = format!("{module_name}.pyrcert");
     let pyvir_file = format!("{module_name}.pyvir");
     let smt2_file = format!("{module_name}.smt2");

@@ -296,7 +296,7 @@ def _bin_path(name: str) -> str:
         if _is_native_executable(cand):
             return cand
         raise FileNotFoundError(f"Environment variable `{env_key}` points to invalid binary: {cand}")
-    names = (name, f"{name}.exe") if os.name == "nt" else (name,)
+    names = (f"{name}.exe", name) if os.name == "nt" else (name,)
     for nm in names:
         for candidate in (
             os.path.join(_pkg_dir(), "_bin", nm),
@@ -826,7 +826,8 @@ def verified(
 
         cdir = cache_dir or _default_cache_dir()
         os.makedirs(cdir, mode=0o700, exist_ok=True)
-        so_path = os.path.join(cdir, f"{mod_key}.abi3.so")
+        ext_suffix = "pyd" if sys.platform == "win32" else "abi3.so"
+        so_path = os.path.join(cdir, f"{mod_key}.{ext_suffix}")
         cert_path = os.path.join(cdir, f"{mod_key}.pyrcert")
         pyvir_path = os.path.join(cdir, f"{mod_key}.pyvir")
         smt2_path = os.path.join(cdir, f"{mod_key}.smt2")
@@ -884,6 +885,7 @@ def verified(
             }
             mcp_env = dict(os.environ)
             mcp_env["NYTRO_MCP_ALLOW_CUSTOM_TOOLCHAIN"] = "1"
+            mcp_env["NYTRO_PYTHON"] = sys.executable
             if strict_fp:
                 mcp_env["NYTRO_STRICT_FP"] = "1"
             proc = subprocess.run(
@@ -925,7 +927,9 @@ def verified(
             py_inc = _python_include_dir()
             if py_inc:
                 cmd.extend(["--python-include", py_inc])
-            res = subprocess.run(cmd, capture_output=True, text=True)
+            cli_env = dict(os.environ)
+            cli_env["NYTRO_PYTHON"] = sys.executable
+            res = subprocess.run(cmd, capture_output=True, text=True, env=cli_env)
             if res.returncode != 0:
                 err_txt = res.stderr.strip()
                 parsed = None

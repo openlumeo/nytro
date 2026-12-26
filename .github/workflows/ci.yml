@@ -154,8 +154,13 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Build Nytro CLI + TCB Checker + MCP Server on Windows MSVC
-        run: cargo build --release --workspace --locked
+      - name: Build Nytro CLI + TCB Checker + MCP Server & Run Unit Tests on Windows MSVC
+        run: |
+          cargo test --workspace --lib --locked
+          cargo build --release --workspace --locked
+
+      - name: Verify live Windows MSVC @verified JIT (.pyd) + mul_ge + int-div + f32 literals
+        run: python benchmarks/test_v72_msvc_and_verifier_soundness.py
 
       - name: Run full Windows MSVC native .lib/.dll + C++20 SoA/Structs/Wire/bench-rt + Rust crate tests
         run: |
