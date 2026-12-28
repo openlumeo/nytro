@@ -1646,13 +1646,54 @@ pub fn try_emit_narrow_simd_for_loop(
 mod tests {
     use crate::codegen_c_kernels::emit_c_kernels_module_with_prefix;
     use crate::frontend::parse_python_module;
+    use crate::pyvir::{Stmt, Ty};
     use crate::verifier::verify_module;
     use std::collections::{HashMap, HashSet};
 
+    fn collect_stmt_types(stmts: &[Stmt], out: &mut HashMap<String, Ty>) {
+        for s in stmts {
+            match s {
+                Stmt::Let { name, ty: Some(t), .. } => {
+                    out.entry(name.clone()).or_insert(*t);
+                }
+                Stmt::ForRange { var, body, .. } => {
+                    out.entry(var.clone()).or_insert(Ty::I64);
+                    collect_stmt_types(body, out);
+                }
+                Stmt::While { body, .. } => collect_stmt_types(body, out),
+                Stmt::If { then_body, else_body, .. } => {
+                    collect_stmt_types(then_body, out);
+                    collect_stmt_types(else_body, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn compile_c(src: &str) -> String {
         let m = parse_python_module("byte_test", src).expect("parse ok");
-        let rep = verify_module(&m).expect("verify ok");
-        emit_c_kernels_module_with_prefix(&m, &rep.fn_var_types, &HashSet::new(), "t_")
+        let fn_var_types = match verify_module(&m) {
+            Ok(rep) => rep.fn_var_types,
+            Err(e) => {
+                // Early CI `cargo test` runs before `z3` is installed; Tier-0 alone does not
+                // discharge affine `4*i + 3 < 4*n` bounds. Ensure failure is only when `z3` is absent.
+                assert!(
+                    std::process::Command::new("z3").arg("--version").output().is_err(),
+                    "verify_module failed even though z3 is installed: {e:?}"
+                );
+                let mut map = HashMap::new();
+                for f in &m.functions {
+                    let mut vt = HashMap::new();
+                    for p in &f.params {
+                        vt.insert(p.name.clone(), p.ty);
+                    }
+                    collect_stmt_types(&f.body, &mut vt);
+                    map.insert(f.name.clone(), vt);
+                }
+                map
+            }
+        };
+        emit_c_kernels_module_with_prefix(&m, &fn_var_types, &HashSet::new(), "t_")
     }
 
     #[test]
