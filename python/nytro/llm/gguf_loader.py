@@ -7,7 +7,7 @@ Requires ONLY Python stdlib (`struct`, `mmap`, `re`) + `numpy` + `nytro` — zer
 
 Supports:
   - GGUF v2 & v3 metadata & tensor tables (mmap zero-copy file reads)
-  - GGML tensor types: `F32` (0), `F16` (1), `Q4_0` (2), `Q4_1` (3), `Q8_0` (8),
+  - GGML tensor types: `F32` (0), `F16` (1), `Q4_0` (2), `Q4_1` (3), `Q5_0` (6), `Q8_0` (8),
     `Q4_K` (12), `Q6_K` (14)
   - Exact zero-loss `GGUF Q4_0 -> Nytro verified q4_0` nibble repacking
   - Exact zero-loss GGUF interleaved-RoPE -> NeoX half-split row un-permutation on
@@ -78,6 +78,7 @@ GGML_TYPE_F32 = 0
 GGML_TYPE_F16 = 1
 GGML_TYPE_Q4_0 = 2
 GGML_TYPE_Q4_1 = 3
+GGML_TYPE_Q5_0 = 6
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_Q4_K = 12
 GGML_TYPE_Q6_K = 14
@@ -87,6 +88,7 @@ GGML_TYPE_INFO: Dict[int, Tuple[int, int]] = {
     GGML_TYPE_F16: (1, 2),
     GGML_TYPE_Q4_0: (32, 18),
     GGML_TYPE_Q4_1: (32, 20),
+    GGML_TYPE_Q5_0: (32, 22),
     GGML_TYPE_Q8_0: (32, 34),
     GGML_TYPE_Q4_K: (256, 144),
     GGML_TYPE_Q6_K: (256, 210),
@@ -140,6 +142,19 @@ def dequant_ggml_rows(raw_bytes: np.ndarray, ggml_type: int, n_rows: int, cols: 
         out = np.empty((n_rows, nb, 32), dtype=np.float32)
         out[:, :, :16] = (qs & 0x0F).astype(np.float32) * d + m
         out[:, :, 16:] = (qs >> 4).astype(np.float32) * d + m
+        return out.reshape(n_rows, cols)
+    if ggml_type == GGML_TYPE_Q5_0:
+        nb = cols // 32
+        b = raw_bytes.reshape(n_rows, nb, 22)
+        d = b[:, :, :2].copy().view(np.float16).astype(np.float32)  # [R, nb, 1]
+        qh = b[:, :, 2:6].copy().view(np.dtype("<u4"))  # [R, nb, 1]
+        qs = b[:, :, 6:]  # [R, nb, 16]
+        j = np.arange(16, dtype=np.uint32)
+        xh_0 = ((qh >> j) & 1) << 4
+        xh_1 = ((qh >> (j + 16)) & 1) << 4
+        out = np.empty((n_rows, nb, 32), dtype=np.float32)
+        out[:, :, :16] = (((qs & 0x0F).astype(np.int32) | xh_0.astype(np.int32)) - 16).astype(np.float32) * d
+        out[:, :, 16:] = (((qs >> 4).astype(np.int32) | xh_1.astype(np.int32)) - 16).astype(np.float32) * d
         return out.reshape(n_rows, cols)
     if ggml_type == GGML_TYPE_Q8_0:
         nb = cols // 32

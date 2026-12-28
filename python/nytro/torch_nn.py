@@ -23,6 +23,7 @@ Key guarantees:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib.machinery
 import importlib.util
 import math
@@ -312,10 +313,12 @@ def _build_or_load_backend(backend: str) -> Tuple[Any, str, str]:
     mod_name = "nytro_torch_nn"
     src_path = out_dir / f"{mod_name}.py"
     so_path = out_dir / f"{mod_name}.abi3.so"
+    so_sha_path = out_dir / f"{mod_name}.abi3.so.sha256"
     cert_path = out_dir / f"{mod_name}.pyrcert"
     pyvir_path = out_dir / f"{mod_name}.pyvir"
 
-    if not (so_path.is_file() and cert_path.is_file() and pyvir_path.is_file()):
+    cache_hit = so_path.is_file() and cert_path.is_file() and pyvir_path.is_file()
+    if not cache_hit:
         src_path.write_text(_VERIFIED_TORCH_NN_SRC, encoding="utf-8")
         cli = nytro._bin_path("nytro")
         rt = nytro._runtime_lib_path()
@@ -327,11 +330,49 @@ def _build_or_load_backend(backend: str) -> Tuple[Any, str, str]:
         if proc.returncode != 0:
             raise RuntimeError(f"Nytro torch_nn build ({backend}) failed:\n{proc.stdout}\n{proc.stderr}")
 
+    # Pre-load TCB & binary integrity gate BEFORE `exec_module` / `dlopen`:
+    checker = nytro._bin_path("nytro-check")
+    chk = subprocess.run(
+        [checker, str(cert_path), "--pyvir", str(pyvir_path)],
+        capture_output=True,
+        text=True,
+    )
+    if chk.returncode != 0:
+        raise nytro.VerificationError(
+            f"Pre-load `nytro-check` rejected `torch_nn` ({backend}): {chk.stderr.strip() or chk.stdout.strip()}",
+            code="TCB_REJECTED",
+        )
+    actual_so_sha = hashlib.sha256(so_path.read_bytes()).hexdigest()
+    if cache_hit:
+        if not so_sha_path.is_file():
+            raise nytro.VerificationError(
+                f"Missing binary integrity sidecar `{so_sha_path}` for cached `torch_nn` ({backend})",
+                code="BINARY_TAMPERED",
+            )
+        expected_so_sha = so_sha_path.read_text(encoding="utf-8").strip()
+        if not hmac.compare_digest(expected_so_sha, actual_so_sha):
+            raise nytro.VerificationError(
+                f"Cached `torch_nn` binary SHA-256 mismatch for `{backend}` (possible cache tampering!)",
+                code="BINARY_TAMPERED",
+            )
+    else:
+        tmp_sha = out_dir / f"{mod_name}.abi3.so.sha256.tmp.{os.getpid()}"
+        tmp_sha.write_text(actual_so_sha + "\n", encoding="utf-8")
+        os.replace(tmp_sha, so_sha_path)
+
     loader = importlib.machinery.ExtensionFileLoader(mod_name, str(so_path))
     spec = importlib.util.spec_from_loader(mod_name, loader)
     assert spec is not None
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    mf = mod.__nytro_manifest__()
+    cert_text = cert_path.read_text(encoding="utf-8")
+    expected_line = f"PYVIR_SHA256 {mf['pyvir_sha256']}"
+    if not any(hmac.compare_digest(line, expected_line) for line in cert_text.splitlines()):
+        raise nytro.VerificationError(
+            f"Binary-to-certificate PYVIR_SHA256 mismatch for `torch_nn` ({backend})!",
+            code="BINARY_CERT_MISMATCH",
+        )
     _BACKEND_MODS[backend] = (mod, str(cert_path), str(pyvir_path))
     return _BACKEND_MODS[backend]
 

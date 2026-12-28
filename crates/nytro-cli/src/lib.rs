@@ -225,7 +225,7 @@ fn invoke_msvc_shared_build(
     let mut cmd = Command::new(cc_bin);
     cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/LD"]);
     if strict_fp {
-        cmd.args(["/fp:precise", "/fp:contract-"]);
+        cmd.args(["/fp:precise", "/fp:contract-", "/DNYTRO_STRICT_FP"]);
     } else if !portable_mode && msvc_supports_avx2() {
         cmd.arg("/arch:AVX2");
     }
@@ -362,6 +362,76 @@ pub fn compile_python_file_with_options(
     let pyvir_text = module.to_canonical_pyvir();
     let pyvir_sha256 = nytro_checker::sha256::sha256_hex(pyvir_text.as_bytes());
     let cas_dir = out_dir.join(".nytro-cas");
+    let cc_bin = detect_c_compiler();
+    let portable_mode = env::var("NYTRO_PORTABLE")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let toolchain_key = if is_msvc_compiler(&cc_bin) {
+        "msvc"
+    } else {
+        cc_bin.as_str()
+    };
+    let ext_suffix = python_ext_suffix();
+    let bin_cache_key = if !verify_only && matches!(backend, CodegenBackend::C11 | CodegenBackend::Rust)
+    {
+        Some(cas::binary_cache_key(&cas::BinaryCasKey {
+            nytro_version: env!("CARGO_PKG_VERSION"),
+            pyvir_sha256: &pyvir_sha256,
+            backend: backend.as_str(),
+            artifact_kind: "abi3",
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            toolchain: toolchain_key,
+            python_abi: &ext_suffix,
+            flags: "",
+            strict_fp,
+            portable: portable_mode,
+            hard_realtime: false,
+        }))
+    } else {
+        None
+    };
+
+    let pyvir_path = out_dir.join(format!("{module_name}.pyvir"));
+    let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
+    let smt2_path = out_dir.join(format!("{module_name}.smt2"));
+    let so_path = out_dir.join(format!("{module_name}.{ext_suffix}"));
+    let so_tmp = out_dir.join(format!("{module_name}.{ext_suffix}.tmp.{}", std::process::id()));
+
+    // Check zero-TCB content-addressed binary cache (replays proof cert & checks SHA-256)
+    if let Some(ref key) = bin_cache_key {
+        if let Some(hit) = cas::lookup_verified_binary(&cas_dir, key, &pyvir_text) {
+            if strict_fp && hit.cert_text.contains("RULE FLOAT_REASSOC_HIGHAM") {
+                return Err(
+                    "STRICT_FP_VIOLATION: `--strict-fp` prohibits non-associative `RULE FLOAT_REASSOC_HIGHAM` reductions (use deterministic sequential accumulation for bit-exact ARM64 <-> x86_64 replay)."
+                        .to_string(),
+                );
+            }
+            fs::create_dir_all(out_dir)
+                .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
+            fs::write(&pyvir_path, &pyvir_text).map_err(|e| e.to_string())?;
+            fs::write(&cert_path, &hit.cert_text).map_err(|e| e.to_string())?;
+            fs::write(&smt2_path, &hit.smt2_text).map_err(|e| e.to_string())?;
+            let lean_path = out_dir.join(format!("{module_name}.lean"));
+            let lean_text =
+                codegen_lean4::emit_lean4_theorems(&module, &pyvir_sha256, &hit.cert_text);
+            fs::write(&lean_path, &lean_text).map_err(|e| e.to_string())?;
+            fs::write(&so_tmp, &hit.binary_bytes).map_err(|e| e.to_string())?;
+            replace_file_atomic(&so_tmp, &so_path)?;
+            return Ok(BuildReport {
+                module_name,
+                backend,
+                pyvir_sha256,
+                obligations_verified: hit.report.obligations_checked,
+                cas_hit: true,
+                simd_loops_certified: 0,
+                pyvir_path,
+                cert_path,
+                smt2_path,
+                so_path,
+            });
+        }
+    }
 
     // Check zero-TCB content-addressed proof certificate cache (replays through `nytro-checker`)
     let cas_hit_opt = if verify_only {
@@ -413,13 +483,6 @@ pub fn compile_python_file_with_options(
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
 
-    let pyvir_path = out_dir.join(format!("{module_name}.pyvir"));
-    let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
-    let smt2_path = out_dir.join(format!("{module_name}.smt2"));
-    let ext_suffix = python_ext_suffix();
-    let so_path = out_dir.join(format!("{module_name}.{ext_suffix}"));
-    let so_tmp = out_dir.join(format!("{module_name}.{ext_suffix}.tmp.{}", std::process::id()));
-
     fs::write(&pyvir_path, &pyvir_text).map_err(|e| e.to_string())?;
     fs::write(&cert_path, &pyrcert_text).map_err(|e| e.to_string())?;
     fs::write(&smt2_path, &smt2_text).map_err(|e| e.to_string())?;
@@ -450,12 +513,6 @@ pub fn compile_python_file_with_options(
     let verified = verified_opt.expect("full verify ran for build");
     let cert_fname = format!("{module_name}.pyrcert");
     let c_path = out_dir.join(format!("{module_name}_abi3.c"));
-
-    let cc_bin = detect_c_compiler();
-
-    let portable_mode = env::var("NYTRO_PORTABLE")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
 
     let empty_simd_loops = std::collections::HashSet::new();
     let effective_simd_loops = if strict_fp {
@@ -495,7 +552,7 @@ pub fn compile_python_file_with_options(
                 let mut cc_cmd = Command::new(&cc_bin);
                 cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
                 if strict_fp {
-                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
                 }
                 if !portable_mode {
                     if cfg!(target_arch = "aarch64") {
@@ -539,7 +596,7 @@ pub fn compile_python_file_with_options(
             let rust_src = codegen_rust::emit_rust_module(
                 &module,
                 &verified.fn_var_types,
-                &verified.simd_reducible_loops,
+                effective_simd_loops,
             );
             let c_src = codegen_c_abi3::emit_c_abi3_shim_with_backend(
                 &module,
@@ -683,7 +740,7 @@ pub fn compile_python_file_with_options(
                 }
                 cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
                 if strict_fp {
-                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
                 }
                 if !portable_mode {
                     if cfg!(target_arch = "aarch64") {
@@ -766,7 +823,7 @@ pub fn compile_python_file_with_options(
                 let mut cc_cmd = Command::new(&cc_bin);
                 cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
                 if strict_fp {
-                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
                 }
                 if !portable_mode {
                     if cfg!(target_arch = "aarch64") {
@@ -804,6 +861,18 @@ pub fn compile_python_file_with_options(
                 }
             }
             replace_file_atomic(&so_tmp, &so_path)?;
+        }
+    }
+
+    if let Some(ref key) = bin_cache_key {
+        if let Ok(so_bytes) = fs::read(&so_path) {
+            let _ = cas::store_verified_binary(
+                &cas_dir,
+                key,
+                &so_bytes,
+                &pyrcert_text,
+                &smt2_text,
+            );
         }
     }
 
@@ -1076,6 +1145,41 @@ pub fn compile_native_library_with_options(
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
+    let cas_dir = out_dir.join(".nytro-cas");
+    let native_toolchain_key = if cfg!(target_os = "windows") {
+        "msvc".to_string()
+    } else if let Ok(custom_cc) = env::var("CC") {
+        if !custom_cc.trim().is_empty() {
+            custom_cc
+        } else if Path::new("/usr/bin/clang").is_file() {
+            "clang".to_string()
+        } else {
+            "cc".to_string()
+        }
+    } else if Path::new("/usr/bin/clang").is_file() {
+        "clang".to_string()
+    } else {
+        "cc".to_string()
+    };
+    let bin_cache_key = if gpu_backend == codegen_c_native::NativeGpuBackend::Cpu {
+        Some(cas::binary_cache_key(&cas::BinaryCasKey {
+            nytro_version: env!("CARGO_PKG_VERSION"),
+            pyvir_sha256: &verified.pyvir_sha256,
+            backend: effective_backend.as_str(),
+            artifact_kind: "native_shared",
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            toolchain: &native_toolchain_key,
+            python_abi: "none",
+            flags: "",
+            strict_fp,
+            portable: portable_mode,
+            hard_realtime,
+        }))
+    } else {
+        None
+    };
+
     let (static_lib_path, shared_lib_path, import_lib_path, toolchain): (
         PathBuf,
         PathBuf,
@@ -1083,87 +1187,148 @@ pub fn compile_native_library_with_options(
         String,
     ) = if cfg!(target_os = "windows") {
         // Native Windows MSVC (`cl.exe` + `lib.exe` + `link.exe`) producing `<mod>_static.lib`, `<mod>.dll`, and `<mod>.lib`
-        let static_obj = out_dir.join(format!("{module_name}_static.obj"));
-        let dll_obj = out_dir.join(format!("{module_name}_dll.obj"));
         let static_lib = out_dir.join(format!("{module_name}_static.lib"));
         let shared_dll = out_dir.join(format!("{module_name}.dll"));
         let import_lib = out_dir.join(format!("{module_name}.lib"));
-        let cl_bin = env::var("CC").unwrap_or_else(|_| "cl.exe".to_string());
 
-        let mut st_cmd = Command::new(&cl_bin);
-        st_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/c"]);
-        if strict_fp {
-            st_cmd.args(["/fp:precise", "/fp:contract-"]);
-        } else if !portable_mode && msvc_supports_avx2() {
-            st_cmd.arg("/arch:AVX2");
-        }
-        let st_out = st_cmd
-            .arg(format!("/I{}", out_dir.display()))
-            .arg(format!("/Fo{}", static_obj.display()))
-            .arg(&c_source_path)
-            .output()
-            .map_err(|e| format!("failed to invoke {cl_bin}: {e}"))?;
-        if !st_out.status.success() {
-            return Err(format!(
-                "{cl_bin} MSVC static object build failed:\n{}\n{}",
-                String::from_utf8_lossy(&st_out.stdout),
-                String::from_utf8_lossy(&st_out.stderr)
-            ));
-        }
+        let cached_win = bin_cache_key.as_deref().and_then(|key| {
+            let shared_hit =
+                cas::lookup_verified_binary(&cas_dir, key, &verified.pyvir_text)?;
+            let static_hit = cas::lookup_verified_binary(
+                &cas_dir,
+                &format!("{key}_static"),
+                &verified.pyvir_text,
+            )?;
+            let implib_hit = cas::lookup_verified_binary(
+                &cas_dir,
+                &format!("{key}_implib"),
+                &verified.pyvir_text,
+            )?;
+            Some((shared_hit, static_hit, implib_hit))
+        });
 
-        let _ = fs::remove_file(&static_lib);
-        let lib_out = Command::new("lib.exe")
-            .arg("/NOLOGO")
-            .arg(format!("/OUT:{}", static_lib.display()))
-            .arg(&static_obj)
-            .output()
-            .map_err(|e| format!("failed to invoke lib.exe: {e}"))?;
-        if !lib_out.status.success() {
-            return Err(format!(
-                "lib.exe static archive failed:\n{}\n{}",
-                String::from_utf8_lossy(&lib_out.stdout),
-                String::from_utf8_lossy(&lib_out.stderr)
-            ));
-        }
+        if let Some((shared_hit, static_hit, implib_hit)) = cached_win {
+            let tmp_pid = std::process::id();
+            let shared_tmp = out_dir.join(format!("{module_name}.dll.tmp.{tmp_pid}"));
+            let static_tmp = out_dir.join(format!("{module_name}_static.lib.tmp.{tmp_pid}"));
+            let implib_tmp = out_dir.join(format!("{module_name}.lib.tmp.{tmp_pid}"));
+            fs::write(&shared_tmp, &shared_hit.binary_bytes).map_err(|e| e.to_string())?;
+            fs::write(&static_tmp, &static_hit.binary_bytes).map_err(|e| e.to_string())?;
+            fs::write(&implib_tmp, &implib_hit.binary_bytes).map_err(|e| e.to_string())?;
+            replace_file_atomic(&shared_tmp, &shared_dll)?;
+            replace_file_atomic(&static_tmp, &static_lib)?;
+            replace_file_atomic(&implib_tmp, &import_lib)?;
+            (static_lib, shared_dll, Some(import_lib), "msvc".to_string())
+        } else {
+            let static_obj = out_dir.join(format!("{module_name}_static.obj"));
+            let dll_obj = out_dir.join(format!("{module_name}_dll.obj"));
+            let cl_bin = env::var("CC").unwrap_or_else(|_| "cl.exe".to_string());
 
-        let mut dll_cmd = Command::new(&cl_bin);
-        dll_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/DNYTRO_BUILD_DLL", "/c"]);
-        if strict_fp {
-            dll_cmd.args(["/fp:precise", "/fp:contract-"]);
-        } else if !portable_mode && msvc_supports_avx2() {
-            dll_cmd.arg("/arch:AVX2");
-        }
-        let dll_out = dll_cmd
-            .arg(format!("/I{}", out_dir.display()))
-            .arg(format!("/Fo{}", dll_obj.display()))
-            .arg(&c_source_path)
-            .output()
-            .map_err(|e| format!("failed to invoke {cl_bin} for DLL object: {e}"))?;
-        if !dll_out.status.success() {
-            return Err(format!(
-                "{cl_bin} MSVC DLL object build failed:\n{}\n{}",
-                String::from_utf8_lossy(&dll_out.stdout),
-                String::from_utf8_lossy(&dll_out.stderr)
-            ));
-        }
+            let mut st_cmd = Command::new(&cl_bin);
+            st_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/c"]);
+            if strict_fp {
+                st_cmd.args(["/fp:precise", "/fp:contract-", "/DNYTRO_STRICT_FP"]);
+            } else if !portable_mode && msvc_supports_avx2() {
+                st_cmd.arg("/arch:AVX2");
+            }
+            let st_out = st_cmd
+                .arg(format!("/I{}", out_dir.display()))
+                .arg(format!("/Fo{}", static_obj.display()))
+                .arg(&c_source_path)
+                .output()
+                .map_err(|e| format!("failed to invoke {cl_bin}: {e}"))?;
+            if !st_out.status.success() {
+                return Err(format!(
+                    "{cl_bin} MSVC static object build failed:\n{}\n{}",
+                    String::from_utf8_lossy(&st_out.stdout),
+                    String::from_utf8_lossy(&st_out.stderr)
+                ));
+            }
 
-        let link_out = Command::new("link.exe")
-            .args(["/NOLOGO", "/DLL"])
-            .arg(format!("/IMPLIB:{}", import_lib.display()))
-            .arg(format!("/OUT:{}", shared_dll.display()))
-            .arg(&dll_obj)
-            .output()
-            .map_err(|e| format!("failed to invoke link.exe: {e}"))?;
-        if !link_out.status.success() {
-            return Err(format!(
-                "link.exe DLL build failed:\n{}\n{}",
-                String::from_utf8_lossy(&link_out.stdout),
-                String::from_utf8_lossy(&link_out.stderr)
-            ));
+            let _ = fs::remove_file(&static_lib);
+            let lib_out = Command::new("lib.exe")
+                .arg("/NOLOGO")
+                .arg(format!("/OUT:{}", static_lib.display()))
+                .arg(&static_obj)
+                .output()
+                .map_err(|e| format!("failed to invoke lib.exe: {e}"))?;
+            if !lib_out.status.success() {
+                return Err(format!(
+                    "lib.exe static archive failed:\n{}\n{}",
+                    String::from_utf8_lossy(&lib_out.stdout),
+                    String::from_utf8_lossy(&lib_out.stderr)
+                ));
+            }
+
+            let mut dll_cmd = Command::new(&cl_bin);
+            dll_cmd.args(["/nologo", "/std:c11", "/O2", "/MD", "/DNYTRO_BUILD_DLL", "/c"]);
+            if strict_fp {
+                dll_cmd.args(["/fp:precise", "/fp:contract-", "/DNYTRO_STRICT_FP"]);
+            } else if !portable_mode && msvc_supports_avx2() {
+                dll_cmd.arg("/arch:AVX2");
+            }
+            let dll_out = dll_cmd
+                .arg(format!("/I{}", out_dir.display()))
+                .arg(format!("/Fo{}", dll_obj.display()))
+                .arg(&c_source_path)
+                .output()
+                .map_err(|e| format!("failed to invoke {cl_bin} for DLL object: {e}"))?;
+            if !dll_out.status.success() {
+                return Err(format!(
+                    "{cl_bin} MSVC DLL object build failed:\n{}\n{}",
+                    String::from_utf8_lossy(&dll_out.stdout),
+                    String::from_utf8_lossy(&dll_out.stderr)
+                ));
+            }
+
+            let link_out = Command::new("link.exe")
+                .args(["/NOLOGO", "/DLL"])
+                .arg(format!("/IMPLIB:{}", import_lib.display()))
+                .arg(format!("/OUT:{}", shared_dll.display()))
+                .arg(&dll_obj)
+                .output()
+                .map_err(|e| format!("failed to invoke link.exe: {e}"))?;
+            if !link_out.status.success() {
+                return Err(format!(
+                    "link.exe DLL build failed:\n{}\n{}",
+                    String::from_utf8_lossy(&link_out.stdout),
+                    String::from_utf8_lossy(&link_out.stderr)
+                ));
+            }
+            let _ = fs::remove_file(&static_obj);
+            let _ = fs::remove_file(&dll_obj);
+
+            if let Some(ref key) = bin_cache_key {
+                if let (Ok(shared_bytes), Ok(static_bytes), Ok(implib_bytes)) = (
+                    fs::read(&shared_dll),
+                    fs::read(&static_lib),
+                    fs::read(&import_lib),
+                ) {
+                    let _ = cas::store_verified_binary(
+                        &cas_dir,
+                        key,
+                        &shared_bytes,
+                        &verified.pyrcert_text,
+                        &verified.smt2_text,
+                    );
+                    let _ = cas::store_verified_binary(
+                        &cas_dir,
+                        &format!("{key}_static"),
+                        &static_bytes,
+                        &verified.pyrcert_text,
+                        &verified.smt2_text,
+                    );
+                    let _ = cas::store_verified_binary(
+                        &cas_dir,
+                        &format!("{key}_implib"),
+                        &implib_bytes,
+                        &verified.pyrcert_text,
+                        &verified.smt2_text,
+                    );
+                }
+            }
+            (static_lib, shared_dll, Some(import_lib), "msvc".to_string())
         }
-        let _ = fs::remove_file(&static_obj);
-        let _ = fs::remove_file(&dll_obj);
-        (static_lib, shared_dll, Some(import_lib), "msvc".to_string())
     } else {
         let obj_path = out_dir.join(format!("{module_name}_native.o"));
         let static_lib = out_dir.join(format!("lib{module_name}.a"));
@@ -1173,98 +1338,129 @@ pub fn compile_native_library_with_options(
             "so"
         };
         let shared_lib = out_dir.join(format!("lib{module_name}.{shared_ext}"));
+        let cc_bin = native_toolchain_key.clone();
 
-        let cc_bin = if let Ok(custom_cc) = env::var("CC") {
-            if !custom_cc.trim().is_empty() {
-                custom_cc
-            } else if Path::new("/usr/bin/clang").is_file() {
-                "clang".to_string()
+        let cached_unix = bin_cache_key.as_deref().and_then(|key| {
+            let shared_hit =
+                cas::lookup_verified_binary(&cas_dir, key, &verified.pyvir_text)?;
+            let static_hit = cas::lookup_verified_binary(
+                &cas_dir,
+                &format!("{key}_static"),
+                &verified.pyvir_text,
+            )?;
+            Some((shared_hit, static_hit))
+        });
+
+        if let Some((shared_hit, static_hit)) = cached_unix {
+            let tmp_pid = std::process::id();
+            let shared_tmp = out_dir.join(format!("lib{module_name}.{shared_ext}.tmp.{tmp_pid}"));
+            let static_tmp = out_dir.join(format!("lib{module_name}.a.tmp.{tmp_pid}"));
+            fs::write(&shared_tmp, &shared_hit.binary_bytes).map_err(|e| e.to_string())?;
+            fs::write(&static_tmp, &static_hit.binary_bytes).map_err(|e| e.to_string())?;
+            replace_file_atomic(&shared_tmp, &shared_lib)?;
+            replace_file_atomic(&static_tmp, &static_lib)?;
+            (static_lib, shared_lib, None, cc_bin)
+        } else {
+            // 1. Compile zero-Python object file `<mod>_native.o`
+            let mut obj_cmd = Command::new(&cc_bin);
+            if cfg!(target_os = "macos")
+                && gpu_backend == codegen_c_native::NativeGpuBackend::Metal
+            {
+                obj_cmd.args(["-x", "objective-c", "-fobjc-arc"]);
+            }
+            obj_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-c"]);
+            if strict_fp {
+                obj_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
+            }
+            if !portable_mode {
+                if cfg!(target_arch = "aarch64") {
+                    obj_cmd.arg("-mcpu=native");
+                } else if cfg!(target_arch = "x86_64") {
+                    obj_cmd.arg("-march=native");
+                }
+            }
+            let obj_out = obj_cmd
+                .arg("-I")
+                .arg(out_dir)
+                .arg(&c_source_path)
+                .arg("-o")
+                .arg(&obj_path)
+                .output()
+                .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+            if !obj_out.status.success() {
+                return Err(format!(
+                    "{cc_bin} native C11 object build failed:\n{}",
+                    String::from_utf8_lossy(&obj_out.stderr)
+                ));
+            }
+
+            // 2. Archive static library `lib<mod>.a`
+            let _ = fs::remove_file(&static_lib);
+            let ar_bin = env::var("AR").unwrap_or_else(|_| "ar".to_string());
+            let ar_out = Command::new(&ar_bin)
+                .arg("rcs")
+                .arg(&static_lib)
+                .arg(&obj_path)
+                .output()
+                .map_err(|e| format!("failed to invoke {ar_bin}: {e}"))?;
+            if !ar_out.status.success() {
+                return Err(format!(
+                    "{ar_bin} static archive failed:\n{}",
+                    String::from_utf8_lossy(&ar_out.stderr)
+                ));
+            }
+
+            // 3. Link standalone shared library `lib<mod>.{dylib|so}` (ZERO libpython linkage!)
+            let mut sh_cmd = Command::new(&cc_bin);
+            sh_cmd.args(["-O3", "-fPIC", "-shared"]).arg(&obj_path).arg("-lm");
+            if cfg!(target_os = "macos") {
+                let install_name = format!("@rpath/lib{module_name}.dylib");
+                sh_cmd.args(["-install_name", &install_name]);
+                if gpu_backend == codegen_c_native::NativeGpuBackend::Metal {
+                    sh_cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
+                }
             } else {
-                "cc".to_string()
+                sh_cmd.arg("-lpthread");
+                if gpu_backend == codegen_c_native::NativeGpuBackend::Cuda {
+                    sh_cmd.arg("-ldl");
+                }
             }
-        } else if Path::new("/usr/bin/clang").is_file() {
-            "clang".to_string()
-        } else {
-            "cc".to_string()
-        };
+            let sh_out = sh_cmd
+                .arg("-o")
+                .arg(&shared_lib)
+                .output()
+                .map_err(|e| format!("failed to invoke {cc_bin} for shared lib: {e}"))?;
+            if !sh_out.status.success() {
+                return Err(format!(
+                    "{cc_bin} native shared lib build failed:\n{}",
+                    String::from_utf8_lossy(&sh_out.stderr)
+                ));
+            }
+            let _ = fs::remove_file(&obj_path);
 
-        // 1. Compile zero-Python object file `<mod>_native.o`
-        let mut obj_cmd = Command::new(&cc_bin);
-        if cfg!(target_os = "macos")
-            && gpu_backend == codegen_c_native::NativeGpuBackend::Metal
-        {
-            obj_cmd.args(["-x", "objective-c", "-fobjc-arc"]);
-        }
-        obj_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-c"]);
-        if strict_fp {
-            obj_cmd.args(["-ffp-contract=off", "-fno-fast-math"]);
-        }
-        if !portable_mode {
-            if cfg!(target_arch = "aarch64") {
-                obj_cmd.arg("-mcpu=native");
-            } else if cfg!(target_arch = "x86_64") {
-                obj_cmd.arg("-march=native");
+            if let Some(ref key) = bin_cache_key {
+                if let (Ok(shared_bytes), Ok(static_bytes)) = (
+                    fs::read(&shared_lib),
+                    fs::read(&static_lib),
+                ) {
+                    let _ = cas::store_verified_binary(
+                        &cas_dir,
+                        key,
+                        &shared_bytes,
+                        &verified.pyrcert_text,
+                        &verified.smt2_text,
+                    );
+                    let _ = cas::store_verified_binary(
+                        &cas_dir,
+                        &format!("{key}_static"),
+                        &static_bytes,
+                        &verified.pyrcert_text,
+                        &verified.smt2_text,
+                    );
+                }
             }
+            (static_lib, shared_lib, None, cc_bin)
         }
-        let obj_out = obj_cmd
-            .arg("-I")
-            .arg(out_dir)
-            .arg(&c_source_path)
-            .arg("-o")
-            .arg(&obj_path)
-            .output()
-            .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
-        if !obj_out.status.success() {
-            return Err(format!(
-                "{cc_bin} native C11 object build failed:\n{}",
-                String::from_utf8_lossy(&obj_out.stderr)
-            ));
-        }
-
-        // 2. Archive static library `lib<mod>.a`
-        let _ = fs::remove_file(&static_lib);
-        let ar_bin = env::var("AR").unwrap_or_else(|_| "ar".to_string());
-        let ar_out = Command::new(&ar_bin)
-            .arg("rcs")
-            .arg(&static_lib)
-            .arg(&obj_path)
-            .output()
-            .map_err(|e| format!("failed to invoke {ar_bin}: {e}"))?;
-        if !ar_out.status.success() {
-            return Err(format!(
-                "{ar_bin} static archive failed:\n{}",
-                String::from_utf8_lossy(&ar_out.stderr)
-            ));
-        }
-
-        // 3. Link standalone shared library `lib<mod>.{dylib|so}` (ZERO libpython linkage!)
-        let mut sh_cmd = Command::new(&cc_bin);
-        sh_cmd.args(["-O3", "-fPIC", "-shared"]).arg(&obj_path).arg("-lm");
-        if cfg!(target_os = "macos") {
-            let install_name = format!("@rpath/lib{module_name}.dylib");
-            sh_cmd.args(["-install_name", &install_name]);
-            if gpu_backend == codegen_c_native::NativeGpuBackend::Metal {
-                sh_cmd.args(["-framework", "Metal", "-framework", "Foundation"]);
-            }
-        } else {
-            sh_cmd.arg("-lpthread");
-            if gpu_backend == codegen_c_native::NativeGpuBackend::Cuda {
-                sh_cmd.arg("-ldl");
-            }
-        }
-        let sh_out = sh_cmd
-            .arg("-o")
-            .arg(&shared_lib)
-            .output()
-            .map_err(|e| format!("failed to invoke {cc_bin} for shared lib: {e}"))?;
-        if !sh_out.status.success() {
-            return Err(format!(
-                "{cc_bin} native shared lib build failed:\n{}",
-                String::from_utf8_lossy(&sh_out.stderr)
-            ));
-        }
-        let _ = fs::remove_file(&obj_path);
-        (static_lib, shared_lib, None, cc_bin)
     };
 
     // 4. Optional self-contained safe zero-dependency Rust crate wrapping static lib
@@ -1422,6 +1618,39 @@ mod tests {
         assert!(!is_msvc_compiler("/usr/bin/clang"));
         assert!(!is_msvc_compiler("gcc"));
         assert!(!is_msvc_compiler("cc"));
+    }
+
+    #[test]
+    fn const_stride_mul_ge_accepts_packed_indices() {
+        let py = r#"
+from nytro import verified, Slice, MutSlice, u8, i64, requires
+
+@verified
+def packed_stride(data: Slice[u8], out: MutSlice[u8], n: i64) -> i64:
+    requires(n >= 1 and n <= 1000000)
+    requires(len(data) >= n * 12)
+    requires(len(out) >= n * 2)
+    for i in range(0, n):
+        out[i * 2] = data[12 * i + 0]
+        out[i * 2 + 1] = data[12 * i + 11]
+    return n
+"#;
+        let mut module = frontend::parse_python_module("packed_stride_test", py).expect("parse");
+        let ae_stats = aegraph::optimize_module(&mut module);
+        let pyvir_text = module.to_canonical_pyvir();
+        eprintln!("PYVIR:\n{pyvir_text}");
+        let verified = verifier::verify_module_with_aegraph(&module, Some(&ae_stats))
+            .expect("verifier must accept const-stride mul_ge");
+        let report = nytro_checker::verify_certificate(
+            &verified.pyrcert_text,
+            Some(&pyvir_text),
+        );
+        if let Err(e) = &report {
+            eprintln!("PYVIR:\n{pyvir_text}\nCERT:\n{}", verified.pyrcert_text);
+            panic!("checker failed: {e:?}");
+        }
+        let r = report.unwrap();
+        assert!(r.semantic_witnesses_bound);
     }
 
     #[test]

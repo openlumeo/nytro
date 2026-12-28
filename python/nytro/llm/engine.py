@@ -17,15 +17,19 @@ Applies SGLang + vLLM serving architecture lessons directly onto Nytro's verifie
 
 from __future__ import annotations
 
+import array
 import hashlib
 import queue
 import struct
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
+
+_IS_LITTLE_ENDIAN = sys.byteorder == "little"
 
 
 # =============================================================================
@@ -243,6 +247,8 @@ class HashPrefixCache:
         self.allocator = allocator
         self.pyvir_sha256 = pyvir_sha256
         self.block_size = allocator.block_size
+        self._block_nbytes = self.block_size * 4
+        self._block_packer = struct.Struct(f"<{self.block_size}i")
         self._cache: Dict[bytes, int] = {}
         self.lookups: int = 0
         self.hits: int = 0
@@ -256,22 +262,47 @@ class HashPrefixCache:
         return h.digest()
 
     @staticmethod
-    def _chain_key(parent: bytes, block_tokens: Sequence[int]) -> bytes:
+    def _as_le_i32_bytes_view(tokens: Any) -> Optional[memoryview]:
+        if isinstance(tokens, np.ndarray):
+            if (
+                tokens.ndim == 1
+                and tokens.dtype == np.int32
+                and tokens.flags.c_contiguous
+                and (tokens.dtype.byteorder == "<" or (tokens.dtype.byteorder == "=" and _IS_LITTLE_ENDIAN))
+            ):
+                return memoryview(tokens).cast("B")
+        elif isinstance(tokens, array.array):
+            if tokens.typecode == "i" and tokens.itemsize == 4 and _IS_LITTLE_ENDIAN:
+                return memoryview(tokens).cast("B")
+        elif isinstance(tokens, memoryview) and tokens.c_contiguous:
+            if tokens.format == "i" and tokens.itemsize == 4 and _IS_LITTLE_ENDIAN:
+                return tokens.cast("B")
+            if tokens.format == "B":
+                return tokens
+        return None
+
+    def _chain_key(self, parent: bytes, block_tokens: Any) -> bytes:
         h = hashlib.sha256()
         h.update(parent)
-        h.update(struct.pack(f"<{len(block_tokens)}i", *block_tokens))
+        mv = self._as_le_i32_bytes_view(block_tokens)
+        if mv is not None and mv.nbytes == self._block_nbytes:
+            h.update(mv)
+            return h.digest()
+        h.update(self._block_packer.pack(*block_tokens))
         return h.digest()
 
     def match_prefix(self, tokens: Sequence[int], tenant_salt: str = "default") -> Tuple[List[int], int]:
         """Return `(retained_page_ids, matched_token_count)` (always leaves >= 1 tail token to recompute)."""
         self.lookups += 1
         bs = self.block_size
+        bn = self._block_nbytes
         # Always keep at least the final prompt token uncached so logits are fresh
         max_full_blocks = max(0, (len(tokens) - 1) // bs)
         key = self._root_key(tenant_salt)
+        mv = self._as_le_i32_bytes_view(tokens)
         matched_pages: List[int] = []
         for b in range(max_full_blocks):
-            blk = tokens[b * bs : (b + 1) * bs]
+            blk: Any = mv[b * bn : (b + 1) * bn] if mv is not None else tokens[b * bs : (b + 1) * bs]
             key = self._chain_key(key, blk)
             pid = self._cache.get(key)
             if pid is None:
@@ -284,11 +315,13 @@ class HashPrefixCache:
 
     def insert_blocks(self, tokens: Sequence[int], pages: Sequence[int], tenant_salt: str = "default") -> int:
         bs = self.block_size
+        bn = self._block_nbytes
         n_full = min(len(pages), len(tokens) // bs)
         key = self._root_key(tenant_salt)
+        mv = self._as_le_i32_bytes_view(tokens)
         inserted = 0
         for b in range(n_full):
-            blk = tokens[b * bs : (b + 1) * bs]
+            blk: Any = mv[b * bn : (b + 1) * bn] if mv is not None else tokens[b * bs : (b + 1) * bs]
             key = self._chain_key(key, blk)
             if key not in self._cache:
                 self.allocator.retain_page(pages[b])
@@ -371,6 +404,7 @@ class ContinuousBatchEngine:
         self.allocator = PagedKVAllocator(num_blocks=num_blocks, block_size=block_size)
         self.prefix_cache = HashPrefixCache(self.allocator, pyvir_sha256=pyvir_sha256)
         self._inbox: "queue.Queue[Tuple[RequestState, threading.Event]]" = queue.Queue(maxsize=queue_capacity)
+        self._cond = threading.Condition()
         self._stop = threading.Event()
         self._req_counter = 0
         self._counter_lock = threading.Lock()
@@ -400,11 +434,15 @@ class ContinuousBatchEngine:
         )
         done_ev = threading.Event()
         self._inbox.put((req, done_ev), timeout=10.0)
+        with self._cond:
+            self._cond.notify()
         done_ev.wait(timeout=60.0)
         return req
 
     def stop(self) -> None:
         self._stop.set()
+        with self._cond:
+            self._cond.notify_all()
         self._thread.join(timeout=2.0)
 
     def _loop(self) -> None:
@@ -434,13 +472,17 @@ class ContinuousBatchEngine:
             self.num_running_reqs = len(running)
             self.num_queue_reqs = len(waiting)
             if not running and not waiting:
-                time.sleep(0.0005)
+                with self._cond:
+                    if not self._stop.is_set() and self._inbox.empty():
+                        self._cond.wait(timeout=0.05)
                 continue
 
             # 2. Pure token-budget planning
             plan = plan_step(running, waiting, self.allocator.num_free, self.budgets)
             if not plan.items:
-                time.sleep(0.0005)
+                with self._cond:
+                    if not self._stop.is_set() and self._inbox.empty():
+                        self._cond.wait(timeout=0.005)
                 continue
 
             # 3. Allocate new pages & move admitted waiting requests to running

@@ -17,11 +17,13 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import importlib.util
 import math
 import os
 import random
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -161,11 +163,16 @@ def main() -> None:
         sha_b = "b" * 64
         pc_a = HashPrefixCache(alloc_p, pyvir_sha256=sha_a)
         pc_b = HashPrefixCache(alloc_p, pyvir_sha256=sha_b)
+        edge_tokens = [-2147483648, 2147483647, 0, -1]
+        parent_key = pc_a._root_key("tenant_alpha")
+        expected_edge_digest = hashlib.sha256(parent_key + struct.pack("<4i", *edge_tokens)).digest()
+        assert pc_a._chain_key(parent_key, edge_tokens) == expected_edge_digest
+        assert pc_a._chain_key(parent_key, np.array(edge_tokens, dtype=np.int32)) == expected_edge_digest
         prompt = [10, 20, 30, 40, 50, 60, 70, 80, 90]
         p_ids = alloc_p.alloc_pages(2)
         pc_a.insert_blocks(prompt, p_ids, tenant_salt="tenant_alpha")
-        # Same tenant + same proof -> 2 blocks (8 tokens) cached!
-        hit_pages, hit_toks = pc_a.match_prefix(prompt, tenant_salt="tenant_alpha")
+        # Same tenant + same proof -> 2 blocks (8 tokens) cached (both list and zero-copy ndarray)!
+        hit_pages, hit_toks = pc_a.match_prefix(np.array(prompt, dtype=np.int32), tenant_salt="tenant_alpha")
         assert hit_toks == 8 and len(hit_pages) == 2
         for pid in hit_pages:
             alloc_p.release_page(pid)

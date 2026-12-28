@@ -205,15 +205,37 @@ def load_verified_gguf(
     backend: Optional[str] = None,
     max_seq_len: int = 512,
     lm_head_quant: str = "auto",
+    auto_pin: Optional[bool] = None,
     verbose: bool = True,
 ) -> Tuple[Any, Any, Any, Dict[str, Any]]:
-    """One-call standalone loader: builds/audits verified kernels & loads a GGUF checkpoint."""
+    """One-call standalone loader: builds/audits verified kernels & loads a GGUF checkpoint.
+
+    When `auto_pin` is `None` (default), CUDA backends automatically pin read-only weights
+    and device-resident KV/scratch buffers via `model.pinned_gpu()` (keeping the context alive
+    on `model._auto_pin_stack`; call `model.unpin_gpu()` to release).
+    """
     from nytro.llm.gguf_loader import load_verified_llama3_from_gguf
 
     mod, _cert, _pyvir, proof_meta = build_verified_llm_kernels(backend=backend)
     model, tok, reader = load_verified_llama3_from_gguf(
         gguf_path, mod, max_seq_len=max_seq_len, lm_head_quant=lm_head_quant, verbose=verbose
     )
+    should_pin = auto_pin if auto_pin is not None else (
+        hasattr(mod, "__nytro_cuda_pin__") and hasattr(model, "pinned_gpu")
+        and getattr(model, "_is_cuda_mod", lambda: False)()
+    )
+    if should_pin and hasattr(model, "pinned_gpu"):
+        stack = model.pinned_gpu()
+        stack.__enter__()
+        model._auto_pin_stack = stack
+
+        def _unpin_gpu() -> None:
+            st = getattr(model, "_auto_pin_stack", None)
+            if st is not None:
+                model._auto_pin_stack = None
+                st.__exit__(None, None, None)
+
+        model.unpin_gpu = _unpin_gpu
     return model, tok, reader, proof_meta
 
 

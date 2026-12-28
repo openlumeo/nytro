@@ -29,6 +29,7 @@ import os
 import platform
 import subprocess
 import sysconfig
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -529,6 +530,29 @@ def rope(x: Any, cos: Any, sin: Any, *, backend: str = "auto") -> Any:
     return out.reshape(orig_shape)
 
 
+_UNSET: Any = object()
+_GRPO_SCRATCH = threading.local()
+
+
+def _grpo_scratch_buffers(np: Any, n: int, need_ones: bool) -> Tuple[Any, Any, Optional[Any]]:
+    """Return thread-local reusable C-contiguous float32 scratch slices for `grpo_loss`."""
+    out_l = getattr(_GRPO_SCRATCH, "out_l", None)
+    out_k = getattr(_GRPO_SCRATCH, "out_k", None)
+    if out_l is None or out_l.size < n:
+        out_l = np.empty(n, dtype=np.float32)
+        out_k = np.empty(n, dtype=np.float32)
+        _GRPO_SCRATCH.out_l = out_l
+        _GRPO_SCRATCH.out_k = out_k
+    mk: Optional[Any] = None
+    if need_ones:
+        ones = getattr(_GRPO_SCRATCH, "ones", None)
+        if ones is None or ones.size < n:
+            ones = np.ones(n, dtype=np.float32)
+            _GRPO_SCRATCH.ones = ones
+        mk = ones[:n]
+    return out_l[:n], out_k[:n], mk
+
+
 def grpo_loss(
     policy_logp: Any,
     old_logp: Any,
@@ -536,24 +560,38 @@ def grpo_loss(
     advantages: Any,
     mask: Any = None,
     *,
-    eps_clip: float = 0.2,
-    beta_kl: float = 0.04,
+    eps_clip: Any = _UNSET,
+    beta_kl: Any = _UNSET,
+    clip_eps: Optional[float] = None,
+    beta: Optional[float] = None,
     backend: str = "auto",
 ) -> Tuple[float, float]:
     """Formally verified GRPO clipped surrogate + Schulman KL loss (`RULE FP_FINITE`)."""
     import numpy as np
 
-    pl = np.ascontiguousarray(policy_logp, dtype=np.float32).reshape(-1)
-    ol = np.ascontiguousarray(old_logp, dtype=np.float32).reshape(-1)
-    rl = np.ascontiguousarray(ref_logp, dtype=np.float32).reshape(-1)
-    ad = np.ascontiguousarray(advantages, dtype=np.float32).reshape(-1)
-    mk = np.ones_like(pl) if mask is None else np.ascontiguousarray(mask, dtype=np.float32).reshape(-1)
-    out_l = np.empty_like(pl)
-    out_k = np.empty_like(pl)
+    if eps_clip is not _UNSET and clip_eps is not None:
+        raise ValueError("Pass either 'eps_clip' or 'clip_eps', not both")
+    if beta_kl is not _UNSET and beta is not None:
+        raise ValueError("Pass either 'beta_kl' or 'beta', not both")
+    resolved_eps_clip = 0.2 if eps_clip is _UNSET and clip_eps is None else float(clip_eps if eps_clip is _UNSET else eps_clip)
+    resolved_beta_kl = 0.04 if beta_kl is _UNSET and beta is None else float(beta if beta_kl is _UNSET else beta_kl)
+
+    def _as_f32_1d(arr: Any) -> Any:
+        if isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.ndim == 1 and arr.flags.c_contiguous:
+            return arr
+        return np.ascontiguousarray(arr, dtype=np.float32).reshape(-1)
+
+    pl = _as_f32_1d(policy_logp)
+    ol = _as_f32_1d(old_logp)
+    rl = _as_f32_1d(ref_logp)
+    ad = _as_f32_1d(advantages)
+    n = pl.size
+    out_l, out_k, cached_ones = _grpo_scratch_buffers(np, n, need_ones=(mask is None))
+    mk = cached_ones if mask is None else _as_f32_1d(mask)
     get_training_module(backend).grpo_loss_fwd_f32(
-        pl, ol, rl, ad, mk, out_l, out_k, float(eps_clip), float(beta_kl)
+        pl, ol, rl, ad, mk, out_l, out_k, resolved_eps_clip, resolved_beta_kl
     )
-    denom = float(mk.sum(dtype=np.float64))
+    denom = float(n) if mask is None else float(mk.sum(dtype=np.float64))
     if denom <= 0.0:
         return 0.0, 0.0
     return float(out_l.sum(dtype=np.float64) / denom), float(out_k.sum(dtype=np.float64) / denom)

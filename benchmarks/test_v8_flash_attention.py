@@ -502,7 +502,12 @@ def racy_3d(q: Slice3D[f32], out: MutSlice3D[f32]) -> i64:
     cert_txt = (BUILD_DIR / "ml_flash_attention.pyrcert").read_text(encoding="utf-8")
     pyvir_path = BUILD_DIR / "ml_flash_attention.pyvir"
 
-    tamp1 = cert_txt.replace("FUNC log_softmax_2d_f32 OBLIGATIONS 9\n", "FUNC log_softmax_2d_f32 OBLIGATIONS 8\n")
+    tamp1 = re.sub(
+        r"FUNC log_softmax_2d_f32 OBLIGATIONS (\d+)\n",
+        lambda m: f"FUNC log_softmax_2d_f32 OBLIGATIONS {int(m.group(1)) - 1}\n",
+        cert_txt,
+        count=1,
+    )
     tamp1 = tamp1.replace("RULE LOG_DOMAIN_F64 SIGN STRICT_POS\n", "")
     t1_path = tmp / "tamper_omit_log.pyrcert"
     t1_path.write_text(tamp1, encoding="utf-8")
@@ -511,7 +516,12 @@ def racy_3d(q: Slice3D[f32], out: MutSlice3D[f32]) -> i64:
     print(f"  [PASS] Attack 6 (TCB omit `LOG_DOMAIN_F64`): rejected -> {r1.stderr.strip().splitlines()[0]}")
 
     # TCB Tamper Attack 7: Omit a RULE BOUNDS_3D from flash_attn_causal_f32
-    tamp2 = cert_txt.replace("FUNC flash_attn_causal_f32 OBLIGATIONS 15\n", "FUNC flash_attn_causal_f32 OBLIGATIONS 14\n")
+    tamp2 = re.sub(
+        r"FUNC flash_attn_causal_f32 OBLIGATIONS (\d+)\n",
+        lambda m: f"FUNC flash_attn_causal_f32 OBLIGATIONS {int(m.group(1)) - 1}\n",
+        cert_txt,
+        count=1,
+    )
     tamp2 = re.sub(r"RULE BOUNDS_3D v .*\n", "", tamp2, count=1)
     t2_path = tmp / "tamper_omit_3d.pyrcert"
     t2_path.write_text(tamp2, encoding="utf-8")

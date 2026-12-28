@@ -64,7 +64,9 @@ def _get_verified_swiglu_mod(backend: str) -> Any:
         return _SWIGLU_CACHE[key]
     from nytro.llm import build_verified_llm_kernels
 
-    mod, _cert, _pyvir, proof_meta = build_verified_llm_kernels(backend="c" if key == "c" else None)
+    mod, _cert, _pyvir, proof_meta = build_verified_llm_kernels(
+        backend="c" if key == "c" else None
+    )
     _SWIGLU_CACHE[key] = (mod, proof_meta)
     return mod, proof_meta
 
@@ -117,6 +119,8 @@ def patch_huggingface(
     swiglu_mod = None
     swiglu_meta: Dict[str, Any] = {}
     if patch_mlp:
+        # Intentionally pin to "c" until GPU pointer dispatch is wired in VerifiedHFSwiGLUMLP.forward,
+        # which currently calls self._kmod.swiglu_f32 only on CPU float32 tensors.
         swiglu_mod, swiglu_meta = _get_verified_swiglu_mod("c")
 
     class VerifiedHFSwiGLUMLP(nn.Module):

@@ -3037,6 +3037,56 @@ impl<'a> FnVerifier<'a> {
             }
         }
 
+        // 4b. Constant-stride 1D bounds proof (`buf[k * i + off]` / `buf[i * k]` under
+        //     `len(buf) >= n * k` or `len(buf) == n * k`, with `0 <= i < n`, `0 <= off < k`, `k >= 1`).
+        if let Some((r_var, stride_k, off_c)) =
+            extract_const_stride_index_resolved(index, &env.expr_defs)
+        {
+            if stride_k >= 1 && off_c >= 0 && off_c < stride_k {
+                let mut rows_candidates: Vec<String> = Vec::new();
+                for (lhs, rhs, fac) in &env.graph.mul_ge {
+                    if let MulFactor::Const(c) = fac {
+                        if *c == stride_k
+                            && (lhs == &len_node
+                                || env.graph.max_diff(lhs, &len_node).is_some_and(|d| d <= 0))
+                        {
+                            rows_candidates.push(rhs.clone());
+                        }
+                    }
+                }
+                for (lhs, rhs, fac, is_eq) in &env.graph.mul_le {
+                    if *is_eq {
+                        if let MulFactor::Const(c) = fac {
+                            if *c == stride_k
+                                && (lhs == &len_node
+                                    || env.graph.max_diff(lhs, &len_node).is_some_and(|d| d <= 0))
+                            {
+                                rows_candidates.push(rhs.clone());
+                            }
+                        }
+                    }
+                }
+                let (r_lo, _) = env.graph.interval(&r_var);
+                for rows_v in &rows_candidates {
+                    if let Some(rd) = env.graph.max_diff(&r_var, rows_v) {
+                        let r_slack = -rd;
+                        let c_slack = stride_k - off_c;
+                        if r_lo >= 0 && r_slack >= 1 && c_slack >= 1 {
+                            self.rules.push(format!(
+                                "RULE BOUNDS_2D {buf} ROW_LO {r_lo} ROW_SLACK {r_slack} COL_LO {off_c} COL_SLACK {c_slack} STRIDE_MIN {stride_k}"
+                            ));
+                            let _ = writeln!(
+                                &mut self.smt2_buf,
+                                "; VC BOUNDS_2D {buf} (const-stride) at line {}\n(push 1) (declare-const _r Int) (declare-const _rows Int) (assert (and (>= len_{buf} (* _rows {stride_k})) (<= 0 _r) (< _r _rows))) (assert (not (and (<= 0 (+ (* _r {stride_k}) {off_c})) (< (+ (* _r {stride_k}) {off_c}) len_{buf})))) (check-sat) (pop 1)",
+                                span.line
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
         // 5. Tier-1 Z3 SMT Escalation: discharge nonlinear / modulo / strided bounds via QF_NIA
         //    and bind the exact VC SHA-256 into `.pyrcert` for independent `nytro-check` replay!
         //    If Z3 returns `sat`, extract concrete `(var, val)` counterexample model immediately!
@@ -3839,6 +3889,44 @@ fn detect_pure_f64_sum_loop<'a>(
         }
     }
     Some((acc.as_str(), delta))
+}
+
+/// Matches `k * i + off`, `i * k + off`, `off + k * i`, `off + i * k`, `k * i`, or `i * k`
+/// where `k` is a positive integer constant and `off` is an integer constant.
+fn extract_const_stride_index_resolved(
+    e: &Expr,
+    expr_defs: &HashMap<String, Expr>,
+) -> Option<(String, i128, i128)> {
+    let resolved = match e {
+        Expr::Var(v, _) => expr_defs.get(v).unwrap_or(e),
+        _ => e,
+    };
+    let match_const_mul = |m: &Expr| -> Option<(String, i128)> {
+        let m_res = match m {
+            Expr::Var(v, _) => expr_defs.get(v).unwrap_or(m),
+            _ => m,
+        };
+        if let Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. } = m_res {
+            match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Var(v, _), r) => const_int_expr(r).map(|k| (v.clone(), k)),
+                (l, Expr::Var(v, _)) => const_int_expr(l).map(|k| (v.clone(), k)),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    };
+    if let Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } = resolved {
+        if let (Some((v, k)), Some(off)) = (match_const_mul(lhs), const_int_expr(rhs)) {
+            return Some((v, k, off));
+        }
+        if let (Some(off), Some((v, k))) = (const_int_expr(lhs), match_const_mul(rhs)) {
+            return Some((v, k, off));
+        }
+        None
+    } else {
+        match_const_mul(resolved).map(|(v, k)| (v, k, 0))
+    }
 }
 
 /// Matches `a * b + c` (or `c + a * b`) for 2D row-major matrix indexing, resolving pure `let`

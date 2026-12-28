@@ -78,6 +78,8 @@ static inline int pyr_atomic_fetch_add_i32_rel(pyr_atomic_i32_t *p, int v) {
 static inline int pyr_atomic_fetch_sub_i32_acq_rel(pyr_atomic_i32_t *p, int v) {
     return (int)InterlockedExchangeAdd(p, -(long)v);
 }
+static inline void pyr_atomic_init_u64(pyr_atomic_u64_t *p, uint64_t v) { *p = (long long)v; }
+static inline void pyr_atomic_fence_seq_cst(void) { MemoryBarrier(); }
 static inline unsigned pyr_ctz64(uint64_t mask) {
     unsigned long idx = 0;
     _BitScanForward64(&idx, mask);
@@ -124,6 +126,8 @@ static inline int pyr_atomic_fetch_add_i32_rel(pyr_atomic_i32_t *p, int v) {
 static inline int pyr_atomic_fetch_sub_i32_acq_rel(pyr_atomic_i32_t *p, int v) {
     return atomic_fetch_sub_explicit(p, v, memory_order_acq_rel);
 }
+static inline void pyr_atomic_init_u64(pyr_atomic_u64_t *p, uint64_t v) { atomic_init(p, (uint_least64_t)v); }
+static inline void pyr_atomic_fence_seq_cst(void) { atomic_thread_fence(memory_order_seq_cst); }
 static inline unsigned pyr_ctz64(uint64_t mask) {
     return (unsigned)__builtin_ctzll(mask);
 }
@@ -654,7 +658,10 @@ typedef struct {
     CONDITION_VARIABLE cv_start;
     CONDITION_VARIABLE cv_done;
     int n_threads;
-    uint64_t generation;
+    uint64_t dispatch_gen;
+    PYR_ALIGN64 pyr_atomic_u64_t generation;
+    PYR_ALIGN64 pyr_atomic_i32_t sleeping;
+    PYR_ALIGN64 pyr_atomic_i32_t caller_sleeping;
     PYR_ALIGN64 pyr_atomic_i64_t next_unit;
     PYR_ALIGN64 pyr_atomic_i32_t remaining;
     PyrParJob job;
@@ -669,20 +676,36 @@ static unsigned __stdcall pyr_worker_main(void *arg) {
     (void)arg;
     uint64_t seen_gen = 0;
     for (;;) {
-        AcquireSRWLockExclusive(&pyr_pool.mu);
-        while (pyr_pool.generation == seen_gen) {
-            SleepConditionVariableSRW(&pyr_pool.cv_start, &pyr_pool.mu, INFINITE, 0);
+        uint64_t cur_gen = pyr_atomic_load_u64_acq(&pyr_pool.generation);
+        if (cur_gen == seen_gen) {
+            for (int sp = 0; sp < 4096; sp++) {
+                pyr_cpu_relax();
+                cur_gen = pyr_atomic_load_u64_acq(&pyr_pool.generation);
+                if (cur_gen != seen_gen) break;
+            }
         }
-        seen_gen = pyr_pool.generation;
+        if (cur_gen == seen_gen) {
+            AcquireSRWLockExclusive(&pyr_pool.mu);
+            pyr_atomic_fetch_add_i32_rel(&pyr_pool.sleeping, 1);
+            pyr_atomic_fence_seq_cst();
+            while ((cur_gen = pyr_atomic_load_u64_acq(&pyr_pool.generation)) == seen_gen) {
+                SleepConditionVariableSRW(&pyr_pool.cv_start, &pyr_pool.mu, INFINITE, 0);
+            }
+            pyr_atomic_fetch_sub_i32_acq_rel(&pyr_pool.sleeping, 1);
+            ReleaseSRWLockExclusive(&pyr_pool.mu);
+        }
+        seen_gen = cur_gen;
         PyrParJob job = pyr_pool.job;
-        ReleaseSRWLockExclusive(&pyr_pool.mu);
 
         pyr_run_stealing_loop(&job);
 
         if (pyr_atomic_fetch_sub_i32_acq_rel(&pyr_pool.remaining, 1) == 1) {
-            AcquireSRWLockExclusive(&pyr_pool.mu);
-            WakeConditionVariable(&pyr_pool.cv_done);
-            ReleaseSRWLockExclusive(&pyr_pool.mu);
+            pyr_atomic_fence_seq_cst();
+            if (pyr_atomic_load_i32_acq(&pyr_pool.caller_sleeping) != 0) {
+                AcquireSRWLockExclusive(&pyr_pool.mu);
+                WakeConditionVariable(&pyr_pool.cv_done);
+                ReleaseSRWLockExclusive(&pyr_pool.mu);
+            }
         }
     }
     return 0;
@@ -694,7 +717,10 @@ static BOOL CALLBACK pyr_pool_init_win(PINIT_ONCE once, PVOID param, PVOID *ctx)
     InitializeSRWLock(&pyr_pool.mu);
     InitializeConditionVariable(&pyr_pool.cv_start);
     InitializeConditionVariable(&pyr_pool.cv_done);
-    pyr_pool.generation = 0;
+    pyr_pool.dispatch_gen = 0;
+    pyr_atomic_init_u64(&pyr_pool.generation, 0);
+    pyr_atomic_init_i32(&pyr_pool.sleeping, 0);
+    pyr_atomic_init_i32(&pyr_pool.caller_sleeping, 0);
     pyr_atomic_init_i64(&pyr_pool.next_unit, 0);
     pyr_atomic_init_i32(&pyr_pool.remaining, 0);
 
@@ -728,7 +754,10 @@ typedef struct {
     pthread_cond_t cv_start;
     pthread_cond_t cv_done;
     int n_threads;
-    uint64_t generation;
+    uint64_t dispatch_gen;
+    PYR_ALIGN64 pyr_atomic_u64_t generation;
+    PYR_ALIGN64 pyr_atomic_i32_t sleeping;
+    PYR_ALIGN64 pyr_atomic_i32_t caller_sleeping;
     PYR_ALIGN64 pyr_atomic_i64_t next_unit;
     PYR_ALIGN64 pyr_atomic_i32_t remaining;
     PyrParJob job;
@@ -764,20 +793,37 @@ static void *pyr_worker_main(void *arg) {
     (void)arg;
     uint64_t seen_gen = 0;
     for (;;) {
-        pthread_mutex_lock(&pyr_pool.mu);
-        while (pyr_pool.generation == seen_gen) {
-            pthread_cond_wait(&pyr_pool.cv_start, &pyr_pool.mu);
+        uint64_t cur_gen = pyr_atomic_load_u64_acq(&pyr_pool.generation);
+        if (cur_gen == seen_gen) {
+            /* Hybrid spin (~4096 pauses) absorbs back-to-back prange bursts with 0 kernel syscalls! */
+            for (int sp = 0; sp < 4096; sp++) {
+                pyr_cpu_relax();
+                cur_gen = pyr_atomic_load_u64_acq(&pyr_pool.generation);
+                if (cur_gen != seen_gen) break;
+            }
         }
-        seen_gen = pyr_pool.generation;
+        if (cur_gen == seen_gen) {
+            pthread_mutex_lock(&pyr_pool.mu);
+            pyr_atomic_fetch_add_i32_rel(&pyr_pool.sleeping, 1);
+            pyr_atomic_fence_seq_cst();
+            while ((cur_gen = pyr_atomic_load_u64_acq(&pyr_pool.generation)) == seen_gen) {
+                pthread_cond_wait(&pyr_pool.cv_start, &pyr_pool.mu);
+            }
+            pyr_atomic_fetch_sub_i32_acq_rel(&pyr_pool.sleeping, 1);
+            pthread_mutex_unlock(&pyr_pool.mu);
+        }
+        seen_gen = cur_gen;
         PyrParJob job = pyr_pool.job;
-        pthread_mutex_unlock(&pyr_pool.mu);
 
         pyr_run_stealing_loop(&job);
 
         if (pyr_atomic_fetch_sub_i32_acq_rel(&pyr_pool.remaining, 1) == 1) {
-            pthread_mutex_lock(&pyr_pool.mu);
-            pthread_cond_signal(&pyr_pool.cv_done);
-            pthread_mutex_unlock(&pyr_pool.mu);
+            pyr_atomic_fence_seq_cst();
+            if (pyr_atomic_load_i32_acq(&pyr_pool.caller_sleeping) != 0) {
+                pthread_mutex_lock(&pyr_pool.mu);
+                pthread_cond_signal(&pyr_pool.cv_done);
+                pthread_mutex_unlock(&pyr_pool.mu);
+            }
         }
     }
     return NULL;
@@ -788,7 +834,10 @@ static void pyr_pool_init(void) {
     pthread_mutex_init(&pyr_pool.mu, NULL);
     pthread_cond_init(&pyr_pool.cv_start, NULL);
     pthread_cond_init(&pyr_pool.cv_done, NULL);
-    pyr_pool.generation = 0;
+    pyr_pool.dispatch_gen = 0;
+    pyr_atomic_init_u64(&pyr_pool.generation, 0);
+    pyr_atomic_init_i32(&pyr_pool.sleeping, 0);
+    pyr_atomic_init_i32(&pyr_pool.caller_sleeping, 0);
     pyr_atomic_init_i64(&pyr_pool.next_unit, 0);
     pyr_atomic_init_i32(&pyr_pool.remaining, 0);
 
@@ -894,44 +943,52 @@ PYR_RT_API void nytro_parallel_for(
     job.fn = fn;
     job.ctx = ctx;
 
+    /* Lock-free publish with Dekker seq_cst fence: skip mutex & condvar broadcast when workers are spinning! */
+    pyr_pool.job = job;
+    pyr_atomic_store_i64_rel(&pyr_pool.next_unit, 0);
+    pyr_atomic_store_i32_rel(&pyr_pool.remaining, nt - 1);
+    pyr_atomic_store_i32_rel(&pyr_pool.caller_sleeping, 0);
+    pyr_pool.dispatch_gen++;
+    pyr_atomic_store_u64_rel(&pyr_pool.generation, pyr_pool.dispatch_gen);
+    pyr_atomic_fence_seq_cst();
+    if (pyr_atomic_load_i32_acq(&pyr_pool.sleeping) > 0) {
 #ifdef _WIN32
-    AcquireSRWLockExclusive(&pyr_pool.mu);
-    pyr_pool.job = job;
-    pyr_atomic_store_i64_rel(&pyr_pool.next_unit, 0);
-    pyr_atomic_store_i32_rel(&pyr_pool.remaining, nt - 1);
-    pyr_pool.generation++;
-    WakeAllConditionVariable(&pyr_pool.cv_start);
-    ReleaseSRWLockExclusive(&pyr_pool.mu);
+        AcquireSRWLockExclusive(&pyr_pool.mu);
+        WakeAllConditionVariable(&pyr_pool.cv_start);
+        ReleaseSRWLockExclusive(&pyr_pool.mu);
 #else
-    pthread_mutex_lock(&pyr_pool.mu);
-    pyr_pool.job = job;
-    pyr_atomic_store_i64_rel(&pyr_pool.next_unit, 0);
-    pyr_atomic_store_i32_rel(&pyr_pool.remaining, nt - 1);
-    pyr_pool.generation++;
-    pthread_cond_broadcast(&pyr_pool.cv_start);
-    pthread_mutex_unlock(&pyr_pool.mu);
+        pthread_mutex_lock(&pyr_pool.mu);
+        pthread_cond_broadcast(&pyr_pool.cv_start);
+        pthread_mutex_unlock(&pyr_pool.mu);
 #endif
+    }
 
     /* Calling thread participates directly as a worker! */
     pyr_run_stealing_loop(&job);
 
-    /* Brief spin before sleeping on condvar for ultra-low fork-join tail latency */
-    for (int sp = 0; sp < 256; sp++) {
+    /* Hybrid spin before sleeping on condvar for ultra-low fork-join tail latency */
+    for (int sp = 0; sp < 4096; sp++) {
         if (pyr_atomic_load_i32_acq(&pyr_pool.remaining) == 0) break;
         pyr_cpu_relax();
     }
     if (pyr_atomic_load_i32_acq(&pyr_pool.remaining) > 0) {
 #ifdef _WIN32
         AcquireSRWLockExclusive(&pyr_pool.mu);
+        pyr_atomic_store_i32_rel(&pyr_pool.caller_sleeping, 1);
+        pyr_atomic_fence_seq_cst();
         while (pyr_atomic_load_i32_acq(&pyr_pool.remaining) > 0) {
             SleepConditionVariableSRW(&pyr_pool.cv_done, &pyr_pool.mu, INFINITE, 0);
         }
+        pyr_atomic_store_i32_rel(&pyr_pool.caller_sleeping, 0);
         ReleaseSRWLockExclusive(&pyr_pool.mu);
 #else
         pthread_mutex_lock(&pyr_pool.mu);
+        pyr_atomic_store_i32_rel(&pyr_pool.caller_sleeping, 1);
+        pyr_atomic_fence_seq_cst();
         while (pyr_atomic_load_i32_acq(&pyr_pool.remaining) > 0) {
             pthread_cond_wait(&pyr_pool.cv_done, &pyr_pool.mu);
         }
+        pyr_atomic_store_i32_rel(&pyr_pool.caller_sleeping, 0);
         pthread_mutex_unlock(&pyr_pool.mu);
 #endif
     }

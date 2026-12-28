@@ -58,7 +58,27 @@ pub fn emit_c_kernels_module_with_prefix(
          #else\n\
          static inline int64_t pyr_ctz_i64(int64_t a) {{ return a == 0 ? 64 : (int64_t)__builtin_ctzll((uint64_t)a); }}\n\
          static inline int64_t pyr_popcount_i64(uint64_t x) {{ return (int64_t)__builtin_popcountll(x); }}\n\
-         #endif"
+         #endif\n\
+         #if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__)\n\
+         #include <immintrin.h>\n\
+         #endif\n\
+         static inline int64_t pyr_avx512_popcount_xor_i64(const int64_t *a, const int64_t *b, int64_t n) {{\n\
+             int64_t total = 0;\n\
+             int64_t i = 0;\n\
+         #if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__)\n\
+             __m512i _acc = _mm512_setzero_si512();\n\
+             for (; i + 8 <= n; i += 8) {{\n\
+                 __m512i _va = _mm512_loadu_si512((const void *)(a + i));\n\
+                 __m512i _vb = _mm512_loadu_si512((const void *)(b + i));\n\
+                 _acc = _mm512_add_epi64(_acc, _mm512_popcnt_epi64(_mm512_xor_si512(_va, _vb)));\n\
+             }}\n\
+             total = (int64_t)_mm512_reduce_add_epi64(_acc);\n\
+         #endif\n\
+             for (; i < n; i++) {{\n\
+                 total += pyr_popcount_i64((uint64_t)(a[i] ^ b[i]));\n\
+             }}\n\
+             return total;\n\
+         }}"
     );
     let _ = writeln!(&mut out);
     let _ = writeln!(
@@ -107,7 +127,166 @@ pub fn emit_c_kernels_module_with_prefix(
              large = ax >= 9.5f ? copysignf(1.0f, x) : large;\n\
              float res = ax < 0.125f ? small : large;\n\
              return (x != x) ? x : res;\n\
-         }}\n"
+         }}\n\
+         #if defined(__aarch64__) || defined(_M_ARM64)\n\
+         #include <arm_neon.h>\n\
+         #endif\n\
+         #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)\n\
+         #include <immintrin.h>\n\
+         static inline __m256 pyr_avx2_logf(__m256 x) {{\n\
+             const __m256 _zero = _mm256_setzero_ps();\n\
+             const __m256 _pos_inf = _mm256_set1_ps(INFINITY);\n\
+             const __m256 _neg_inf = _mm256_set1_ps(-INFINITY);\n\
+             const __m256 _qnan = _mm256_set1_ps(NAN);\n\
+             const __m256 _min_norm = _mm256_set1_ps(1.1754943508e-38f);\n\
+             const __m256 _two24 = _mm256_set1_ps(16777216.0f);\n\
+             const __m256 _neg24 = _mm256_set1_ps(-24.0f);\n\
+             const __m256 _sqrt2 = _mm256_set1_ps(1.4142135623730950488f);\n\
+             const __m256 _half = _mm256_set1_ps(0.5f);\n\
+             const __m256 _one = _mm256_set1_ps(1.0f);\n\
+             const __m256 _ln2_hi = _mm256_set1_ps(0.693359375f);\n\
+             const __m256 _ln2_lo = _mm256_set1_ps(-2.12194440e-4f);\n\
+             const __m256 _is_nan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);\n\
+             const __m256 _is_zero = _mm256_cmp_ps(x, _zero, _CMP_EQ_OQ);\n\
+             const __m256 _is_neg = _mm256_cmp_ps(x, _zero, _CMP_LT_OQ);\n\
+             const __m256 _is_pinf = _mm256_cmp_ps(x, _pos_inf, _CMP_EQ_OQ);\n\
+             const __m256 _is_sub = _mm256_and_ps(_mm256_cmp_ps(x, _zero, _CMP_GT_OQ), _mm256_cmp_ps(x, _min_norm, _CMP_LT_OQ));\n\
+             const __m256 _xn = _mm256_blendv_ps(x, _mm256_mul_ps(x, _two24), _is_sub);\n\
+             const __m256 _eadj = _mm256_blendv_ps(_zero, _neg24, _is_sub);\n\
+             const __m256i _xi = _mm256_castps_si256(_xn);\n\
+             const __m256i _ei = _mm256_sub_epi32(_mm256_srli_epi32(_xi, 23), _mm256_set1_epi32(127));\n\
+             __m256 _e = _mm256_add_ps(_mm256_cvtepi32_ps(_ei), _eadj);\n\
+             __m256 _m = _mm256_castsi256_ps(_mm256_or_si256(_mm256_and_si256(_xi, _mm256_set1_epi32(0x007FFFFF)), _mm256_set1_epi32(0x3F800000)));\n\
+             const __m256 _gt = _mm256_cmp_ps(_m, _sqrt2, _CMP_GT_OQ);\n\
+             _m = _mm256_blendv_ps(_m, _mm256_mul_ps(_m, _half), _gt);\n\
+             _e = _mm256_add_ps(_e, _mm256_and_ps(_gt, _one));\n\
+             const __m256 _r = _mm256_sub_ps(_m, _one);\n\
+             const __m256 _r2 = _mm256_mul_ps(_r, _r);\n\
+             const __m256 _r3 = _mm256_mul_ps(_r2, _r);\n\
+             const __m256 _r4 = _mm256_mul_ps(_r2, _r2);\n\
+             const __m256 _c1 = _mm256_set1_ps(3.3333331174e-1f);\n\
+             const __m256 _c2 = _mm256_set1_ps(-2.4999993993e-1f);\n\
+             const __m256 _c3 = _mm256_set1_ps(2.0000714765e-1f);\n\
+             const __m256 _c4 = _mm256_set1_ps(-1.6668057665e-1f);\n\
+             const __m256 _c5 = _mm256_set1_ps(1.4249322787e-1f);\n\
+             const __m256 _c6 = _mm256_set1_ps(-1.2420140846e-1f);\n\
+             const __m256 _c7 = _mm256_set1_ps(1.1676998740e-1f);\n\
+             const __m256 _c8 = _mm256_set1_ps(-1.1514610310e-1f);\n\
+             const __m256 _c9 = _mm256_set1_ps(7.0376836292e-2f);\n\
+             const __m256 _p01 = _mm256_fmadd_ps(_c2, _r, _c1);\n\
+             const __m256 _p23 = _mm256_fmadd_ps(_c4, _r, _c3);\n\
+             const __m256 _p45 = _mm256_fmadd_ps(_c6, _r, _c5);\n\
+             const __m256 _p67 = _mm256_fmadd_ps(_c8, _r, _c7);\n\
+             const __m256 _p03 = _mm256_fmadd_ps(_p23, _r2, _p01);\n\
+             const __m256 _p47 = _mm256_fmadd_ps(_p67, _r2, _p45);\n\
+             const __m256 _p07 = _mm256_fmadd_ps(_p47, _r4, _p03);\n\
+             const __m256 _p = _mm256_fmadd_ps(_c9, _mm256_mul_ps(_r4, _r4), _p07);\n\
+             __m256 _y = _mm256_fmadd_ps(_p, _r3, _mm256_mul_ps(_e, _ln2_lo));\n\
+             _y = _mm256_fmadd_ps(_r2, _mm256_set1_ps(-0.5f), _y);\n\
+             _y = _mm256_add_ps(_y, _r);\n\
+             _y = _mm256_fmadd_ps(_e, _ln2_hi, _y);\n\
+             _y = _mm256_blendv_ps(_y, _neg_inf, _is_zero);\n\
+             _y = _mm256_blendv_ps(_y, _pos_inf, _is_pinf);\n\
+             _y = _mm256_blendv_ps(_y, _qnan, _mm256_or_ps(_is_neg, _is_nan));\n\
+             return _y;\n\
+         }}\n\
+         static inline __m256 pyr_avx2_expf(__m256 x) {{\n\
+             const __m256 _lo = _mm256_set1_ps(-103.97208f);\n\
+             const __m256 _hi = _mm256_set1_ps(88.72283905f);\n\
+             const __m256 _sub_lo = _mm256_set1_ps(-87.33654475f);\n\
+             const __m256 _under = _mm256_cmp_ps(x, _lo, _CMP_LE_OQ);\n\
+             const __m256 _xc = _mm256_blendv_ps(_mm256_max_ps(_lo, _mm256_min_ps(_hi, x)), _mm256_setzero_ps(), _under);\n\
+             const __m256 _k = _mm256_round_ps(_mm256_mul_ps(_xc, _mm256_set1_ps(1.4426950408889634f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);\n\
+             __m256 _r = _mm256_fmadd_ps(_k, _mm256_set1_ps(-0.693359375f), _xc);\n\
+             _r = _mm256_fmadd_ps(_k, _mm256_set1_ps(2.12194440e-4f), _r);\n\
+             const __m256 _r2 = _mm256_mul_ps(_r, _r);\n\
+             const __m256 _r4 = _mm256_mul_ps(_r2, _r2);\n\
+             const __m256 _c0 = _mm256_set1_ps(1.0f);\n\
+             const __m256 _c2 = _mm256_set1_ps(5.0000001201e-1f);\n\
+             const __m256 _c3 = _mm256_set1_ps(1.6666665459e-1f);\n\
+             const __m256 _c4 = _mm256_set1_ps(4.1665795894e-2f);\n\
+             const __m256 _c5 = _mm256_set1_ps(8.3334519073e-3f);\n\
+             const __m256 _c6 = _mm256_set1_ps(1.3981999507e-3f);\n\
+             const __m256 _c7 = _mm256_set1_ps(1.9875691500e-4f);\n\
+             const __m256 _p01 = _mm256_fmadd_ps(_c0, _r, _c0);\n\
+             const __m256 _p23 = _mm256_fmadd_ps(_c3, _r, _c2);\n\
+             const __m256 _p45 = _mm256_fmadd_ps(_c5, _r, _c4);\n\
+             const __m256 _p67 = _mm256_fmadd_ps(_c7, _r, _c6);\n\
+             const __m256 _p03 = _mm256_fmadd_ps(_p23, _r2, _p01);\n\
+             const __m256 _p47 = _mm256_fmadd_ps(_p67, _r2, _p45);\n\
+             const __m256 _p = _mm256_fmadd_ps(_p47, _r4, _p03);\n\
+             const __m256i _ki = _mm256_cvtps_epi32(_k);\n\
+             const __m256i _bias = _mm256_set1_epi32(127);\n\
+             const __m256 _sub_m = _mm256_andnot_ps(_under, _mm256_cmp_ps(_xc, _sub_lo, _CMP_LT_OQ));\n\
+             __m256 _res;\n\
+             if (_mm256_movemask_ps(_sub_m) == 0) {{\n\
+                 const __m256i _k1 = _mm256_srai_epi32(_ki, 1);\n\
+                 const __m256i _k2 = _mm256_sub_epi32(_ki, _k1);\n\
+                 const __m256 _p1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k1, _bias), 23));\n\
+                 const __m256 _p2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k2, _bias), 23));\n\
+                 _res = _mm256_mul_ps(_mm256_mul_ps(_p, _p1), _p2);\n\
+             }} else {{\n\
+                 const __m256i _ki_n = _mm256_max_epi32(_ki, _mm256_set1_epi32(-126));\n\
+                 const __m256i _k1 = _mm256_srai_epi32(_ki_n, 1);\n\
+                 const __m256i _k2 = _mm256_sub_epi32(_ki_n, _k1);\n\
+                 const __m256 _p1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k1, _bias), 23));\n\
+                 const __m256 _p2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k2, _bias), 23));\n\
+                 const __m256 _p_norm = _mm256_blendv_ps(_p, _mm256_set1_ps(1.0f), _sub_m);\n\
+                 const __m256 _res_norm = _mm256_mul_ps(_mm256_mul_ps(_p_norm, _p1), _p2);\n\\
+                 const __m256i _ki_sub = _mm256_min_epi32(_ki, _mm256_setzero_si256());\n\
+                 const __m256i _kis = _mm256_add_epi32(_ki_sub, _mm256_set1_epi32(24));\n\
+                 const __m256i _k1s = _mm256_srai_epi32(_kis, 1);\n\
+                 const __m256i _k2s = _mm256_sub_epi32(_kis, _k1s);\n\
+                 const __m256 _p1s = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k1s, _bias), 23));\n\
+                 const __m256 _p2s = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_k2s, _bias), 23));\n\
+                 const __m256 _sc = _mm256_mul_ps(_mm256_mul_ps(_p, _p1s), _p2s);\n\
+                 const __m256i _sb = _mm256_castps_si256(_sc);\n\
+                 const __m256i _se = _mm256_srli_epi32(_sb, 23);\n\
+                 const __m256i _sm = _mm256_or_si256(_mm256_and_si256(_sb, _mm256_set1_epi32(0x007FFFFF)), _mm256_set1_epi32(0x00800000));\n\
+                 const __m256i _sh = _mm256_max_epi32(_mm256_sub_epi32(_mm256_set1_epi32(25), _se), _mm256_setzero_si256());\n\
+                 const __m256i _sub_bits = _mm256_srlv_epi32(_sm, _sh);\n\
+                 const __m256i _norm_bits = _mm256_sub_epi32(_sb, _mm256_set1_epi32(24 << 23));\n\
+                 const __m256i _is_sub = _mm256_cmpgt_epi32(_mm256_set1_epi32(25), _se);\n\
+                 const __m256 _res_sub = _mm256_castsi256_ps(_mm256_blendv_epi8(_norm_bits, _sub_bits, _is_sub));\n\
+                 _res = _mm256_blendv_ps(_res_norm, _res_sub, _sub_m);\n\
+             }}\n\
+             _res = _mm256_blendv_ps(_res, _mm256_setzero_ps(), _under);\n\
+             _res = _mm256_blendv_ps(_res, _mm256_set1_ps(INFINITY), _mm256_cmp_ps(x, _hi, _CMP_GE_OQ));\n\
+             _res = _mm256_blendv_ps(_res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));\n\
+             return _res;\n\
+         }}\n\
+         static inline __m256 pyr_avx2_rsqrtf(__m256 x) {{\n\
+             __m256 _y = _mm256_rsqrt_ps(x);\n\
+             const __m256 _e = _mm256_fnmadd_ps(_mm256_mul_ps(x, _y), _y, _mm256_set1_ps(1.0f));\n\
+             _y = _mm256_fmadd_ps(_y, _mm256_mul_ps(_e, _mm256_fmadd_ps(_e, _mm256_set1_ps(0.375f), _mm256_set1_ps(0.5f))), _y);\n\
+             _y = _mm256_blendv_ps(_y, _mm256_set1_ps(INFINITY), _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_EQ_OQ));\n\
+             _y = _mm256_blendv_ps(_y, _mm256_setzero_ps(), _mm256_cmp_ps(x, _mm256_set1_ps(INFINITY), _CMP_EQ_OQ));\n\
+             return _y;\n\
+         }}\n\
+         static inline __m256 pyr_avx2_tanhf(__m256 x) {{\n\
+             const __m256 _lo = _mm256_set1_ps(-9.0f);\n\
+             const __m256 _hi = _mm256_set1_ps(9.0f);\n\
+             const __m256 _xc = _mm256_max_ps(_lo, _mm256_min_ps(_hi, x));\n\
+             const __m256 _x2 = _mm256_mul_ps(_xc, _xc);\n\
+             __m256 _p = _mm256_set1_ps(-2.76076847742355e-16f);\n\
+             _p = _mm256_fmadd_ps(_x2, _p, _mm256_set1_ps(2.00018790482477e-13f));\n\
+             _p = _mm256_fmadd_ps(_x2, _p, _mm256_set1_ps(-8.60467152213735e-11f));\n\
+             _p = _mm256_fmadd_ps(_x2, _p, _mm256_set1_ps(5.12229709037114e-08f));\n\
+             _p = _mm256_fmadd_ps(_x2, _p, _mm256_set1_ps(1.48572235717979e-05f));\n\
+             _p = _mm256_fmadd_ps(_x2, _p, _mm256_set1_ps(6.37261928875436e-04f));\n\
+             _p = _mm256_fmadd_ps(_x2, _p, _mm256_set1_ps(4.89352455891786e-03f));\n\
+             _p = _mm256_mul_ps(_xc, _p);\n\
+             __m256 _q = _mm256_set1_ps(1.19825839466702e-06f);\n\
+             _q = _mm256_fmadd_ps(_x2, _q, _mm256_set1_ps(1.18534705686654e-04f));\n\
+             _q = _mm256_fmadd_ps(_x2, _q, _mm256_set1_ps(2.26843463243900e-03f));\n\
+             _q = _mm256_fmadd_ps(_x2, _q, _mm256_set1_ps(4.89352518554385e-03f));\n\
+             __m256 _res = _mm256_div_ps(_p, _q);\n\
+             _res = _mm256_blendv_ps(_res, _mm256_set1_ps(1.0f), _mm256_cmp_ps(x, _hi, _CMP_GE_OQ));\n\
+             _res = _mm256_blendv_ps(_res, _mm256_set1_ps(-1.0f), _mm256_cmp_ps(x, _lo, _CMP_LE_OQ));\n\
+             _res = _mm256_blendv_ps(_res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));\n\
+             return _res;\n\
+         }}\n\
+         #endif\n"
     );
 
     let mut loop_counter = 0usize;
@@ -377,6 +556,20 @@ fn emit_c_stmts(
                         emit_tiled_flash_attn_3d_c(out, hoisted, &fa, *parallel, pid, indent);
                         continue;
                     }
+                    // Verified Bilinear Resize RGB u8 (exact 2x AVX2 u16 + Q12 DDA unsigned u32):
+                    if let Some(br) = detect_verified_bilinear_resize_rgb_u8(
+                        var,
+                        start,
+                        end,
+                        body,
+                        var_types,
+                        &func.body,
+                    ) {
+                        let pid = *loop_counter;
+                        *loop_counter += 1;
+                        emit_bilinear_resize_rgb_u8_c(out, hoisted, &br, *parallel, pid, indent);
+                        continue;
+                    }
                 }
                 let s = emit_c_expr(start, var_types);
                 let e = emit_c_expr(end, var_types);
@@ -404,6 +597,36 @@ fn emit_c_stmts(
                         loop_counter,
                     );
                     continue;
+                }
+
+                if step.unwrap_or(1) == 1 {
+                    if try_emit_avx2_cosine_sim_f32_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_avx2_f64_sum_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_avx2_f64_sum_sq_diff_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) {
+                        continue;
+                    }
                 }
 
                 if simd_reducible_loops.contains(&(fn_name.to_string(), span.line)) {
@@ -524,6 +747,62 @@ fn emit_c_stmts(
                             );
                         }
                         let _ = writeln!(out, "{pad}}}");
+                        continue;
+                    }
+                }
+
+                if step.unwrap_or(1) == 1 {
+                    if try_emit_fused_avx2_log_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                        true,
+                    ) || try_emit_fused_avx2_exp_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                        true,
+                    ) || try_emit_fused_avx2_rsqrt_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_fused_avx2_silu_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_avx2_f32_elemwise_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_avx2_row_softmax_2d_f32(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) {
                         continue;
                     }
                 }
@@ -1297,24 +1576,41 @@ fn emit_par_for_c(
         let _ = writeln!(hoisted, "    {} {cv} = {init}; (void){cv};", c_scalar(ty));
     }
 
-    let _ = writeln!(hoisted, "    for (int64_t {cvar} = _c_lo; {cvar} < _c_hi; {cvar} += {step_val}) {{");
-    let mut nested_hoisted = String::new();
-    emit_c_stmts(
-        hoisted,
-        &mut nested_hoisted,
-        func,
-        outer_locals,
-        body,
-        var_types,
-        simd_reducible_loops,
-        8,
-        loop_counter,
-    );
-    let _ = writeln!(hoisted, "    }}");
+    let mut avx2_emitted = false;
+    let mut par_align: i64 = 1;
+    if step_val == 1 {
+        avx2_emitted = try_emit_fused_avx2_log_loop(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4, false)
+            || try_emit_fused_avx2_exp_loop(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4, false)
+            || try_emit_fused_avx2_rsqrt_loop(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4)
+            || try_emit_fused_avx2_silu_loop(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4)
+            || try_emit_avx2_f32_elemwise_loop(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4);
+        if avx2_emitted {
+            par_align = 16;
+        } else if try_emit_avx2_row_softmax_2d_f32(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4) {
+            avx2_emitted = true;
+            par_align = 1;
+        }
+    }
+    if !avx2_emitted {
+        let _ = writeln!(hoisted, "    for (int64_t {cvar} = _c_lo; {cvar} < _c_hi; {cvar} += {step_val}) {{");
+        let mut nested_hoisted = String::new();
+        emit_c_stmts(
+            hoisted,
+            &mut nested_hoisted,
+            func,
+            outer_locals,
+            body,
+            var_types,
+            simd_reducible_loops,
+            8,
+            loop_counter,
+        );
+        let _ = writeln!(hoisted, "    }}");
+    }
     let _ = writeln!(hoisted, "}}\n");
 
     // 3. Emit inline call site packing context and dispatching across persistent pthread pool!
-    let min_par_iters: i64 = if body_has_inner_loop(body) { 8 } else { 8192 };
+    let min_par_iters: i64 = if body_has_inner_loop(body) { 32 } else { 131072 };
     let _ = writeln!(out, "{pad}/* Formally proved PAR_RACE_FREE multi-core `prange` dispatch */");
     let _ = writeln!(out, "{pad}{{");
     let _ = writeln!(out, "{pad}    const int64_t _ps = (int64_t)({start_s});");
@@ -1356,7 +1652,7 @@ fn emit_par_for_c(
     let _ = writeln!(
         out,
         "{pad}    if (_pe > _ps && (_pe - _ps) >= ({min_par_iters}LL * {step_val}LL)) {{\n\
-         {pad}        nytro_parallel_for(_ps, _pe, {step_val}, 1, _pyr_par_worker_{pid}, &_ctx);\n\
+         {pad}        nytro_parallel_for(_ps, _pe, {step_val}, {par_align}, _pyr_par_worker_{pid}, &_ctx);\n\
          {pad}    }} else if (_pe > _ps) {{\n\
          {pad}        _pyr_par_worker_{pid}(_ps, _pe, &_ctx);\n\
          {pad}    }}"
@@ -2998,4 +3294,3738 @@ fn detect_exact_i64_add_reductions<'a>(
         }
     }
     Some(accs)
+}
+
+fn as_f32_const(expr: &Expr) -> Option<f32> {
+    match expr {
+        Expr::Float(v, _) => Some(*v as f32),
+        Expr::Int(v, _) => Some(*v as f32),
+        Expr::Call { name, args, .. } if name == "f32" && args.len() == 1 => as_f32_const(&args[0]),
+        _ => None,
+    }
+}
+
+fn is_var_named(expr: &Expr, name: &str) -> bool {
+    matches!(expr, Expr::Var(v, _) if v == name)
+}
+
+fn match_log_load_f32<'a>(
+    expr: &'a Expr,
+    loop_var: &str,
+    var_types: &HashMap<String, Ty>,
+) -> Option<(&'a str, Option<f32>, Option<f32>)> {
+    // Strip optional outer `f32(...)` cast.
+    let inner = match expr {
+        Expr::Call { name, args, .. } if name == "f32" && args.len() == 1 => &args[0],
+        _ => expr,
+    };
+    // Optional `* scale` or `scale *`.
+    let (log_part, scale) = match inner {
+        Expr::BinOp {
+            op: BinOp::Mul,
+            lhs,
+            rhs,
+            ..
+        } => {
+            if let Some(c) = as_f32_const(rhs) {
+                (lhs.as_ref(), Some(c))
+            } else if let Some(c) = as_f32_const(lhs) {
+                (rhs.as_ref(), Some(c))
+            } else {
+                (inner, None)
+            }
+        }
+        _ => (inner, None),
+    };
+    // Match `log(arg)`.
+    let log_arg = match log_part {
+        Expr::Call { name, args, .. } if name == "log" && args.len() == 1 => &args[0],
+        _ => return None,
+    };
+    // Match either `x[i]` or `max(x[i], eps)` / `max(eps, x[i])`.
+    let (idx_expr, eps) = match log_arg {
+        Expr::Call { name, args, .. } if name == "max" && args.len() == 2 => {
+            if let Some(c) = as_f32_const(&args[1]) {
+                (&args[0], Some(c))
+            } else if let Some(c) = as_f32_const(&args[0]) {
+                (&args[1], Some(c))
+            } else {
+                return None;
+            }
+        }
+        _ => (log_arg, None),
+    };
+    let in_buf = match idx_expr {
+        Expr::Index { buf, index, .. } if is_var_named(index, loop_var) => buf.as_str(),
+        _ => return None,
+    };
+    match var_types.get(in_buf).copied() {
+        Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32)) => {}
+        _ => return None,
+    }
+    Some((in_buf, eps, scale))
+}
+
+fn format_c_f32_lit(v: f32) -> String {
+    if v.is_nan() {
+        "NAN".to_string()
+    } else if v.is_infinite() {
+        if v.is_sign_positive() {
+            "INFINITY".to_string()
+        } else {
+            "(-INFINITY)".to_string()
+        }
+    } else {
+        format!("{v:.9e}f")
+    }
+}
+
+/// Recognizes elementwise `f32` `log` loops (including Whisper log-mel's fused
+/// `y = log(max(x[i], eps)) * scale; out[i] = y; if y > peak: peak = y`) and emits
+/// an 8-wide branchless AVX2+FMA loop with an exact scalar tail epilogue.
+fn try_emit_fused_avx2_log_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+    allow_reduction: bool,
+) -> bool {
+    let in_buf: &str;
+    let out_buf: &str;
+    let mut y_var: Option<&str> = None;
+    let eps: Option<f32>;
+    let scale: Option<f32>;
+    let mut peak_var: Option<&str> = None;
+
+    match body {
+        [Stmt::IndexAssign {
+            buf, index, value, ..
+        }] if is_var_named(index, loop_var) => {
+            if let Some((ib, e, sc)) = match_log_load_f32(value, loop_var, var_types) {
+                in_buf = ib;
+                out_buf = buf.as_str();
+                eps = e;
+                scale = sc;
+            } else {
+                return false;
+            }
+        }
+        [Stmt::Let {
+            name: yn,
+            value,
+            ty,
+            ..
+        }, Stmt::IndexAssign {
+            buf,
+            index,
+            value: stored,
+            ..
+        }] if is_var_named(index, loop_var) && is_var_named(stored, yn) => {
+            let y_ty = ty.or_else(|| var_types.get(yn).copied());
+            if y_ty != Some(Ty::F32) {
+                return false;
+            }
+            if let Some((ib, e, sc)) = match_log_load_f32(value, loop_var, var_types) {
+                in_buf = ib;
+                out_buf = buf.as_str();
+                y_var = Some(yn.as_str());
+                eps = e;
+                scale = sc;
+            } else {
+                return false;
+            }
+        }
+        [Stmt::Let {
+            name: yn,
+            value,
+            ty,
+            ..
+        }, Stmt::IndexAssign {
+            buf,
+            index,
+            value: stored,
+            ..
+        }, Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        }] if is_var_named(index, loop_var)
+            && is_var_named(stored, yn)
+            && else_body.is_empty()
+            && then_body.len() == 1 =>
+        {
+            let y_ty = ty.or_else(|| var_types.get(yn).copied());
+            if y_ty != Some(Ty::F32) {
+                return false;
+            }
+            let p_name = match cond {
+                Expr::BinOp {
+                    op: BinOp::Gt,
+                    lhs,
+                    rhs,
+                    ..
+                } if is_var_named(lhs, yn) => match rhs.as_ref() {
+                    Expr::Var(pn, _) => pn.as_str(),
+                    _ => return false,
+                },
+                Expr::BinOp {
+                    op: BinOp::Lt,
+                    lhs,
+                    rhs,
+                    ..
+                } if is_var_named(rhs, yn) => match lhs.as_ref() {
+                    Expr::Var(pn, _) => pn.as_str(),
+                    _ => return false,
+                },
+                _ => return false,
+            };
+            match &then_body[0] {
+                Stmt::Let {
+                    name: tgt,
+                    value: v,
+                    ..
+                } if tgt == p_name && is_var_named(v, yn) => {}
+                _ => return false,
+            }
+            if var_types.get(p_name).copied() != Some(Ty::F32) || !allow_reduction {
+                return false;
+            }
+            if let Some((ib, e, sc)) = match_log_load_f32(value, loop_var, var_types) {
+                in_buf = ib;
+                out_buf = buf.as_str();
+                y_var = Some(yn.as_str());
+                eps = e;
+                scale = sc;
+                peak_var = Some(p_name);
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+
+    if !matches!(
+        var_types.get(out_buf).copied(),
+        Some(Ty::MutSlice(ElemTy::F32))
+    ) {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cin = c_ident(in_buf);
+    let cout = c_ident(out_buf);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Fused 8-wide AVX2+FMA logf kernel with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _vs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ve = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _vi = _vs;");
+    let _ = writeln!(
+        out,
+        "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)"
+    );
+    let _ = writeln!(out, "{pad}    {{");
+    if let Some(ev) = eps {
+        let _ = writeln!(
+            out,
+            "{pad}        const __m256 _veps = _mm256_set1_ps({});",
+            format_c_f32_lit(ev)
+        );
+    }
+    if let Some(sv) = scale {
+        let _ = writeln!(
+            out,
+            "{pad}        const __m256 _vscale = _mm256_set1_ps({});",
+            format_c_f32_lit(sv)
+        );
+    }
+    if let Some(pn) = peak_var {
+        let _ = writeln!(
+            out,
+            "{pad}        __m256 _vpeak = _mm256_set1_ps({});",
+            c_ident(pn)
+        );
+    }
+    let _ = writeln!(out, "{pad}        for (; _vi + 16 <= _ve; _vi += 16) {{");
+    let _ = writeln!(out, "{pad}            __m256 _vx0 = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    let _ = writeln!(out, "{pad}            __m256 _vx1 = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)(_vi + 8));");
+    if eps.is_some() {
+        let _ = writeln!(out, "{pad}            _vx0 = _mm256_max_ps(_vx0, _veps);");
+        let _ = writeln!(out, "{pad}            _vx1 = _mm256_max_ps(_vx1, _veps);");
+    }
+    let _ = writeln!(out, "{pad}            __m256 _vy0 = pyr_avx2_logf(_vx0);");
+    let _ = writeln!(out, "{pad}            __m256 _vy1 = pyr_avx2_logf(_vx1);");
+    if scale.is_some() {
+        let _ = writeln!(out, "{pad}            _vy0 = _mm256_mul_ps(_vy0, _vscale);");
+        let _ = writeln!(out, "{pad}            _vy1 = _mm256_mul_ps(_vy1, _vscale);");
+    }
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _vy0);");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)(_vi + 8), _vy1);");
+    if peak_var.is_some() {
+        let _ = writeln!(out, "{pad}            _vpeak = _mm256_max_ps(_mm256_max_ps(_vy0, _vy1), _vpeak);");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _vi + 8 <= _ve; _vi += 8) {{");
+    let _ = writeln!(
+        out,
+        "{pad}            __m256 _vx = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);"
+    );
+    if eps.is_some() {
+        let _ = writeln!(out, "{pad}            _vx = _mm256_max_ps(_vx, _veps);");
+    }
+    let _ = writeln!(out, "{pad}            __m256 _vy = pyr_avx2_logf(_vx);");
+    if scale.is_some() {
+        let _ = writeln!(out, "{pad}            _vy = _mm256_mul_ps(_vy, _vscale);");
+    }
+    let _ = writeln!(
+        out,
+        "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _vy);"
+    );
+    if peak_var.is_some() {
+        // MAXPS returns the second operand when either operand is NaN, matching `if (y > peak) peak = y`.
+        let _ = writeln!(out, "{pad}            _vpeak = _mm256_max_ps(_vy, _vpeak);");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    if let Some(pn) = peak_var {
+        let cpn = c_ident(pn);
+        let _ = writeln!(out, "{pad}        {{");
+        let _ = writeln!(out, "{pad}            __m128 _hi = _mm256_extractf128_ps(_vpeak, 1);");
+        let _ = writeln!(out, "{pad}            __m128 _lo = _mm256_castps256_ps128(_vpeak);");
+        let _ = writeln!(out, "{pad}            __m128 _m4 = _mm_max_ps(_lo, _hi);");
+        let _ = writeln!(
+            out,
+            "{pad}            __m128 _m2 = _mm_max_ps(_m4, _mm_shuffle_ps(_m4, _m4, _MM_SHUFFLE(1, 0, 3, 2)));"
+        );
+        let _ = writeln!(
+            out,
+            "{pad}            __m128 _m1 = _mm_max_ps(_m2, _mm_shuffle_ps(_m2, _m2, _MM_SHUFFLE(0, 0, 0, 1)));"
+        );
+        let _ = writeln!(out, "{pad}            float _p_vec = _mm_cvtss_f32(_m1);");
+        let _ = writeln!(out, "{pad}            if (_p_vec > {cpn}) {cpn} = _p_vec;");
+        let _ = writeln!(out, "{pad}        }}");
+    }
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _vi; {cvar} < _ve; {cvar} += 1) {{");
+    let mut scalar_arg = format!("_pyr_ptr_{cin}[(size_t)({cvar})]");
+    if let Some(ev) = eps {
+        scalar_arg = format!("pyr_max_f32({scalar_arg}, {})", format_c_f32_lit(ev));
+    }
+    let mut scalar_expr = format!("logf({scalar_arg})");
+    if let Some(sv) = scale {
+        scalar_expr = format!("({scalar_expr} * {})", format_c_f32_lit(sv));
+    }
+    if let Some(yn) = y_var {
+        let cyn = c_ident(yn);
+        let _ = writeln!(out, "{pad}        {cyn} = {scalar_expr};");
+        let _ = writeln!(
+            out,
+            "{pad}        _pyr_ptr_{cout}[(size_t)({cvar})] = {cyn};"
+        );
+        if let Some(pn) = peak_var {
+            let cpn = c_ident(pn);
+            let _ = writeln!(out, "{pad}        if ({cyn} > {cpn}) {cpn} = {cyn};");
+        }
+    } else {
+        let _ = writeln!(
+            out,
+            "{pad}        _pyr_ptr_{cout}[(size_t)({cvar})] = {scalar_expr};"
+        );
+    }
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Match `exp(x[i])` or `exp(x[i] - shift)` where `shift` is an `f32` var or constant.
+fn match_exp_load_f32<'a>(
+    expr: &'a Expr,
+    loop_var: &str,
+    var_types: &HashMap<String, Ty>,
+) -> Option<(&'a str, Option<String>)> {
+    let inner = match expr {
+        Expr::Call { name, args, .. } if name == "f32" && args.len() == 1 => &args[0],
+        _ => expr,
+    };
+    let arg = match inner {
+        Expr::Call { name, args, .. } if name == "exp" && args.len() == 1 => &args[0],
+        _ => return None,
+    };
+    let (idx_expr, shift_c) = match arg {
+        Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. } => {
+            if let Some(c) = as_f32_const(rhs) {
+                (lhs.as_ref(), Some(format_c_f32_lit(c)))
+            } else if let Expr::Var(vn, _) = rhs.as_ref() {
+                if var_types.get(vn).copied() == Some(Ty::F32) {
+                    (lhs.as_ref(), Some(c_ident(vn)))
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        _ => (arg, None),
+    };
+    let in_buf = match idx_expr {
+        Expr::Index { buf, index, .. } if is_var_named(index, loop_var) => buf.as_str(),
+        _ => return None,
+    };
+    match var_types.get(in_buf).copied() {
+        Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32)) => {}
+        _ => return None,
+    }
+    Some((in_buf, shift_c))
+}
+
+/// Emits 8-wide AVX2+FMA `expf` loop for `out[i] = exp(x[i] - shift)` and
+/// `y: f32 = exp(x[i] - shift); out[i] = y; s = s + y` (softmax numerator + sum).
+fn try_emit_fused_avx2_exp_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+    allow_reduction: bool,
+) -> bool {
+    let in_buf: &str;
+    let out_buf: &str;
+    let mut y_var: Option<&str> = None;
+    let mut sum_var: Option<&str> = None;
+    let shift_c: Option<String>;
+
+    match body {
+        [Stmt::IndexAssign { buf, index, value, .. }] if is_var_named(index, loop_var) => {
+            if let Some((ib, sh)) = match_exp_load_f32(value, loop_var, var_types) {
+                in_buf = ib;
+                out_buf = buf.as_str();
+                shift_c = sh;
+            } else {
+                return false;
+            }
+        }
+        [Stmt::Let { name: yn, value, ty, .. }, Stmt::IndexAssign { buf, index, value: stored, .. }]
+            if is_var_named(index, loop_var) && is_var_named(stored, yn) =>
+        {
+            if ty.or_else(|| var_types.get(yn).copied()) != Some(Ty::F32) {
+                return false;
+            }
+            if let Some((ib, sh)) = match_exp_load_f32(value, loop_var, var_types) {
+                in_buf = ib;
+                out_buf = buf.as_str();
+                y_var = Some(yn.as_str());
+                shift_c = sh;
+            } else {
+                return false;
+            }
+        }
+        [Stmt::Let { name: yn, value, ty, .. }, Stmt::IndexAssign { buf, index, value: stored, .. }, Stmt::Let { name: sn, value: acc_expr, .. }]
+            if is_var_named(index, loop_var) && is_var_named(stored, yn) =>
+        {
+            if ty.or_else(|| var_types.get(yn).copied()) != Some(Ty::F32) {
+                return false;
+            }
+            if var_types.get(sn).copied() != Some(Ty::F32) || !allow_reduction {
+                return false;
+            }
+            let is_add = match acc_expr {
+                Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } => {
+                    (is_var_named(lhs, sn) && is_var_named(rhs, yn))
+                        || (is_var_named(rhs, sn) && is_var_named(lhs, yn))
+                }
+                _ => false,
+            };
+            if !is_add {
+                return false;
+            }
+            if let Some((ib, sh)) = match_exp_load_f32(value, loop_var, var_types) {
+                in_buf = ib;
+                out_buf = buf.as_str();
+                y_var = Some(yn.as_str());
+                sum_var = Some(sn.as_str());
+                shift_c = sh;
+            } else {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+
+    if !matches!(var_types.get(out_buf).copied(), Some(Ty::MutSlice(ElemTy::F32))) {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cin = c_ident(in_buf);
+    let cout = c_ident(out_buf);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Fused 8-wide AVX2+FMA expf kernel with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _vs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ve = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _vi = _vs;");
+    let _ = writeln!(out, "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    if let Some(ref sh) = shift_c {
+        let _ = writeln!(out, "{pad}        const __m256 _vshift = _mm256_set1_ps({sh});");
+    }
+    if sum_var.is_some() {
+        let _ = writeln!(out, "{pad}        __m256 _vsum = _mm256_setzero_ps();");
+    }
+    let _ = writeln!(out, "{pad}        for (; _vi + 16 <= _ve; _vi += 16) {{");
+    let _ = writeln!(out, "{pad}            __m256 _vx0 = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    let _ = writeln!(out, "{pad}            __m256 _vx1 = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)(_vi + 8));");
+    if shift_c.is_some() {
+        let _ = writeln!(out, "{pad}            _vx0 = _mm256_sub_ps(_vx0, _vshift);");
+        let _ = writeln!(out, "{pad}            _vx1 = _mm256_sub_ps(_vx1, _vshift);");
+    }
+    let _ = writeln!(out, "{pad}            __m256 _vy0 = pyr_avx2_expf(_vx0);");
+    let _ = writeln!(out, "{pad}            __m256 _vy1 = pyr_avx2_expf(_vx1);");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _vy0);");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)(_vi + 8), _vy1);");
+    if sum_var.is_some() {
+        let _ = writeln!(out, "{pad}            _vsum = _mm256_add_ps(_vsum, _mm256_add_ps(_vy0, _vy1));");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _vi + 8 <= _ve; _vi += 8) {{");
+    let _ = writeln!(out, "{pad}            __m256 _vx = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    if shift_c.is_some() {
+        let _ = writeln!(out, "{pad}            _vx = _mm256_sub_ps(_vx, _vshift);");
+    }
+    let _ = writeln!(out, "{pad}            __m256 _vy = pyr_avx2_expf(_vx);");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _vy);");
+    if sum_var.is_some() {
+        let _ = writeln!(out, "{pad}            _vsum = _mm256_add_ps(_vsum, _vy);");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    if let Some(sn) = sum_var {
+        let csn = c_ident(sn);
+        let _ = writeln!(out, "{pad}        {{");
+        let _ = writeln!(out, "{pad}            __m128 _hi = _mm256_extractf128_ps(_vsum, 1);");
+        let _ = writeln!(out, "{pad}            __m128 _lo = _mm256_castps256_ps128(_vsum);");
+        let _ = writeln!(out, "{pad}            __m128 _s4 = _mm_add_ps(_lo, _hi);");
+        let _ = writeln!(out, "{pad}            __m128 _s2 = _mm_add_ps(_s4, _mm_shuffle_ps(_s4, _s4, _MM_SHUFFLE(1, 0, 3, 2)));");
+        let _ = writeln!(out, "{pad}            __m128 _s1 = _mm_add_ps(_s2, _mm_shuffle_ps(_s2, _s2, _MM_SHUFFLE(0, 0, 0, 1)));");
+        let _ = writeln!(out, "{pad}            {csn} += _mm_cvtss_f32(_s1);");
+        let _ = writeln!(out, "{pad}        }}");
+    }
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _vi; {cvar} < _ve; {cvar} += 1) {{");
+    let scalar_arg = match shift_c {
+        Some(ref sh) => format!("(_pyr_ptr_{cin}[(size_t)({cvar})] - ({sh}))"),
+        None => format!("_pyr_ptr_{cin}[(size_t)({cvar})]"),
+    };
+    let scalar_expr = format!("expf({scalar_arg})");
+    if let Some(yn) = y_var {
+        let cyn = c_ident(yn);
+        let _ = writeln!(out, "{pad}        {cyn} = {scalar_expr};");
+        let _ = writeln!(out, "{pad}        _pyr_ptr_{cout}[(size_t)({cvar})] = {cyn};");
+        if let Some(sn) = sum_var {
+            let csn = c_ident(sn);
+            let _ = writeln!(out, "{pad}        {csn} = {csn} + {cyn};");
+        }
+    } else {
+        let _ = writeln!(out, "{pad}        _pyr_ptr_{cout}[(size_t)({cvar})] = {scalar_expr};");
+    }
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Emits an 8-wide AVX2+FMA 2D row-softmax kernel for `for r in [p]range(0, n_rows):`
+/// containing the standard 3-pass pattern:
+///   1. row max reduction over `x[r, 0..n_cols]`
+///   2. `e = exp(x[r, c] - mx); out[r, c] = e; se += e`
+///   3. `inv = 1.0 / se; out[r, c] = out[r, c] * inv`
+fn try_emit_avx2_row_softmax_2d_f32(
+    out: &mut String,
+    row_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let [
+        Stmt::Let { name: mx_var, value: mx_init, .. },
+        Stmt::ForRange { var: c1, start: s1, end: e1, step: None, parallel: false, body: b1, .. },
+        Stmt::Let { name: se_var, value: se_init, .. },
+        Stmt::ForRange { var: c2, start: s2, end: e2, step: None, parallel: false, body: b2, .. },
+        Stmt::Let { name: inv_var, value: inv_expr, .. },
+        Stmt::ForRange { var: c3, start: s3, end: e3, step: None, parallel: false, body: b3, .. },
+    ] = body
+    else {
+        return false;
+    };
+
+    // Match mx_var = x[r, 0]
+    let x_buf = match mx_init {
+        Expr::Index2D { buf, row, col, .. }
+            if is_var_named(row, row_var) && matches!(col.as_ref(), Expr::Int(0, _)) =>
+        {
+            buf.as_str()
+        }
+        _ => return false,
+    };
+    if !matches!(
+        var_types.get(x_buf).copied(),
+        Some(Ty::Slice2D(ElemTy::F32)) | Some(Ty::MutSlice2D(ElemTy::F32))
+    ) {
+        return false;
+    }
+
+    // Match loop bounds: (1..n_cols), (0..n_cols), (0..n_cols)
+    if !matches!(s1, Expr::Int(1, _))
+        || !matches!(s2, Expr::Int(0, _))
+        || !matches!(s3, Expr::Int(0, _))
+    {
+        return false;
+    }
+    let cols_s = emit_c_expr(e1, var_types);
+    if cols_s != emit_c_expr(e2, var_types) || cols_s != emit_c_expr(e3, var_types) {
+        return false;
+    }
+
+    // Pass 1: max reduction over x[r, c1]
+    let is_x_rc1 = |expr: &Expr| -> bool {
+        matches!(
+            expr,
+            Expr::Index2D { buf, row, col, .. }
+                if buf == x_buf && is_var_named(row, row_var) && is_var_named(col, c1)
+        )
+    };
+    let pass1_ok = match b1.as_slice() {
+        [
+            Stmt::Let { name: v_var, value: v_init, .. },
+            Stmt::If { cond, then_body, else_body, .. },
+        ] if is_x_rc1(v_init) && else_body.is_empty() => {
+            let cond_ok = matches!(
+                cond,
+                Expr::BinOp { op: BinOp::Gt, lhs, rhs, .. }
+                    if is_var_named(lhs, v_var) && is_var_named(rhs, mx_var)
+            ) || matches!(
+                cond,
+                Expr::BinOp { op: BinOp::Lt, lhs, rhs, .. }
+                    if is_var_named(lhs, mx_var) && is_var_named(rhs, v_var)
+            );
+            cond_ok
+                && matches!(
+                    then_body.as_slice(),
+                    [Stmt::Let { name, value, .. }]
+                        if name == mx_var && is_var_named(value, v_var)
+                )
+        }
+        [Stmt::If { cond, then_body, else_body, .. }] if else_body.is_empty() => {
+            let cond_ok = matches!(
+                cond,
+                Expr::BinOp { op: BinOp::Gt, lhs, rhs, .. }
+                    if is_x_rc1(lhs) && is_var_named(rhs, mx_var)
+            ) || matches!(
+                cond,
+                Expr::BinOp { op: BinOp::Lt, lhs, rhs, .. }
+                    if is_var_named(lhs, mx_var) && is_x_rc1(rhs)
+            );
+            cond_ok
+                && matches!(
+                    then_body.as_slice(),
+                    [Stmt::Let { name, value, .. }]
+                        if name == mx_var && is_x_rc1(value)
+                )
+        }
+        _ => false,
+    };
+    if !pass1_ok {
+        return false;
+    }
+
+    // Match se_var = 0.0
+    if !is_f32_const(se_init, 0.0) {
+        return false;
+    }
+
+    // Pass 2: e = exp(x[r, c2] - mx); out[r, c2] = e; se += e
+    let out_buf = match b2.as_slice() {
+        [
+            Stmt::Let { name: e_var, value: e_val, .. },
+            Stmt::Index2DAssign { buf, row, col, value: stored, .. },
+            acc_stmt,
+        ] if is_var_named(row, row_var)
+            && is_var_named(col, c2)
+            && is_var_named(stored, e_var) =>
+        {
+            let exp_inner = unwrap_f32_cast(e_val);
+            let exp_ok = match exp_inner {
+                Expr::Call { name, args, .. } if name == "exp" && args.len() == 1 => {
+                    matches!(
+                        &args[0],
+                        Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. }
+                            if is_var_named(rhs, mx_var)
+                                && matches!(
+                                    lhs.as_ref(),
+                                    Expr::Index2D { buf: xb, row: xr, col: xc, .. }
+                                        if xb == x_buf
+                                            && is_var_named(xr, row_var)
+                                            && is_var_named(xc, c2)
+                                )
+                    )
+                }
+                _ => false,
+            };
+            let acc_ok = match acc_stmt {
+                Stmt::AugAssign { name, op: BinOp::Add, value, .. } => {
+                    name == se_var && is_var_named(value, e_var)
+                }
+                Stmt::Let { name, value, .. } if name == se_var => matches!(
+                    value,
+                    Expr::BinOp { op: BinOp::Add, lhs, rhs, .. }
+                        if (is_var_named(lhs, se_var) && is_var_named(rhs, e_var))
+                            || (is_var_named(rhs, se_var) && is_var_named(lhs, e_var))
+                ),
+                _ => false,
+            };
+            if !exp_ok || !acc_ok {
+                return false;
+            }
+            buf.as_str()
+        }
+        _ => return false,
+    };
+    if out_buf == x_buf
+        || !matches!(var_types.get(out_buf).copied(), Some(Ty::MutSlice2D(ElemTy::F32)))
+    {
+        return false;
+    }
+
+    // Match inv_var = 1.0 / se_var
+    let inv_ok = matches!(
+        inv_expr,
+        Expr::BinOp { op: BinOp::Div, lhs, rhs, .. }
+            if is_f32_const(lhs, 1.0) && is_var_named(rhs, se_var)
+    );
+    if !inv_ok {
+        return false;
+    }
+
+    // Pass 3: out[r, c3] = out[r, c3] * inv
+    let is_out_rc3 = |expr: &Expr| -> bool {
+        matches!(
+            expr,
+            Expr::Index2D { buf, row, col, .. }
+                if buf == out_buf && is_var_named(row, row_var) && is_var_named(col, c3)
+        )
+    };
+    let pass3_ok = matches!(
+        b3.as_slice(),
+        [Stmt::Index2DAssign { buf, row, col, value, .. }]
+            if buf == out_buf
+                && is_var_named(row, row_var)
+                && is_var_named(col, c3)
+                && matches!(
+                    value,
+                    Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. }
+                        if (is_out_rc3(lhs) && is_var_named(rhs, inv_var))
+                            || (is_var_named(lhs, inv_var) && is_out_rc3(rhs))
+                )
+    );
+    if !pass3_ok {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cx = c_ident(x_buf);
+    let co = c_ident(out_buf);
+    let cr = c_ident(row_var);
+    let _ = writeln!(out, "{pad}/* Fused 8-wide AVX2+FMA 2D row-softmax kernel with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _rs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _re = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _nc = (int64_t)({cols_s});");
+    let _ = writeln!(out, "{pad}    const size_t _x_stride = _pyr_cols_{cx};");
+    let _ = writeln!(out, "{pad}    const size_t _o_stride = _pyr_cols_{co};");
+    let _ = writeln!(out, "{pad}    for (int64_t {cr} = _rs; {cr} < _re; {cr} += 1) {{");
+    let _ = writeln!(out, "{pad}        if (_nc <= 0) {{ continue; }}");
+    let _ = writeln!(out, "{pad}        const float * restrict _xr = _pyr_ptr_{cx} + (size_t){cr} * _x_stride;");
+    let _ = writeln!(out, "{pad}        float * restrict _or = _pyr_ptr_{co} + (size_t){cr} * _o_stride;");
+    let _ = writeln!(out, "{pad}        float _mx = _xr[0];");
+    let _ = writeln!(out, "{pad}        float _se = 0.0f;");
+    let _ = writeln!(out, "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            int64_t _ci = 0;");
+    let _ = writeln!(out, "{pad}            __m256 _vmx0 = _mm256_set1_ps(_mx);");
+    let _ = writeln!(out, "{pad}            __m256 _vmx1 = _vmx0;");
+    let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _nc; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                _vmx0 = _mm256_max_ps(_vmx0, _mm256_loadu_ps(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}                _vmx1 = _mm256_max_ps(_vmx1, _mm256_loadu_ps(_xr + (size_t)(_ci + 8)));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _vmx0 = _mm256_max_ps(_vmx0, _vmx1);");
+    let _ = writeln!(out, "{pad}            for (; _ci + 8 <= _nc; _ci += 8) {{");
+    let _ = writeln!(out, "{pad}                _vmx0 = _mm256_max_ps(_vmx0, _mm256_loadu_ps(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            {{");
+    let _ = writeln!(out, "{pad}                __m128 _hi = _mm256_extractf128_ps(_vmx0, 1);");
+    let _ = writeln!(out, "{pad}                __m128 _lo = _mm256_castps256_ps128(_vmx0);");
+    let _ = writeln!(out, "{pad}                __m128 _m4 = _mm_max_ps(_lo, _hi);");
+    let _ = writeln!(out, "{pad}                __m128 _m2 = _mm_max_ps(_m4, _mm_shuffle_ps(_m4, _m4, _MM_SHUFFLE(1, 0, 3, 2)));");
+    let _ = writeln!(out, "{pad}                __m128 _m1 = _mm_max_ps(_m2, _mm_shuffle_ps(_m2, _m2, _MM_SHUFFLE(0, 0, 0, 1)));");
+    let _ = writeln!(out, "{pad}                _mx = _mm_cvtss_f32(_m1);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            for (; _ci < _nc; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}                float _v = _xr[(size_t)_ci];");
+    let _ = writeln!(out, "{pad}                if (_v > _mx) {{ _mx = _v; }}");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            const __m256 _vshift = _mm256_set1_ps(_mx);");
+    let _ = writeln!(out, "{pad}            __m256 _vsum0 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m256 _vsum1 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            _ci = 0;");
+    let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _nc; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                __m256 _vy0 = pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr + (size_t)_ci), _vshift));");
+    let _ = writeln!(out, "{pad}                __m256 _vy1 = pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr + (size_t)(_ci + 8)), _vshift));");
+    let _ = writeln!(out, "{pad}                _mm256_storeu_ps(_or + (size_t)_ci, _vy0);");
+    let _ = writeln!(out, "{pad}                _mm256_storeu_ps(_or + (size_t)(_ci + 8), _vy1);");
+    let _ = writeln!(out, "{pad}                _vsum0 = _mm256_add_ps(_vsum0, _vy0);");
+    let _ = writeln!(out, "{pad}                _vsum1 = _mm256_add_ps(_vsum1, _vy1);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _vsum0 = _mm256_add_ps(_vsum0, _vsum1);");
+    let _ = writeln!(out, "{pad}            for (; _ci + 8 <= _nc; _ci += 8) {{");
+    let _ = writeln!(out, "{pad}                __m256 _vy = pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr + (size_t)_ci), _vshift));");
+    let _ = writeln!(out, "{pad}                _mm256_storeu_ps(_or + (size_t)_ci, _vy);");
+    let _ = writeln!(out, "{pad}                _vsum0 = _mm256_add_ps(_vsum0, _vy);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            {{");
+    let _ = writeln!(out, "{pad}                __m128 _hi = _mm256_extractf128_ps(_vsum0, 1);");
+    let _ = writeln!(out, "{pad}                __m128 _lo = _mm256_castps256_ps128(_vsum0);");
+    let _ = writeln!(out, "{pad}                __m128 _s4 = _mm_add_ps(_lo, _hi);");
+    let _ = writeln!(out, "{pad}                __m128 _s2 = _mm_add_ps(_s4, _mm_shuffle_ps(_s4, _s4, _MM_SHUFFLE(1, 0, 3, 2)));");
+    let _ = writeln!(out, "{pad}                __m128 _s1 = _mm_add_ps(_s2, _mm_shuffle_ps(_s2, _s2, _MM_SHUFFLE(0, 0, 0, 1)));");
+    let _ = writeln!(out, "{pad}                _se = _mm_cvtss_f32(_s1);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            for (; _ci < _nc; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}                float _e = expf(_xr[(size_t)_ci] - _mx);");
+    let _ = writeln!(out, "{pad}                _or[(size_t)_ci] = _e;");
+    let _ = writeln!(out, "{pad}                _se += _e;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            const float _inv = 1.0f / _se;");
+    let _ = writeln!(out, "{pad}            const __m256 _vinv = _mm256_set1_ps(_inv);");
+    let _ = writeln!(out, "{pad}            _ci = 0;");
+    let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _nc; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                __m256 _v0 = _mm256_loadu_ps(_or + (size_t)_ci);");
+    let _ = writeln!(out, "{pad}                __m256 _v1 = _mm256_loadu_ps(_or + (size_t)(_ci + 8));");
+    let _ = writeln!(out, "{pad}                _mm256_storeu_ps(_or + (size_t)_ci, _mm256_mul_ps(_v0, _vinv));");
+    let _ = writeln!(out, "{pad}                _mm256_storeu_ps(_or + (size_t)(_ci + 8), _mm256_mul_ps(_v1, _vinv));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            for (; _ci + 8 <= _nc; _ci += 8) {{");
+    let _ = writeln!(out, "{pad}                __m256 _v0 = _mm256_loadu_ps(_or + (size_t)_ci);");
+    let _ = writeln!(out, "{pad}                _mm256_storeu_ps(_or + (size_t)_ci, _mm256_mul_ps(_v0, _vinv));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            for (; _ci < _nc; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}                _or[(size_t)_ci] = _or[(size_t)_ci] * _inv;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}        for (int64_t _ci = 1; _ci < _nc; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}            float _v = _xr[(size_t)_ci];");
+    let _ = writeln!(out, "{pad}            if (_v > _mx) {{ _mx = _v; }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (int64_t _ci = 0; _ci < _nc; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}            float _e = expf(_xr[(size_t)_ci] - _mx);");
+    let _ = writeln!(out, "{pad}            _or[(size_t)_ci] = _e;");
+    let _ = writeln!(out, "{pad}            _se += _e;");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            const float _inv = 1.0f / _se;");
+    let _ = writeln!(out, "{pad}            for (int64_t _ci = 0; _ci < _nc; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}                _or[(size_t)_ci] = _or[(size_t)_ci] * _inv;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Emits 8-wide AVX2+FMA `rsqrtf` loop for `out[i] = 1.0 / sqrt(x[i])` or `1.0 / sqrt(x[i] + eps)`.
+fn try_emit_fused_avx2_rsqrt_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let (out_buf, value) = match body {
+        [Stmt::IndexAssign { buf, index, value, .. }] if is_var_named(index, loop_var) => {
+            (buf.as_str(), value)
+        }
+        _ => return false,
+    };
+    if !matches!(var_types.get(out_buf).copied(), Some(Ty::MutSlice(ElemTy::F32))) {
+        return false;
+    }
+    let inner = match value {
+        Expr::Call { name, args, .. } if name == "f32" && args.len() == 1 => &args[0],
+        _ => value,
+    };
+    let sqrt_part = match inner {
+        Expr::BinOp { op: BinOp::Div, lhs, rhs, .. } if as_f32_const(lhs) == Some(1.0) => rhs.as_ref(),
+        _ => return false,
+    };
+    let sqrt_arg = match sqrt_part {
+        Expr::Call { name, args, .. } if name == "sqrt" && args.len() == 1 => &args[0],
+        _ => return false,
+    };
+    let (idx_expr, eps) = match sqrt_arg {
+        Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } => {
+            if let Some(c) = as_f32_const(rhs) {
+                (lhs.as_ref(), Some(c))
+            } else if let Some(c) = as_f32_const(lhs) {
+                (rhs.as_ref(), Some(c))
+            } else {
+                return false;
+            }
+        }
+        _ => (sqrt_arg, None),
+    };
+    let in_buf = match idx_expr {
+        Expr::Index { buf, index, .. } if is_var_named(index, loop_var) => buf.as_str(),
+        _ => return false,
+    };
+    if !matches!(var_types.get(in_buf).copied(), Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32))) {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cin = c_ident(in_buf);
+    let cout = c_ident(out_buf);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Fused 8-wide AVX2+FMA rsqrtf kernel with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _vs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ve = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _vi = _vs;");
+    let _ = writeln!(out, "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    if let Some(ev) = eps {
+        let _ = writeln!(out, "{pad}        const __m256 _veps = _mm256_set1_ps({});", format_c_f32_lit(ev));
+    }
+    let _ = writeln!(out, "{pad}        for (; _vi + 8 <= _ve; _vi += 8) {{");
+    let _ = writeln!(out, "{pad}            __m256 _vx = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    if eps.is_some() {
+        let _ = writeln!(out, "{pad}            _vx = _mm256_add_ps(_vx, _veps);");
+    }
+    let _ = writeln!(out, "{pad}            __m256 _vy = pyr_avx2_rsqrtf(_vx);");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _vy);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _vi; {cvar} < _ve; {cvar} += 1) {{");
+    let arg = match eps {
+        Some(ev) => format!("(_pyr_ptr_{cin}[(size_t)({cvar})] + {})", format_c_f32_lit(ev)),
+        None => format!("_pyr_ptr_{cin}[(size_t)({cvar})]"),
+    };
+    let _ = writeln!(out, "{pad}        _pyr_ptr_{cout}[(size_t)({cvar})] = 1.0f / sqrtf({arg});");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Emits 8-wide AVX2+FMA SiLU kernel for `out[i] = x[i] / (1.0 + exp(-x[i]))`.
+fn try_emit_fused_avx2_silu_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let (out_buf, value) = match body {
+        [Stmt::IndexAssign { buf, index, value, .. }] if is_var_named(index, loop_var) => {
+            (buf.as_str(), value)
+        }
+        _ => return false,
+    };
+    if !matches!(var_types.get(out_buf).copied(), Some(Ty::MutSlice(ElemTy::F32))) {
+        return false;
+    }
+    let (num, den) = match value {
+        Expr::BinOp { op: BinOp::Div, lhs, rhs, .. } => (lhs.as_ref(), rhs.as_ref()),
+        _ => return false,
+    };
+    let in_buf = match num {
+        Expr::Index { buf, index, .. } if is_var_named(index, loop_var) => buf.as_str(),
+        _ => return false,
+    };
+    if !matches!(var_types.get(in_buf).copied(), Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32))) {
+        return false;
+    }
+    let exp_part = match den {
+        Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } if as_f32_const(lhs) == Some(1.0) => rhs.as_ref(),
+        Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } if as_f32_const(rhs) == Some(1.0) => lhs.as_ref(),
+        _ => return false,
+    };
+    let exp_arg = match exp_part {
+        Expr::Call { name, args, .. } if name == "exp" && args.len() == 1 => &args[0],
+        _ => return false,
+    };
+    let is_neg_xi = match exp_arg {
+        Expr::UnaryOp { op: UnaryOp::Neg, expr, .. } => {
+            matches!(expr.as_ref(), Expr::Index { buf, index, .. } if buf == in_buf && is_var_named(index, loop_var))
+        }
+        _ => false,
+    };
+    if !is_neg_xi {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cin = c_ident(in_buf);
+    let cout = c_ident(out_buf);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Fused 8-wide AVX2+FMA SiLU kernel with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _vs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ve = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _vi = _vs;");
+    let _ = writeln!(out, "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m256 _vone = _mm256_set1_ps(1.0f);");
+    let _ = writeln!(out, "{pad}        const __m256 _vtwo = _mm256_set1_ps(2.0f);");
+    let _ = writeln!(out, "{pad}        const __m256 _vinf = _mm256_set1_ps(INFINITY);");
+    let _ = writeln!(out, "{pad}        const __m256 _vzero = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}        const __m256 _vsign = _mm256_set1_ps(-0.0f);");
+    let _ = writeln!(out, "{pad}        for (; _vi + 16 <= _ve; _vi += 16) {{");
+    let _ = writeln!(out, "{pad}            __m256 _vx0 = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    let _ = writeln!(out, "{pad}            __m256 _vx1 = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)(_vi + 8));");
+    let _ = writeln!(out, "{pad}            __m256 _vd0 = _mm256_add_ps(_vone, pyr_avx2_expf(_mm256_xor_ps(_vx0, _vsign)));");
+    let _ = writeln!(out, "{pad}            __m256 _vd1 = _mm256_add_ps(_vone, pyr_avx2_expf(_mm256_xor_ps(_vx1, _vsign)));");
+    let _ = writeln!(out, "{pad}            __m256 _vr0 = _mm256_rcp_ps(_vd0); _vr0 = _mm256_blendv_ps(_mm256_mul_ps(_vr0, _mm256_fnmadd_ps(_vd0, _vr0, _vtwo)), _vzero, _mm256_cmp_ps(_vd0, _vinf, _CMP_EQ_OQ));");
+    let _ = writeln!(out, "{pad}            __m256 _vr1 = _mm256_rcp_ps(_vd1); _vr1 = _mm256_blendv_ps(_mm256_mul_ps(_vr1, _mm256_fnmadd_ps(_vd1, _vr1, _vtwo)), _vzero, _mm256_cmp_ps(_vd1, _vinf, _CMP_EQ_OQ));");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _mm256_mul_ps(_vx0, _vr0));");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)(_vi + 8), _mm256_mul_ps(_vx1, _vr1));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _vi + 8 <= _ve; _vi += 8) {{");
+    let _ = writeln!(out, "{pad}            __m256 _vx = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    let _ = writeln!(out, "{pad}            __m256 _vneg = _mm256_xor_ps(_vx, _vsign);");
+    let _ = writeln!(out, "{pad}            __m256 _vd = _mm256_add_ps(_vone, pyr_avx2_expf(_vneg));");
+    let _ = writeln!(out, "{pad}            __m256 _vr = _mm256_rcp_ps(_vd); _vr = _mm256_blendv_ps(_mm256_mul_ps(_vr, _mm256_fnmadd_ps(_vd, _vr, _vtwo)), _vzero, _mm256_cmp_ps(_vd, _vinf, _CMP_EQ_OQ));");
+    let _ = writeln!(out, "{pad}            __m256 _vy = _mm256_mul_ps(_vx, _vr);");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _vy);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _vi; {cvar} < _ve; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sx = _pyr_ptr_{cin}[(size_t)({cvar})];");
+    let _ = writeln!(out, "{pad}        _pyr_ptr_{cout}[(size_t)({cvar})] = _sx / (1.0f + expf(-_sx));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+fn expr_uses_var(expr: &Expr, target: &str) -> bool {
+    match expr {
+        Expr::Var(v, _) => v == target,
+        Expr::Index { index, .. } => expr_uses_var(index, target),
+        Expr::UnaryOp { expr: inner, .. } => expr_uses_var(inner, target),
+        Expr::BinOp { lhs, rhs, .. } => expr_uses_var(lhs, target) || expr_uses_var(rhs, target),
+        Expr::Call { args, .. } => args.iter().any(|a| expr_uses_var(a, target)),
+        _ => false,
+    }
+}
+
+fn expr_has_avx2_transcendental(expr: &Expr) -> bool {
+    match expr {
+        Expr::Call { name, args, .. } => {
+            matches!(name.as_str(), "tanh" | "exp" | "log")
+                || args.iter().any(expr_has_avx2_transcendental)
+        }
+        Expr::UnaryOp { expr: inner, .. } => expr_has_avx2_transcendental(inner),
+        Expr::BinOp { lhs, rhs, .. } => {
+            expr_has_avx2_transcendental(lhs) || expr_has_avx2_transcendental(rhs)
+        }
+        _ => false,
+    }
+}
+
+fn emit_avx2_f32_expr(
+    expr: &Expr,
+    loop_var: &str,
+    var_types: &HashMap<String, Ty>,
+    vec_locals: &HashSet<String>,
+) -> Option<String> {
+    match expr {
+        Expr::Float(v, _) => Some(format!("_mm256_set1_ps({})", format_c_f32_lit(*v as f32))),
+        Expr::Int(v, _) => Some(format!("_mm256_set1_ps({})", format_c_f32_lit(*v as f32))),
+        Expr::Var(name, _) => {
+            if vec_locals.contains(name) {
+                Some(format!("_v_{}", c_ident(name)))
+            } else if var_types.get(name).copied() == Some(Ty::F32) {
+                Some(format!("_mm256_set1_ps({})", c_ident(name)))
+            } else {
+                None
+            }
+        }
+        Expr::Index { buf, index, .. } if is_var_named(index, loop_var) => {
+            match var_types.get(buf).copied() {
+                Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32)) => {
+                    Some(format!("_mm256_loadu_ps(_pyr_ptr_{} + (size_t)_vi)", c_ident(buf)))
+                }
+                _ => None,
+            }
+        }
+        Expr::UnaryOp { op: UnaryOp::Neg, expr: inner, .. } => {
+            let v = emit_avx2_f32_expr(inner, loop_var, var_types, vec_locals)?;
+            Some(format!("_mm256_xor_ps({v}, _mm256_set1_ps(-0.0f))"))
+        }
+        Expr::BinOp { op, lhs, rhs, .. } => {
+            let a = emit_avx2_f32_expr(lhs, loop_var, var_types, vec_locals)?;
+            let b = emit_avx2_f32_expr(rhs, loop_var, var_types, vec_locals)?;
+            let instr = match op {
+                BinOp::Add => "_mm256_add_ps",
+                BinOp::Sub => "_mm256_sub_ps",
+                BinOp::Mul => "_mm256_mul_ps",
+                BinOp::Div => "_mm256_div_ps",
+                _ => return None,
+            };
+            Some(format!("{instr}({a}, {b})"))
+        }
+        Expr::Call { name, args, .. } if name == "f32" && args.len() == 1 => {
+            emit_avx2_f32_expr(&args[0], loop_var, var_types, vec_locals)
+        }
+        Expr::Call { name, args, .. } if args.len() == 1 => {
+            let a = emit_avx2_f32_expr(&args[0], loop_var, var_types, vec_locals)?;
+            match name.as_str() {
+                "tanh" => Some(format!("pyr_avx2_tanhf({a})")),
+                "exp" => Some(format!("pyr_avx2_expf({a})")),
+                "log" => Some(format!("pyr_avx2_logf({a})")),
+                "sqrt" => Some(format!("_mm256_sqrt_ps({a})")),
+                _ => None,
+            }
+        }
+        Expr::Call { name, args, .. } if args.len() == 2 => {
+            let a = emit_avx2_f32_expr(&args[0], loop_var, var_types, vec_locals)?;
+            let b = emit_avx2_f32_expr(&args[1], loop_var, var_types, vec_locals)?;
+            match name.as_str() {
+                "min" => Some(format!("_mm256_min_ps({a}, {b})")),
+                "max" => Some(format!("_mm256_max_ps({a}, {b})")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn avx2_scalar_expr_eq(a: &Expr, b: &Expr) -> bool {
+    match (a, b) {
+        (Expr::Var(x, _), Expr::Var(y, _)) => x == y,
+        (Expr::Float(x, _), Expr::Float(y, _)) => x.to_bits() == y.to_bits(),
+        (Expr::Int(x, _), Expr::Int(y, _)) => x == y,
+        (
+            Expr::UnaryOp { op: op1, expr: e1, .. },
+            Expr::UnaryOp { op: op2, expr: e2, .. },
+        ) => op1 == op2 && avx2_scalar_expr_eq(e1, e2),
+        (
+            Expr::BinOp { op: op1, lhs: l1, rhs: r1, .. },
+            Expr::BinOp { op: op2, lhs: l2, rhs: r2, .. },
+        ) => op1 == op2 && avx2_scalar_expr_eq(l1, l2) && avx2_scalar_expr_eq(r1, r2),
+        (
+            Expr::Call { name: n1, args: a1, .. },
+            Expr::Call { name: n2, args: a2, .. },
+        ) => n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2.iter()).all(|(x, y)| avx2_scalar_expr_eq(x, y)),
+        _ => false,
+    }
+}
+
+fn match_log_var_mul_const<'a>(
+    expr: &'a Expr,
+    v_name: &str,
+    loop_var: &str,
+) -> Option<&'a Expr> {
+    let Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. } = expr else {
+        return None;
+    };
+    let is_log_v = |e: &Expr| -> bool {
+        matches!(e, Expr::Call { name, args, .. } if name == "log" && args.len() == 1 && is_var_named(&args[0], v_name))
+    };
+    let c_expr = if is_log_v(lhs) {
+        rhs.as_ref()
+    } else if is_log_v(rhs) {
+        lhs.as_ref()
+    } else {
+        return None;
+    };
+    if expr_uses_var(c_expr, loop_var) || expr_uses_var(c_expr, v_name) {
+        return None;
+    }
+    Some(c_expr)
+}
+
+/// Matches the nested positive-domain clamped `log` loop shape:
+/// ```python
+/// v: f32 = x[i]
+/// if v > 0.0:
+///     if v > min_val:
+///         out[i] = log(v) * c
+///     else:
+///         out[i] = fallback
+/// else:
+///     out[i] = fallback
+/// ```
+/// and emits a branchless 8-wide AVX2+FMA loop with exact scalar tail
+/// (preserving `NYTRO_STRICT_FP` fallback and NaN semantics via `_CMP_GT_OQ`).
+fn try_emit_avx2_log_clamp_f32_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 2 {
+        return false;
+    }
+    let Stmt::Let {
+        name: v_name,
+        ty: v_ty,
+        value: Expr::Index { buf: in_buf, index: load_idx, .. },
+        ..
+    } = &body[0]
+    else {
+        return false;
+    };
+    if v_ty.or_else(|| var_types.get(v_name).copied()) != Some(Ty::F32) {
+        return false;
+    }
+    if v_name == loop_var || !is_var_named(load_idx, loop_var) {
+        return false;
+    }
+    if !matches!(
+        var_types.get(in_buf).copied(),
+        Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32))
+    ) {
+        return false;
+    }
+
+    let Stmt::If {
+        cond: outer_cond,
+        then_body: outer_then,
+        else_body: outer_else,
+        ..
+    } = &body[1]
+    else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::Gt, lhs: outer_lhs, rhs: outer_rhs, .. } = outer_cond else {
+        return false;
+    };
+    if !is_var_named(outer_lhs, v_name) || as_f32_const(outer_rhs) != Some(0.0) {
+        return false;
+    }
+
+    let [Stmt::IndexAssign { buf: out_buf, index: outer_else_idx, value: fallback_outer, .. }] =
+        outer_else.as_slice()
+    else {
+        return false;
+    };
+    if !is_var_named(outer_else_idx, loop_var)
+        || !matches!(var_types.get(out_buf).copied(), Some(Ty::MutSlice(ElemTy::F32)))
+    {
+        return false;
+    }
+    if expr_uses_var(fallback_outer, loop_var) || expr_uses_var(fallback_outer, v_name) {
+        return false;
+    }
+
+    let [Stmt::If {
+        cond: inner_cond,
+        then_body: inner_then,
+        else_body: inner_else,
+        ..
+    }] = outer_then.as_slice()
+    else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::Gt, lhs: inner_lhs, rhs: min_expr, .. } = inner_cond else {
+        return false;
+    };
+    if !is_var_named(inner_lhs, v_name)
+        || expr_uses_var(min_expr, loop_var)
+        || expr_uses_var(min_expr, v_name)
+    {
+        return false;
+    }
+
+    let [Stmt::IndexAssign { buf: then_buf, index: then_idx, value: log_mul_expr, .. }] =
+        inner_then.as_slice()
+    else {
+        return false;
+    };
+    if then_buf != out_buf || !is_var_named(then_idx, loop_var) {
+        return false;
+    }
+    let Some(c_expr) = match_log_var_mul_const(log_mul_expr, v_name, loop_var) else {
+        return false;
+    };
+
+    let [Stmt::IndexAssign { buf: inner_else_buf, index: inner_else_idx, value: fallback_inner, .. }] =
+        inner_else.as_slice()
+    else {
+        return false;
+    };
+    if inner_else_buf != out_buf
+        || !is_var_named(inner_else_idx, loop_var)
+        || !avx2_scalar_expr_eq(fallback_outer, fallback_inner)
+    {
+        return false;
+    }
+
+    let empty_vec_locals: HashSet<String> = HashSet::new();
+    let Some(v_min_s) = emit_avx2_f32_expr(min_expr, loop_var, var_types, &empty_vec_locals) else {
+        return false;
+    };
+    let Some(v_c_s) = emit_avx2_f32_expr(c_expr, loop_var, var_types, &empty_vec_locals) else {
+        return false;
+    };
+    let Some(v_fb_s) = emit_avx2_f32_expr(fallback_outer, loop_var, var_types, &empty_vec_locals)
+    else {
+        return false;
+    };
+
+    let pad = " ".repeat(indent);
+    let cvar = c_ident(loop_var);
+    let cv = c_ident(v_name);
+    let cin = c_ident(in_buf);
+    let cout = c_ident(out_buf);
+    let min_c = coerce_c_expr(
+        &emit_c_expr(min_expr, var_types),
+        infer_expr_ty(min_expr, var_types),
+        Ty::F32,
+    );
+    let log_mul_c = coerce_c_expr(
+        &emit_c_expr(log_mul_expr, var_types),
+        infer_expr_ty(log_mul_expr, var_types),
+        Ty::F32,
+    );
+    let fb_c = coerce_c_expr(
+        &emit_c_expr(fallback_outer, var_types),
+        infer_expr_ty(fallback_outer, var_types),
+        Ty::F32,
+    );
+
+    let _ = writeln!(out, "{pad}/* Branchless 8-wide AVX2+FMA positive-domain clamped log kernel with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _vs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ve = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _vi = _vs;");
+    let _ = writeln!(
+        out,
+        "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)"
+    );
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m256 _zero = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}        const __m256 _v_min = {v_min_s};");
+    let _ = writeln!(out, "{pad}        const __m256 _v_c = {v_c_s};");
+    let _ = writeln!(out, "{pad}        const __m256 _v_fallback = {v_fb_s};");
+    let _ = writeln!(out, "{pad}        for (; _vi + 8 <= _ve; _vi += 8) {{");
+    let _ = writeln!(out, "{pad}            __m256 _v = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    let _ = writeln!(out, "{pad}            __m256 _m_keep = _mm256_and_ps(_mm256_cmp_ps(_v, _zero, _CMP_GT_OQ), _mm256_cmp_ps(_v, _v_min, _CMP_GT_OQ));");
+    let _ = writeln!(out, "{pad}            __m256 _safe = _mm256_max_ps(_v, _v_min);");
+    let _ = writeln!(out, "{pad}            __m256 _res = _mm256_blendv_ps(_v_fallback, _mm256_mul_ps(pyr_avx2_logf(_safe), _v_c), _m_keep);");
+    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _res);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _vi; {cvar} < _ve; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        {cv} = _pyr_ptr_{cin}[(size_t)({cvar})];");
+    let _ = writeln!(out, "{pad}        if ({cv} > 0.0f) {{");
+    let _ = writeln!(out, "{pad}            if ({cv} > {min_c}) {{");
+    let _ = writeln!(out, "{pad}                _pyr_ptr_{cout}[(size_t)({cvar})] = {log_mul_c};");
+    let _ = writeln!(out, "{pad}            }} else {{");
+    let _ = writeln!(out, "{pad}                _pyr_ptr_{cout}[(size_t)({cvar})] = {fb_c};");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }} else {{");
+    let _ = writeln!(out, "{pad}            _pyr_ptr_{cout}[(size_t)({cvar})] = {fb_c};");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Emits an 8-wide AVX2+FMA elementwise `f32` loop for straight-line bodies
+/// containing at least one transcendental call (`tanh`, `exp`, or `log`), with
+/// `min`/`max` mapped to `_mm256_min_ps`/`_mm256_max_ps` and an exact scalar
+/// tail epilogue (preserving `NYTRO_STRICT_FP` fallback).
+/// Covers `gelu_tanh_f32`, `gelu_tanh_bwd_f32`, `grpo_loss_fwd_f32`, and
+/// (via `try_emit_avx2_log_clamp_f32_loop`) `log10_clamp_f32`.
+fn try_emit_avx2_f32_elemwise_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if try_emit_avx2_log_clamp_f32_loop(out, loop_var, start_s, end_s, body, var_types, indent) {
+        return true;
+    }
+    if body.is_empty() {
+        return false;
+    }
+    let mut vec_locals: HashSet<String> = HashSet::new();
+    let mut vec_stmts: Vec<String> = Vec::with_capacity(body.len());
+    let mut has_transcendental = false;
+    let mut has_store = false;
+
+    for stmt in body {
+        match stmt {
+            Stmt::Let { name, value, ty, .. } => {
+                if ty.or_else(|| var_types.get(name).copied()) != Some(Ty::F32) {
+                    return false;
+                }
+                if vec_locals.contains(name) || expr_uses_var(value, name) {
+                    return false;
+                }
+                if expr_has_avx2_transcendental(value) {
+                    has_transcendental = true;
+                }
+                let Some(rhs) = emit_avx2_f32_expr(value, loop_var, var_types, &vec_locals) else {
+                    return false;
+                };
+                vec_stmts.push(format!("__m256 _v_{} = {rhs};", c_ident(name)));
+                vec_locals.insert(name.clone());
+            }
+            Stmt::IndexAssign { buf, index, value, .. } if is_var_named(index, loop_var) => {
+                if !matches!(var_types.get(buf).copied(), Some(Ty::MutSlice(ElemTy::F32))) {
+                    return false;
+                }
+                if expr_has_avx2_transcendental(value) {
+                    has_transcendental = true;
+                }
+                let Some(rhs) = emit_avx2_f32_expr(value, loop_var, var_types, &vec_locals) else {
+                    return false;
+                };
+                vec_stmts.push(format!(
+                    "_mm256_storeu_ps(_pyr_ptr_{} + (size_t)_vi, {rhs});",
+                    c_ident(buf)
+                ));
+                has_store = true;
+            }
+            _ => return false,
+        }
+    }
+
+    if !has_transcendental || !has_store {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Fused 8-wide AVX2+FMA elementwise f32 transcendental kernel with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _vs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ve = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _vi = _vs;");
+    let _ = writeln!(
+        out,
+        "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)"
+    );
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        for (; _vi + 8 <= _ve; _vi += 8) {{");
+    for vs in &vec_stmts {
+        let _ = writeln!(out, "{pad}            {vs}");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _vi; {cvar} < _ve; {cvar} += 1) {{");
+    for stmt in body {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                let cv = c_ident(name);
+                let val_s = emit_c_expr(value, var_types);
+                let vt = infer_expr_ty(value, var_types);
+                let _ = writeln!(out, "{pad}        {cv} = {};", coerce_c_expr(&val_s, vt, Ty::F32));
+            }
+            Stmt::IndexAssign { buf, index, value, .. } => {
+                let cb = c_ident(buf);
+                let idx_s = emit_c_expr(index, var_types);
+                let val_s = emit_c_expr(value, var_types);
+                let vt = infer_expr_ty(value, var_types);
+                let _ = writeln!(
+                    out,
+                    "{pad}        _pyr_ptr_{cb}[(size_t)({idx_s})] = {};",
+                    coerce_c_expr(&val_s, vt, Ty::F32)
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Matches the exact 5-statement `cosine_sim_f32` inner loop:
+/// ```python
+/// ai: f64 = f64(a[i])
+/// bi: f64 = f64(b[i])
+/// dot += ai * bi
+/// na += ai * ai
+/// nb += bi * bi
+/// ```
+/// and emits a 2x-unrolled 4-wide AVX2+FMA `f64` 3-way reduction with pairwise
+/// horizontal sum and exact scalar tail (preserving `NYTRO_STRICT_FP`).
+fn try_emit_avx2_cosine_sim_f32_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 5 {
+        return false;
+    }
+    let Stmt::Let {
+        name: ai_name,
+        ty: ai_ty,
+        value: Expr::Call { name: cast_a, args: args_a, .. },
+        ..
+    } = &body[0]
+    else {
+        return false;
+    };
+    if cast_a != "f64" || ai_ty.or_else(|| var_types.get(ai_name).copied()) != Some(Ty::F64) {
+        return false;
+    }
+    let [Expr::Index { buf: a_buf, index: a_idx, .. }] = args_a.as_slice() else {
+        return false;
+    };
+    if ai_name == loop_var || !is_var_named(a_idx, loop_var) {
+        return false;
+    }
+    if !matches!(
+        var_types.get(a_buf).copied(),
+        Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32))
+    ) {
+        return false;
+    }
+
+    let Stmt::Let {
+        name: bi_name,
+        ty: bi_ty,
+        value: Expr::Call { name: cast_b, args: args_b, .. },
+        ..
+    } = &body[1]
+    else {
+        return false;
+    };
+    if cast_b != "f64" || bi_ty.or_else(|| var_types.get(bi_name).copied()) != Some(Ty::F64) {
+        return false;
+    }
+    let [Expr::Index { buf: b_buf, index: b_idx, .. }] = args_b.as_slice() else {
+        return false;
+    };
+    if bi_name == loop_var || bi_name == ai_name || !is_var_named(b_idx, loop_var) {
+        return false;
+    }
+    if !matches!(
+        var_types.get(b_buf).copied(),
+        Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32))
+    ) {
+        return false;
+    }
+
+    let Stmt::AugAssign {
+        name: dot_name,
+        op: BinOp::Add,
+        value: Expr::BinOp { op: BinOp::Mul, lhs: dl, rhs: dr, .. },
+        ..
+    } = &body[2]
+    else {
+        return false;
+    };
+    if var_types.get(dot_name).copied() != Some(Ty::F64) {
+        return false;
+    }
+    if !((is_var_named(dl, ai_name) && is_var_named(dr, bi_name))
+        || (is_var_named(dl, bi_name) && is_var_named(dr, ai_name)))
+    {
+        return false;
+    }
+
+    let Stmt::AugAssign {
+        name: na_name,
+        op: BinOp::Add,
+        value: Expr::BinOp { op: BinOp::Mul, lhs: al, rhs: ar, .. },
+        ..
+    } = &body[3]
+    else {
+        return false;
+    };
+    if var_types.get(na_name).copied() != Some(Ty::F64)
+        || !is_var_named(al, ai_name)
+        || !is_var_named(ar, ai_name)
+    {
+        return false;
+    }
+
+    let Stmt::AugAssign {
+        name: nb_name,
+        op: BinOp::Add,
+        value: Expr::BinOp { op: BinOp::Mul, lhs: bl, rhs: br, .. },
+        ..
+    } = &body[4]
+    else {
+        return false;
+    };
+    if var_types.get(nb_name).copied() != Some(Ty::F64)
+        || !is_var_named(bl, bi_name)
+        || !is_var_named(br, bi_name)
+    {
+        return false;
+    }
+
+    if dot_name == na_name
+        || dot_name == nb_name
+        || na_name == nb_name
+        || [dot_name.as_str(), na_name.as_str(), nb_name.as_str()]
+            .iter()
+            .any(|n| *n == loop_var || *n == ai_name || *n == bi_name)
+    {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cvar = c_ident(loop_var);
+    let cai = c_ident(ai_name);
+    let cbi = c_ident(bi_name);
+    let ca = c_ident(a_buf);
+    let cb = c_ident(b_buf);
+    let cdot = c_ident(dot_name);
+    let cna = c_ident(na_name);
+    let cnb = c_ident(nb_name);
+
+    let _ = writeln!(out, "{pad}/* AVX2+FMA 2x-unrolled f64 3-way cosine similarity reduction with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _cs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ce = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _ci = _cs;");
+    let _ = writeln!(
+        out,
+        "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)"
+    );
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        __m256d _d0 = _mm256_setzero_pd(), _d1 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        __m256d _na0 = _mm256_setzero_pd(), _na1 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        __m256d _nb0 = _mm256_setzero_pd(), _nb1 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        for (; _ci + 8 <= _ce; _ci += 8) {{");
+    let _ = writeln!(out, "{pad}            __m256d _a0 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{ca} + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}            __m256d _b0 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{cb} + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}            _d0 = _mm256_fmadd_pd(_a0, _b0, _d0);");
+    let _ = writeln!(out, "{pad}            _na0 = _mm256_fmadd_pd(_a0, _a0, _na0);");
+    let _ = writeln!(out, "{pad}            _nb0 = _mm256_fmadd_pd(_b0, _b0, _nb0);");
+    let _ = writeln!(out, "{pad}            __m256d _a1 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{ca} + (size_t)(_ci + 4)));");
+    let _ = writeln!(out, "{pad}            __m256d _b1 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{cb} + (size_t)(_ci + 4)));");
+    let _ = writeln!(out, "{pad}            _d1 = _mm256_fmadd_pd(_a1, _b1, _d1);");
+    let _ = writeln!(out, "{pad}            _na1 = _mm256_fmadd_pd(_a1, _a1, _na1);");
+    let _ = writeln!(out, "{pad}            _nb1 = _mm256_fmadd_pd(_b1, _b1, _nb1);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ci + 4 <= _ce; _ci += 4) {{");
+    let _ = writeln!(out, "{pad}            __m256d _a0 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{ca} + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}            __m256d _b0 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{cb} + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}            _d0 = _mm256_fmadd_pd(_a0, _b0, _d0);");
+    let _ = writeln!(out, "{pad}            _na0 = _mm256_fmadd_pd(_a0, _a0, _na0);");
+    let _ = writeln!(out, "{pad}            _nb0 = _mm256_fmadd_pd(_b0, _b0, _nb0);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        __m256d _ds = _mm256_add_pd(_d0, _d1);");
+    let _ = writeln!(out, "{pad}        __m256d _nas = _mm256_add_pd(_na0, _na1);");
+    let _ = writeln!(out, "{pad}        __m256d _nbs = _mm256_add_pd(_nb0, _nb1);");
+    let _ = writeln!(out, "{pad}        __m128d _dh = _mm_add_pd(_mm256_castpd256_pd128(_ds), _mm256_extractf128_pd(_ds, 1));");
+    let _ = writeln!(out, "{pad}        __m128d _nah = _mm_add_pd(_mm256_castpd256_pd128(_nas), _mm256_extractf128_pd(_nas, 1));");
+    let _ = writeln!(out, "{pad}        __m128d _nbh = _mm_add_pd(_mm256_castpd256_pd128(_nbs), _mm256_extractf128_pd(_nbs, 1));");
+    let _ = writeln!(out, "{pad}        {cdot} += _mm_cvtsd_f64(_mm_add_sd(_dh, _mm_unpackhi_pd(_dh, _dh)));");
+    let _ = writeln!(out, "{pad}        {cna} += _mm_cvtsd_f64(_mm_add_sd(_nah, _mm_unpackhi_pd(_nah, _nah)));");
+    let _ = writeln!(out, "{pad}        {cnb} += _mm_cvtsd_f64(_mm_add_sd(_nbh, _mm_unpackhi_pd(_nbh, _nbh)));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        float64x2_t _d0 = vdupq_n_f64(0.0), _d1 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        float64x2_t _na0 = vdupq_n_f64(0.0), _na1 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        float64x2_t _nb0 = vdupq_n_f64(0.0), _nb1 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        for (; _ci + 4 <= _ce; _ci += 4) {{");
+    let _ = writeln!(out, "{pad}            float32x4_t _fa = vld1q_f32(_pyr_ptr_{ca} + (size_t)_ci);");
+    let _ = writeln!(out, "{pad}            float32x4_t _fb = vld1q_f32(_pyr_ptr_{cb} + (size_t)_ci);");
+    let _ = writeln!(out, "{pad}            float64x2_t _a0 = vcvt_f64_f32(vget_low_f32(_fa));");
+    let _ = writeln!(out, "{pad}            float64x2_t _b0 = vcvt_f64_f32(vget_low_f32(_fb));");
+    let _ = writeln!(out, "{pad}            float64x2_t _a1 = vcvt_high_f64_f32(_fa);");
+    let _ = writeln!(out, "{pad}            float64x2_t _b1 = vcvt_high_f64_f32(_fb);");
+    let _ = writeln!(out, "{pad}            _d0 = vfmaq_f64(_d0, _a0, _b0);");
+    let _ = writeln!(out, "{pad}            _na0 = vfmaq_f64(_na0, _a0, _a0);");
+    let _ = writeln!(out, "{pad}            _nb0 = vfmaq_f64(_nb0, _b0, _b0);");
+    let _ = writeln!(out, "{pad}            _d1 = vfmaq_f64(_d1, _a1, _b1);");
+    let _ = writeln!(out, "{pad}            _na1 = vfmaq_f64(_na1, _a1, _a1);");
+    let _ = writeln!(out, "{pad}            _nb1 = vfmaq_f64(_nb1, _b1, _b1);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        {cdot} += vaddvq_f64(vaddq_f64(_d0, _d1));");
+    let _ = writeln!(out, "{pad}        {cna} += vaddvq_f64(vaddq_f64(_na0, _na1));");
+    let _ = writeln!(out, "{pad}        {cnb} += vaddvq_f64(vaddq_f64(_nb0, _nb1));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _ci; {cvar} < _ce; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        {cai} = (double)(_pyr_ptr_{ca}[(size_t)({cvar})]);");
+    let _ = writeln!(out, "{pad}        {cbi} = (double)(_pyr_ptr_{cb}[(size_t)({cvar})]);");
+    let _ = writeln!(out, "{pad}        {cdot} += {cai} * {cbi};");
+    let _ = writeln!(out, "{pad}        {cna} += {cai} * {cai};");
+    let _ = writeln!(out, "{pad}        {cnb} += {cbi} * {cbi};");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Matches the exact 1-statement `f64` sum reduction loop (`s += x[i]`) and emits
+/// a 4-accumulator AVX2 `__m256d` reduction with pairwise horizontal sum and exact scalar tail.
+fn try_emit_avx2_f64_sum_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let [Stmt::AugAssign {
+        name: acc_name,
+        op: BinOp::Add,
+        value: Expr::Index { buf: x_buf, index: x_idx, .. },
+        ..
+    }] = body
+    else {
+        return false;
+    };
+    if var_types.get(acc_name).copied() != Some(Ty::F64)
+        || acc_name == loop_var
+        || acc_name == x_buf
+        || !is_var_named(x_idx, loop_var)
+    {
+        return false;
+    }
+    if !matches!(
+        var_types.get(x_buf).copied(),
+        Some(Ty::Slice(ElemTy::F64)) | Some(Ty::MutSlice(ElemTy::F64))
+    ) {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cvar = c_ident(loop_var);
+    let cacc = c_ident(acc_name);
+    let cx = c_ident(x_buf);
+
+    let _ = writeln!(out, "{pad}/* AVX2 4x-accumulated f64 sum reduction with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _rs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _re = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _ri = _rs;");
+    let _ = writeln!(
+        out,
+        "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)"
+    );
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        __m256d _s0 = _mm256_setzero_pd(), _s1 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        __m256d _s2 = _mm256_setzero_pd(), _s3 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        for (; _ri + 16 <= _re; _ri += 16) {{");
+    let _ = writeln!(out, "{pad}            _s0 = _mm256_add_pd(_s0, _mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)_ri));");
+    let _ = writeln!(out, "{pad}            _s1 = _mm256_add_pd(_s1, _mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)(_ri + 4)));");
+    let _ = writeln!(out, "{pad}            _s2 = _mm256_add_pd(_s2, _mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)(_ri + 8)));");
+    let _ = writeln!(out, "{pad}            _s3 = _mm256_add_pd(_s3, _mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)(_ri + 12)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ri + 4 <= _re; _ri += 4) {{");
+    let _ = writeln!(out, "{pad}            _s0 = _mm256_add_pd(_s0, _mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)_ri));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        __m256d _sum = _mm256_add_pd(_mm256_add_pd(_s0, _s1), _mm256_add_pd(_s2, _s3));");
+    let _ = writeln!(out, "{pad}        __m128d _sh = _mm_add_pd(_mm256_castpd256_pd128(_sum), _mm256_extractf128_pd(_sum, 1));");
+    let _ = writeln!(out, "{pad}        {cacc} += _mm_cvtsd_f64(_mm_add_sd(_sh, _mm_unpackhi_pd(_sh, _sh)));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        float64x2_t _s0 = vdupq_n_f64(0.0), _s1 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        float64x2_t _s2 = vdupq_n_f64(0.0), _s3 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        for (; _ri + 8 <= _re; _ri += 8) {{");
+    let _ = writeln!(out, "{pad}            _s0 = vaddq_f64(_s0, vld1q_f64(_pyr_ptr_{cx} + (size_t)_ri));");
+    let _ = writeln!(out, "{pad}            _s1 = vaddq_f64(_s1, vld1q_f64(_pyr_ptr_{cx} + (size_t)(_ri + 2)));");
+    let _ = writeln!(out, "{pad}            _s2 = vaddq_f64(_s2, vld1q_f64(_pyr_ptr_{cx} + (size_t)(_ri + 4)));");
+    let _ = writeln!(out, "{pad}            _s3 = vaddq_f64(_s3, vld1q_f64(_pyr_ptr_{cx} + (size_t)(_ri + 6)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ri + 2 <= _re; _ri += 2) {{");
+    let _ = writeln!(out, "{pad}            _s0 = vaddq_f64(_s0, vld1q_f64(_pyr_ptr_{cx} + (size_t)_ri));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        {cacc} += vaddvq_f64(vaddq_f64(vaddq_f64(_s0, _s1), vaddq_f64(_s2, _s3)));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _ri; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        {cacc} += _pyr_ptr_{cx}[(size_t)({cvar})];");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Matches the exact 2-statement `f64` sum-of-squared-deviations loop:
+/// ```python
+/// d: f64 = x[i] - mean
+/// ss += d * d
+/// ```
+/// (with loop-invariant `mean`) and emits a 4-accumulator AVX2+FMA `_mm256_fmadd_pd`
+/// reduction with pairwise horizontal sum and exact scalar tail.
+fn try_emit_avx2_f64_sum_sq_diff_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 2 {
+        return false;
+    }
+    let Stmt::Let {
+        name: d_name,
+        ty: d_ty,
+        value: Expr::BinOp { op: BinOp::Sub, lhs, rhs: mean_expr, .. },
+        ..
+    } = &body[0]
+    else {
+        return false;
+    };
+    if d_ty.or_else(|| var_types.get(d_name).copied()) != Some(Ty::F64) {
+        return false;
+    }
+    let Expr::Index { buf: x_buf, index: x_idx, .. } = lhs.as_ref() else {
+        return false;
+    };
+    if d_name == loop_var || d_name == x_buf || !is_var_named(x_idx, loop_var) {
+        return false;
+    }
+    if !matches!(
+        var_types.get(x_buf).copied(),
+        Some(Ty::Slice(ElemTy::F64)) | Some(Ty::MutSlice(ElemTy::F64))
+    ) {
+        return false;
+    }
+
+    let Stmt::AugAssign {
+        name: ss_name,
+        op: BinOp::Add,
+        value: Expr::BinOp { op: BinOp::Mul, lhs: ml, rhs: mr, .. },
+        ..
+    } = &body[1]
+    else {
+        return false;
+    };
+    if var_types.get(ss_name).copied() != Some(Ty::F64)
+        || ss_name == loop_var
+        || ss_name == d_name
+        || ss_name == x_buf
+        || !is_var_named(ml, d_name)
+        || !is_var_named(mr, d_name)
+    {
+        return false;
+    }
+
+    if expr_uses_var(mean_expr, loop_var)
+        || expr_uses_var(mean_expr, d_name)
+        || expr_uses_var(mean_expr, ss_name)
+        || !matches!(mean_expr.as_ref(), Expr::Var(..) | Expr::Float(..))
+        || infer_expr_ty(mean_expr, var_types) != Ty::F64
+    {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cvar = c_ident(loop_var);
+    let cd = c_ident(d_name);
+    let cx = c_ident(x_buf);
+    let css = c_ident(ss_name);
+    let mean_c = emit_c_expr(mean_expr, var_types);
+
+    let _ = writeln!(out, "{pad}/* AVX2+FMA 4x-accumulated f64 sum-of-squared-deviations reduction with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _rs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _re = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    const double _mean_val = (double)({mean_c});");
+    let _ = writeln!(out, "{pad}    int64_t _ri = _rs;");
+    let _ = writeln!(
+        out,
+        "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)"
+    );
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m256d _vmean = _mm256_set1_pd(_mean_val);");
+    let _ = writeln!(out, "{pad}        __m256d _ss0 = _mm256_setzero_pd(), _ss1 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        __m256d _ss2 = _mm256_setzero_pd(), _ss3 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        for (; _ri + 16 <= _re; _ri += 16) {{");
+    let _ = writeln!(out, "{pad}            __m256d _d0 = _mm256_sub_pd(_mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)_ri), _vmean);");
+    let _ = writeln!(out, "{pad}            __m256d _d1 = _mm256_sub_pd(_mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)(_ri + 4)), _vmean);");
+    let _ = writeln!(out, "{pad}            __m256d _d2 = _mm256_sub_pd(_mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)(_ri + 8)), _vmean);");
+    let _ = writeln!(out, "{pad}            __m256d _d3 = _mm256_sub_pd(_mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)(_ri + 12)), _vmean);");
+    let _ = writeln!(out, "{pad}            _ss0 = _mm256_fmadd_pd(_d0, _d0, _ss0);");
+    let _ = writeln!(out, "{pad}            _ss1 = _mm256_fmadd_pd(_d1, _d1, _ss1);");
+    let _ = writeln!(out, "{pad}            _ss2 = _mm256_fmadd_pd(_d2, _d2, _ss2);");
+    let _ = writeln!(out, "{pad}            _ss3 = _mm256_fmadd_pd(_d3, _d3, _ss3);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ri + 4 <= _re; _ri += 4) {{");
+    let _ = writeln!(out, "{pad}            __m256d _d0 = _mm256_sub_pd(_mm256_loadu_pd(_pyr_ptr_{cx} + (size_t)_ri), _vmean);");
+    let _ = writeln!(out, "{pad}            _ss0 = _mm256_fmadd_pd(_d0, _d0, _ss0);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        __m256d _sum = _mm256_add_pd(_mm256_add_pd(_ss0, _ss1), _mm256_add_pd(_ss2, _ss3));");
+    let _ = writeln!(out, "{pad}        __m128d _sh = _mm_add_pd(_mm256_castpd256_pd128(_sum), _mm256_extractf128_pd(_sum, 1));");
+    let _ = writeln!(out, "{pad}        {css} += _mm_cvtsd_f64(_mm_add_sd(_sh, _mm_unpackhi_pd(_sh, _sh)));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const float64x2_t _vmean = vdupq_n_f64(_mean_val);");
+    let _ = writeln!(out, "{pad}        float64x2_t _ss0 = vdupq_n_f64(0.0), _ss1 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        float64x2_t _ss2 = vdupq_n_f64(0.0), _ss3 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        for (; _ri + 8 <= _re; _ri += 8) {{");
+    let _ = writeln!(out, "{pad}            float64x2_t _d0 = vsubq_f64(vld1q_f64(_pyr_ptr_{cx} + (size_t)_ri), _vmean);");
+    let _ = writeln!(out, "{pad}            float64x2_t _d1 = vsubq_f64(vld1q_f64(_pyr_ptr_{cx} + (size_t)(_ri + 2)), _vmean);");
+    let _ = writeln!(out, "{pad}            float64x2_t _d2 = vsubq_f64(vld1q_f64(_pyr_ptr_{cx} + (size_t)(_ri + 4)), _vmean);");
+    let _ = writeln!(out, "{pad}            float64x2_t _d3 = vsubq_f64(vld1q_f64(_pyr_ptr_{cx} + (size_t)(_ri + 6)), _vmean);");
+    let _ = writeln!(out, "{pad}            _ss0 = vfmaq_f64(_ss0, _d0, _d0);");
+    let _ = writeln!(out, "{pad}            _ss1 = vfmaq_f64(_ss1, _d1, _d1);");
+    let _ = writeln!(out, "{pad}            _ss2 = vfmaq_f64(_ss2, _d2, _d2);");
+    let _ = writeln!(out, "{pad}            _ss3 = vfmaq_f64(_ss3, _d3, _d3);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ri + 2 <= _re; _ri += 2) {{");
+    let _ = writeln!(out, "{pad}            float64x2_t _d0 = vsubq_f64(vld1q_f64(_pyr_ptr_{cx} + (size_t)_ri), _vmean);");
+    let _ = writeln!(out, "{pad}            _ss0 = vfmaq_f64(_ss0, _d0, _d0);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        {css} += vaddvq_f64(vaddq_f64(vaddq_f64(_ss0, _ss1), vaddq_f64(_ss2, _ss3)));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _ri; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        {cd} = _pyr_ptr_{cx}[(size_t)({cvar})] - _mean_val;");
+    let _ = writeln!(out, "{pad}        {css} += {cd} * {cd};");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+struct BilinearResizeRgbU8Pattern {
+    src_buf: String,
+    out_buf: String,
+    ih_var: String,
+    iw_var: String,
+    oh_var: String,
+    ow_var: String,
+}
+
+fn is_int_val(expr: &Expr, target: i64) -> bool {
+    matches!(expr, Expr::Int(v, _) if *v == target)
+}
+
+fn is_u8_clamp_if(stmt: &Stmt, var: &str, op: BinOp, bound_expr_fn: impl Fn(&Expr) -> bool, assign_expr_fn: impl Fn(&Expr) -> bool) -> bool {
+    let Stmt::If {
+        cond: Expr::BinOp { op: cmp_op, lhs, rhs, .. },
+        then_body,
+        else_body,
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    if *cmp_op != op || !else_body.is_empty() || !is_var_named(lhs, var) || !bound_expr_fn(rhs) {
+        return false;
+    }
+    matches!(
+        then_body.as_slice(),
+        [Stmt::Let { name, value, .. }] if name == var && assign_expr_fn(value)
+    )
+}
+
+fn is_var_sub_one(expr: &Expr, var: &str) -> bool {
+    matches!(
+        expr,
+        Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. }
+            if is_var_named(lhs, var) && is_int_val(rhs, 1)
+    )
+}
+
+fn is_q12_coord_expr(expr: &Expr, idx_var: &str, in_dim: &str, out_dim: &str) -> bool {
+    // ((2 * idx + 1) * in_dim * 2048) // out_dim - 2048
+    let Expr::BinOp { op: BinOp::Sub, lhs: div_e, rhs: off_e, .. } = expr else {
+        return false;
+    };
+    if !is_int_val(off_e, 2048) {
+        return false;
+    }
+    let Expr::BinOp { op: BinOp::FloorDiv, lhs: num_e, rhs: od_e, .. } = div_e.as_ref() else {
+        return false;
+    };
+    if !is_var_named(od_e, out_dim) {
+        return false;
+    }
+    let Expr::BinOp { op: BinOp::Mul, lhs: mul_in, rhs: c2048, .. } = num_e.as_ref() else {
+        return false;
+    };
+    if !is_int_val(c2048, 2048) {
+        return false;
+    }
+    let Expr::BinOp { op: BinOp::Mul, lhs: two_idx_p1, rhs: id_e, .. } = mul_in.as_ref() else {
+        return false;
+    };
+    if !is_var_named(id_e, in_dim) {
+        return false;
+    }
+    let Expr::BinOp { op: BinOp::Add, lhs: two_idx, rhs: c1, .. } = two_idx_p1.as_ref() else {
+        return false;
+    };
+    if !is_int_val(c1, 1) {
+        return false;
+    }
+    matches!(
+        two_idx.as_ref(),
+        Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. }
+            if (is_int_val(lhs, 2) && is_var_named(rhs, idx_var))
+                || (is_var_named(lhs, idx_var) && is_int_val(rhs, 2))
+    )
+}
+
+fn match_q12_axis_setup(
+    stmts: &[Stmt],
+    idx_var: &str,
+    in_dim: &str,
+    out_dim: &str,
+    max_var: &str,
+) -> Option<(String, String, String, String)> {
+    if stmts.len() != 10 {
+        return None;
+    }
+    let Stmt::Let { name: f_var, value: f_expr, .. } = &stmts[0] else {
+        return None;
+    };
+    if !is_q12_coord_expr(f_expr, idx_var, in_dim, out_dim) {
+        return None;
+    }
+    if !is_u8_clamp_if(&stmts[1], f_var, BinOp::Lt, |e| is_int_val(e, 0), |e| is_int_val(e, 0)) {
+        return None;
+    }
+    if !is_u8_clamp_if(
+        &stmts[2],
+        f_var,
+        BinOp::Gt,
+        |e| is_var_named(e, max_var),
+        |e| is_var_named(e, max_var),
+    ) {
+        return None;
+    }
+    let Stmt::Let {
+        name: p0_var,
+        value: Expr::BinOp { op: BinOp::Shr, lhs: sh_l, rhs: sh_r, .. },
+        ..
+    } = &stmts[3]
+    else {
+        return None;
+    };
+    if !is_var_named(sh_l, f_var) || !is_int_val(sh_r, 12) {
+        return None;
+    }
+    if !is_u8_clamp_if(&stmts[4], p0_var, BinOp::Lt, |e| is_int_val(e, 0), |e| is_int_val(e, 0)) {
+        return None;
+    }
+    if !is_u8_clamp_if(
+        &stmts[5],
+        p0_var,
+        BinOp::Ge,
+        |e| is_var_named(e, in_dim),
+        |e| is_var_sub_one(e, in_dim),
+    ) {
+        return None;
+    }
+    let Stmt::Let {
+        name: p1_var,
+        value: Expr::BinOp { op: BinOp::Add, lhs: add_l, rhs: add_r, .. },
+        ..
+    } = &stmts[6]
+    else {
+        return None;
+    };
+    if !is_var_named(add_l, p0_var) || !is_int_val(add_r, 1) {
+        return None;
+    }
+    if !is_u8_clamp_if(
+        &stmts[7],
+        p1_var,
+        BinOp::Ge,
+        |e| is_var_named(e, in_dim),
+        |e| is_var_sub_one(e, in_dim),
+    ) {
+        return None;
+    }
+    let Stmt::Let {
+        name: w_var,
+        value: Expr::BinOp { op: BinOp::BitAnd, lhs: and_l, rhs: and_r, .. },
+        ..
+    } = &stmts[8]
+    else {
+        return None;
+    };
+    if !is_var_named(and_l, f_var) || !is_int_val(and_r, 4095) {
+        return None;
+    }
+    let Stmt::Let {
+        name: iw_var,
+        value: Expr::BinOp { op: BinOp::Sub, lhs: sub_l, rhs: sub_r, .. },
+        ..
+    } = &stmts[9]
+    else {
+        return None;
+    };
+    if !is_int_val(sub_l, 4096) || !is_var_named(sub_r, w_var) {
+        return None;
+    }
+    Some((p0_var.clone(), p1_var.clone(), w_var.clone(), iw_var.clone()))
+}
+
+fn match_i64_src3d_load(stmt: &Stmt, src_buf: &str, y: &str, x: &str, c: &str) -> Option<String> {
+    let Stmt::Let {
+        name,
+        value: Expr::Call { name: cast_fn, args, .. },
+        ..
+    } = stmt
+    else {
+        return None;
+    };
+    if cast_fn != "i64" {
+        return None;
+    }
+    let [Expr::Index3D { buf, i0, i1, i2, .. }] = args.as_slice() else {
+        return None;
+    };
+    if buf != src_buf || !is_var_named(i0, y) || !is_var_named(i1, x) || !is_var_named(i2, c) {
+        return None;
+    }
+    Some(name.clone())
+}
+
+fn is_mul_pair(expr: &Expr, a: &str, b: &str) -> bool {
+    matches!(
+        expr,
+        Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. }
+            if (is_var_named(lhs, a) && is_var_named(rhs, b))
+                || (is_var_named(lhs, b) && is_var_named(rhs, a))
+    )
+}
+
+fn is_blend_pair(expr: &Expr, a: &str, wa: &str, b: &str, wb: &str) -> bool {
+    matches!(
+        expr,
+        Expr::BinOp { op: BinOp::Add, lhs, rhs, .. }
+            if (is_mul_pair(lhs, a, wa) && is_mul_pair(rhs, b, wb))
+                || (is_mul_pair(lhs, b, wb) && is_mul_pair(rhs, a, wa))
+    )
+}
+
+/// Strictly fail-closed detector matching `stdlib_bilinear_resize_rgb_u8` in
+/// `python/nytro/stdlib/ml.py:459-504` (exact 11-stmt outer `oy` loop, 11-stmt
+/// inner `ox` loop, and 10-stmt `c in range(0, 3)` loop, plus dimension/max bindings).
+fn detect_verified_bilinear_resize_rgb_u8(
+    oy_var: &str,
+    oy_start: &Expr,
+    oy_end: &Expr,
+    oy_body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    func_body: &[Stmt],
+) -> Option<BilinearResizeRgbU8Pattern> {
+    if !is_int_val(oy_start, 0) || oy_body.len() != 11 {
+        return None;
+    }
+    let Expr::Var(oh_var, _) = oy_end else {
+        return None;
+    };
+
+    // Inspect the channel loop first to identify `src_buf` and `out_buf`.
+    let Stmt::ForRange {
+        var: ox_var,
+        start: ox_start,
+        end: ox_end,
+        step: None,
+        parallel: false,
+        body: ox_body,
+        ..
+    } = &oy_body[10]
+    else {
+        return None;
+    };
+    if !is_int_val(ox_start, 0) || ox_body.len() != 11 {
+        return None;
+    }
+    let Expr::Var(ow_var, _) = ox_end else {
+        return None;
+    };
+
+    let Stmt::ForRange {
+        var: c_var,
+        start: c_start,
+        end: c_end,
+        step: None,
+        parallel: false,
+        body: c_body,
+        ..
+    } = &ox_body[10]
+    else {
+        return None;
+    };
+    if !is_int_val(c_start, 0) || !is_int_val(c_end, 3) || c_body.len() != 10 {
+        return None;
+    }
+
+    let Stmt::Let {
+        value: Expr::Call { name: cast0, args: args0, .. },
+        ..
+    } = &c_body[0]
+    else {
+        return None;
+    };
+    if cast0 != "i64" {
+        return None;
+    }
+    let [Expr::Index3D { buf: src_buf, .. }] = args0.as_slice() else {
+        return None;
+    };
+    let Stmt::Index3DAssign {
+        buf: out_buf,
+        i0: out_y,
+        i1: out_x,
+        i2: out_c,
+        value: out_val,
+        ..
+    } = &c_body[9]
+    else {
+        return None;
+    };
+    if src_buf == out_buf
+        || !is_var_named(out_y, oy_var)
+        || !is_var_named(out_x, ox_var)
+        || !is_var_named(out_c, c_var)
+    {
+        return None;
+    }
+    if !matches!(
+        var_types.get(src_buf).copied(),
+        Some(Ty::Slice3D(ElemTy::U8)) | Some(Ty::MutSlice3D(ElemTy::U8))
+    ) || var_types.get(out_buf).copied() != Some(Ty::MutSlice3D(ElemTy::U8))
+    {
+        return None;
+    }
+
+    // Verify `ih`, `iw`, `oh`, `ow`, `max_y`, `max_x` bindings in `func_body`.
+    let mut ih_var: Option<String> = None;
+    let mut iw_var: Option<String> = None;
+    let mut oh_bound = false;
+    let mut ow_bound = false;
+    let mut max_y_var: Option<String> = None;
+    let mut max_x_var: Option<String> = None;
+    for s in func_body {
+        let Stmt::Let { name, value, .. } = s else {
+            continue;
+        };
+        match value {
+            Expr::Dim0(b, _) if b == src_buf => ih_var = Some(name.clone()),
+            Expr::Dim1(b, _) if b == src_buf => iw_var = Some(name.clone()),
+            Expr::Dim0(b, _) if b == out_buf && name == oh_var => oh_bound = true,
+            Expr::Dim1(b, _) if b == out_buf && name == ow_var => ow_bound = true,
+            Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. } => {
+                if let Some(ref ih) = ih_var {
+                    if (is_var_sub_one(lhs, ih) && is_int_val(rhs, 4096))
+                        || (is_int_val(lhs, 4096) && is_var_sub_one(rhs, ih))
+                    {
+                        max_y_var = Some(name.clone());
+                    }
+                }
+                if let Some(ref iw) = iw_var {
+                    if (is_var_sub_one(lhs, iw) && is_int_val(rhs, 4096))
+                        || (is_int_val(lhs, 4096) && is_var_sub_one(rhs, iw))
+                    {
+                        max_x_var = Some(name.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let (Some(ih_var), Some(iw_var), true, true, Some(max_y_var), Some(max_x_var)) =
+        (ih_var, iw_var, oh_bound, ow_bound, max_y_var, max_x_var)
+    else {
+        return None;
+    };
+
+    // Match exact 10-stmt Y and X Q12 DDA setup sequences.
+    let (y0, y1, wy, iwy) =
+        match_q12_axis_setup(&oy_body[0..10], oy_var, &ih_var, oh_var, &max_y_var)?;
+    let (x0, x1, wx, iwx) =
+        match_q12_axis_setup(&ox_body[0..10], ox_var, &iw_var, ow_var, &max_x_var)?;
+
+    // Match exact 10-stmt channel blend & clamp body.
+    let p00 = match_i64_src3d_load(&c_body[0], src_buf, &y0, &x0, c_var)?;
+    let p01 = match_i64_src3d_load(&c_body[1], src_buf, &y0, &x1, c_var)?;
+    let p10 = match_i64_src3d_load(&c_body[2], src_buf, &y1, &x0, c_var)?;
+    let p11 = match_i64_src3d_load(&c_body[3], src_buf, &y1, &x1, c_var)?;
+
+    let Stmt::Let { name: top_var, value: top_expr, .. } = &c_body[4] else {
+        return None;
+    };
+    if !is_blend_pair(top_expr, &p00, &iwx, &p01, &wx) {
+        return None;
+    }
+    let Stmt::Let { name: bot_var, value: bot_expr, .. } = &c_body[5] else {
+        return None;
+    };
+    if !is_blend_pair(bot_expr, &p10, &iwx, &p11, &wx) {
+        return None;
+    }
+    let Stmt::Let {
+        name: val_var,
+        value: Expr::BinOp { op: BinOp::Shr, lhs: shr_l, rhs: shr_r, .. },
+        ..
+    } = &c_body[6]
+    else {
+        return None;
+    };
+    if !is_int_val(shr_r, 24) {
+        return None;
+    }
+    let Expr::BinOp { op: BinOp::Add, lhs: v_sum, rhs: round_c, .. } = shr_l.as_ref() else {
+        return None;
+    };
+    if !is_int_val(round_c, 8388608) || !is_blend_pair(v_sum, top_var, &iwy, bot_var, &wy) {
+        return None;
+    }
+    if !is_u8_clamp_if(&c_body[7], val_var, BinOp::Lt, |e| is_int_val(e, 0), |e| is_int_val(e, 0)) {
+        return None;
+    }
+    if !is_u8_clamp_if(
+        &c_body[8],
+        val_var,
+        BinOp::Gt,
+        |e| is_int_val(e, 255),
+        |e| is_int_val(e, 255),
+    ) {
+        return None;
+    }
+    if !matches!(
+        out_val,
+        Expr::Call { name: cast_fn, args, .. }
+            if cast_fn == "u8" && matches!(args.as_slice(), [Expr::Var(v, _)] if v == val_var)
+    ) {
+        return None;
+    }
+
+    Some(BilinearResizeRgbU8Pattern {
+        src_buf: src_buf.clone(),
+        out_buf: out_buf.clone(),
+        ih_var,
+        iw_var,
+        oh_var: oh_var.clone(),
+        ow_var: ow_var.clone(),
+    })
+}
+
+fn emit_bilinear_resize_rgb_u8_c(
+    out: &mut String,
+    hoisted: &mut String,
+    br: &BilinearResizeRgbU8Pattern,
+    parallel: bool,
+    pid: usize,
+    indent: usize,
+) {
+    let pad = " ".repeat(indent);
+    let src = c_ident(&br.src_buf);
+    let dst = c_ident(&br.out_buf);
+    let ih = c_ident(&br.ih_var);
+    let iw = c_ident(&br.iw_var);
+    let oh = c_ident(&br.oh_var);
+    let ow = c_ident(&br.ow_var);
+
+    let _ = writeln!(
+        hoisted,
+        "typedef struct {{\n\
+         \x20   int32_t x0;\n\
+         \x20   int32_t x1;\n\
+         \x20   uint16_t wx;\n\
+         \x20   uint16_t iwx;\n\
+         }} _PyrBilinXTab_{pid};\n\n\
+         typedef struct {{\n\
+         \x20   const uint8_t *src;\n\
+         \x20   uint8_t *out;\n\
+         \x20   int64_t ih, iw, oh, ow;\n\
+         \x20   const _PyrBilinXTab_{pid} *xtab;\n\
+         }} _PyrBilinCtx_{pid};\n\n\
+         static void _pyr_bilin2x_worker_{pid}(int64_t _r_lo, int64_t _r_hi, void *_raw) {{\n\
+         \x20   const _PyrBilinCtx_{pid} *_c = (const _PyrBilinCtx_{pid} *)_raw;\n\
+         \x20   const uint8_t * restrict _src = _c->src;\n\
+         \x20   uint8_t * restrict _out = _c->out;\n\
+         \x20   const size_t _in_stride = (size_t)_c->iw * 3u;\n\
+         \x20   const size_t _out_stride = (size_t)_c->ow * 3u;\n\
+         \x20   const int64_t _ow = _c->ow;\n\
+         \x20   for (int64_t _oy = _r_lo; _oy < _r_hi; _oy++) {{\n\
+         \x20       const uint8_t * restrict _r0 = _src + (size_t)(2 * _oy) * _in_stride;\n\
+         \x20       const uint8_t * restrict _r1 = _r0 + _in_stride;\n\
+         \x20       uint8_t * restrict _dst = _out + (size_t)_oy * _out_stride;\n\
+         \x20       int64_t _ox = 0;\n\
+         #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))\n\
+         \x20       const __m256i _two = _mm256_set1_epi16(2);\n\
+         \x20       const __m128i _shuf = _mm_setr_epi8(0, 1, 2, 6, 7, 8, 12, 13, 14, -1, -1, -1, -1, -1, -1, -1);\n\
+         \x20       for (; _ox + 4 <= _ow; _ox += 3) {{\n\
+         \x20           const size_t _sx = (size_t)_ox * 6u;\n\
+         \x20           __m256i _r0a = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(_r0 + _sx)));\n\
+         \x20           __m256i _r0b = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(_r0 + _sx + 3u)));\n\
+         \x20           __m256i _r1a = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(_r1 + _sx)));\n\
+         \x20           __m256i _r1b = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)(_r1 + _sx + 3u)));\n\
+         \x20           __m256i _sum = _mm256_add_epi16(_mm256_add_epi16(_r0a, _r0b), _mm256_add_epi16(_r1a, _r1b));\n\
+         \x20           __m256i _avg = _mm256_srli_epi16(_mm256_add_epi16(_sum, _two), 2);\n\
+         \x20           __m128i _p8 = _mm_packus_epi16(_mm256_castsi256_si128(_avg), _mm256_extracti128_si256(_avg, 1));\n\
+         \x20           __m128i _res = _mm_shuffle_epi8(_p8, _shuf);\n\
+         \x20           uint8_t * restrict _d = _dst + (size_t)_ox * 3u;\n\
+         \x20           _mm_storel_epi64((__m128i *)_d, _res);\n\
+         \x20           _d[8] = (uint8_t)_mm_extract_epi8(_res, 8);\n\
+         \x20       }}\n\
+         #elif defined(__aarch64__)\n\
+         \x20       static const uint8_t _shuf_arr[16] = {{0, 1, 2, 6, 7, 8, 12, 13, 14, 0, 0, 0, 0, 0, 0, 0}};\n\
+         \x20       const uint8x16_t _shuf = vld1q_u8(_shuf_arr);\n\
+         \x20       for (; _ox + 4 <= _ow; _ox += 3) {{\n\
+         \x20           const size_t _sx = (size_t)_ox * 6u;\n\
+         \x20           uint8x16_t _r0a = vld1q_u8(_r0 + _sx);\n\
+         \x20           uint8x16_t _r0b = vld1q_u8(_r0 + _sx + 3u);\n\
+         \x20           uint8x16_t _r1a = vld1q_u8(_r1 + _sx);\n\
+         \x20           uint8x16_t _r1b = vld1q_u8(_r1 + _sx + 3u);\n\
+         \x20           uint16x8_t _slo = vaddq_u16(vaddl_u8(vget_low_u8(_r0a), vget_low_u8(_r0b)), vaddl_u8(vget_low_u8(_r1a), vget_low_u8(_r1b)));\n\
+         \x20           uint16x8_t _shi = vaddq_u16(vaddl_high_u8(_r0a, _r0b), vaddl_high_u8(_r1a, _r1b));\n\
+         \x20           uint8x16_t _p8 = vcombine_u8(vrshrn_n_u16(_slo, 2), vrshrn_n_u16(_shi, 2));\n\
+         \x20           uint8x16_t _res = vqtbl1q_u8(_p8, _shuf);\n\
+         \x20           uint8_t * restrict _d = _dst + (size_t)_ox * 3u;\n\
+         \x20           vst1_u8(_d, vget_low_u8(_res));\n\
+         \x20           _d[8] = vgetq_lane_u8(_res, 8);\n\
+         \x20       }}\n\
+         #endif\n\
+         \x20       for (; _ox < _ow; _ox++) {{\n\
+         \x20           const size_t _sx = (size_t)_ox * 6u;\n\
+         \x20           uint8_t * restrict _d = _dst + (size_t)_ox * 3u;\n\
+         \x20           for (size_t _ch = 0; _ch < 3u; _ch++) {{\n\
+         \x20               uint32_t _v = (uint32_t)_r0[_sx + _ch] + (uint32_t)_r0[_sx + 3u + _ch]\n\
+         \x20                             + (uint32_t)_r1[_sx + _ch] + (uint32_t)_r1[_sx + 3u + _ch];\n\
+         \x20               _d[_ch] = (uint8_t)((_v + 2u) >> 2);\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\n\
+         static void _pyr_bilin_q12_worker_{pid}(int64_t _r_lo, int64_t _r_hi, void *_raw) {{\n\
+         \x20   const _PyrBilinCtx_{pid} *_c = (const _PyrBilinCtx_{pid} *)_raw;\n\
+         \x20   const uint8_t * restrict _src = _c->src;\n\
+         \x20   uint8_t * restrict _out = _c->out;\n\
+         \x20   const int64_t _ih = _c->ih, _iw = _c->iw, _oh = _c->oh, _ow = _c->ow;\n\
+         \x20   const _PyrBilinXTab_{pid} * restrict _xtab = _c->xtab;\n\
+         \x20   const int64_t _max_y = (_ih - 1) * 4096;\n\
+         \x20   const size_t _in_stride = (size_t)_iw * 3u;\n\
+         \x20   const size_t _out_stride = (size_t)_ow * 3u;\n\
+         \x20   for (int64_t _oy = _r_lo; _oy < _r_hi; _oy++) {{\n\
+         \x20       int64_t _fy = ((2 * _oy + 1) * _ih * 2048) / _oh - 2048;\n\
+         \x20       if (_fy < 0) _fy = 0;\n\
+         \x20       if (_fy > _max_y) _fy = _max_y;\n\
+         \x20       int64_t _y0 = _fy >> 12;\n\
+         \x20       if (_y0 < 0) _y0 = 0;\n\
+         \x20       if (_y0 >= _ih) _y0 = _ih - 1;\n\
+         \x20       int64_t _y1 = _y0 + 1;\n\
+         \x20       if (_y1 >= _ih) _y1 = _ih - 1;\n\
+         \x20       const uint32_t _wy = (uint32_t)(_fy & 4095);\n\
+         \x20       const uint32_t _iwy = 4096u - _wy;\n\
+         \x20       const uint8_t * restrict _r0 = _src + (size_t)_y0 * _in_stride;\n\
+         \x20       const uint8_t * restrict _r1 = _src + (size_t)_y1 * _in_stride;\n\
+         \x20       uint8_t * restrict _dst = _out + (size_t)_oy * _out_stride;\n\
+         \x20       for (int64_t _ox = 0; _ox < _ow; _ox++) {{\n\
+         \x20           const size_t _o0 = (size_t)_xtab[_ox].x0 * 3u;\n\
+         \x20           const size_t _o1 = (size_t)_xtab[_ox].x1 * 3u;\n\
+         \x20           const uint32_t _wx = (uint32_t)_xtab[_ox].wx;\n\
+         \x20           const uint32_t _iwx = (uint32_t)_xtab[_ox].iwx;\n\
+         \x20           uint8_t * restrict _d = _dst + (size_t)_ox * 3u;\n\
+         \x20           for (size_t _ch = 0; _ch < 3u; _ch++) {{\n\
+         \x20               const uint32_t _top = (uint32_t)_r0[_o0 + _ch] * _iwx + (uint32_t)_r0[_o1 + _ch] * _wx;\n\
+         \x20               const uint32_t _bot = (uint32_t)_r1[_o0 + _ch] * _iwx + (uint32_t)_r1[_o1 + _ch] * _wx;\n\
+         \x20               const uint32_t _val = (_top * _iwy + _bot * _wy + 8388608u) >> 24;\n\
+         \x20               _d[_ch] = (uint8_t)(_val > 255u ? 255u : _val);\n\
+         \x20           }}\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+
+    let _ = writeln!(out, "{pad}/* Certified bilinear_resize_rgb_u8: exact 2x AVX2 u16 + Q12 DDA unsigned u32 */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(
+        out,
+        "{pad}    if (_pyr_d2_{src} != 3 || _pyr_d2_{dst} != 3 || {ih} < 1 || {iw} < 1 || {oh} < 1 || {ow} < 1) {{"
+    );
+    let _ = writeln!(out, "{pad}        /* runtime safety guard: invalid dims */");
+    let _ = writeln!(out, "{pad}    }} else if ({ih} == 2 * {oh} && {iw} == 2 * {ow}) {{");
+    let _ = writeln!(
+        out,
+        "{pad}        _PyrBilinCtx_{pid} _ctx = {{ _pyr_ptr_{src}, _pyr_ptr_{dst}, {ih}, {iw}, {oh}, {ow}, NULL }};"
+    );
+    if parallel {
+        let _ = writeln!(out, "{pad}        if ({oh} >= 32) {{");
+        let _ = writeln!(
+            out,
+            "{pad}            nytro_parallel_for(0, {oh}, 1, 1, _pyr_bilin2x_worker_{pid}, &_ctx);"
+        );
+        let _ = writeln!(out, "{pad}        }} else {{");
+        let _ = writeln!(out, "{pad}            _pyr_bilin2x_worker_{pid}(0, {oh}, &_ctx);");
+        let _ = writeln!(out, "{pad}        }}");
+    } else {
+        let _ = writeln!(out, "{pad}        _pyr_bilin2x_worker_{pid}(0, {oh}, &_ctx);");
+    }
+    let _ = writeln!(out, "{pad}    }} else {{");
+    let _ = writeln!(out, "{pad}        _PyrBilinXTab_{pid} _stack_x[4096];");
+    let _ = writeln!(
+        out,
+        "{pad}        _PyrBilinXTab_{pid} *_heap_x = ({ow} > 4096) ? (_PyrBilinXTab_{pid} *)malloc((size_t){ow} * sizeof(_PyrBilinXTab_{pid})) : NULL;"
+    );
+    let _ = writeln!(
+        out,
+        "{pad}        _PyrBilinXTab_{pid} *_xtab = ({ow} > 4096) ? _heap_x : _stack_x;"
+    );
+    let _ = writeln!(out, "{pad}        if (_xtab != NULL) {{");
+    let _ = writeln!(out, "{pad}            const int64_t _max_x = ({iw} - 1) * 4096;");
+    let _ = writeln!(out, "{pad}            for (int64_t _ox = 0; _ox < {ow}; _ox++) {{");
+    let _ = writeln!(
+        out,
+        "{pad}                int64_t _fx = ((2 * _ox + 1) * {iw} * 2048) / {ow} - 2048;"
+    );
+    let _ = writeln!(out, "{pad}                if (_fx < 0) _fx = 0;");
+    let _ = writeln!(out, "{pad}                if (_fx > _max_x) _fx = _max_x;");
+    let _ = writeln!(out, "{pad}                int64_t _x0 = _fx >> 12;");
+    let _ = writeln!(out, "{pad}                if (_x0 < 0) _x0 = 0;");
+    let _ = writeln!(out, "{pad}                if (_x0 >= {iw}) _x0 = {iw} - 1;");
+    let _ = writeln!(out, "{pad}                int64_t _x1 = _x0 + 1;");
+    let _ = writeln!(out, "{pad}                if (_x1 >= {iw}) _x1 = {iw} - 1;");
+    let _ = writeln!(out, "{pad}                int64_t _wx = _fx & 4095;");
+    let _ = writeln!(out, "{pad}                _xtab[_ox].x0 = (int32_t)_x0;");
+    let _ = writeln!(out, "{pad}                _xtab[_ox].x1 = (int32_t)_x1;");
+    let _ = writeln!(out, "{pad}                _xtab[_ox].wx = (uint16_t)_wx;");
+    let _ = writeln!(out, "{pad}                _xtab[_ox].iwx = (uint16_t)(4096 - _wx);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(
+        out,
+        "{pad}            _PyrBilinCtx_{pid} _ctx = {{ _pyr_ptr_{src}, _pyr_ptr_{dst}, {ih}, {iw}, {oh}, {ow}, _xtab }};"
+    );
+    if parallel {
+        let _ = writeln!(out, "{pad}            if ({oh} >= 32) {{");
+        let _ = writeln!(
+            out,
+            "{pad}                nytro_parallel_for(0, {oh}, 1, 1, _pyr_bilin_q12_worker_{pid}, &_ctx);"
+        );
+        let _ = writeln!(out, "{pad}            }} else {{");
+        let _ = writeln!(out, "{pad}                _pyr_bilin_q12_worker_{pid}(0, {oh}, &_ctx);");
+        let _ = writeln!(out, "{pad}            }}");
+    } else {
+        let _ = writeln!(out, "{pad}            _pyr_bilin_q12_worker_{pid}(0, {oh}, &_ctx);");
+    }
+    let _ = writeln!(out, "{pad}            if (_heap_x != NULL) free(_heap_x);");
+    let _ = writeln!(out, "{pad}        }} else {{");
+    let _ = writeln!(out, "{pad}            /* exact scalar fallback on allocation failure */");
+    let _ = writeln!(out, "{pad}            const int64_t _max_y = ({ih} - 1) * 4096;");
+    let _ = writeln!(out, "{pad}            const int64_t _max_x = ({iw} - 1) * 4096;");
+    let _ = writeln!(out, "{pad}            for (int64_t _oy = 0; _oy < {oh}; _oy++) {{");
+    let _ = writeln!(out, "{pad}                int64_t _fy = ((2 * _oy + 1) * {ih} * 2048) / {oh} - 2048;");
+    let _ = writeln!(out, "{pad}                if (_fy < 0) _fy = 0;");
+    let _ = writeln!(out, "{pad}                if (_fy > _max_y) _fy = _max_y;");
+    let _ = writeln!(out, "{pad}                int64_t _y0 = _fy >> 12;");
+    let _ = writeln!(out, "{pad}                if (_y0 < 0) _y0 = 0;");
+    let _ = writeln!(out, "{pad}                if (_y0 >= {ih}) _y0 = {ih} - 1;");
+    let _ = writeln!(out, "{pad}                int64_t _y1 = _y0 + 1;");
+    let _ = writeln!(out, "{pad}                if (_y1 >= {ih}) _y1 = {ih} - 1;");
+    let _ = writeln!(out, "{pad}                const uint32_t _wy = (uint32_t)(_fy & 4095);");
+    let _ = writeln!(out, "{pad}                const uint32_t _iwy = 4096u - _wy;");
+    let _ = writeln!(out, "{pad}                for (int64_t _ox = 0; _ox < {ow}; _ox++) {{");
+    let _ = writeln!(out, "{pad}                    int64_t _fx = ((2 * _ox + 1) * {iw} * 2048) / {ow} - 2048;");
+    let _ = writeln!(out, "{pad}                    if (_fx < 0) _fx = 0;");
+    let _ = writeln!(out, "{pad}                    if (_fx > _max_x) _fx = _max_x;");
+    let _ = writeln!(out, "{pad}                    int64_t _x0 = _fx >> 12;");
+    let _ = writeln!(out, "{pad}                    if (_x0 < 0) _x0 = 0;");
+    let _ = writeln!(out, "{pad}                    if (_x0 >= {iw}) _x0 = {iw} - 1;");
+    let _ = writeln!(out, "{pad}                    int64_t _x1 = _x0 + 1;");
+    let _ = writeln!(out, "{pad}                    if (_x1 >= {iw}) _x1 = {iw} - 1;");
+    let _ = writeln!(out, "{pad}                    const uint32_t _wx = (uint32_t)(_fx & 4095);");
+    let _ = writeln!(out, "{pad}                    const uint32_t _iwx = 4096u - _wx;");
+    let _ = writeln!(out, "{pad}                    for (size_t _ch = 0; _ch < 3u; _ch++) {{");
+    let _ = writeln!(out, "{pad}                        const uint32_t _p00 = (uint32_t)_pyr_ptr_{src}[((size_t)_y0 * _pyr_d1_{src} + (size_t)_x0) * 3u + _ch];");
+    let _ = writeln!(out, "{pad}                        const uint32_t _p01 = (uint32_t)_pyr_ptr_{src}[((size_t)_y0 * _pyr_d1_{src} + (size_t)_x1) * 3u + _ch];");
+    let _ = writeln!(out, "{pad}                        const uint32_t _p10 = (uint32_t)_pyr_ptr_{src}[((size_t)_y1 * _pyr_d1_{src} + (size_t)_x0) * 3u + _ch];");
+    let _ = writeln!(out, "{pad}                        const uint32_t _p11 = (uint32_t)_pyr_ptr_{src}[((size_t)_y1 * _pyr_d1_{src} + (size_t)_x1) * 3u + _ch];");
+    let _ = writeln!(out, "{pad}                        const uint32_t _top = _p00 * _iwx + _p01 * _wx;");
+    let _ = writeln!(out, "{pad}                        const uint32_t _bot = _p10 * _iwx + _p11 * _wx;");
+    let _ = writeln!(out, "{pad}                        const uint32_t _val = (_top * _iwy + _bot * _wy + 8388608u) >> 24;");
+    let _ = writeln!(out, "{pad}                        _pyr_ptr_{dst}[((size_t)_oy * _pyr_d1_{dst} + (size_t)_ox) * 3u + _ch] = (uint8_t)(_val > 255u ? 255u : _val);");
+    let _ = writeln!(out, "{pad}                    }}");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyvir::{Function, Param, Span};
+
+    fn sp() -> Span {
+        Span::new(1, 1)
+    }
+
+    #[test]
+    fn emits_pyr_avx2_tanhf_and_elemwise_grpo_vector_loop() {
+        let module = Module {
+            name: "test_mod".to_string(),
+            structs: vec![],
+            functions: vec![
+                Function {
+                    name: "gelu_tanh_f32".to_string(),
+                    params: vec![
+                        Param { name: "x".to_string(), ty: Ty::Slice(ElemTy::F32), is_secret: false, span: sp() },
+                        Param { name: "out".to_string(), ty: Ty::MutSlice(ElemTy::F32), is_secret: false, span: sp() },
+                    ],
+                    ret_ty: Ty::I64,
+                    ret_tuple: vec![],
+                    struct_params: vec![],
+                    ret_struct: None,
+                    requires: vec![],
+                    ensures: vec![],
+                    body: vec![
+                        Stmt::ForRange {
+                            var: "i".to_string(),
+                            start: Expr::Int(0, sp()),
+                            end: Expr::Call {
+                                name: "len".to_string(),
+                                args: vec![Expr::Var("x".to_string(), sp())],
+                                span: sp(),
+                            },
+                            step: None,
+                            parallel: false,
+                            body: vec![
+                                Stmt::Let {
+                                    name: "v".to_string(),
+                                    ty: Some(Ty::F32),
+                                    value: Expr::Index {
+                                        buf: "x".to_string(),
+                                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                                        span: sp(),
+                                    },
+                                    span: sp(),
+                                },
+                                Stmt::IndexAssign {
+                                    buf: "out".to_string(),
+                                    index: Expr::Var("i".to_string(), sp()),
+                                    value: Expr::Call {
+                                        name: "tanh".to_string(),
+                                        args: vec![Expr::Var("v".to_string(), sp())],
+                                        span: sp(),
+                                    },
+                                    span: sp(),
+                                },
+                            ],
+                            span: sp(),
+                        },
+                        Stmt::Return(Some(Expr::Int(1, sp())), sp()),
+                    ],
+                    span: sp(),
+                },
+                Function {
+                    name: "grpo_clamp_exp".to_string(),
+                    params: vec![
+                        Param { name: "p".to_string(), ty: Ty::Slice(ElemTy::F32), is_secret: false, span: sp() },
+                        Param { name: "o".to_string(), ty: Ty::Slice(ElemTy::F32), is_secret: false, span: sp() },
+                        Param { name: "out".to_string(), ty: Ty::MutSlice(ElemTy::F32), is_secret: false, span: sp() },
+                    ],
+                    ret_ty: Ty::I64,
+                    ret_tuple: vec![],
+                    struct_params: vec![],
+                    ret_struct: None,
+                    requires: vec![],
+                    ensures: vec![],
+                    body: vec![
+                        Stmt::ForRange {
+                            var: "i".to_string(),
+                            start: Expr::Int(0, sp()),
+                            end: Expr::Call {
+                                name: "len".to_string(),
+                                args: vec![Expr::Var("p".to_string(), sp())],
+                                span: sp(),
+                            },
+                            step: None,
+                            parallel: false,
+                            body: vec![
+                                Stmt::Let {
+                                    name: "d_pol".to_string(),
+                                    ty: Some(Ty::F32),
+                                    value: Expr::Call {
+                                        name: "min".to_string(),
+                                        args: vec![
+                                            Expr::Call {
+                                                name: "max".to_string(),
+                                                args: vec![
+                                                    Expr::BinOp {
+                                                        op: BinOp::Sub,
+                                                        lhs: Box::new(Expr::Index {
+                                                            buf: "p".to_string(),
+                                                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                                                            span: sp(),
+                                                        }),
+                                                        rhs: Box::new(Expr::Index {
+                                                            buf: "o".to_string(),
+                                                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                                                            span: sp(),
+                                                        }),
+                                                        span: sp(),
+                                                    },
+                                                    Expr::Call {
+                                                        name: "f32".to_string(),
+                                                        args: vec![Expr::UnaryOp {
+                                                            op: UnaryOp::Neg,
+                                                            expr: Box::new(Expr::Float(20.0, sp())),
+                                                            span: sp(),
+                                                        }],
+                                                        span: sp(),
+                                                    },
+                                                ],
+                                                span: sp(),
+                                            },
+                                            Expr::Call {
+                                                name: "f32".to_string(),
+                                                args: vec![Expr::Float(20.0, sp())],
+                                                span: sp(),
+                                            },
+                                        ],
+                                        span: sp(),
+                                    },
+                                    span: sp(),
+                                },
+                                Stmt::IndexAssign {
+                                    buf: "out".to_string(),
+                                    index: Expr::Var("i".to_string(), sp()),
+                                    value: Expr::Call {
+                                        name: "exp".to_string(),
+                                        args: vec![Expr::Var("d_pol".to_string(), sp())],
+                                        span: sp(),
+                                    },
+                                    span: sp(),
+                                },
+                            ],
+                            span: sp(),
+                        },
+                        Stmt::Return(Some(Expr::Int(1, sp())), sp()),
+                    ],
+                    span: sp(),
+                },
+            ],
+        };
+        let mut types = HashMap::new();
+        let mut f1 = HashMap::new();
+        f1.insert("x".to_string(), Ty::Slice(ElemTy::F32));
+        f1.insert("out".to_string(), Ty::MutSlice(ElemTy::F32));
+        f1.insert("i".to_string(), Ty::I64);
+        f1.insert("v".to_string(), Ty::F32);
+        types.insert("gelu_tanh_f32".to_string(), f1);
+        let mut f2 = HashMap::new();
+        f2.insert("p".to_string(), Ty::Slice(ElemTy::F32));
+        f2.insert("o".to_string(), Ty::Slice(ElemTy::F32));
+        f2.insert("out".to_string(), Ty::MutSlice(ElemTy::F32));
+        f2.insert("i".to_string(), Ty::I64);
+        f2.insert("d_pol".to_string(), Ty::F32);
+        types.insert("grpo_clamp_exp".to_string(), f2);
+        let simd = HashSet::new();
+        let c = emit_c_kernels_module(&module, &types, &simd);
+        assert!(c.contains("static inline __m256 pyr_avx2_tanhf(__m256 x)"));
+        assert!(c.contains("pyr_avx2_tanhf(_v_v)"));
+        assert!(c.contains("_mm256_min_ps(_mm256_max_ps("));
+        assert!(c.contains("pyr_avx2_expf(_v_d_pol)"));
+        assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
+    }
+
+    #[test]
+    fn emits_pyr_avx2_expf_for_2d_row_softmax_prange() {
+        let module = Module {
+            name: "test_softmax_2d".to_string(),
+            structs: vec![],
+            functions: vec![Function {
+                name: "stdlib_row_softmax_2d_f32".to_string(),
+                params: vec![
+                    Param { name: "x".to_string(), ty: Ty::Slice2D(ElemTy::F32), is_secret: false, span: sp() },
+                    Param { name: "out".to_string(), ty: Ty::MutSlice2D(ElemTy::F32), is_secret: false, span: sp() },
+                ],
+                ret_ty: Ty::I64,
+                ret_tuple: vec![],
+                struct_params: vec![],
+                ret_struct: None,
+                requires: vec![],
+                ensures: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "n_rows".to_string(),
+                        ty: Some(Ty::I64),
+                        value: Expr::Rows("x".to_string(), sp()),
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "n_cols".to_string(),
+                        ty: Some(Ty::I64),
+                        value: Expr::Cols("x".to_string(), sp()),
+                        span: sp(),
+                    },
+                    Stmt::ForRange {
+                        var: "r".to_string(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Var("n_rows".to_string(), sp()),
+                        step: None,
+                        parallel: true,
+                        body: vec![
+                            Stmt::Let {
+                                name: "mx".to_string(),
+                                ty: Some(Ty::F32),
+                                value: Expr::Index2D {
+                                    buf: "x".to_string(),
+                                    row: Box::new(Expr::Var("r".to_string(), sp())),
+                                    col: Box::new(Expr::Int(0, sp())),
+                                    span: sp(),
+                                },
+                                span: sp(),
+                            },
+                            Stmt::ForRange {
+                                var: "c".to_string(),
+                                start: Expr::Int(1, sp()),
+                                end: Expr::Var("n_cols".to_string(), sp()),
+                                step: None,
+                                parallel: false,
+                                body: vec![
+                                    Stmt::Let {
+                                        name: "v".to_string(),
+                                        ty: Some(Ty::F32),
+                                        value: Expr::Index2D {
+                                            buf: "x".to_string(),
+                                            row: Box::new(Expr::Var("r".to_string(), sp())),
+                                            col: Box::new(Expr::Var("c".to_string(), sp())),
+                                            span: sp(),
+                                        },
+                                        span: sp(),
+                                    },
+                                    Stmt::If {
+                                        cond: Expr::BinOp {
+                                            op: BinOp::Gt,
+                                            lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                                            rhs: Box::new(Expr::Var("mx".to_string(), sp())),
+                                            span: sp(),
+                                        },
+                                        then_body: vec![Stmt::Let {
+                                            name: "mx".to_string(),
+                                            ty: None,
+                                            value: Expr::Var("v".to_string(), sp()),
+                                            span: sp(),
+                                        }],
+                                        else_body: vec![],
+                                        span: sp(),
+                                    },
+                                ],
+                                span: sp(),
+                            },
+                            Stmt::Let {
+                                name: "se".to_string(),
+                                ty: Some(Ty::F32),
+                                value: Expr::Call {
+                                    name: "f32".to_string(),
+                                    args: vec![Expr::Float(0.0, sp())],
+                                    span: sp(),
+                                },
+                                span: sp(),
+                            },
+                            Stmt::ForRange {
+                                var: "c".to_string(),
+                                start: Expr::Int(0, sp()),
+                                end: Expr::Var("n_cols".to_string(), sp()),
+                                step: None,
+                                parallel: false,
+                                body: vec![
+                                    Stmt::Let {
+                                        name: "e".to_string(),
+                                        ty: Some(Ty::F32),
+                                        value: Expr::Call {
+                                            name: "exp".to_string(),
+                                            args: vec![Expr::BinOp {
+                                                op: BinOp::Sub,
+                                                lhs: Box::new(Expr::Index2D {
+                                                    buf: "x".to_string(),
+                                                    row: Box::new(Expr::Var("r".to_string(), sp())),
+                                                    col: Box::new(Expr::Var("c".to_string(), sp())),
+                                                    span: sp(),
+                                                }),
+                                                rhs: Box::new(Expr::Var("mx".to_string(), sp())),
+                                                span: sp(),
+                                            }],
+                                            span: sp(),
+                                        },
+                                        span: sp(),
+                                    },
+                                    Stmt::Index2DAssign {
+                                        buf: "out".to_string(),
+                                        row: Expr::Var("r".to_string(), sp()),
+                                        col: Expr::Var("c".to_string(), sp()),
+                                        value: Expr::Var("e".to_string(), sp()),
+                                        span: sp(),
+                                    },
+                                    Stmt::AugAssign {
+                                        name: "se".to_string(),
+                                        op: BinOp::Add,
+                                        value: Expr::Var("e".to_string(), sp()),
+                                        span: sp(),
+                                    },
+                                ],
+                                span: sp(),
+                            },
+                            Stmt::Let {
+                                name: "inv".to_string(),
+                                ty: Some(Ty::F32),
+                                value: Expr::BinOp {
+                                    op: BinOp::Div,
+                                    lhs: Box::new(Expr::Call {
+                                        name: "f32".to_string(),
+                                        args: vec![Expr::Float(1.0, sp())],
+                                        span: sp(),
+                                    }),
+                                    rhs: Box::new(Expr::Var("se".to_string(), sp())),
+                                    span: sp(),
+                                },
+                                span: sp(),
+                            },
+                            Stmt::ForRange {
+                                var: "c".to_string(),
+                                start: Expr::Int(0, sp()),
+                                end: Expr::Var("n_cols".to_string(), sp()),
+                                step: None,
+                                parallel: false,
+                                body: vec![Stmt::Index2DAssign {
+                                    buf: "out".to_string(),
+                                    row: Expr::Var("r".to_string(), sp()),
+                                    col: Expr::Var("c".to_string(), sp()),
+                                    value: Expr::BinOp {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(Expr::Index2D {
+                                            buf: "out".to_string(),
+                                            row: Box::new(Expr::Var("r".to_string(), sp())),
+                                            col: Box::new(Expr::Var("c".to_string(), sp())),
+                                            span: sp(),
+                                        }),
+                                        rhs: Box::new(Expr::Var("inv".to_string(), sp())),
+                                        span: sp(),
+                                    },
+                                    span: sp(),
+                                }],
+                                span: sp(),
+                            },
+                        ],
+                        span: sp(),
+                    },
+                    Stmt::Return(Some(Expr::Var("n_rows".to_string(), sp())), sp()),
+                ],
+                span: sp(),
+            }],
+        };
+        let mut f = HashMap::new();
+        f.insert("x".to_string(), Ty::Slice2D(ElemTy::F32));
+        f.insert("out".to_string(), Ty::MutSlice2D(ElemTy::F32));
+        f.insert("n_rows".to_string(), Ty::I64);
+        f.insert("n_cols".to_string(), Ty::I64);
+        f.insert("r".to_string(), Ty::I64);
+        f.insert("c".to_string(), Ty::I64);
+        f.insert("mx".to_string(), Ty::F32);
+        f.insert("v".to_string(), Ty::F32);
+        f.insert("se".to_string(), Ty::F32);
+        f.insert("e".to_string(), Ty::F32);
+        f.insert("inv".to_string(), Ty::F32);
+        let mut types = HashMap::new();
+        types.insert("stdlib_row_softmax_2d_f32".to_string(), f);
+        let c = emit_c_kernels_module(&module, &types, &HashSet::new());
+        assert!(c.contains("_mm256_max_ps(_vmx0, _mm256_loadu_ps(_xr"));
+        assert!(c.contains("pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr"));
+        assert!(c.contains("_mm256_mul_ps(_v0, _vinv)"));
+        assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
+        assert!(c.contains("nytro_parallel_for(_ps, _pe, 1, 1,"));
+    }
+
+    #[test]
+    fn emits_branchless_avx2_log10_clamp_f32_and_rejects_mismatched_fallback() {
+        let make_body = |outer_fallback: Expr| {
+            vec![
+                Stmt::Let {
+                    name: "v".to_string(),
+                    ty: Some(Ty::F32),
+                    value: Expr::Index {
+                        buf: "x".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Gt,
+                        lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                        rhs: Box::new(Expr::Float(0.0, sp())),
+                        span: sp(),
+                    },
+                    then_body: vec![Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Gt,
+                            lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                            rhs: Box::new(Expr::Var("min_val".to_string(), sp())),
+                            span: sp(),
+                        },
+                        then_body: vec![Stmt::IndexAssign {
+                            buf: "out".to_string(),
+                            index: Expr::Var("i".to_string(), sp()),
+                            value: Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Call {
+                                    name: "log".to_string(),
+                                    args: vec![Expr::Var("v".to_string(), sp())],
+                                    span: sp(),
+                                }),
+                                rhs: Box::new(Expr::Var("inv_ln10".to_string(), sp())),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        }],
+                        else_body: vec![Stmt::IndexAssign {
+                            buf: "out".to_string(),
+                            index: Expr::Var("i".to_string(), sp()),
+                            value: Expr::Var("log_min".to_string(), sp()),
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    }],
+                    else_body: vec![Stmt::IndexAssign {
+                        buf: "out".to_string(),
+                        index: Expr::Var("i".to_string(), sp()),
+                        value: outer_fallback,
+                        span: sp(),
+                    }],
+                    span: sp(),
+                },
+            ]
+        };
+
+        let mut f = HashMap::new();
+        f.insert("x".to_string(), Ty::Slice(ElemTy::F32));
+        f.insert("out".to_string(), Ty::MutSlice(ElemTy::F32));
+        f.insert("min_val".to_string(), Ty::F32);
+        f.insert("inv_ln10".to_string(), Ty::F32);
+        f.insert("log_min".to_string(), Ty::F32);
+        f.insert("other_min".to_string(), Ty::F32);
+        f.insert("n".to_string(), Ty::I64);
+        f.insert("i".to_string(), Ty::I64);
+        f.insert("v".to_string(), Ty::F32);
+
+        let module = Module {
+            name: "test_log10_clamp".to_string(),
+            structs: vec![],
+            functions: vec![Function {
+                name: "stdlib_log10_clamp_f32".to_string(),
+                params: vec![
+                    Param { name: "x".to_string(), ty: Ty::Slice(ElemTy::F32), is_secret: false, span: sp() },
+                    Param { name: "out".to_string(), ty: Ty::MutSlice(ElemTy::F32), is_secret: false, span: sp() },
+                    Param { name: "min_val".to_string(), ty: Ty::F32, is_secret: false, span: sp() },
+                ],
+                ret_ty: Ty::I64,
+                ret_tuple: vec![],
+                struct_params: vec![],
+                ret_struct: None,
+                requires: vec![],
+                ensures: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "n".to_string(),
+                        ty: Some(Ty::I64),
+                        value: Expr::Call {
+                            name: "len".to_string(),
+                            args: vec![Expr::Var("x".to_string(), sp())],
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "inv_ln10".to_string(),
+                        ty: Some(Ty::F32),
+                        value: Expr::Call {
+                            name: "f32".to_string(),
+                            args: vec![Expr::Float(0.4342944819032518, sp())],
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "log_min".to_string(),
+                        ty: Some(Ty::F32),
+                        value: Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::Call {
+                                name: "log".to_string(),
+                                args: vec![Expr::Var("min_val".to_string(), sp())],
+                                span: sp(),
+                            }),
+                            rhs: Box::new(Expr::Var("inv_ln10".to_string(), sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::ForRange {
+                        var: "i".to_string(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Var("n".to_string(), sp()),
+                        step: None,
+                        parallel: true,
+                        body: make_body(Expr::Var("log_min".to_string(), sp())),
+                        span: sp(),
+                    },
+                    Stmt::Return(Some(Expr::Var("n".to_string(), sp())), sp()),
+                ],
+                span: sp(),
+            }],
+        };
+
+        let mut types = HashMap::new();
+        types.insert("stdlib_log10_clamp_f32".to_string(), f.clone());
+        let c = emit_c_kernels_module(&module, &types, &HashSet::new());
+        assert!(c.contains("pyr_avx2_logf(_safe)"), "expected pyr_avx2_logf(_safe) in:\n{c}");
+        assert!(c.contains("_mm256_blendv_ps(_v_fallback, _mm256_mul_ps(pyr_avx2_logf(_safe), _v_c), _m_keep)"));
+        assert!(c.contains("_CMP_GT_OQ"));
+        assert!(c.contains("_mm256_max_ps(_v, _v_min)"));
+        assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
+
+        let mut out_bad = String::new();
+        let bad_body = make_body(Expr::Var("other_min".to_string(), sp()));
+        assert!(!try_emit_avx2_f32_elemwise_loop(
+            &mut out_bad,
+            "i",
+            "0",
+            "n",
+            &bad_body,
+            &f,
+            4,
+        ));
+        assert!(out_bad.is_empty());
+    }
+
+    #[test]
+    fn emits_avx2_cosine_sim_f32_and_rejects_perturbed_body() {
+        let make_body = |nb_rhs: Expr| {
+            vec![
+                Stmt::Let {
+                    name: "ai".to_string(),
+                    ty: Some(Ty::F64),
+                    value: Expr::Call {
+                        name: "f64".to_string(),
+                        args: vec![Expr::Index {
+                            buf: "a".to_string(),
+                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "bi".to_string(),
+                    ty: Some(Ty::F64),
+                    value: Expr::Call {
+                        name: "f64".to_string(),
+                        args: vec![Expr::Index {
+                            buf: "b".to_string(),
+                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::AugAssign {
+                    name: "dot".to_string(),
+                    op: BinOp::Add,
+                    value: Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var("ai".to_string(), sp())),
+                        rhs: Box::new(Expr::Var("bi".to_string(), sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::AugAssign {
+                    name: "na".to_string(),
+                    op: BinOp::Add,
+                    value: Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var("ai".to_string(), sp())),
+                        rhs: Box::new(Expr::Var("ai".to_string(), sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::AugAssign {
+                    name: "nb".to_string(),
+                    op: BinOp::Add,
+                    value: Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var("bi".to_string(), sp())),
+                        rhs: Box::new(nb_rhs),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+            ]
+        };
+
+        let mut f = HashMap::new();
+        f.insert("a".to_string(), Ty::Slice(ElemTy::F32));
+        f.insert("b".to_string(), Ty::Slice(ElemTy::F32));
+        f.insert("n".to_string(), Ty::I64);
+        f.insert("i".to_string(), Ty::I64);
+        f.insert("ai".to_string(), Ty::F64);
+        f.insert("bi".to_string(), Ty::F64);
+        f.insert("dot".to_string(), Ty::F64);
+        f.insert("na".to_string(), Ty::F64);
+        f.insert("nb".to_string(), Ty::F64);
+
+        let module = Module {
+            name: "test_cosine_sim".to_string(),
+            structs: vec![],
+            functions: vec![Function {
+                name: "stdlib_cosine_sim_f32".to_string(),
+                params: vec![
+                    Param { name: "a".to_string(), ty: Ty::Slice(ElemTy::F32), is_secret: false, span: sp() },
+                    Param { name: "b".to_string(), ty: Ty::Slice(ElemTy::F32), is_secret: false, span: sp() },
+                ],
+                ret_ty: Ty::F64,
+                ret_tuple: vec![],
+                struct_params: vec![],
+                ret_struct: None,
+                requires: vec![],
+                ensures: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "n".to_string(),
+                        ty: Some(Ty::I64),
+                        value: Expr::Call {
+                            name: "len".to_string(),
+                            args: vec![Expr::Var("a".to_string(), sp())],
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::Let { name: "dot".to_string(), ty: Some(Ty::F64), value: Expr::Float(0.0, sp()), span: sp() },
+                    Stmt::Let { name: "na".to_string(), ty: Some(Ty::F64), value: Expr::Float(0.0, sp()), span: sp() },
+                    Stmt::Let { name: "nb".to_string(), ty: Some(Ty::F64), value: Expr::Float(0.0, sp()), span: sp() },
+                    Stmt::ForRange {
+                        var: "i".to_string(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Var("n".to_string(), sp()),
+                        step: None,
+                        parallel: false,
+                        body: make_body(Expr::Var("bi".to_string(), sp())),
+                        span: sp(),
+                    },
+                    Stmt::Return(Some(Expr::Var("dot".to_string(), sp())), sp()),
+                ],
+                span: sp(),
+            }],
+        };
+
+        let mut types = HashMap::new();
+        types.insert("stdlib_cosine_sim_f32".to_string(), f.clone());
+        let c = emit_c_kernels_module(&module, &types, &HashSet::new());
+        assert!(c.contains("_mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_a"));
+        assert!(c.contains("_mm256_fmadd_pd(_a0, _b0, _d0)"));
+        assert!(c.contains("_mm256_fmadd_pd(_a1, _b1, _d1)"));
+        assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
+
+        let mut bad_out = String::new();
+        assert!(!try_emit_avx2_cosine_sim_f32_loop(
+            &mut bad_out,
+            "i",
+            "0",
+            "n",
+            &make_body(Expr::Var("ai".to_string(), sp())),
+            &f,
+            4,
+        ));
+        assert!(bad_out.is_empty());
+    }
+
+    #[test]
+    fn emits_avx2_shifted_variance_f64_and_rejects_perturbed_loops() {
+        let mut f = HashMap::new();
+        f.insert("x".to_string(), Ty::Slice(ElemTy::F64));
+        f.insert("n".to_string(), Ty::I64);
+        f.insert("i".to_string(), Ty::I64);
+        f.insert("s".to_string(), Ty::F64);
+        f.insert("mean".to_string(), Ty::F64);
+        f.insert("d".to_string(), Ty::F64);
+        f.insert("ss".to_string(), Ty::F64);
+
+        let module = Module {
+            name: "test_shifted_var".to_string(),
+            structs: vec![],
+            functions: vec![Function {
+                name: "stdlib_shifted_variance_f64".to_string(),
+                params: vec![Param {
+                    name: "x".to_string(),
+                    ty: Ty::Slice(ElemTy::F64),
+                    is_secret: false,
+                    span: sp(),
+                }],
+                ret_ty: Ty::F64,
+                ret_tuple: vec![],
+                struct_params: vec![],
+                ret_struct: None,
+                requires: vec![],
+                ensures: vec![],
+                body: vec![
+                    Stmt::Let {
+                        name: "n".to_string(),
+                        ty: Some(Ty::I64),
+                        value: Expr::Call {
+                            name: "len".to_string(),
+                            args: vec![Expr::Var("x".to_string(), sp())],
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::Let { name: "s".to_string(), ty: Some(Ty::F64), value: Expr::Float(0.0, sp()), span: sp() },
+                    Stmt::ForRange {
+                        var: "i".to_string(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Var("n".to_string(), sp()),
+                        step: None,
+                        parallel: false,
+                        body: vec![Stmt::AugAssign {
+                            name: "s".to_string(),
+                            op: BinOp::Add,
+                            value: Expr::Index {
+                                buf: "x".to_string(),
+                                index: Box::new(Expr::Var("i".to_string(), sp())),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "mean".to_string(),
+                        ty: Some(Ty::F64),
+                        value: Expr::BinOp {
+                            op: BinOp::Div,
+                            lhs: Box::new(Expr::Var("s".to_string(), sp())),
+                            rhs: Box::new(Expr::Call {
+                                name: "f64".to_string(),
+                                args: vec![Expr::Var("n".to_string(), sp())],
+                                span: sp(),
+                            }),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::Let { name: "ss".to_string(), ty: Some(Ty::F64), value: Expr::Float(0.0, sp()), span: sp() },
+                    Stmt::ForRange {
+                        var: "i".to_string(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Var("n".to_string(), sp()),
+                        step: None,
+                        parallel: false,
+                        body: vec![
+                            Stmt::Let {
+                                name: "d".to_string(),
+                                ty: Some(Ty::F64),
+                                value: Expr::BinOp {
+                                    op: BinOp::Sub,
+                                    lhs: Box::new(Expr::Index {
+                                        buf: "x".to_string(),
+                                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                                        span: sp(),
+                                    }),
+                                    rhs: Box::new(Expr::Var("mean".to_string(), sp())),
+                                    span: sp(),
+                                },
+                                span: sp(),
+                            },
+                            Stmt::AugAssign {
+                                name: "ss".to_string(),
+                                op: BinOp::Add,
+                                value: Expr::BinOp {
+                                    op: BinOp::Mul,
+                                    lhs: Box::new(Expr::Var("d".to_string(), sp())),
+                                    rhs: Box::new(Expr::Var("d".to_string(), sp())),
+                                    span: sp(),
+                                },
+                                span: sp(),
+                            },
+                        ],
+                        span: sp(),
+                    },
+                    Stmt::Return(Some(Expr::Var("ss".to_string(), sp())), sp()),
+                ],
+                span: sp(),
+            }],
+        };
+
+        let mut types = HashMap::new();
+        types.insert("stdlib_shifted_variance_f64".to_string(), f.clone());
+        let c = emit_c_kernels_module(&module, &types, &HashSet::new());
+        assert!(c.contains("AVX2 4x-accumulated f64 sum reduction"));
+        assert!(c.contains("AVX2+FMA 4x-accumulated f64 sum-of-squared-deviations reduction"));
+        assert!(c.contains("_mm256_fmadd_pd(_d0, _d0, _ss0)"));
+        assert!(c.contains("_mm256_add_pd(_s3, _mm256_loadu_pd") || c.contains("_s3 = _mm256_add_pd(_s3, _mm256_loadu_pd"));
+        assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
+
+        // Negative: subtraction instead of addition in sum loop must be rejected.
+        let mut bad_sum = String::new();
+        let bad_sum_body = vec![Stmt::AugAssign {
+            name: "s".to_string(),
+            op: BinOp::Sub,
+            value: Expr::Index {
+                buf: "x".to_string(),
+                index: Box::new(Expr::Var("i".to_string(), sp())),
+                span: sp(),
+            },
+            span: sp(),
+        }];
+        assert!(!try_emit_avx2_f64_sum_loop(&mut bad_sum, "i", "0", "n", &bad_sum_body, &f, 4));
+        assert!(bad_sum.is_empty());
+
+        // Negative: loop-variant mean in sum_sq_diff must be rejected.
+        let mut bad_ss = String::new();
+        let bad_ss_body = vec![
+            Stmt::Let {
+                name: "d".to_string(),
+                ty: Some(Ty::F64),
+                value: Expr::BinOp {
+                    op: BinOp::Sub,
+                    lhs: Box::new(Expr::Index {
+                        buf: "x".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    }),
+                    rhs: Box::new(Expr::Index {
+                        buf: "x".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    }),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::AugAssign {
+                name: "ss".to_string(),
+                op: BinOp::Add,
+                value: Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var("d".to_string(), sp())),
+                    rhs: Box::new(Expr::Var("d".to_string(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+        ];
+        assert!(!try_emit_avx2_f64_sum_sq_diff_loop(&mut bad_ss, "i", "0", "n", &bad_ss_body, &f, 4));
+        assert!(bad_ss.is_empty());
+    }
+
+    #[test]
+    fn emits_bilinear_resize_rgb_u8_exact_2x_and_q12_dda_and_rejects_perturbed_const() {
+        let make_axis = |idx: &str, in_d: &str, out_d: &str, max_v: &str, f_v: &str, p0: &str, p1: &str, w: &str, iw: &str, bit_mask: i64| {
+            vec![
+                Stmt::Let {
+                    name: f_v.to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::BinOp {
+                        op: BinOp::Sub,
+                        lhs: Box::new(Expr::BinOp {
+                            op: BinOp::FloorDiv,
+                            lhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::BinOp {
+                                    op: BinOp::Mul,
+                                    lhs: Box::new(Expr::BinOp {
+                                        op: BinOp::Add,
+                                        lhs: Box::new(Expr::BinOp {
+                                            op: BinOp::Mul,
+                                            lhs: Box::new(Expr::Int(2, sp())),
+                                            rhs: Box::new(Expr::Var(idx.to_string(), sp())),
+                                            span: sp(),
+                                        }),
+                                        rhs: Box::new(Expr::Int(1, sp())),
+                                        span: sp(),
+                                    }),
+                                    rhs: Box::new(Expr::Var(in_d.to_string(), sp())),
+                                    span: sp(),
+                                }),
+                                rhs: Box::new(Expr::Int(2048, sp())),
+                                span: sp(),
+                            }),
+                            rhs: Box::new(Expr::Var(out_d.to_string(), sp())),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Int(2048, sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::If {
+                    cond: Expr::BinOp { op: BinOp::Lt, lhs: Box::new(Expr::Var(f_v.to_string(), sp())), rhs: Box::new(Expr::Int(0, sp())), span: sp() },
+                    then_body: vec![Stmt::Let { name: f_v.to_string(), ty: None, value: Expr::Int(0, sp()), span: sp() }],
+                    else_body: vec![],
+                    span: sp(),
+                },
+                Stmt::If {
+                    cond: Expr::BinOp { op: BinOp::Gt, lhs: Box::new(Expr::Var(f_v.to_string(), sp())), rhs: Box::new(Expr::Var(max_v.to_string(), sp())), span: sp() },
+                    then_body: vec![Stmt::Let { name: f_v.to_string(), ty: None, value: Expr::Var(max_v.to_string(), sp()), span: sp() }],
+                    else_body: vec![],
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: p0.to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::BinOp { op: BinOp::Shr, lhs: Box::new(Expr::Var(f_v.to_string(), sp())), rhs: Box::new(Expr::Int(12, sp())), span: sp() },
+                    span: sp(),
+                },
+                Stmt::If {
+                    cond: Expr::BinOp { op: BinOp::Lt, lhs: Box::new(Expr::Var(p0.to_string(), sp())), rhs: Box::new(Expr::Int(0, sp())), span: sp() },
+                    then_body: vec![Stmt::Let { name: p0.to_string(), ty: None, value: Expr::Int(0, sp()), span: sp() }],
+                    else_body: vec![],
+                    span: sp(),
+                },
+                Stmt::If {
+                    cond: Expr::BinOp { op: BinOp::Ge, lhs: Box::new(Expr::Var(p0.to_string(), sp())), rhs: Box::new(Expr::Var(in_d.to_string(), sp())), span: sp() },
+                    then_body: vec![Stmt::Let { name: p0.to_string(), ty: None, value: Expr::BinOp { op: BinOp::Sub, lhs: Box::new(Expr::Var(in_d.to_string(), sp())), rhs: Box::new(Expr::Int(1, sp())), span: sp() }, span: sp() }],
+                    else_body: vec![],
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: p1.to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::BinOp { op: BinOp::Add, lhs: Box::new(Expr::Var(p0.to_string(), sp())), rhs: Box::new(Expr::Int(1, sp())), span: sp() },
+                    span: sp(),
+                },
+                Stmt::If {
+                    cond: Expr::BinOp { op: BinOp::Ge, lhs: Box::new(Expr::Var(p1.to_string(), sp())), rhs: Box::new(Expr::Var(in_d.to_string(), sp())), span: sp() },
+                    then_body: vec![Stmt::Let { name: p1.to_string(), ty: None, value: Expr::BinOp { op: BinOp::Sub, lhs: Box::new(Expr::Var(in_d.to_string(), sp())), rhs: Box::new(Expr::Int(1, sp())), span: sp() }, span: sp() }],
+                    else_body: vec![],
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: w.to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::BinOp { op: BinOp::BitAnd, lhs: Box::new(Expr::Var(f_v.to_string(), sp())), rhs: Box::new(Expr::Int(bit_mask, sp())), span: sp() },
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: iw.to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::BinOp { op: BinOp::Sub, lhs: Box::new(Expr::Int(4096, sp())), rhs: Box::new(Expr::Var(w.to_string(), sp())), span: sp() },
+                    span: sp(),
+                },
+            ]
+        };
+
+        let make_fn = |round_const: i64, bit_mask: i64| {
+            let mut c_body = vec![
+                Stmt::Let { name: "p00".to_string(), ty: Some(Ty::I64), value: Expr::Call { name: "i64".to_string(), args: vec![Expr::Index3D { buf: "src".to_string(), i0: Box::new(Expr::Var("y0".to_string(), sp())), i1: Box::new(Expr::Var("x0".to_string(), sp())), i2: Box::new(Expr::Var("c".to_string(), sp())), span: sp() }], span: sp() }, span: sp() },
+                Stmt::Let { name: "p01".to_string(), ty: Some(Ty::I64), value: Expr::Call { name: "i64".to_string(), args: vec![Expr::Index3D { buf: "src".to_string(), i0: Box::new(Expr::Var("y0".to_string(), sp())), i1: Box::new(Expr::Var("x1".to_string(), sp())), i2: Box::new(Expr::Var("c".to_string(), sp())), span: sp() }], span: sp() }, span: sp() },
+                Stmt::Let { name: "p10".to_string(), ty: Some(Ty::I64), value: Expr::Call { name: "i64".to_string(), args: vec![Expr::Index3D { buf: "src".to_string(), i0: Box::new(Expr::Var("y1".to_string(), sp())), i1: Box::new(Expr::Var("x0".to_string(), sp())), i2: Box::new(Expr::Var("c".to_string(), sp())), span: sp() }], span: sp() }, span: sp() },
+                Stmt::Let { name: "p11".to_string(), ty: Some(Ty::I64), value: Expr::Call { name: "i64".to_string(), args: vec![Expr::Index3D { buf: "src".to_string(), i0: Box::new(Expr::Var("y1".to_string(), sp())), i1: Box::new(Expr::Var("x1".to_string(), sp())), i2: Box::new(Expr::Var("c".to_string(), sp())), span: sp() }], span: sp() }, span: sp() },
+                Stmt::Let {
+                    name: "top".to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::BinOp { op: BinOp::Mul, lhs: Box::new(Expr::Var("p00".to_string(), sp())), rhs: Box::new(Expr::Var("iwx".to_string(), sp())), span: sp() }),
+                        rhs: Box::new(Expr::BinOp { op: BinOp::Mul, lhs: Box::new(Expr::Var("p01".to_string(), sp())), rhs: Box::new(Expr::Var("wx".to_string(), sp())), span: sp() }),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "bot".to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::BinOp { op: BinOp::Mul, lhs: Box::new(Expr::Var("p10".to_string(), sp())), rhs: Box::new(Expr::Var("iwx".to_string(), sp())), span: sp() }),
+                        rhs: Box::new(Expr::BinOp { op: BinOp::Mul, lhs: Box::new(Expr::Var("p11".to_string(), sp())), rhs: Box::new(Expr::Var("wx".to_string(), sp())), span: sp() }),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "val".to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::BinOp {
+                        op: BinOp::Shr,
+                        lhs: Box::new(Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::BinOp { op: BinOp::Mul, lhs: Box::new(Expr::Var("top".to_string(), sp())), rhs: Box::new(Expr::Var("iwy".to_string(), sp())), span: sp() }),
+                                rhs: Box::new(Expr::BinOp { op: BinOp::Mul, lhs: Box::new(Expr::Var("bot".to_string(), sp())), rhs: Box::new(Expr::Var("wy".to_string(), sp())), span: sp() }),
+                                span: sp(),
+                            }),
+                            rhs: Box::new(Expr::Int(round_const, sp())),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Int(24, sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+            ];
+            c_body.push(Stmt::If {
+                cond: Expr::BinOp { op: BinOp::Lt, lhs: Box::new(Expr::Var("val".to_string(), sp())), rhs: Box::new(Expr::Int(0, sp())), span: sp() },
+                then_body: vec![Stmt::Let { name: "val".to_string(), ty: None, value: Expr::Int(0, sp()), span: sp() }],
+                else_body: vec![],
+                span: sp(),
+            });
+            c_body.push(Stmt::If {
+                cond: Expr::BinOp { op: BinOp::Gt, lhs: Box::new(Expr::Var("val".to_string(), sp())), rhs: Box::new(Expr::Int(255, sp())), span: sp() },
+                then_body: vec![Stmt::Let { name: "val".to_string(), ty: None, value: Expr::Int(255, sp()), span: sp() }],
+                else_body: vec![],
+                span: sp(),
+            });
+            c_body.push(Stmt::Index3DAssign {
+                buf: "out".to_string(),
+                i0: Expr::Var("oy".to_string(), sp()),
+                i1: Expr::Var("ox".to_string(), sp()),
+                i2: Expr::Var("c".to_string(), sp()),
+                value: Expr::Call { name: "u8".to_string(), args: vec![Expr::Var("val".to_string(), sp())], span: sp() },
+                span: sp(),
+            });
+
+            let mut ox_body = make_axis("ox", "iw", "ow", "max_x", "fx", "x0", "x1", "wx", "iwx", bit_mask);
+            ox_body.push(Stmt::ForRange {
+                var: "c".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Int(3, sp()),
+                step: None,
+                parallel: false,
+                body: c_body,
+                span: sp(),
+            });
+
+            let mut oy_body = make_axis("oy", "ih", "oh", "max_y", "fy", "y0", "y1", "wy", "iwy", bit_mask);
+            oy_body.push(Stmt::ForRange {
+                var: "ox".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Var("ow".to_string(), sp()),
+                step: None,
+                parallel: false,
+                body: ox_body,
+                span: sp(),
+            });
+
+            Function {
+                name: "stdlib_bilinear_resize_rgb_u8".to_string(),
+                params: vec![
+                    Param { name: "src".to_string(), ty: Ty::Slice3D(ElemTy::U8), is_secret: false, span: sp() },
+                    Param { name: "out".to_string(), ty: Ty::MutSlice3D(ElemTy::U8), is_secret: false, span: sp() },
+                ],
+                ret_ty: Ty::I64,
+                ret_tuple: vec![],
+                struct_params: vec![],
+                ret_struct: None,
+                requires: vec![],
+                ensures: vec![],
+                body: vec![
+                    Stmt::Let { name: "ih".to_string(), ty: Some(Ty::I64), value: Expr::Dim0("src".to_string(), sp()), span: sp() },
+                    Stmt::Let { name: "iw".to_string(), ty: Some(Ty::I64), value: Expr::Dim1("src".to_string(), sp()), span: sp() },
+                    Stmt::Let { name: "oh".to_string(), ty: Some(Ty::I64), value: Expr::Dim0("out".to_string(), sp()), span: sp() },
+                    Stmt::Let { name: "ow".to_string(), ty: Some(Ty::I64), value: Expr::Dim1("out".to_string(), sp()), span: sp() },
+                    Stmt::Let {
+                        name: "max_y".to_string(),
+                        ty: Some(Ty::I64),
+                        value: Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::BinOp { op: BinOp::Sub, lhs: Box::new(Expr::Var("ih".to_string(), sp())), rhs: Box::new(Expr::Int(1, sp())), span: sp() }),
+                            rhs: Box::new(Expr::Int(4096, sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "max_x".to_string(),
+                        ty: Some(Ty::I64),
+                        value: Expr::BinOp {
+                            op: BinOp::Mul,
+                            lhs: Box::new(Expr::BinOp { op: BinOp::Sub, lhs: Box::new(Expr::Var("iw".to_string(), sp())), rhs: Box::new(Expr::Int(1, sp())), span: sp() }),
+                            rhs: Box::new(Expr::Int(4096, sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::ForRange {
+                        var: "oy".to_string(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Var("oh".to_string(), sp()),
+                        step: None,
+                        parallel: true,
+                        body: oy_body,
+                        span: sp(),
+                    },
+                    Stmt::Return(Some(Expr::BinOp { op: BinOp::Mul, lhs: Box::new(Expr::Var("oh".to_string(), sp())), rhs: Box::new(Expr::Var("ow".to_string(), sp())), span: sp() }), sp()),
+                ],
+                span: sp(),
+            }
+        };
+
+        let mut f = HashMap::new();
+        f.insert("src".to_string(), Ty::Slice3D(ElemTy::U8));
+        f.insert("out".to_string(), Ty::MutSlice3D(ElemTy::U8));
+        for v in ["ih", "iw", "oh", "ow", "max_y", "max_x", "oy", "ox", "c", "fy", "y0", "y1", "wy", "iwy", "fx", "x0", "x1", "wx", "iwx", "p00", "p01", "p10", "p11", "top", "bot", "val"] {
+            f.insert(v.to_string(), Ty::I64);
+        }
+
+        let good_mod = Module { name: "test_bilin_ok".to_string(), structs: vec![], functions: vec![make_fn(8388608, 4095)] };
+        let mut types = HashMap::new();
+        types.insert("stdlib_bilinear_resize_rgb_u8".to_string(), f.clone());
+        let c = emit_c_kernels_module(&good_mod, &types, &HashSet::new());
+        assert!(c.contains("_pyr_bilin2x_worker_"));
+        assert!(c.contains("_pyr_bilin_q12_worker_"));
+        assert!(c.contains("_mm256_srli_epi16(_mm256_add_epi16(_sum, _two), 2)"));
+        assert!(!c.contains("_mm256_avg_epu8"));
+        assert!(c.contains("(_top * _iwy + _bot * _wy + 8388608u) >> 24"));
+        assert!(c.contains("nytro_parallel_for(0, oh, 1, 1,"));
+
+        // Negative: perturbed rounding constant (8388607 instead of 8388608) must be rejected.
+        let bad_mod = Module { name: "test_bilin_bad".to_string(), structs: vec![], functions: vec![make_fn(8388607, 4095)] };
+        let c_bad = emit_c_kernels_module(&bad_mod, &types, &HashSet::new());
+        assert!(!c_bad.contains("_pyr_bilin2x_worker_"));
+        assert!(!c_bad.contains("_pyr_bilin_q12_worker_"));
+
+        // Negative: perturbed bitmask (4094 instead of 4095) must be rejected.
+        let bad_mask_mod = Module { name: "test_bilin_bad_mask".to_string(), structs: vec![], functions: vec![make_fn(8388608, 4094)] };
+        let c_bad_mask = emit_c_kernels_module(&bad_mask_mod, &types, &HashSet::new());
+        assert!(!c_bad_mask.contains("_pyr_bilin2x_worker_"));
+    }
 }

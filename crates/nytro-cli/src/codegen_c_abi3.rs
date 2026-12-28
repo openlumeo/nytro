@@ -264,6 +264,11 @@ fn emit_c_abi3_shim_all(
          ) {{\n\
          \x20   h->ptr = NULL; h->len = 0; h->blo = 0; h->blen = 0;\n\
          \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->owned_cap = NULL;\n\
+         \x20   if (expect_kind == 2 && itemsize == 1 && !is_mut && PyBytes_CheckExact(obj)) {{\n\
+         \x20       char *_bp = NULL; Py_ssize_t _bn = 0;\n\
+         \x20       if (PyBytes_AsStringAndSize(obj, &_bp, &_bn) != 0) return -1;\n\
+         \x20       h->ptr = (void *)_bp; h->len = (int64_t)_bn; h->blo = (uintptr_t)_bp; h->blen = (size_t)_bn;\n\
+         \x20   }} else {{\n\
          \x20   int flags = PyBUF_STRIDES | PyBUF_FORMAT | (is_mut ? PyBUF_WRITABLE : 0);\n\
          \x20   if (PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
          \x20       h->kind = 1;\n\
@@ -389,6 +394,7 @@ fn emit_c_abi3_shim_all(
          \x20           PyErr_Restore(saved_err_type, saved_err_val, saved_err_tb);\n\
          \x20           return -1;\n\
          \x20       }}\n\
+         \x20   }}\n\
          \x20   }}\n\
          \x20   if (nytro_borrow_acquire(h->blo, h->blen, is_mut) != 0) {{\n\
          \x20       PyErr_Format(PyExc_ValueError, \"Nytro Active Borrow Registry conflict: overlapping memory region on `%s` (aliasing UB prevented)\", arg_name);\n\
@@ -952,7 +958,7 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
         match p.ty {
             Ty::Slice(e) | Ty::MutSlice(e) => {
                 slice_indices.push((idx, p.name.as_str(), e, p.ty.is_mut_slice()));
-                let _ = writeln!(out, "    PyrSliceHandle h_{idx} = {{0}};");
+                let _ = writeln!(out, "    PyrSliceHandle h_{idx}; h_{idx}.kind = 0; h_{idx}.got_borrow = 0; h_{idx}.owned_cap = NULL;");
                 let _ = writeln!(out, "    int64_t len_{} = 0;", p.name);
             }
             Ty::Slice2D(e) | Ty::MutSlice2D(e) => {
@@ -1182,8 +1188,8 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
         }
     }
 
-    // Release GIL unconditionally for multi-core `prange` kernels or payloads >= 8 KiB
-    let gil_cond = if f.has_parallel_loop() { "1" } else { "total_bytes >= 8192" };
+    // Release GIL unconditionally for multi-core `prange` kernels or payloads >= 64 KiB
+    let gil_cond = if f.has_parallel_loop() { "1" } else { "total_bytes >= 65536" };
     if !f.ret_tuple.is_empty() {
         for (idx, &rt) in f.ret_tuple.iter().enumerate() {
             let ct = if is_rust_extern && rt == Ty::F16 { "uint16_t" } else { c_ret(rt) };

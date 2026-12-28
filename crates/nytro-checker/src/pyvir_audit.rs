@@ -3151,7 +3151,7 @@ fn bind_bounds(
                 && *col_lo >= 0
                 && *col_slack >= 1
                 && *stride_min >= 1)
-                && (|| {
+                && ((|| {
                     let (m_lhs, m_rhs, c_var) =
                         extract_2d_index_resolved(index, &env.expr_defs)?;
                     let mut shape_candidates: Vec<(String, String)> = Vec::new();
@@ -3211,7 +3211,56 @@ fn bind_bounds(
                     }
                     None
                 })()
-                .is_some();
+                .is_some()
+                || (|| {
+                    let (r_var, stride_k, off_c) =
+                        extract_const_stride_index_resolved(index, &env.expr_defs)?;
+                    if stride_k < 1 || off_c < 0 || off_c >= stride_k {
+                        return None;
+                    }
+                    let mut rows_candidates: Vec<String> = Vec::new();
+                    for (lhs, rhs, fac) in &env.dbm.mul_ge {
+                        if let MulFactor::Const(c) = fac {
+                            if *c == stride_k
+                                && (lhs == &len_node
+                                    || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0))
+                            {
+                                rows_candidates.push(rhs.clone());
+                            }
+                        }
+                    }
+                    for (lhs, rhs, fac, is_eq) in &env.dbm.mul_le {
+                        if *is_eq {
+                            if let MulFactor::Const(c) = fac {
+                                if *c == stride_k
+                                    && (lhs == &len_node
+                                        || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0))
+                                {
+                                    rows_candidates.push(rhs.clone());
+                                }
+                            }
+                        }
+                    }
+                    let (act_r_lo, _) = env.dbm.interval(&r_var);
+                    let act_c_lo = off_c;
+                    let act_c_slack = stride_k - off_c;
+                    for rows_v in &rows_candidates {
+                        let Some(rd) = env.dbm.max_diff(&r_var, rows_v) else {
+                            continue;
+                        };
+                        let act_r_slack = -rd;
+                        if act_r_lo >= *row_lo
+                            && act_r_slack >= *row_slack
+                            && act_c_lo >= *col_lo
+                            && act_c_slack >= *col_slack
+                            && stride_k >= *stride_min
+                        {
+                            return Some(());
+                        }
+                    }
+                    None
+                })()
+                .is_some());
             if !entailed {
                 return Err(err(
                     *rln,
@@ -4561,6 +4610,54 @@ fn extract_lin(e: &VExpr) -> Option<Lin> {
         },
         _ => None,
     }
+}
+
+fn extract_const_stride_index_resolved(
+    e: &VExpr,
+    expr_defs: &HashMap<String, VExpr>,
+) -> Option<(String, i128, i128)> {
+    let const_i = |x: &VExpr| -> Option<i128> {
+        let xr = match x {
+            VExpr::Var(v) => expr_defs.get(v).unwrap_or(x),
+            _ => x,
+        };
+        match xr {
+            VExpr::Int(k) => Some(*k),
+            _ => None,
+        }
+    };
+    let resolved = match e {
+        VExpr::Var(v) => expr_defs.get(v).unwrap_or(e),
+        _ => e,
+    };
+    let match_const_mul = |m: &VExpr| -> Option<(String, i128)> {
+        let m_res = match m {
+            VExpr::Var(v) => expr_defs.get(v).unwrap_or(m),
+            _ => m,
+        };
+        if let VExpr::BinOp { op: mop, lhs, rhs } = m_res {
+            if mop == "*" {
+                return match (lhs.as_ref(), rhs.as_ref()) {
+                    (VExpr::Var(v), r) => const_i(r).map(|k| (v.clone(), k)),
+                    (l, VExpr::Var(v)) => const_i(l).map(|k| (v.clone(), k)),
+                    _ => None,
+                };
+            }
+        }
+        None
+    };
+    if let VExpr::BinOp { op, lhs, rhs } = resolved {
+        if op == "+" {
+            if let (Some((v, k)), Some(off)) = (match_const_mul(lhs), const_i(rhs)) {
+                return Some((v, k, off));
+            }
+            if let (Some(off), Some((v, k))) = (const_i(lhs), match_const_mul(rhs)) {
+                return Some((v, k, off));
+            }
+            return None;
+        }
+    }
+    match_const_mul(resolved).map(|(v, k)| (v, k, 0))
 }
 
 fn extract_2d_index_resolved(

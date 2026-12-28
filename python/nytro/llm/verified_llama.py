@@ -496,6 +496,19 @@ class VerifiedLLaMA3Model:
             b.fill(np.float16(1.0))
             d.fill(0)
             e.fill(np.float16(1.0))
+        if getattr(self, "_b1_graph_ready", False):
+            for kp, vp in zip(
+                getattr(self, "_b1_k_pools", ()),
+                getattr(self, "_b1_v_pools", ()),
+            ):
+                kp.fill(0.0)
+                vp.fill(0.0)
+                if not (self._cuda_upload(kp) and self._cuda_upload(vp)):
+                    self._b1_graph_ready = False
+                    if hasattr(self.mod, "__nytro_cuda_graph_reset__") and hasattr(self, "_b1_graph_key"):
+                        self.mod.__nytro_cuda_graph_reset__(int(self._b1_graph_key))
+                    break
+        self._b1_kv_synced = False
         self._cached_tokens: List[int] = []
 
     def gpu_pinnable_buffers_split(self) -> Tuple[List[np.ndarray], List[np.ndarray]]:
@@ -617,19 +630,226 @@ class VerifiedLLaMA3Model:
             m.matmul_f16_f32acc_f16(x_f16, layer[f"{name}_f16"], out_f16)
             m.f16_to_f32_vec(out_f16.reshape(-1), out_1d)
 
+    def _init_b1_cuda_graph_pool(self) -> bool:
+        """Lazily allocate & pin a 1-slot device KV pool so 1 CUDA Graph covers all `pos`."""
+        m = self.mod
+        if getattr(self, "_b1_graph_ready", False):
+            cinfo = m.__nytro_cuda_info__() if hasattr(m, "__nytro_cuda_info__") else {}
+            if int(cinfo.get("pinned_buffers", 0)) == 0:
+                self._b1_graph_ready = False
+                self._b1_k_pools = []
+                self._b1_v_pools = []
+                if hasattr(m, "__nytro_cuda_graph_reset__") and hasattr(self, "_b1_graph_key"):
+                    m.__nytro_cuda_graph_reset__(int(self._b1_graph_key))
+                return False
+            return True
+        if getattr(self, "_b1_graph_disabled", False):
+            return False
+        softcap = float(
+            getattr(getattr(self, "arch_spec", None), "final_logit_softcap", 0.0)
+            or getattr(self, "final_logit_softcap", 0.0)
+            or 0.0
+        )
+        if softcap > 0.0:
+            self._b1_graph_disabled = True
+            return False
+        c = self.cfg
+        if not (
+            self._is_cuda_mod()
+            and self.mode != "f16"
+            and getattr(self, "kv_quant", "f32") != "q8_0"
+            and hasattr(m, "__nytro_cuda_graph_replay__")
+            and hasattr(m, "__nytro_cuda_pin_device__")
+            and hasattr(m, "batched_rope_kv_append_f32")
+            and hasattr(m, "batched_flash_attn_gqa_decode_f32")
+            and all("q_norm" not in lyr and "k_norm" not in lyr and "experts" not in lyr for lyr in self.layers)
+        ):
+            self._b1_graph_disabled = True
+            return False
+        cinfo = m.__nytro_cuda_info__() if hasattr(m, "__nytro_cuda_info__") else {}
+        if not cinfo.get("graphs_supported", False) or int(cinfo.get("pinned_buffers", 0)) == 0:
+            return False
+        k_pools = [nytro.aligned_empty((c.n_kv_heads, c.max_seq_len, c.head_dim), np.float32) for _ in range(c.n_layers)]
+        v_pools = [nytro.aligned_empty((c.n_kv_heads, c.max_seq_len, c.head_dim), np.float32) for _ in range(c.n_layers)]
+        slot_ids = np.zeros((1,), dtype=np.int32)
+        pos_arr = np.zeros((1,), dtype=np.int32)
+        q_rot_2d = nytro.aligned_empty((1, c.dim), np.float32)
+        for p in k_pools + v_pools:
+            p.fill(0.0)
+            m.__nytro_cuda_pin_device__(p)
+        m.__nytro_cuda_pin_device__(slot_ids)
+        m.__nytro_cuda_pin_device__(pos_arr)
+        m.__nytro_cuda_pin_device__(q_rot_2d)
+        self._b1_k_pools = k_pools
+        self._b1_v_pools = v_pools
+        self._b1_slot_ids = slot_ids
+        self._b1_pos_arr = pos_arr
+        self._b1_q_rot_2d = q_rot_2d
+        self._b1_q_1d_2d = self._q_1d.reshape(1, c.dim)
+        self._b1_k_1d_2d = self._k_1d.reshape(1, c.kv_dim)
+        self._b1_v_1d_2d = self._v_1d.reshape(1, c.kv_dim)
+        self._b1_att_1d_2d = self._att_1d.reshape(1, c.dim)
+        self._b1_graph_key = (1 << 40) ^ (id(k_pools[0]) & 0xFFFFFFFF)
+        self._b1_graph_ready = True
+        return True
+
     def decode_step(
         self,
         token_id: int,
         pos: int,
         use_batch: bool = True,
         compute_logits: bool = True,
+        use_b1_graph: bool = True,
     ) -> np.ndarray:
         """Run one full multi-layer autoregressive KV-cache decode step at position `pos`."""
         c = self.cfg
         m = self.mod
         assert 0 <= pos < c.max_seq_len
         self._x_cur[0, :] = self.tok_emb[token_id]
-        self._cuda_upload(self._x_cur)
+        x_cur_uploaded = self._cuda_upload(self._x_cur)
+        b1_kv_ok = pos == 0 or getattr(self, "_b1_kv_synced", False)
+        if (
+            not b1_kv_ok
+            and use_b1_graph
+            and use_batch
+            and x_cur_uploaded
+            and pos == len(getattr(self, "_cached_tokens", ()))
+            and self._init_b1_cuda_graph_pool()
+            and self._b1_graph_ready
+        ):
+            sync_ok = True
+            for kc, vc, kp, vp in zip(self.k_caches, self.v_caches, self._b1_k_pools, self._b1_v_pools):
+                self._cuda_readback(kc)
+                self._cuda_readback(vc)
+                kp[:, :pos, :] = kc[:, :pos, :]
+                vp[:, :pos, :] = vc[:, :pos, :]
+                if not (self._cuda_upload(kp) and self._cuda_upload(vp)):
+                    sync_ok = False
+                    break
+            if sync_ok:
+                self._b1_kv_synced = True
+                b1_kv_ok = True
+        use_b1_graph = (
+            use_b1_graph
+            and use_batch
+            and x_cur_uploaded
+            and b1_kv_ok
+            and self._init_b1_cuda_graph_pool()
+            and self._b1_graph_ready
+        )
+        if use_b1_graph:
+            self._b1_pos_arr[0] = int(pos)
+            if not self._cuda_upload(self._b1_pos_arr):
+                use_b1_graph = False
+        if use_b1_graph:
+            def _b1_body() -> None:
+                k_pools = self._b1_k_pools
+                v_pools = self._b1_v_pools
+                slot_ids = self._b1_slot_ids
+                pos_arr = self._b1_pos_arr
+                q_rot_2d = self._b1_q_rot_2d
+                for l_idx, layer in enumerate(self.layers):
+                    m.rmsnorm_2d_f32(self._x_cur, layer["norm_att"], self._x_norm, self.eps)
+                    _q_dst = self._q_tmp_1d if "bq" in layer else self._q_1d
+                    _k_dst = self._k_tmp_1d if "bk" in layer else self._k_1d
+                    _v_dst = self._v_tmp_1d if "bv" in layer else self._v_1d
+                    if (
+                        "wq_m" in layer and "wk_m" in layer and "wv_m" in layer
+                        and hasattr(m, "q4_k_qkv_gemv_f32")
+                    ):
+                        m.q4_k_qkv_gemv_f32(
+                            layer["wq_q4"], layer["wq_s"], layer["wq_m"],
+                            layer["wk_q4"], layer["wk_s"], layer["wk_m"],
+                            layer["wv_q4"], layer["wv_s"], layer["wv_m"],
+                            self._x_norm_1d, _q_dst, _k_dst, _v_dst,
+                        )
+                    elif (
+                        self.mode == "q4_0"
+                        and hasattr(m, "q4_0_qkv_gemv_f32")
+                        and "wq_m" not in layer and "wq_ql" not in layer
+                        and "wk_m" not in layer and "wk_ql" not in layer
+                        and "wv_m" not in layer and "wv_ql" not in layer
+                    ):
+                        m.q4_0_qkv_gemv_f32(
+                            layer["wq_q4"], layer["wq_s"],
+                            layer["wk_q4"], layer["wk_s"],
+                            layer["wv_q4"], layer["wv_s"],
+                            self._x_norm_1d, _q_dst, _k_dst, _v_dst,
+                        )
+                    else:
+                        self._proj_decode(self._x_norm_1d, None, layer, "wq", _q_dst, None)
+                        self._proj_decode(self._x_norm_1d, None, layer, "wk", _k_dst, None)
+                        self._proj_decode(self._x_norm_1d, None, layer, "wv", _v_dst, None)
+                    if "bq" in layer:
+                        m.vec_add_scaled_f32(self._q_tmp_1d, layer["bq"], self._q_1d, np.float32(1.0))
+                    if "bk" in layer:
+                        m.vec_add_scaled_f32(self._k_tmp_1d, layer["bk"], self._k_1d, np.float32(1.0))
+                    if "bv" in layer:
+                        m.vec_add_scaled_f32(self._v_tmp_1d, layer["bv"], self._v_1d, np.float32(1.0))
+                    m.batched_rope_kv_append_f32(
+                        self._b1_q_1d_2d, self._b1_k_1d_2d, self._b1_v_1d_2d,
+                        self.cos_t, self.sin_t, slot_ids, pos_arr, q_rot_2d,
+                        k_pools[l_idx], v_pools[l_idx],
+                        c.n_heads, c.n_kv_heads, c.head_dim, 1,
+                    )
+                    m.batched_flash_attn_gqa_decode_f32(
+                        q_rot_2d, k_pools[l_idx], v_pools[l_idx],
+                        slot_ids, pos_arr, self._b1_att_1d_2d,
+                        c.n_heads, c.n_kv_heads, c.kv_groups, c.head_dim, 1, self.scale,
+                    )
+                    self._proj_decode(self._att_1d, None, layer, "wo", self._o_1d, None)
+                    m.vec_add_scaled_f32(self._x_cur_1d, self._o_1d, self._x_mid_1d, np.float32(1.0))
+                    m.rmsnorm_2d_f32(self._x_mid, layer["norm_ffn"], self._x_norm, self.eps)
+                    act_kind = getattr(getattr(self, "arch_spec", None), "activation", "swiglu")
+                    if (
+                        act_kind == "swiglu"
+                        and "wgate_m" in layer and "wup_m" in layer
+                        and hasattr(m, "q4_k_gate_up_swiglu_gemv_f32")
+                    ):
+                        m.q4_k_gate_up_swiglu_gemv_f32(
+                            layer["wgate_q4"], layer["wgate_s"], layer["wgate_m"],
+                            layer["wup_q4"], layer["wup_s"], layer["wup_m"],
+                            self._x_norm_1d, self._swiglu_1d,
+                        )
+                    elif (
+                        act_kind == "swiglu"
+                        and self.mode == "q4_0"
+                        and hasattr(m, "q4_0_gate_up_swiglu_gemv_f32")
+                        and "wgate_m" not in layer and "wgate_ql" not in layer
+                        and "wup_m" not in layer and "wup_ql" not in layer
+                    ):
+                        m.q4_0_gate_up_swiglu_gemv_f32(
+                            layer["wgate_q4"], layer["wgate_s"],
+                            layer["wup_q4"], layer["wup_s"],
+                            self._x_norm_1d, self._swiglu_1d,
+                        )
+                    else:
+                        self._proj_decode(self._x_norm_1d, None, layer, "wgate", self._gate_1d, None)
+                        self._proj_decode(self._x_norm_1d, None, layer, "wup", self._up_1d, None)
+                        if act_kind == "geglu" and hasattr(m, "geglu_f32"):
+                            m.geglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
+                        else:
+                            m.swiglu_f32(self._gate_1d, self._up_1d, self._swiglu_1d)
+                    self._proj_decode(self._swiglu_1d, None, layer, "wdown", self._ffn_1d, None)
+                    m.vec_add_scaled_f32(self._x_mid_1d, self._ffn_1d, self._x_cur_1d, np.float32(1.0))
+                m.rmsnorm_2d_f32(self._x_cur, self.norm_out, self._x_norm, self.eps)
+                lm_mode = getattr(self, "lm_head_mode", self.mode)
+                if lm_mode == "q6_k":
+                    m.q6_k_gemv_f32(self.lm_head_ql, self.lm_head_qh, self.lm_head_s, self._x_norm_1d, self._logits_1d)
+                elif lm_mode == "q8_0":
+                    m.q8_0_gemv_f32(self.lm_head_q8, self.lm_head_s, self._x_norm_1d, self._logits_1d)
+                elif lm_mode == "q4_0":
+                    m.q4_0_gemv_f32(self.lm_head_q4, self.lm_head_s, self._x_norm_1d, self._logits_1d)
+                else:
+                    raise RuntimeError(f"Unsupported lm_head_mode={lm_mode!r} in B=1 CUDA Graph")
+
+            nytro.cuda_graph_run(m, self._b1_graph_key, _b1_body)
+            self._b1_kv_synced = True
+            if compute_logits:
+                self._cuda_readback(self._logits_1d)
+                return self._logits_1d.copy()
+            self._cuda_readback(self._x_norm_1d)
+            return self._x_norm_1d.copy()
 
         def _body() -> None:
             for l_idx, layer in enumerate(self.layers):
@@ -1034,6 +1254,7 @@ class VerifiedLLaMA3Model:
             _body()
 
         self._cached_tokens = [int(t) for t in prompt_tokens]
+        self._b1_kv_synced = False
         if return_hidden:
             return x_norm.copy()
         if last_only:
@@ -1564,7 +1785,9 @@ class VerifiedLLaMA3Model:
             self.k_caches = slot_k_caches[slot_idx]
             self.v_caches = slot_v_caches[slot_idx]
             try:
-                lg = self.decode_step(int(tok), int(pos), use_batch=use_batch, compute_logits=True)
+                lg = self.decode_step(
+                    int(tok), int(pos), use_batch=use_batch, compute_logits=True, use_b1_graph=False
+                )
             finally:
                 self.k_caches, self.v_caches = old_k, old_v
             return lg.reshape(1, -1)

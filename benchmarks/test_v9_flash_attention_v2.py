@@ -29,6 +29,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -445,7 +446,12 @@ def racy_gqa_write(q: Slice3D[f32], dk: MutSlice3D[f32], kv_groups: i64) -> i64:
     cert_txt = (BUILD_DIR / "ml_flash_attention_v2.pyrcert").read_text(encoding="utf-8")
     pyvir_path = BUILD_DIR / "ml_flash_attention_v2.pyvir"
 
-    tamp1 = cert_txt.replace("FUNC flash_attn_gqa_causal_f32 OBLIGATIONS 17\n", "FUNC flash_attn_gqa_causal_f32 OBLIGATIONS 16\n")
+    tamp1 = re.sub(
+        r"FUNC flash_attn_gqa_causal_f32 OBLIGATIONS (\d+)\n",
+        lambda m: f"FUNC flash_attn_gqa_causal_f32 OBLIGATIONS {int(m.group(1)) - 1}\n",
+        cert_txt,
+        count=1,
+    )
     tamp1 = tamp1.replace("RULE DIV_BOUND kv_h NUM_LO 0 DEN_LO 1 NUM_CAP dim0_q QUOT_CAP dim0_k\n", "", 1)
     t1_path = tmp / "tamper_omit_div_bound.pyrcert"
     t1_path.write_text(tamp1, encoding="utf-8")
