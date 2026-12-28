@@ -182,6 +182,7 @@ def main() -> None:
         ("70/72 v66 Step 3 Hardware-Counter `nytro bench-rt` & `std::array` Harness", "benchmarks/test_v66_bench_rt_harness.py"),
         ("71/72 v67 Step 4 Zero-Python CUDA PTX 8.0 Quant Desk Suite (4 FP64 Kernels)", "benchmarks/test_v67_gpu_quant_a100_suite.py"),
         ("72/73 v72 MSVC .pyd JIT, mul_ge, Int-Divisor & Sound f32", "benchmarks/test_v72_msvc_and_verifier_soundness.py"),
+        ("73/74 v73 Verified Narrow-Width SIMD & nytro.stdlib.byteops", "benchmarks/test_byteops_narrow_simd.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
