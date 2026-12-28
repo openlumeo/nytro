@@ -472,6 +472,15 @@ fn emit_c_stmts(
                     }
                 }
 
+                // General Z3/interval-proved narrow-width SIMD + branchless if-conversion pass for 1D byte loops!
+                if step.unwrap_or(1) == 1
+                    && crate::narrow_simd::try_emit_narrow_simd_for_loop(
+                        out, func, var, &s, &e, body, span.line, var_types, indent,
+                    )
+                {
+                    continue;
+                }
+
                 // Exact associative 4-lane `i64` reduction unroller (bit-exact even under `--strict-fp`!).
                 // Breaks 3-cycle scalar `madd`/`imul+add` chains on ARM64 & x86_64 for fixed-point VWAP/dot loops.
                 if step.unwrap_or(1) == 1 {

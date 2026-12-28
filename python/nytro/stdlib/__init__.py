@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import codecs, data, finance, ml, risk
+from . import byteops, codecs, data, finance, ml, risk
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -32,6 +32,13 @@ def verify_stdlib() -> Dict[str, str]:
 def catalog() -> Dict[str, list[str]]:
     """List all pre-verified standard library functions grouped by vertical."""
     return {
+        "byteops": [
+            "rgba_box_inplace",
+            "rgba_key_into",
+            "RGBA8Scanlines",
+            "sensor_difference_into",
+            "rgba_luma_into",
+        ],
         "ml": [
             "rmsnorm",
             "softmax",
@@ -79,4 +86,4 @@ def catalog() -> Dict[str, list[str]]:
     }
 
 
-__all__ = ["ml", "finance", "risk", "codecs", "data", "verify_stdlib", "catalog"]
+__all__ = ["byteops", "ml", "finance", "risk", "codecs", "data", "verify_stdlib", "catalog"]

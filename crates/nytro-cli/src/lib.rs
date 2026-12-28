@@ -12,6 +12,7 @@ pub mod codegen_rust;
 pub mod frontend;
 pub mod inline;
 pub mod lsp;
+pub mod narrow_simd;
 pub mod pyvir;
 pub mod verifier;
 pub mod vm;

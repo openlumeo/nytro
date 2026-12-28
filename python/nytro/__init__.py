@@ -721,7 +721,8 @@ def _load_and_verify_so(
                 f"Missing binary integrity sidecar `{so_sha_path}` for cached `{fn_name}`",
                 code="BINARY_TAMPERED",
             )
-        expected_so_sha = open(so_sha_path, "r", encoding="utf-8").read().strip()
+        with open(so_sha_path, "r", encoding="utf-8") as digest_file:
+            expected_so_sha = digest_file.read().strip()
         if not hmac.compare_digest(expected_so_sha, actual_so_sha):
             raise VerificationError(
                 f"Cached `.abi3.so` SHA-256 mismatch for `{fn_name}` (possible cache tampering!)",
@@ -740,7 +741,8 @@ def _load_and_verify_so(
     spec.loader.exec_module(mod)
 
     mf = mod.__nytro_manifest__()
-    cert_text = open(cert_path, "r", encoding="utf-8").read()
+    with open(cert_path, "r", encoding="utf-8") as certificate_file:
+        cert_text = certificate_file.read()
     expected_line = f"PYVIR_SHA256 {mf['pyvir_sha256']}"
     # Use constant-time substring search to prevent timing attacks on cryptographic digest.
     # Compare every byte against all lines (not early-exit on first mismatch).

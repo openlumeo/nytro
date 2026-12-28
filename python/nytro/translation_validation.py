@@ -140,7 +140,7 @@ def _normalize_c_expr(c_expr: str) -> str:
     # Normalize prange captured pointer dereference `ctx->foo` -> `foo`
     s = re.sub(r"\b_ctx->([A-Za-z0-9_]+)\b", r"\1", s)
     for _ in range(5):
-        s = re.sub(r"\(\s*(?:double|float|int64_t|int32_t|uint64_t|uint32_t|uint8_t|int8_t|uint16_t|size_t)\s*\)\s*", "", s)
+        s = re.sub(r"\(\s*(?:double|float|int64_t|int32_t|int16_t|uint64_t|uint32_t|uint8_t|int8_t|uint16_t|size_t)\s*\)\s*", "", s)
     s = re.sub(r"\b_pyr_len_([A-Za-z0-9_]+)\b", r"len_\1", s)
     s = re.sub(r"\b_pyr_rows_([A-Za-z0-9_]+)\b", r"rows_\1", s)
     s = re.sub(r"\b_pyr_cols_([A-Za-z0-9_]+)\b", r"cols_\1", s)
@@ -152,7 +152,7 @@ def _normalize_c_expr(c_expr: str) -> str:
     s = re.sub(r"\b(?:expf|pyr_vec_expf)\s*\(", "exp(", s)
     s = re.sub(r"\b(?:tanhf|pyr_vec_tanhf)\s*\(", "tanh(", s)
     s = re.sub(r"\bsqrtf\s*\(", "sqrt(", s)
-    s = re.sub(r"\bfabsf?\s*\(", "abs(", s)
+    s = re.sub(r"\b(?:fabsf?|pyr_abs_(?:i64|i32))\s*\(", "abs(", s)
     s = re.sub(r"\b(?:fmin(?:f)?|pyr_min_(?:f64|f32|i64|i32))\s*\(", "min(", s)
     s = re.sub(r"\b(?:fmax(?:f)?|pyr_max_(?:f64|f32|i64|i32))\s*\(", "max(", s)
     return s
@@ -346,12 +346,15 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
         structural += 1
 
         c_ia_lanes: Dict[int, List[str]] = {}
+        c_ns_reds: Dict[str, List[str]] = {}
         c_assigns: Dict[str, List[str]] = {}
         c_returns: List[str] = []
         c_loops: Dict[str, List[Tuple[str, str]]] = {}
         c_prange_bounds: List[Tuple[str, str]] = []
+        c_ns_bounds: List[Tuple[str, str]] = []
         c_loop_temps: Dict[str, str] = {}
         pending_ps: Optional[str] = None
+        pending_ns: Optional[str] = None
         for raw_c in c_body.splitlines():
             cs = raw_c.strip()
             if not cs or cs.startswith(("/*", "*", "//", "(void)", "static ")) or "(void)" in cs:
@@ -359,6 +362,15 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
             m_tmp = re.match(r"^const\s+int64_t\s+(_(?:start|end)_\d+)\s*=\s*(.+);$", cs)
             if m_tmp:
                 c_loop_temps[m_tmp.group(1)] = m_tmp.group(2).strip()
+                continue
+            m_ns_s = re.match(r"^const\s+int64_t\s+_ns_start\s*=\s*(.+);$", cs)
+            if m_ns_s:
+                pending_ns = m_ns_s.group(1).strip()
+                continue
+            m_ns_e = re.match(r"^const\s+int64_t\s+_ns_end\s*=\s*(.+);$", cs)
+            if m_ns_e and pending_ns is not None:
+                c_ns_bounds.append((pending_ns, m_ns_e.group(1).strip()))
+                pending_ns = None
                 continue
             m_ps = re.match(r"^const\s+int64_t\s+_ps\s*=\s*(.+);$", cs)
             if m_ps:
@@ -388,8 +400,11 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
             if m_aug:
                 v, op, rhs = m_aug.group(1), m_aug.group(2)[0], m_aug.group(3)
                 m_ia = re.match(r"^_ia(\d+)_[0-3]$", v)
+                m_nr = re.match(r"^_r_([A-Za-z_][A-Za-z0-9_]*)$", v)
                 if m_ia and op == "+":
                     c_ia_lanes.setdefault(int(m_ia.group(1)), []).append(rhs)
+                elif m_nr and op == "+":
+                    c_ns_reds.setdefault(m_nr.group(1), []).append(rhs)
                 else:
                     c_assigns.setdefault(v, []).append(f"({v} {op} ({rhs}))")
                 continue
@@ -402,6 +417,7 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
         c_assign_cursor: Dict[str, int] = {}
         c_loop_cursor: Dict[str, int] = {}
         c_prange_cursor = 0
+        c_ns_cursor = 0
         c_ret_cursor = 0
         for pl in py_lines:
             # Check `for v in range(lo, hi)` / `prange(lo, hi)` loop bounds!
@@ -418,6 +434,9 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
                     if idx < len(cl):
                         pair = cl[idx]
                         c_loop_cursor[lv] = idx + 1
+                    elif c_ns_cursor < len(c_ns_bounds):
+                        pair = c_ns_bounds[c_ns_cursor]
+                        c_ns_cursor += 1
                 if pair is not None:
                     clo, chi = pair
                     if "_pyr_" not in clo and "_pyr_" not in chi:
@@ -477,6 +496,23 @@ def _collect_tv_vcs(pyvir_txt: str, c_src: str, c_path: str) -> Tuple[List[Tuple
                         try:
                             s1, s2, vs, ufs = _build_vc_pair(f"({v} + ({py_rhs}))", f"({v} + ({lane_delta}))")
                             vcs.append((f"{fn_name}.aug.{v}#{idx}.lane{l_idx}", "expr", f"(not (= {s1} {s2}))", vs, ufs))
+                        except ValueError:
+                            structural += 1
+                    continue
+                if op == "+" and c_rhs == f"({v} + ((int64_t)_r_{v}))" and v in c_ns_reds:
+                    for r_idx, raw_delta in enumerate(c_ns_reds[v]):
+                        # Normalize strip-mined narrow-SIMD inner reduction term (branch-predicated or direct)
+                        nd = raw_delta.strip()
+                        m_pred_unit = re.match(r"^(?:\((?:uint16_t|uint32_t|int64_t)\)\s*)?_c\d+$", nd)
+                        m_pred_ter = re.match(r"^_c\d+\s*\?\s*(.+?)\s*:\s*(?:(?:\(uint16_t\))?0u?|0LL)$", nd)
+                        if m_pred_unit:
+                            nd = "1"
+                        elif m_pred_ter:
+                            nd = m_pred_ter.group(1).strip()
+                        nd = re.sub(r"\b(?:_lv_|_lu8_|_pv_|_pu8_)([A-Za-z_][A-Za-z0-9_]*)", r"\1", nd)
+                        try:
+                            s1, s2, vs, ufs = _build_vc_pair(f"({v} + ({py_rhs}))", f"({v} + ({nd}))")
+                            vcs.append((f"{fn_name}.aug.{v}#{idx}.ns{r_idx}", "expr", f"(not (= {s1} {s2}))", vs, ufs))
                         except ValueError:
                             structural += 1
                     continue

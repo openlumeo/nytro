@@ -5294,17 +5294,9 @@ fn c_escape_string_literal(s: &str) -> String {
     out
 }
 
-fn c_elem_ty(e: ElemTy) -> &'static str {
-    match e {
-        ElemTy::F64 => "double",
-        ElemTy::F32 => "float",
-        ElemTy::F16 => "uint16_t",
-        ElemTy::I64 => "int64_t",
-        ElemTy::I32 => "int32_t",
-        ElemTy::I8 => "int8_t",
-        ElemTy::U8 => "uint8_t",
-    }
-}
+// CUDA's host wrapper and its embedded C fallback share one C signature.
+// The two-byte F16 representation can be native _Float16 or software bits.
+use crate::codegen_c_kernels::c_elem as c_elem_ty;
 
 fn c_ret_ty(ty: Ty) -> &'static str {
     match ty {
@@ -5379,7 +5371,7 @@ fn c_param_sig_and_args(func: &Function) -> (String, String) {
                 args.push(p.name.clone());
             }
             Ty::F16 => {
-                sigs.push(format!("uint16_t {}", p.name));
+                sigs.push(format!("{} {}", c_elem_ty(ElemTy::F16), p.name));
                 args.push(p.name.clone());
             }
             Ty::I64 => {
@@ -7271,4 +7263,16 @@ fn emit_cuda_c_runtime(
     );
 
     out
+}
+
+#[cfg(test)]
+mod cuda_host_signature_tests {
+    use super::*;
+
+    #[test]
+    fn half_storage_tracks_the_c_fallback() {
+        assert_eq!(c_elem_ty(ElemTy::F16), "pyr_f16_t");
+        assert_eq!(c_elem_ty(ElemTy::F32), "float");
+        assert_eq!(c_elem_ty(ElemTy::U8), "uint8_t");
+    }
 }
