@@ -1836,7 +1836,7 @@ fn emit_ptx_cut_cross_entropy_fwd(out: &mut String, func: &Function) {
          \x20   .param .u64 p_d,\n\
          \x20   .param .u64 p_v\n\
          ) {{\n\
-         \x20   .reg .pred %p<10>;\n\
+         \x20   .reg .pred %p<13>;\n\
          \x20   .reg .b32 %r<4>;\n\
          \x20   .reg .b64 %rd<26>;\n\
          \x20   .reg .f32 %f<18>;\n\
@@ -1864,6 +1864,7 @@ fn emit_ptx_cut_cross_entropy_fwd(out: &mut String, func: &Function) {
          \x20   shl.b64 %rd14, %rd14, 2;\n\
          \x20   add.u64 %rd14, %rd1, %rd14;\n\
          \x20   mov.u64 %rd15, 0;\n\
+         \x20   mov.u32 %r3, 0;\n\
          \x20   mov.f32 %f4, 0f00000000;\n\
          \x20   mov.f32 %f5, 0f3F800000;\n\
          \x20   mov.f32 %f6, 0f00000000;\n\
@@ -1893,9 +1894,9 @@ fn emit_ptx_cut_cross_entropy_fwd(out: &mut String, func: &Function) {
          \x20   shfl.sync.bfly.b32 %f7, %f1, 2,  31, 0xffffffff; add.f32 %f1, %f1, %f7;\n\
          \x20   shfl.sync.bfly.b32 %f7, %f1, 1,  31, 0xffffffff; add.f32 %f1, %f1, %f7;\n\
          \x20   setp.eq.s64 %p5, %rd15, %rd13;\n\
-         \x20   selp.f32 %f6, %f1, %f6, %p5;\n\
-         \x20   setp.eq.u64 %p6, %rd15, 0;\n\
-         \x20   @%p6 bra L_CCE_FWD_V0;\n\
+         \x20   @%p5 bra L_CCE_FWD_TGT;\n\
+         \x20   setp.eq.u32 %p6, %r3, 0;\n\
+         \x20   @%p6 bra L_CCE_FWD_OTH0;\n\
          \x20   max.f32 %f8, %f4, %f1;\n\
          \x20   sub.f32 %f9, %f4, %f8;\n\
          \x20   mul.f32 %f9, %f9, 0f3FB8AA3B;\n\
@@ -1906,28 +1907,84 @@ fn emit_ptx_cut_cross_entropy_fwd(out: &mut String, func: &Function) {
          \x20   fma.rn.f32 %f5, %f5, %f9, %f10;\n\
          \x20   mov.f32 %f4, %f8;\n\
          \x20   bra L_CCE_FWD_VNEXT;\n\
-         L_CCE_FWD_V0:\n\
+         L_CCE_FWD_OTH0:\n\
          \x20   mov.f32 %f4, %f1;\n\
          \x20   mov.f32 %f5, 0f3F800000;\n\
+         \x20   mov.u32 %r3, 1;\n\
+         \x20   bra L_CCE_FWD_VNEXT;\n\
+         L_CCE_FWD_TGT:\n\
+         \x20   mov.f32 %f6, %f1;\n\
          L_CCE_FWD_VNEXT:\n\
          \x20   add.u64 %rd15, %rd15, 1;\n\
          \x20   bra L_CCE_FWD_V;\n\
          L_CCE_FWD_WRITE:\n\
          \x20   setp.ne.u32 %p7, %r2, 0;\n\
          \x20   @%p7 bra L_CCE_FWD_DONE;\n\
-         \x20   lg2.approx.f32 %f11, %f5;\n\
-         \x20   mul.f32 %f11, %f11, 0f3F317218;\n\
-         \x20   add.f32 %f11, %f4, %f11;\n\
          \x20   shl.b64 %rd21, %rd10, 2;\n\
-         \x20   add.u64 %rd22, %rd5, %rd21;\n\
-         \x20   st.global.f32 [%rd22], %f11;\n\
          \x20   setp.lt.s64 %p8, %rd13, 0;\n\
          \x20   setp.ge.u64 %p9, %rd13, %rd9;\n\
          \x20   or.pred %p8, %p8, %p9;\n\
+         \x20   @%p8 bra L_CCE_FWD_NO_TGT;\n\
+         \x20   setp.eq.u32 %p10, %r3, 0;\n\
+         \x20   @%p10 bra L_CCE_FWD_ONLY_TGT;\n\
+         \x20   lg2.approx.f32 %f11, %f5;\n\
+         \x20   mul.f32 %f11, %f11, 0f3F317218;\n\
+         \x20   add.f32 %f11, %f4, %f11;\n\
          \x20   sub.f32 %f12, %f11, %f6;\n\
-         \x20   selp.f32 %f12, %f0, %f12, %p8;\n\
+         \x20   setp.gt.f32 %p11, %f12, 0f00000000;\n\
+         \x20   @%p11 bra L_CCE_SP_POS;\n\
+         \x20   mul.f32 %f13, %f12, 0f3FB8AA3B;\n\
+         \x20   ex2.approx.f32 %f13, %f13;\n\
+         \x20   add.f32 %f14, %f13, 0f3F800000;\n\
+         \x20   sub.f32 %f15, %f14, 0f3F800000;\n\
+         \x20   setp.le.f32 %p12, %f15, 0f00000000;\n\
+         \x20   @%p12 bra L_CCE_SP_NEG_TINY;\n\
+         \x20   lg2.approx.f32 %f16, %f14;\n\
+         \x20   mul.f32 %f16, %f16, 0f3F317218;\n\
+         \x20   div.rn.f32 %f14, %f13, %f15;\n\
+         \x20   mul.f32 %f16, %f16, %f14;\n\
+         \x20   bra L_CCE_SP_STORE;\n\
+         L_CCE_SP_NEG_TINY:\n\
+         \x20   mov.f32 %f16, %f13;\n\
+         \x20   bra L_CCE_SP_STORE;\n\
+         L_CCE_SP_POS:\n\
+         \x20   neg.f32 %f13, %f12;\n\
+         \x20   mul.f32 %f13, %f13, 0f3FB8AA3B;\n\
+         \x20   ex2.approx.f32 %f13, %f13;\n\
+         \x20   add.f32 %f14, %f13, 0f3F800000;\n\
+         \x20   sub.f32 %f15, %f14, 0f3F800000;\n\
+         \x20   setp.le.f32 %p12, %f15, 0f00000000;\n\
+         \x20   @%p12 bra L_CCE_SP_POS_TINY;\n\
+         \x20   lg2.approx.f32 %f16, %f14;\n\
+         \x20   mul.f32 %f16, %f16, 0f3F317218;\n\
+         \x20   div.rn.f32 %f14, %f13, %f15;\n\
+         \x20   fma.rn.f32 %f16, %f16, %f14, %f12;\n\
+         \x20   bra L_CCE_SP_STORE;\n\
+         L_CCE_SP_POS_TINY:\n\
+         \x20   add.f32 %f16, %f12, %f13;\n\
+         L_CCE_SP_STORE:\n\
+         \x20   add.f32 %f17, %f6, %f16;\n\
+         \x20   add.u64 %rd22, %rd5, %rd21;\n\
+         \x20   st.global.f32 [%rd22], %f17;\n\
          \x20   add.u64 %rd23, %rd4, %rd21;\n\
-         \x20   st.global.f32 [%rd23], %f12;\n\
+         \x20   st.global.f32 [%rd23], %f16;\n\
+         \x20   bra L_CCE_FWD_DONE;\n\
+         L_CCE_FWD_ONLY_TGT:\n\
+         \x20   add.u64 %rd22, %rd5, %rd21;\n\
+         \x20   st.global.f32 [%rd22], %f6;\n\
+         \x20   add.u64 %rd23, %rd4, %rd21;\n\
+         \x20   st.global.f32 [%rd23], %f0;\n\
+         \x20   bra L_CCE_FWD_DONE;\n\
+         L_CCE_FWD_NO_TGT:\n\
+         \x20   setp.eq.u32 %p10, %r3, 0;\n\
+         \x20   @%p10 bra L_CCE_FWD_IGN;\n\
+         \x20   lg2.approx.f32 %f11, %f5;\n\
+         \x20   mul.f32 %f11, %f11, 0f3F317218;\n\
+         \x20   add.f32 %f11, %f4, %f11;\n\
+         \x20   add.u64 %rd22, %rd5, %rd21;\n\
+         \x20   st.global.f32 [%rd22], %f11;\n\
+         \x20   add.u64 %rd23, %rd4, %rd21;\n\
+         \x20   st.global.f32 [%rd23], %f0;\n\
          \x20   bra L_CCE_FWD_DONE;\n\
          L_CCE_FWD_IGN:\n\
          \x20   setp.ne.u32 %p7, %r2, 0;\n\

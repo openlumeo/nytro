@@ -132,7 +132,7 @@ def run_live_cuda_v34_gates() -> Dict[str, Any]:
     ref_diff = float((cur - prev).abs().sum().item())
     ref_prev = float(prev.abs().sum().item())
     got_rel = out_s[:2].cpu().numpy()
-    err_rel = max(abs(got_rel[0] - ref_diff) / (abs(ref_diff) + 1e-12), abs(got_rel[1] - ref_prev) / (abs(ref_prev) + 1e-12))
+    err_rel = float(max(abs(float(got_rel[0]) - ref_diff) / (abs(ref_diff) + 1e-12), abs(float(got_rel[1]) - ref_prev) / (abs(ref_prev) + 1e-12)))
     assert err_rel < 1e-4, f"CUDA rel_l1 parity failed: err={err_rel}, got={got_rel}, ref={(ref_diff, ref_prev)}"
     t_ny = _cuda_bench_ms(lambda: k_rel(cur, prev, out_s), l2_buf)
     t_pt = _cuda_bench_ms(lambda: ((cur - prev).abs().sum(), prev.abs().sum()), l2_buf)
@@ -149,11 +149,11 @@ def run_live_cuda_v34_gates() -> Dict[str, Any]:
     ref_aa = float((cur * cur).sum().item())
     ref_bb = float((prev * prev).sum().item())
     got_cos = out_s[:3].cpu().numpy()
-    err_cos = max(
-        abs(got_cos[0] - ref_ab) / (abs(ref_aa) + 1e-12),
-        abs(got_cos[1] - ref_aa) / (abs(ref_aa) + 1e-12),
-        abs(got_cos[2] - ref_bb) / (abs(ref_bb) + 1e-12),
-    )
+    err_cos = float(max(
+        abs(float(got_cos[0]) - ref_ab) / (abs(ref_aa) + 1e-12),
+        abs(float(got_cos[1]) - ref_aa) / (abs(ref_aa) + 1e-12),
+        abs(float(got_cos[2]) - ref_bb) / (abs(ref_bb) + 1e-12),
+    ))
     assert err_cos < 1e-4, f"CUDA cosine_l2 parity failed: err={err_cos}"
     t_ny = _cuda_bench_ms(lambda: k_cos(cur, prev, out_s), l2_buf)
     t_pt = _cuda_bench_ms(lambda: ((cur * prev).sum(), (cur * cur).sum(), (prev * prev).sum()), l2_buf)
