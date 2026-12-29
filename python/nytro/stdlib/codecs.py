@@ -2158,3 +2158,12 @@ def chained_block_hash_xxh3_128_i32(
     out_ba = bytearray(num_blocks * 16)
     get_chained_block_hash_xxh3_128_i32()(tok_mv, bs, num_blocks, memoryview(seed_bytes), memoryview(out_ba))
     return out_ba
+
+
+from .jsonfmt import (  # noqa: E402
+    format_f64_json,
+    format_f64_json_array,
+    format_i64_ascii,
+    format_i64_json_array,
+    render_tito_logprobs_json,
+)

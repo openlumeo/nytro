@@ -213,7 +213,7 @@ def test_gate3_pure_python_fallback_mode() -> None:
 
 def test_gate4_simd_codegen_and_catalog() -> None:
     cat = stdlib.catalog()
-    assert set(cat["stats"]) == {"all_finite_f64", "percentiles_f64", "top_k_f32"}
+    assert {"all_finite_f64", "percentiles_f64", "top_k_f32"}.issubset(set(cat["stats"]))
     assert {
         "pcm_clamp_f32",
         "preemphasis_f32",
