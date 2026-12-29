@@ -1,5 +1,18 @@
 # Changelog
 
+## `v4.1.0` (2026-12-30)
+- **GPU Phase 4.5A — Verified Ada `sm_89` / Hopper `sm_90` FP8 (`e4m3fn`) Tensor Core GEMM (`crates/nytro-cli/src/codegen_cuda_fp8.rs`, `codegen_c_abi3.rs`, `codegen_c_kernels.rs`, `python/nytro/__init__.py`, `benchmarks/test_v92_gpu_phase45_fp8_gqa_bwd_decode.py`):**
+  - Added `fp8_e4m3_to_f32(u8) -> f32` built-in across PyVIR, verifier, independent `nytro-check` TCB, VM, C11, and Python, plus zero-copy DLPack `kDLFloat8_e4m3fn` (`dt.code == 10, dt.bits == 8`) acceptance so native `torch.float8_e4m3fn` tensors pass directly to `@verified(backend="cuda")`.
+  - Emits companion `<module>.sm89.ptx` (`.version 8.4 / .target sm_89`, loaded when `cc >= 8.9`) using `mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`, 3-stage `cp.async.cg` (`BM=128, BN=128, BK=64`, `48 KiB` SMEM, `256` threads, 0-bank-conflict GF(2) XOR swizzle, `GROUP_M=8` L2 swizzle, optional scale/bias/ReLU/SiLU) plus `sm_80` GPU fallback (`_fp8_fb`).
+  - **Live NVIDIA L4 (`sm_89`, `95` regs, `0 B` spills, `0` fallbacks):** FP8 `4096^3` **`0.970 ms` (`141.7 TFLOPS`)** vs `torch._scaled_mm` cuBLASLt FP8 `1.006 ms` (`136.6 TF`) -> **`1.04×` faster than NVIDIA cuBLASLt FP8** (`2.47×` faster than BF16).
+- **GPU Phase 4.5B — Small-M Decode Split-K Tile (`_splitk_m32`) (`crates/nytro-cli/src/codegen_cuda_tensorcore.rs`):**
+  - Added dedicated `BM=32, BN=64, BK=64` (`1x4` warps, `24 KiB` SMEM, `48` regs, `0 B` spills) Split-K kernel with zero wasted warps for `M = 1..32`.
+  - **Live NVIDIA L4 (`0` fallbacks):** `[16×4096×4096]` **`0.051 ms` (`1.02×` cuBLAS)**, `[32×4096×4096]` **`0.061 ms` (`1.01×` cuBLAS)**, `[8×4096×11008]` **`0.410 ms` (`0.89×` cuBLAS)**, `[16×4096×11008]` **`0.425 ms` (`0.87×` cuBLAS)**.
+- **GPU Phase 4.5C — 0-Spill FA2 Backward (`_bwd_dkv_128`) + `float16` & Llama-3 GQA Autograd (`crates/nytro-cli/src/codegen_cuda_flashattn_bwd.rs`, `python/nytro/flash_attn.py`):**
+  - Eliminated all register spills in `_bwd_dkv_128` (`252` regs, **`0 B` stack, `0 B` spill stores/loads** across all 17 Phase 4.5 kernels).
+  - Added native `torch.float16` and Grouped-Query Attention (`H_q = H_kv * G`) Forward + Backward autograd support to `nytro.flash_attn.verified_flash_attention`.
+  - **Live NVIDIA L4 (`0` atomics, `0` spills):** BF16 Causal `[32, 2048, 128]` Fwd+Bwd **`3.266 ms` (`0.97×` SDPA)**; F16 Causal **`3.558 ms` (`0.93×` SDPA)**; Llama-3 GQA `[32/8, 2048, 128]` **`4.116 ms` (`0.83×` SDPA)**.
+
 ## `v4.0.0` (2026-12-30)
 - **GPU Phase 4A — Verified Tensor Core FlashAttention-2 Backward (`dQ, dK, dV`) + Forward LSE + 1-Line PyTorch Autograd (`crates/nytro-cli/src/codegen_cuda_flashattn_bwd.rs`, `codegen_cuda_flashattn.rs`, `python/nytro/flash_attn.py`, `benchmarks/test_v91_gpu_phase4_bwd_splitk_hopper_rocm.py`):**
   - Added optional `lse: MutSlice2D[f32]` output (`m_i + log(max(l_i, eps))`) to verified Tensor Core FlashAttention-2 Forward (`_fa64`, `_fa128`, `_fa_fb`).
