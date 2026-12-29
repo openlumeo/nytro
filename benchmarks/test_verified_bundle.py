@@ -118,7 +118,11 @@ class VerifiedBundle(unittest.TestCase):
         path = self.root / self.meta["pyrcert_filename"]
         lines = path.read_text().splitlines()
         lines.remove(next(line for line in lines if line.startswith("RULE BOUNDS_REL")))
-        path.write_text(("\n".join(lines) + "\n").replace("literal OBLIGATIONS 3", "literal OBLIGATIONS 2"))
+        idx = next(i for i, line in enumerate(lines) if line.startswith("FUNC literal OBLIGATIONS "))
+        count = int(lines[idx].rsplit(" ", 1)[1])
+        lines[idx] = f"FUNC literal OBLIGATIONS {count - 1}"
+        path.write_text("\n".join(lines) + "\n")
+        self.meta["obligations_verified"] -= 1
         self.meta["pyrcert_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
         self.bundle.write_text(json.dumps(self.meta, indent=2))
         self.rejected()
@@ -192,11 +196,12 @@ class VerifiedBundle(unittest.TestCase):
     def test_evidence_and_exit_gate(self):
         good = subprocess.check_output([self.checker, "--bundle", str(self.bundle)])
         prefix = good.rsplit(b" (", 1)[0]
+        obligations = self.meta["obligations_verified"]
         for output in (b"", good[:-1], good + good, good + b" ", good[:-1] + b"\r\n",
                        good.replace(b"witnesses_bound=true", b"witnesses_bound=false"),
                        good.replace(b"completeness_audited=true", b"completeness_audited=false"),
                        good.replace(b"receipt_scan", b"other"), good.replace(b"funcs=2", b"funcs=3"),
-                       good.replace(b"obligations=5", b"obligations=6"),
+                       good.replace(f"obligations={obligations}".encode(), f"obligations={obligations + 1}".encode()),
                        good.replace(self.meta["so_sha256"][:12].encode(), b"0" * 12),
                        good.replace(self.meta["pyvir_sha256"][:12].encode(), b"0" * 12),
                        *(prefix + b" (" + s + b" us)\n" for s in
