@@ -36,6 +36,13 @@ and telephony paths across `vllm-omni`, `sglang-omni`, `vllm`, `truss`, and `her
     NOLA-safe overlap-add waveform reconstruction
   - `log_mel_spectrogram_f32` (`get_mel_log_project_f32`) — fused preemphasis +
     STFT power + sparse-aware mel filterbank projection + `log`/`log10` floor
+  - `pcm16_bytes_to_f32` (`get_pcm16_le_u8_to_f32`) — zero-allocation `prange`
+    signed little-endian PCM16 bytes -> `[-1.0, 1.0)` `f32` ingress decoder
+  - `kaldi_fbank_f32` (`get_kaldi_fbank_f32`) — single-pass fused Kaldi
+    `torchaudio.compliance.kaldi.fbank` (framing + DC removal + preemphasis +
+    Povey/Hamming/Hann window + Radix-2 FFT + power + sparse HTK Mel + `ln`)
+  - `lfr_cmvn_f32` (`get_lfr_cmvn_f32`) — single-pass fused FunASR/Kaldi Low
+    Frame Rate stacking + affine CMVN (`(x - mean) * istd` or `(x + shift) * istd`)
 """
 
 from __future__ import annotations
@@ -4150,6 +4157,839 @@ def log_mel_spectrogram_f32(
     return out_mel
 
 
+# ---------------------------------------------------------------------------
+# Audio DSP v3.4: Verified PCM16 Ingress, Fused Kaldi FBank, & Fused LFR+CMVN
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_le_u8_to_f32() -> Any:
+    @verified
+    def stdlib_pcm16_le_u8_to_f32(src: Slice[u8], out: MutSlice[f32]) -> i64:
+        requires(len(src) >= 2)
+        requires(len(src) <= 100000000)
+        requires(len(out) >= 1)
+        requires(len(out) <= 50000000)
+        requires(len(out) * 2 <= len(src))
+        ensures(result >= 1)
+        n: i64 = len(out)
+        scale: f32 = f32(1.0 / 32768.0)
+        for i in prange(0, n):
+            j: i64 = i * 2
+            lo: i64 = i64(src[j])
+            hi: i64 = i64(src[j + 1])
+            s: i64 = lo | (hi << 8)
+            if s >= 32768:
+                s = s - 65536
+            out[i] = f32(s) * scale
+        return n
+
+    return stdlib_pcm16_le_u8_to_f32
+
+
+_PCM16_TO_F32_FN: Any = None
+_KALDI_FBANK_FN: Any = None
+_LFR_CMVN_FN: Any = None
+
+
+@lru_cache(maxsize=64)
+def _fft_stage_twiddles_f64(n: int) -> PyTuple[Any, Any]:
+    """Return stage-packed contiguous `f64` `(cos_tw, sin_tw)` of length `n` for Kaldi FBank FFT."""
+    cos_list = [0.0] * n
+    sin_list = [0.0] * n
+    cos_list[0] = 1.0
+    sin_list[0] = 0.0
+    half = 1
+    while half < n:
+        inv_half = math.pi / float(half)
+        for j in range(half):
+            ang = inv_half * float(j)
+            cos_list[half + j] = math.cos(ang)
+            sin_list[half + j] = math.sin(ang)
+        half <<= 1
+    if np is not None:
+        return np.array(cos_list, dtype=np.float64), np.array(sin_list, dtype=np.float64)
+    return array("d", cos_list), array("d", sin_list)
+
+
+@lru_cache(maxsize=64)
+def _kaldi_window_and_mel_f64(
+    sample_rate: int,
+    num_mel_bins: int,
+    frame_len: int,
+    padded_n: int,
+    window_type: str,
+    low_freq: float,
+    high_freq: float,
+) -> PyTuple[Any, Any]:
+    """Cached `f64` Kaldi window `[frame_len]` and transposed HTK mel filterbank `[num_mel_bins, padded_n // 2 + 1]`."""
+    # 1. Exact Kaldi non-periodic window (a = 2*pi / (L - 1))
+    if frame_len == 1:
+        win_vals = [1.0]
+    else:
+        a = (2.0 * math.pi) / float(frame_len - 1)
+        if window_type == "povey":
+            win_vals = [
+                max(0.0, 0.5 - 0.5 * math.cos(a * float(k))) ** 0.85
+                for k in range(frame_len)
+            ]
+        elif window_type == "hamming":
+            win_vals = [
+                0.54 - 0.46 * math.cos(a * float(k)) for k in range(frame_len)
+            ]
+        elif window_type in ("hanning", "hann"):
+            win_vals = [
+                0.5 - 0.5 * math.cos(a * float(k)) for k in range(frame_len)
+            ]
+        elif window_type in ("rectangular", "rect"):
+            win_vals = [1.0] * frame_len
+        elif window_type == "blackman":
+            win_vals = [
+                0.42 - 0.5 * math.cos(a * float(k)) + 0.08 * math.cos(2.0 * a * float(k))
+                for k in range(frame_len)
+            ]
+        else:
+            raise ValueError(
+                f"unsupported Kaldi window_type={window_type!r}; expected one of "
+                "'povey', 'hamming', 'hanning', 'hann', 'rectangular', 'blackman'"
+            )
+
+    # 2. Exact Kaldi HTK Mel triangular filterbank: mel(f) = 1127 * ln(1 + f / 700)
+    nyquist = 0.5 * float(sample_rate)
+    eff_high = nyquist + high_freq if high_freq <= 0.0 else high_freq
+    mel_low = 1127.0 * math.log(1.0 + low_freq / 700.0)
+    mel_high = 1127.0 * math.log(1.0 + eff_high / 700.0)
+    mel_delta = (mel_high - mel_low) / float(num_mel_bins + 1)
+    num_fft_bins = padded_n // 2
+    n_bins = num_fft_bins + 1
+    fft_bin_width = float(sample_rate) / float(padded_n)
+    bin_mels = [
+        1127.0 * math.log(1.0 + (fft_bin_width * float(b)) / 700.0)
+        for b in range(num_fft_bins)
+    ]
+
+    if np is not None:
+        win_arr = np.array(win_vals, dtype=np.float64)
+        mel_fb_t = np.zeros((num_mel_bins, n_bins), dtype=np.float64)
+        for m in range(num_mel_bins):
+            left_m = mel_low + float(m) * mel_delta
+            center_m = mel_low + float(m + 1) * mel_delta
+            right_m = mel_low + float(m + 2) * mel_delta
+            inv_up = 1.0 / (center_m - left_m)
+            inv_dn = 1.0 / (right_m - center_m)
+            for b in range(num_fft_bins):
+                mb = bin_mels[b]
+                if mb > left_m and mb < right_m:
+                    if mb <= center_m:
+                        mel_fb_t[m, b] = (mb - left_m) * inv_up
+                    else:
+                        mel_fb_t[m, b] = (right_m - mb) * inv_dn
+        return win_arr, mel_fb_t
+
+    win_py = array("d", win_vals)
+    mel_py = []
+    for m in range(num_mel_bins):
+        left_m = mel_low + float(m) * mel_delta
+        center_m = mel_low + float(m + 1) * mel_delta
+        right_m = mel_low + float(m + 2) * mel_delta
+        inv_up = 1.0 / (center_m - left_m)
+        inv_dn = 1.0 / (right_m - center_m)
+        row = [0.0] * n_bins
+        for b in range(num_fft_bins):
+            mb = bin_mels[b]
+            if mb > left_m and mb < right_m:
+                if mb <= center_m:
+                    row[b] = (mb - left_m) * inv_up
+                else:
+                    row[b] = (right_m - mb) * inv_dn
+        mel_py.append(row)
+    return win_py, mel_py
+
+
+@lru_cache(maxsize=1)
+def get_kaldi_fbank_f32() -> Any:
+    @verified
+    def stdlib_kaldi_fbank_f32(
+        samples: Slice[f32],
+        window: Slice[f64],
+        cos_tw: Slice[f64],
+        sin_tw: Slice[f64],
+        mel_fb_t: Slice2D[f64],
+        frame_shift: i64,
+        frame_offset: i64,
+        log2_h: i64,
+        preemph: f64,
+        remove_dc: i64,
+        snip_edges: i64,
+        energy_floor: f64,
+        work_re: MutSlice2D[f64],
+        work_im: MutSlice2D[f64],
+        out_fbank: MutSlice2D[f32],
+    ) -> i64:
+        requires(len(samples) >= 1)
+        requires(len(samples) <= 50000000)
+        requires(len(window) >= 1)
+        requires(len(window) <= 4096)
+        requires(len(cos_tw) >= 16)
+        requires(len(cos_tw) <= 4096)
+        requires(len(sin_tw) == len(cos_tw))
+        requires(len(window) <= len(cos_tw))
+        requires(rows(mel_fb_t) >= 1)
+        requires(rows(mel_fb_t) <= 2048)
+        requires(cols(mel_fb_t) >= 9)
+        requires(cols(mel_fb_t) <= 2049)
+        requires(frame_shift >= 1)
+        requires(frame_shift <= 65536)
+        requires(frame_offset >= 0)
+        requires(frame_offset <= 10000000)
+        requires(log2_h >= 3)
+        requires(log2_h <= 11)
+        requires(energy_floor > 0.0)
+        requires(rows(work_re) >= 1)
+        requires(rows(work_re) <= 1000000)
+        requires(cols(work_re) == cols(mel_fb_t))
+        requires(rows(work_im) == rows(work_re))
+        requires(cols(work_im) == cols(mel_fb_t) - 1)
+        requires(rows(out_fbank) == rows(work_re))
+        requires(cols(out_fbank) == rows(mel_fb_t))
+        requires(finite(samples))
+        requires(finite(window))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        requires(finite(mel_fb_t))
+        requires(finite(preemph))
+        requires(finite(energy_floor))
+        ensures(result >= 1)
+        n_sig: i64 = len(samples)
+        frame_len: i64 = len(window)
+        padded_n: i64 = len(cos_tw)
+        n_bins: i64 = cols(mel_fb_t)
+        h: i64 = n_bins - 1
+        n_mels: i64 = rows(mel_fb_t)
+        n_frames: i64 = rows(work_re)
+        log_floor_val: f32 = f32(log(energy_floor))
+        zero_d: f64 = 0.0
+        half_d: f64 = 0.5
+        brev: LocalArray[i32, 2048] = local_array(i32, 2048)
+        shift: i64 = 11 - log2_h
+        for k in range(0, h):
+            r: i64 = bitrev(k, 11) >> shift
+            if r < 0:
+                r = 0
+            if r >= h:
+                r = h - 1
+            brev[k] = i32(r)
+        # Precompute exact nonzero [b_lo[m], b_hi[m]) support per mel filter once before prange
+        b_lo: LocalArray[i32, 2048] = local_array(i32, 2048)
+        b_hi: LocalArray[i32, 2048] = local_array(i32, 2048)
+        for m in range(0, n_mels):
+            lo: i64 = n_bins
+            hi: i64 = 0
+            for b in range(0, n_bins):
+                if mel_fb_t[m, b] != zero_d:
+                    if b < lo:
+                        lo = b
+                    hi = b + 1
+            if lo >= hi:
+                lo = 0
+                hi = 0
+            b_lo[m] = i32(lo)
+            b_hi[m] = i32(hi)
+        n_quads: i64 = h >> 2
+        half_h: i64 = h >> 1
+        frame_pairs: i64 = frame_len >> 1
+        half_shift: i64 = frame_shift >> 1
+        half_flen: i64 = frame_len >> 1
+        per_sig: i64 = 2 * n_sig
+        for f in prange(0, n_frames):
+            f_idx: i64 = frame_offset + f
+            f_start: i64 = f_idx * frame_shift
+            if snip_edges == 0:
+                f_start = f_start + half_shift - half_flen
+            done_load: i64 = 0
+            if f_start >= 0:
+                if f_start + frame_len <= n_sig:
+                    # Interior frame fast path: zero reflection branches!
+                    mean_d: f64 = zero_d
+                    if remove_dc != 0:
+                        sum_dc: f64 = 0.0
+                        for k in range(0, frame_len):
+                            sum_dc = sum_dc + f64(samples[f_start + k])
+                        mean_d = sum_dc / f64(frame_len)
+                    prev_x: f64 = f64(samples[f_start]) - mean_d
+                    for k in range(0, frame_pairs):
+                        rev: i64 = i64(brev[k])
+                        j_e: i64 = k * 2
+                        j_o: i64 = j_e + 1
+                        if rev >= 0 and rev < h and j_o < frame_len:
+                            xe: f64 = f64(samples[f_start + j_e]) - mean_d
+                            xo: f64 = f64(samples[f_start + j_o]) - mean_d
+                            work_re[f, rev] = (xe - preemph * prev_x) * window[j_e]
+                            work_im[f, rev] = (xo - preemph * xe) * window[j_o]
+                            prev_x = xo
+                    k_zero: i64 = frame_pairs
+                    if frame_pairs * 2 < frame_len:
+                        if frame_pairs < h:
+                            rev_odd: i64 = i64(brev[frame_pairs])
+                            j_last: i64 = frame_pairs * 2
+                            if rev_odd >= 0 and rev_odd < h and j_last < frame_len:
+                                xl: f64 = f64(samples[f_start + j_last]) - mean_d
+                                work_re[f, rev_odd] = (xl - preemph * prev_x) * window[j_last]
+                                work_im[f, rev_odd] = zero_d
+                        k_zero = frame_pairs + 1
+                    for k in range(k_zero, h):
+                        rev_z: i64 = i64(brev[k])
+                        if rev_z >= 0 and rev_z < h:
+                            work_re[f, rev_z] = zero_d
+                            work_im[f, rev_z] = zero_d
+                    done_load = 1
+            if done_load == 0:
+                # Boundary frame (snip_edges=False): Kaldi symmetric half-sample reflection
+                mean_b: f64 = zero_d
+                if remove_dc != 0:
+                    sum_dcb: f64 = 0.0
+                    for k in range(0, frame_len):
+                        sb: i64 = f_start + k
+                        if sb < 0 or sb >= n_sig:
+                            rmb: i64 = sb % per_sig
+                            if rmb < 0:
+                                rmb = rmb + per_sig
+                            if rmb >= n_sig:
+                                rmb = per_sig - 1 - rmb
+                            sb = rmb
+                        if sb < 0:
+                            sb = 0
+                        if sb >= n_sig:
+                            sb = n_sig - 1
+                        sum_dcb = sum_dcb + f64(samples[sb])
+                    mean_b = sum_dcb / f64(frame_len)
+                s0: i64 = f_start
+                if s0 < 0 or s0 >= n_sig:
+                    rm0: i64 = s0 % per_sig
+                    if rm0 < 0:
+                        rm0 = rm0 + per_sig
+                    if rm0 >= n_sig:
+                        rm0 = per_sig - 1 - rm0
+                    s0 = rm0
+                if s0 < 0:
+                    s0 = 0
+                if s0 >= n_sig:
+                    s0 = n_sig - 1
+                prev_b: f64 = f64(samples[s0]) - mean_b
+                for k in range(0, h):
+                    rev_b: i64 = i64(brev[k])
+                    if rev_b >= 0 and rev_b < h:
+                        j_eb: i64 = k * 2
+                        j_ob: i64 = j_eb + 1
+                        if j_ob < frame_len:
+                            se: i64 = f_start + j_eb
+                            if se < 0 or se >= n_sig:
+                                rme: i64 = se % per_sig
+                                if rme < 0:
+                                    rme = rme + per_sig
+                                if rme >= n_sig:
+                                    rme = per_sig - 1 - rme
+                                se = rme
+                            if se < 0:
+                                se = 0
+                            if se >= n_sig:
+                                se = n_sig - 1
+                            so: i64 = f_start + j_ob
+                            if so < 0 or so >= n_sig:
+                                rmo: i64 = so % per_sig
+                                if rmo < 0:
+                                    rmo = rmo + per_sig
+                                if rmo >= n_sig:
+                                    rmo = per_sig - 1 - rmo
+                                so = rmo
+                            if so < 0:
+                                so = 0
+                            if so >= n_sig:
+                                so = n_sig - 1
+                            xeb: f64 = f64(samples[se]) - mean_b
+                            xob: f64 = f64(samples[so]) - mean_b
+                            work_re[f, rev_b] = (xeb - preemph * prev_b) * window[j_eb]
+                            work_im[f, rev_b] = (xob - preemph * xeb) * window[j_ob]
+                            prev_b = xob
+                        elif j_eb < frame_len:
+                            se2: i64 = f_start + j_eb
+                            if se2 < 0 or se2 >= n_sig:
+                                rme2: i64 = se2 % per_sig
+                                if rme2 < 0:
+                                    rme2 = rme2 + per_sig
+                                if rme2 >= n_sig:
+                                    rme2 = per_sig - 1 - rme2
+                                se2 = rme2
+                            if se2 < 0:
+                                se2 = 0
+                            if se2 >= n_sig:
+                                se2 = n_sig - 1
+                            xeb2: f64 = f64(samples[se2]) - mean_b
+                            work_re[f, rev_b] = (xeb2 - preemph * prev_b) * window[j_eb]
+                            work_im[f, rev_b] = zero_d
+                            prev_b = xeb2
+                        else:
+                            work_re[f, rev_b] = zero_d
+                            work_im[f, rev_b] = zero_d
+            # Radix-4 Stage 0 & Stage 1 (zero multiplies)
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < h:
+                    w0r: f64 = work_re[f, base0]
+                    w0i: f64 = work_im[f, base0]
+                    w1r: f64 = work_re[f, base0 + 1]
+                    w1i: f64 = work_im[f, base0 + 1]
+                    w2r: f64 = work_re[f, base0 + 2]
+                    w2i: f64 = work_im[f, base0 + 2]
+                    w3r: f64 = work_re[f, base0 + 3]
+                    w3i: f64 = work_im[f, base0 + 3]
+                    t0r: f64 = w0r + w1r
+                    t0i: f64 = w0i + w1i
+                    t1r: f64 = w0r - w1r
+                    t1i: f64 = w0i - w1i
+                    t2r: f64 = w2r + w3r
+                    t2i: f64 = w2i + w3i
+                    t3r: f64 = w2r - w3r
+                    t3i: f64 = w2i - w3i
+                    work_re[f, base0] = t0r + t2r
+                    work_im[f, base0] = t0i + t2i
+                    work_re[f, base0 + 2] = t0r - t2r
+                    work_im[f, base0 + 2] = t0i - t2i
+                    work_re[f, base0 + 1] = t1r + t3i
+                    work_im[f, base0 + 1] = t1i - t3r
+                    work_re[f, base0 + 3] = t1r - t3i
+                    work_im[f, base0 + 3] = t1i + t3r
+            # Unit-stride Cooley-Tukey stages s = 2 .. log2_h - 1
+            for s in range(2, log2_h):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = h >> (s + 1)
+                if half + half <= h and half + half <= padded_n:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
+                            for j in range(0, half):
+                                c: f64 = cos_tw[half + j]
+                                sn: f64 = sin_tw[half + j]
+                                br: f64 = work_re[f, base_hi + j]
+                                bi: f64 = work_im[f, base_hi + j]
+                                vr: f64 = br * c + bi * sn
+                                vi: f64 = bi * c - br * sn
+                                ar: f64 = work_re[f, base + j]
+                                ai: f64 = work_im[f, base + j]
+                                work_re[f, base + j] = ar + vr
+                                work_im[f, base + j] = ai + vi
+                                work_re[f, base_hi + j] = ar - vr
+                                work_im[f, base_hi + j] = ai - vi
+            # Fused real-FFT unpack -> power spectrum re^2 + im^2 in work_re[f, 0..h]
+            z0r: f64 = work_re[f, 0]
+            z0i: f64 = work_im[f, 0]
+            dc: f64 = z0r + z0i
+            nyq: f64 = z0r - z0i
+            work_re[f, 0] = dc * dc
+            work_re[f, h] = nyq * nyq
+            for k in range(1, half_h + 1):
+                hk: i64 = h - k
+                twk: i64 = h + k
+                if k < h and hk >= 1 and hk < h and twk < padded_n:
+                    zkr: f64 = work_re[f, k]
+                    zki: f64 = work_im[f, k]
+                    zhr: f64 = work_re[f, hk]
+                    zhi: f64 = work_im[f, hk]
+                    er: f64 = half_d * (zkr + zhr)
+                    ei: f64 = half_d * (zki - zhi)
+                    or_: f64 = half_d * (zki + zhi)
+                    oi: f64 = half_d * (zhr - zkr)
+                    ck: f64 = cos_tw[twk]
+                    sk: f64 = sin_tw[twk]
+                    tr: f64 = ck * or_ + sk * oi
+                    ti: f64 = ck * oi - sk * or_
+                    rk1: f64 = er + tr
+                    ik1: f64 = ei + ti
+                    rk2: f64 = er - tr
+                    ik2: f64 = ti - ei
+                    work_re[f, k] = rk1 * rk1 + ik1 * ik1
+                    work_re[f, hk] = rk2 * rk2 + ik2 * ik2
+            # Fused sparse-support HTK Mel filterbank projection + ln(max(mel, energy_floor))
+            for m in range(0, n_mels):
+                lo_m: i64 = i64(b_lo[m])
+                hi_m: i64 = i64(b_hi[m])
+                acc: f64 = zero_d
+                if lo_m >= 0 and hi_m <= n_bins and lo_m < hi_m:
+                    for b in range(lo_m, hi_m):
+                        acc = acc + work_re[f, b] * mel_fb_t[m, b]
+                if acc > 0.0:
+                    if acc > energy_floor:
+                        out_fbank[f, m] = f32(log(acc))
+                    else:
+                        out_fbank[f, m] = log_floor_val
+                else:
+                    out_fbank[f, m] = log_floor_val
+        return n_frames
+
+    return stdlib_kaldi_fbank_f32
+
+
+@lru_cache(maxsize=1)
+def get_lfr_cmvn_f32() -> Any:
+    @verified
+    def stdlib_lfr_cmvn_f32(
+        feats: Slice2D[f32],
+        cmvn_means: Slice[f32],
+        cmvn_istd: Slice[f32],
+        lfr_m: i64,
+        lfr_n: i64,
+        cmvn_mode: i64,
+        out: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(feats) >= 1)
+        requires(rows(feats) <= 1000000)
+        requires(cols(feats) >= 1)
+        requires(cols(feats) <= 4096)
+        requires(lfr_m >= 1)
+        requires(lfr_m <= 64)
+        requires(lfr_n >= 1)
+        requires(lfr_n <= 64)
+        requires(rows(out) >= 1)
+        requires(rows(out) <= 1000000)
+        requires(cols(out) >= 1)
+        requires(cols(out) <= 262144)
+        requires(len(cmvn_means) >= 1)
+        requires(len(cmvn_means) <= 262144)
+        requires(len(cmvn_istd) >= 1)
+        requires(len(cmvn_istd) <= 262144)
+        requires(finite(feats))
+        requires(finite(cmvn_means))
+        requires(finite(cmvn_istd))
+        ensures(result >= 1)
+        t_in: i64 = rows(feats)
+        d_in: i64 = cols(feats)
+        t_out: i64 = rows(out)
+        out_dim: i64 = cols(out)
+        n_means: i64 = len(cmvn_means)
+        n_istd: i64 = len(cmvn_istd)
+        left_pad: i64 = (lfr_m - 1) // 2
+        for i in prange(0, t_out):
+            base_t: i64 = i * lfr_n - left_pad
+            if cmvn_mode == 0:
+                for k in range(0, lfr_m):
+                    src_t: i64 = base_t + k
+                    if src_t < 0:
+                        src_t = 0
+                    if src_t >= t_in:
+                        src_t = t_in - 1
+                    col_base: i64 = k * d_in
+                    if col_base >= 0 and col_base + d_in <= out_dim:
+                        for d in range(0, d_in):
+                            out[i, col_base + d] = feats[src_t, d]
+            elif cmvn_mode == 1:
+                for k in range(0, lfr_m):
+                    src_t: i64 = base_t + k
+                    if src_t < 0:
+                        src_t = 0
+                    if src_t >= t_in:
+                        src_t = t_in - 1
+                    col_base: i64 = k * d_in
+                    if (
+                        col_base >= 0
+                        and col_base + d_in <= out_dim
+                        and col_base + d_in <= n_means
+                        and col_base + d_in <= n_istd
+                    ):
+                        for d in range(0, d_in):
+                            out[i, col_base + d] = (
+                                feats[src_t, d] - cmvn_means[col_base + d]
+                            ) * cmvn_istd[col_base + d]
+            else:
+                for k in range(0, lfr_m):
+                    src_t: i64 = base_t + k
+                    if src_t < 0:
+                        src_t = 0
+                    if src_t >= t_in:
+                        src_t = t_in - 1
+                    col_base: i64 = k * d_in
+                    if (
+                        col_base >= 0
+                        and col_base + d_in <= out_dim
+                        and col_base + d_in <= n_means
+                        and col_base + d_in <= n_istd
+                    ):
+                        for d in range(0, d_in):
+                            out[i, col_base + d] = (
+                                feats[src_t, d] + cmvn_means[col_base + d]
+                            ) * cmvn_istd[col_base + d]
+        return t_out
+
+    return stdlib_lfr_cmvn_f32
+
+
+@lru_cache(maxsize=1)
+def _dummy_f32_1() -> Any:
+    if np is not None:
+        return np.zeros(1, dtype=np.float32)
+    return array("f", [0.0])
+
+
+def pcm16_bytes_to_f32(pcm_bytes: Any) -> Any:
+    """Zero-allocation verified inverse of `float32_to_pcm16_bytes`.
+
+    Decodes signed little-endian 16-bit PCM bytes (`bytes`, `bytearray`, `memoryview`,
+    or `uint8` `np.ndarray`) directly into `f32` samples in `[-1.0, 32767/32768]`
+    (`-32768 -> -1.0`, `0 -> 0.0`, `32767 -> 32767/32768`) in a single `prange` pass
+    with zero intermediate `int16` allocations.
+    """
+    global _PCM16_TO_F32_FN
+    if np is not None:
+        if isinstance(pcm_bytes, (bytes, bytearray)):
+            n_bytes = len(pcm_bytes)
+            if n_bytes == 0:
+                return np.empty(0, dtype=np.float32)
+            if (n_bytes & 1) != 0:
+                raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+            buf: Any = pcm_bytes
+        elif isinstance(pcm_bytes, memoryview):
+            mv = pcm_bytes.cast("B") if pcm_bytes.c_contiguous else memoryview(pcm_bytes.tobytes())
+            n_bytes = len(mv)
+            if n_bytes == 0:
+                return np.empty(0, dtype=np.float32)
+            if (n_bytes & 1) != 0:
+                raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+            buf = mv
+        else:
+            buf = _as_contig_1d_u8(pcm_bytes)
+            n_bytes = int(buf.size)
+            if n_bytes == 0:
+                return np.empty(0, dtype=np.float32)
+            if (n_bytes & 1) != 0:
+                raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+        out = np.empty(n_bytes >> 1, dtype=np.float32)
+        kfn = _PCM16_TO_F32_FN
+        if kfn is None:
+            kfn = get_pcm16_le_u8_to_f32()
+            _PCM16_TO_F32_FN = kfn
+        kfn(buf, out)
+        return out
+
+    if isinstance(pcm_bytes, (bytes, bytearray)):
+        raw_u8: Any = pcm_bytes
+        n_bytes = len(pcm_bytes)
+    elif isinstance(pcm_bytes, memoryview):
+        raw_u8 = pcm_bytes.cast("B") if pcm_bytes.c_contiguous else memoryview(pcm_bytes.tobytes())
+        n_bytes = len(raw_u8)
+    else:
+        raw_u8 = array("B", (int(b) for b in pcm_bytes))
+        n_bytes = len(raw_u8)
+    if n_bytes == 0:
+        return []
+    if (n_bytes & 1) != 0:
+        raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+    out_py = array("f", [0.0]) * (n_bytes >> 1)
+    kfn = _PCM16_TO_F32_FN
+    if kfn is None:
+        kfn = get_pcm16_le_u8_to_f32()
+        _PCM16_TO_F32_FN = kfn
+    kfn(raw_u8, out_py)
+    return list(out_py)
+
+
+def kaldi_fbank_f32(
+    wav: Any,
+    sample_rate: int = 16000,
+    num_mel_bins: int = 80,
+    frame_length_ms: float = 25.0,
+    frame_shift_ms: float = 10.0,
+    preemphasis_coeff: float = 0.97,
+    window_type: str = "povey",
+    low_freq: float = 20.0,
+    high_freq: float = 0.0,
+    remove_dc_offset: bool = True,
+    snip_edges: bool = True,
+    energy_floor: float = 1.1920928955078125e-07,
+) -> Any:
+    """Single-pass fused verified Kaldi FBank (`[num_frames, num_mel_bins]`, `f32`).
+
+    Implements exact `torchaudio.compliance.kaldi.fbank` / `kaldi_native_fbank`
+    semantics in ONE `prange`-parallel verified C11 kernel with zero per-frame heap
+    allocations and full `f64`-internal FFT/power/Mel accumulation:
+      1. Framing (`snip_edges=True` or Kaldi symmetric-reflected `snip_edges=False`).
+      2. Per-frame `f64`-accumulated DC offset subtraction (`remove_dc_offset=True`).
+      3. Per-frame Kaldi preemphasis (`y[0] = x[0]*(1-c)`, `y[k] = x[k] - c*x[k-1]`).
+      4. Non-periodic windowing (`povey`, `hamming`, `hanning`/`hann`, `rectangular`, `blackman`).
+      5. Zero-pad to `next_pow2(frame_len)` -> half-size `f64` Radix-2 FFT -> power spectrum.
+      6. Sparse-support HTK Mel filterbank (`1127 * ln(1 + f / 700)`) + `ln(max(mel, energy_floor))`.
+    """
+    global _KALDI_FBANK_FN
+    if np is None:
+        raise ImportError("kaldi_fbank_f32 requires numpy")
+    sr = int(sample_rate)
+    if sr < 1:
+        raise ValueError(f"sample_rate must be >= 1, got {sr}")
+    n_mels = int(num_mel_bins)
+    if n_mels < 1 or n_mels > 2048:
+        raise ValueError(f"num_mel_bins must be in [1, 2048], got {n_mels}")
+    fl_ms = float(frame_length_ms)
+    fs_ms = float(frame_shift_ms)
+    if not math.isfinite(fl_ms) or fl_ms <= 0.0:
+        raise ValueError(f"frame_length_ms must be finite and > 0, got {frame_length_ms!r}")
+    if not math.isfinite(fs_ms) or fs_ms <= 0.0:
+        raise ValueError(f"frame_shift_ms must be finite and > 0, got {frame_shift_ms!r}")
+    frame_len = int(round(sr * fl_ms / 1000.0))
+    frame_shift = int(round(sr * fs_ms / 1000.0))
+    if frame_len < 1 or frame_len > 4096:
+        raise ValueError(f"computed frame_len={frame_len} must be in [1, 4096]")
+    if frame_shift < 1 or frame_shift > 65536:
+        raise ValueError(f"computed frame_shift={frame_shift} must be in [1, 65536]")
+    padded_n = max(16, _next_pow2(frame_len))
+    if padded_n > 4096:
+        raise ValueError(f"padded_window_size={padded_n} exceeds supported max 4096")
+    _check_finite_f32(preemphasis_coeff, "preemphasis_coeff")
+    pre_d = float(preemphasis_coeff)
+    floor_f = _check_finite_f32(energy_floor, "energy_floor", nonneg=True)
+    if floor_f <= 0.0:
+        raise ValueError(f"energy_floor must be strictly positive in float32, got {energy_floor!r}")
+    floor_d = float(floor_f)
+    lf = float(low_freq)
+    hf = float(high_freq)
+    nyquist = 0.5 * float(sr)
+    if not math.isfinite(lf) or lf < 0.0 or lf >= nyquist:
+        raise ValueError(f"low_freq must be finite in [0, {nyquist}), got {low_freq!r}")
+    if not math.isfinite(hf):
+        raise ValueError(f"high_freq must be finite, got {high_freq!r}")
+    eff_high = nyquist + hf if hf <= 0.0 else hf
+    if eff_high <= lf or eff_high > nyquist:
+        raise ValueError(
+            f"effective high_freq={eff_high} must satisfy low_freq ({lf}) < high_freq <= nyquist ({nyquist})"
+        )
+    wtype = str(window_type).strip().lower()
+    win, mel_fb_t = _kaldi_window_and_mel_f64(sr, n_mels, frame_len, padded_n, wtype, lf, hf)
+
+    sa = _as_contig_1d_f32(wav)
+    n_sig = int(sa.size)
+    if n_sig == 0:
+        return np.empty((0, n_mels), dtype=np.float32)
+    if snip_edges:
+        if n_sig < frame_len:
+            if not bool(np.all(np.isfinite(sa))):
+                raise ValueError("wav must contain only finite float32 values")
+            return np.empty((0, n_mels), dtype=np.float32)
+        num_frames = 1 + (n_sig - frame_len) // frame_shift
+    else:
+        num_frames = (n_sig + frame_shift // 2) // frame_shift
+        if num_frames == 0:
+            if not bool(np.all(np.isfinite(sa))):
+                raise ValueError("wav must contain only finite float32 values")
+            return np.empty((0, n_mels), dtype=np.float32)
+
+    h = padded_n // 2
+    n_bins = h + 1
+    log2_h = h.bit_length() - 1
+    cos_tw, sin_tw = _fft_stage_twiddles_f64(padded_n)
+    out = np.empty((num_frames, n_mels), dtype=np.float32)
+    chunk = min(num_frames, 4096)
+    work_re = np.empty((chunk, n_bins), dtype=np.float64)
+    work_im = np.empty((chunk, h), dtype=np.float64)
+    kfn = _KALDI_FBANK_FN
+    if kfn is None:
+        kfn = get_kaldi_fbank_f32()
+        _KALDI_FBANK_FN = kfn
+    dc_flag = 1 if remove_dc_offset else 0
+    snip_flag = 1 if snip_edges else 0
+    for start in range(0, num_frames, chunk):
+        end = min(start + chunk, num_frames)
+        c = end - start
+        kfn(
+            sa,
+            win,
+            cos_tw,
+            sin_tw,
+            mel_fb_t,
+            frame_shift,
+            start,
+            log2_h,
+            pre_d,
+            dc_flag,
+            snip_flag,
+            floor_d,
+            work_re[:c],
+            work_im[:c],
+            out[start:end],
+        )
+    return out
+
+
+def lfr_cmvn_f32(
+    feats_2d: Any,
+    lfr_m: int = 7,
+    lfr_n: int = 6,
+    cmvn_means: Any = None,
+    cmvn_istd: Any = None,
+    *,
+    add_shift: bool = False,
+) -> Any:
+    """Single-pass fused verified LFR stacking + optional affine CMVN (`[T_lfr, lfr_m * D]`, `f32`).
+
+    Fuses FunASR/Kaldi Low Frame Rate stacking (left-padding `(lfr_m - 1) // 2` copies of
+    frame `0`, right-padding the last frame as needed, striding by `lfr_n`, stacking `lfr_m`
+    consecutive frames of width `D` into `T_lfr = ceil(T / lfr_n)` output rows) with optional
+    affine CMVN in ONE `prange`-parallel verified pass:
+      - `add_shift=False` (default, standard Kaldi / FireRedASR2): `(x - cmvn_means) * cmvn_istd`
+      - `add_shift=True` (FunASR `am.mvn` convention): `(x + cmvn_means) * cmvn_istd`
+    """
+    global _LFR_CMVN_FN
+    if np is None:
+        raise ImportError("lfr_cmvn_f32 requires numpy")
+    m = int(lfr_m)
+    n = int(lfr_n)
+    if m < 1 or m > 64:
+        raise ValueError(f"lfr_m must be in [1, 64], got {m}")
+    if n < 1 or n > 64:
+        raise ValueError(f"lfr_n must be in [1, 64], got {n}")
+    fa = np.ascontiguousarray(feats_2d, dtype=np.float32)
+    if fa.ndim != 2:
+        raise ValueError(f"lfr_cmvn_f32 expects a 2D [T, D] array, got shape {fa.shape}")
+    t_in, d_in = fa.shape
+    if d_in < 1 or d_in > 4096:
+        raise ValueError(f"feature dimension D must be in [1, 4096], got {d_in}")
+    out_dim = m * d_in
+    if t_in == 0:
+        return np.empty((0, out_dim), dtype=np.float32)
+    t_lfr = (t_in + n - 1) // n
+
+    def _resolve_cmvn_vec(vec: Any, name: str, default_fill: float) -> Any:
+        if vec is None:
+            return np.full(out_dim, default_fill, dtype=np.float32)
+        arr = np.ascontiguousarray(vec, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[0] == 1:
+            arr = arr.ravel()
+        elif arr.ndim != 1:
+            raise ValueError(f"{name} must be 1D (or shape (1, K)), got shape {arr.shape}")
+        if arr.size == out_dim:
+            return arr
+        if arr.size == d_in and m > 1:
+            return np.ascontiguousarray(np.tile(arr, m), dtype=np.float32)
+        raise ValueError(
+            f"{name} length must be {out_dim} (lfr_m * D) or {d_in} (D), got {arr.size}"
+        )
+
+    if cmvn_means is None and cmvn_istd is None:
+        means_arr = _dummy_f32_1()
+        istd_arr = _dummy_f32_1()
+        cmvn_mode = 0
+    else:
+        means_arr = _resolve_cmvn_vec(cmvn_means, "cmvn_means", 0.0)
+        istd_arr = _resolve_cmvn_vec(cmvn_istd, "cmvn_istd", 1.0)
+        cmvn_mode = 2 if add_shift else 1
+
+    out = np.empty((t_lfr, out_dim), dtype=np.float32)
+    kfn = _LFR_CMVN_FN
+    if kfn is None:
+        kfn = get_lfr_cmvn_f32()
+        _LFR_CMVN_FN = kfn
+    kfn(fa, means_arr, istd_arr, m, n, cmvn_mode, out)
+    return out
+
+
 __all__ = [
     "get_pcm_clamp_f32",
     "get_preemphasis_f32",
@@ -4158,6 +4998,7 @@ __all__ = [
     "get_polyphase_resample_f32",
     "get_resample_linear_f32",
     "get_f32_to_pcm16_le_u8",
+    "get_pcm16_le_u8_to_f32",
     "get_g711_ulaw_encode",
     "get_g711_ulaw_decode",
     "get_wsola_best_offset_f32",
@@ -4176,6 +5017,8 @@ __all__ = [
     "get_stft_power_bluestein_f32",
     "get_istft_ola_f32",
     "get_mel_log_project_f32",
+    "get_kaldi_fbank_f32",
+    "get_lfr_cmvn_f32",
     "pcm_clamp_f32",
     "preemphasis_f32",
     "rms_energy_f32",
@@ -4183,6 +5026,7 @@ __all__ = [
     "polyphase_resample_f32",
     "resample_linear_f32",
     "float32_to_pcm16_bytes",
+    "pcm16_bytes_to_f32",
     "g711_ulaw_encode",
     "g711_ulaw_decode",
     "wsola_best_offset_f32",
@@ -4197,4 +5041,6 @@ __all__ = [
     "stft_power_f32",
     "istft_f32",
     "log_mel_spectrogram_f32",
+    "kaldi_fbank_f32",
+    "lfr_cmvn_f32",
 ]
