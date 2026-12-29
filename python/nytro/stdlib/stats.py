@@ -52,6 +52,7 @@ from nytro import (
     i64,
     invariant,
     local_array,
+    popcount,
     prange,
     requires,
     rows,
@@ -1781,6 +1782,352 @@ def scatter_min_i32(
     return list(oa_py)
 
 
+@lru_cache(maxsize=1)
+def get_bm25_score_csr_f64() -> Any:
+    """Verified CSR BM25 document scorer matching standard Lucene/Okapi BM25+.
+
+    Computes ``scores[doc_ids[p]] += idf * tf * (k1 + 1) / (tf + k1 * (1 - b + b * dl / avg_dl))``
+    for each query term posting slice ``[term_ptr[t], term_ptr[t + 1])``.
+    """
+
+    @verified
+    def stdlib_bm25_score_csr_f64(
+        term_idf: Slice[f64],
+        term_ptr: Slice[i64],
+        doc_ids: Slice[i64],
+        tfs: Slice[f64],
+        doc_lens: Slice[f64],
+        avg_dl: f64,
+        k1: f64,
+        b: f64,
+        scores: MutSlice[f64],
+    ) -> i64:
+        requires(len(term_idf) >= 1)
+        requires(len(term_idf) <= 100000)
+        requires(len(term_ptr) == len(term_idf) + 1)
+        requires(len(doc_ids) >= 1)
+        requires(len(doc_ids) <= 5000000)
+        requires(len(tfs) == len(doc_ids))
+        requires(len(doc_lens) >= 1)
+        requires(len(doc_lens) <= 1000000)
+        requires(len(scores) == len(doc_lens))
+        requires(avg_dl > 0.0)
+        requires(k1 >= 0.0)
+        requires(b >= 0.0)
+        requires(b <= 1.0)
+        requires(finite(term_idf))
+        requires(finite(tfs))
+        requires(finite(doc_lens))
+        ensures(result >= 0)
+        n_terms: i64 = len(term_idf)
+        n_post: i64 = len(doc_ids)
+        n_docs: i64 = len(doc_lens)
+        processed: i64 = 0
+        for t in range(0, n_terms):
+            idf: f64 = term_idf[t]
+            lo: i64 = term_ptr[t]
+            hi: i64 = term_ptr[t + 1]
+            if lo < 0:
+                lo = 0
+            if hi > n_post:
+                hi = n_post
+            if hi > lo:
+                for p in range(lo, hi):
+                    d: i64 = doc_ids[p]
+                    if d >= 0 and d < n_docs:
+                        tf: f64 = tfs[p]
+                        dl: f64 = doc_lens[d]
+                        denom: f64 = tf + k1 * (1.0 - b + b * dl / avg_dl)
+                        if denom > 0.0:
+                            scores[d] = scores[d] + idf * tf * (k1 + 1.0) / denom
+                        processed = processed + 1
+        return processed
+
+    return stdlib_bm25_score_csr_f64
+
+
+@lru_cache(maxsize=1)
+def get_subset_sum_ways_i64() -> Any:
+    """Verified 1D integer knapsack subset-sum DP (descending accumulation).
+
+    Computes ``ways[cost] += ways[cost - w]`` for each positive weight ``w``
+    in ``weights`` up to ``limit`` (exact match for sign-flip tail DP).
+    Returns ``-1`` if the exact count would overflow signed 64-bit integer.
+    """
+
+    @verified
+    def stdlib_subset_sum_ways_i64(
+        weights: Slice[i64],
+        limit: i64,
+        ways: MutSlice[i64],
+    ) -> i64:
+        requires(len(weights) >= 1)
+        requires(len(weights) <= 4096)
+        requires(limit >= 0)
+        requires(limit <= 200000)
+        requires(len(ways) == limit + 1)
+        ensures(result >= -1)
+        n_w: i64 = len(weights)
+        for i in range(0, limit + 1):
+            ways[i] = 0
+        ways[0] = 1
+        overflowed: i64 = 0
+        for wi in range(0, n_w):
+            w: i64 = weights[wi]
+            if w < 0 and w >= -200000:
+                w = -w
+            if w > 0 and w <= limit and overflowed == 0:
+                cnt: i64 = limit - w + 1
+                for step in range(0, cnt):
+                    if overflowed == 0:
+                        cost: i64 = limit - step
+                        if cost < 0:
+                            cost = 0
+                        if cost > limit:
+                            cost = limit
+                        prev: i64 = cost - w
+                        if prev < 0:
+                            prev = 0
+                        if prev > limit:
+                            prev = limit
+                        a: i64 = ways[cost]
+                        b: i64 = ways[prev]
+                        if a >= 0 and b >= 0 and a <= 4611686018427387903 and b <= 4611686018427387903:
+                            ways[cost] = a + b
+                        else:
+                            overflowed = 1
+        if overflowed != 0:
+            return -1
+        total: i64 = 0
+        for i in range(0, limit + 1):
+            v: i64 = ways[i]
+            if v >= 0 and total <= 4611686018427387903 and v <= 4611686018427387903:
+                total = total + v
+            else:
+                return -1
+        return total
+
+    return stdlib_subset_sum_ways_i64
+
+
+@lru_cache(maxsize=1)
+def get_jaccard_matrix_u64() -> Any:
+    """Verified pairwise Jaccard distance matrix over packed ``u64`` bitsets.
+
+    Uses Nytro's native hardware ``popcount()`` builtin (``__builtin_popcountll`` /
+    x86 ``POPCNT`` / ARM64 ``CNT``), precomputing row popcounts once and applying
+    inclusion-exclusion ``|A | B| = popcnt(A) + popcnt(B) - popcnt(A & B)``.
+    """
+
+    @verified
+    def stdlib_jaccard_matrix_u64(
+        bitsets: Slice[u64],
+        row_pops: MutSlice[i64],
+        n_docs: i64,
+        n_words: i64,
+        out_dist: MutSlice[f64],
+    ) -> i64:
+        requires(n_docs >= 1)
+        requires(n_docs <= 4096)
+        requires(n_words >= 1)
+        requires(n_words <= 1024)
+        requires(len(bitsets) == n_docs * n_words)
+        requires(len(row_pops) == n_docs)
+        requires(len(out_dist) == n_docs * n_docs)
+        ensures(result >= 0)
+        for i in range(0, n_docs):
+            ic: i64 = i
+            if ic < 0:
+                ic = 0
+            if ic >= n_docs:
+                ic = n_docs - 1
+            row_i: i64 = ic * n_words
+            pop_sum: i64 = 0
+            for w in range(0, n_words):
+                wc: i64 = w
+                if wc < 0:
+                    wc = 0
+                if wc >= n_words:
+                    wc = n_words - 1
+                pc: i64 = popcount(bitsets[row_i + wc])
+                if pc < 0:
+                    pc = 0
+                if pc > 64:
+                    pc = 64
+                pop_sum = pop_sum + pc
+            if pop_sum > 65536:
+                pop_sum = 65536
+            row_pops[ic] = pop_sum
+        for i in range(0, n_docs):
+            ic: i64 = i
+            if ic < 0:
+                ic = 0
+            if ic >= n_docs:
+                ic = n_docs - 1
+            out_dist[ic * n_docs + ic] = 0.0
+            row_i: i64 = ic * n_words
+            pi: i64 = row_pops[ic]
+            if pi < 0:
+                pi = 0
+            if pi > 65536:
+                pi = 65536
+            for j in range(i + 1, n_docs):
+                jc: i64 = j
+                if jc < 0:
+                    jc = 0
+                if jc >= n_docs:
+                    jc = n_docs - 1
+                row_j: i64 = jc * n_words
+                pj: i64 = row_pops[jc]
+                if pj < 0:
+                    pj = 0
+                if pj > 65536:
+                    pj = 65536
+                inter: i64 = 0
+                for w in range(0, n_words):
+                    wc: i64 = w
+                    if wc < 0:
+                        wc = 0
+                    if wc >= n_words:
+                        wc = n_words - 1
+                    c_x: i64 = popcount(bitsets[row_i + wc] & bitsets[row_j + wc])
+                    if c_x < 0:
+                        c_x = 0
+                    if c_x > 64:
+                        c_x = 64
+                    inter = inter + c_x
+                union: i64 = pi + pj - inter
+                dist: f64 = 0.0
+                if union > 0:
+                    dist = 1.0 - f64(inter) / f64(union)
+                out_dist[ic * n_docs + jc] = dist
+                out_dist[jc * n_docs + ic] = dist
+        return n_docs
+
+    return stdlib_jaccard_matrix_u64
+
+
+def bm25_score_csr_f64(
+    term_idf: Any,
+    term_ptr: Any,
+    doc_ids: Any,
+    tfs: Any,
+    doc_lens: Any,
+    avg_dl: float,
+    k1: float = 1.5,
+    b: float = 0.75,
+    out_scores: Any = None,
+) -> Any:
+    """Compute Okapi/Lucene BM25 document scores over CSR posting arrays."""
+    avg_f, k1_f, b_f = float(avg_dl), float(k1), float(b)
+    if not (
+        math.isfinite(avg_f)
+        and avg_f > 0.0
+        and math.isfinite(k1_f)
+        and k1_f >= 0.0
+        and math.isfinite(b_f)
+        and 0.0 <= b_f <= 1.0
+    ):
+        raise ValueError("bm25_score_csr_f64 requires finite avg_dl > 0, k1 >= 0, and b in [0, 1]")
+    if np is not None:
+        dl_a = np.ascontiguousarray(doc_lens, dtype=np.float64)
+        if dl_a.ndim != 1:
+            raise ValueError(f"doc_lens must be 1D, got shape {dl_a.shape}")
+        if out_scores is None:
+            out = np.zeros(dl_a.size, dtype=np.float64)
+        else:
+            if not (
+                isinstance(out_scores, np.ndarray)
+                and out_scores.dtype == np.float64
+                and out_scores.ndim == 1
+                and out_scores.size == dl_a.size
+                and out_scores.flags.c_contiguous
+                and out_scores.flags.writeable
+            ):
+                raise ValueError(
+                    f"out_scores must be a writable contiguous 1D float64 numpy.ndarray of len {dl_a.size}"
+                )
+            out = out_scores
+        idf_a = np.ascontiguousarray(term_idf, dtype=np.float64)
+        did_a = np.ascontiguousarray(doc_ids, dtype=np.int64)
+        if dl_a.size == 0 or idf_a.size == 0 or did_a.size == 0:
+            return out
+        ptr_a = np.ascontiguousarray(term_ptr, dtype=np.int64)
+        tf_a = np.ascontiguousarray(tfs, dtype=np.float64)
+        get_bm25_score_csr_f64()(idf_a, ptr_a, did_a, tf_a, dl_a, avg_f, k1_f, b_f, out)
+        return out
+    dl_p = array("d", (float(v) for v in doc_lens))
+    if out_scores is None:
+        out_p = array("d", [0.0] * len(dl_p))
+    else:
+        if not (isinstance(out_scores, array) and out_scores.typecode == "d" and len(out_scores) == len(dl_p)):
+            raise ValueError(f"out_scores must be an array('d') of length {len(dl_p)}")
+        out_p = out_scores
+    idf_p = array("d", (float(v) for v in term_idf))
+    did_p = array("q", (int(v) for v in doc_ids))
+    if len(dl_p) == 0 or len(idf_p) == 0 or len(did_p) == 0:
+        return out_p
+    ptr_p = array("q", (int(v) for v in term_ptr))
+    tf_p = array("d", (float(v) for v in tfs))
+    get_bm25_score_csr_f64()(idf_p, ptr_p, did_p, tf_p, dl_p, avg_f, k1_f, b_f, out_p)
+    return out_p
+
+
+def subset_sum_ways_i64(weights: Any, limit: int) -> int:
+    """Return exact count of subsets with total weight ``<= limit``."""
+    lim = int(limit)
+    if lim < 0:
+        return 0
+    w_seq = list(weights)
+    if not w_seq:
+        return 1
+    if lim <= 200000 and len(w_seq) <= 4096:
+        if np is not None:
+            wa = np.ascontiguousarray(w_seq, dtype=np.int64)
+            ways = np.empty(lim + 1, dtype=np.int64)
+            res = int(get_subset_sum_ways_i64()(wa, lim, ways))
+            if res >= 0:
+                return res
+        else:
+            wp = array("q", (int(v) for v in w_seq))
+            ways_p = array("q", [0] * (lim + 1))
+            res = int(get_subset_sum_ways_i64()(wp, lim, ways_p))
+            if res >= 0:
+                return res
+    # Overflow-safe packed big-int DP fallback (base 2^bits per bucket; runs in CPython C!)
+    bits = max(1, len(w_seq) + 1)
+    acc = 1
+    cap_mask = (1 << ((lim + 1) * bits)) - 1
+    for raw_w in w_seq:
+        w = abs(int(raw_w))
+        if 0 < w <= lim:
+            acc = (acc + (acc << (w * bits))) & cap_mask
+    bucket_mask = (1 << bits) - 1
+    total = 0
+    for _ in range(lim + 1):
+        total += acc & bucket_mask
+        acc >>= bits
+    return total
+
+
+def jaccard_matrix_u64(bitsets: Any, n_docs: int, n_words: int) -> Any:
+    """Compute pairwise Jaccard distance matrix over packed ``u64`` bitsets."""
+    nd, nw = int(n_docs), int(n_words)
+    if nd <= 0 or nw <= 0:
+        return np.empty((max(nd, 0), max(nd, 0)), dtype=np.float64) if np is not None else []
+    if np is not None:
+        bs = np.ascontiguousarray(bitsets, dtype=np.uint64).ravel()
+        pops = np.empty(nd, dtype=np.int64)
+        out = np.empty(nd * nd, dtype=np.float64)
+        get_jaccard_matrix_u64()(bs, pops, nd, nw, out)
+        return out.reshape(nd, nd)
+    bs_p = array("Q", (int(v) for v in bitsets))
+    pops_p = array("q", [0] * nd)
+    out_p = array("d", [0.0] * (nd * nd))
+    get_jaccard_matrix_u64()(bs_p, pops_p, nd, nw, out_p)
+    return [list(out_p[i * nd : (i + 1) * nd]) for i in range(nd)]
+
+
 __all__ = [
     "get_finite_count_f64",
     "get_finite_count_f32",
@@ -1793,6 +2140,9 @@ __all__ = [
     "get_adaptive_spec_budget_f64",
     "get_prefix_scan_i32",
     "get_scatter_min_i32",
+    "get_bm25_score_csr_f64",
+    "get_subset_sum_ways_i64",
+    "get_jaccard_matrix_u64",
     "all_finite_f64",
     "percentiles_f64",
     "top_k_f32",
@@ -1802,4 +2152,7 @@ __all__ = [
     "adaptive_spec_budget_f64",
     "prefix_scan_i32",
     "scatter_min_i32",
+    "bm25_score_csr_f64",
+    "subset_sum_ways_i64",
+    "jaccard_matrix_u64",
 ]

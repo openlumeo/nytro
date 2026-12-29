@@ -2895,6 +2895,293 @@ def get_exif_lanczos_multicrop_norm_f32() -> Any:
     return stdlib_exif_lanczos_multicrop_norm_f32
 
 
+@lru_cache(maxsize=1)
+def get_exif_lanczos_pass1_rows_f32() -> Any:
+    """Load-balanced row-parallel Pass-1 Lanczos-3 kernel across all crops (`for r in prange(0, total_rows)`).
+
+    Flattens all tiles' source rows into a single contiguous `tmp[total_rows, p1_out * 3]`
+    array so large tiles (e.g., full-image tile 0 in 1+4 multicrop) are shared evenly across
+    every worker thread instead of bottlenecking on a single core.
+    """
+
+    @verified
+    def stdlib_exif_lanczos_pass1_rows_f32(
+        src: Slice3D[u8],
+        row_tile: Slice[i32],
+        row_ry: Slice[i32],
+        p1_start: Slice2D[i32],
+        p1_cnt: Slice2D[i32],
+        p1_w: Slice3D[f32],
+        tmp: MutSlice2D[f32],
+    ) -> i64:
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) == 3)
+        requires(dim0(src) <= 16384)
+        requires(dim1(src) <= 16384)
+        requires(len(row_tile) >= 1)
+        requires(len(row_tile) <= 1000000)
+        requires(len(row_ry) == len(row_tile))
+        requires(rows(p1_start) >= 1)
+        requires(rows(p1_start) <= 4096)
+        requires(cols(p1_start) >= 1)
+        requires(cols(p1_start) <= 4096)
+        requires(rows(p1_cnt) == rows(p1_start))
+        requires(cols(p1_cnt) == cols(p1_start))
+        requires(dim0(p1_w) == rows(p1_start))
+        requires(dim1(p1_w) == cols(p1_start))
+        requires(dim2(p1_w) >= 1)
+        requires(dim2(p1_w) <= 4096)
+        requires(rows(tmp) == len(row_tile))
+        requires(cols(tmp) == cols(p1_start) * 3)
+        requires(finite(p1_w))
+        ensures(result >= 1)
+        raw_h: i64 = dim0(src)
+        raw_w: i64 = dim1(src)
+        n_tiles: i64 = rows(p1_start)
+        p1_out: i64 = cols(p1_start)
+        max_taps: i64 = dim2(p1_w)
+        total_rows: i64 = len(row_tile)
+        tmp_w3: i64 = cols(tmp)
+        for r in prange(0, total_rows):
+            t: i64 = i64(row_tile[r])
+            if t < 0:
+                t = 0
+            if t >= n_tiles:
+                t = n_tiles - 1
+            ry: i64 = i64(row_ry[r])
+            if ry < 0:
+                ry = 0
+            if ry >= raw_h:
+                ry = raw_h - 1
+            for out_i in range(0, p1_out):
+                rx0: i64 = i64(p1_start[t, out_i])
+                cnt: i64 = i64(p1_cnt[t, out_i])
+                r_acc: f32 = f32(0.0)
+                g_acc: f32 = f32(0.0)
+                b_acc: f32 = f32(0.0)
+                if rx0 >= 0 and rx0 < raw_w and cnt >= 1 and cnt <= max_taps:
+                    if rx0 + cnt <= raw_w:
+                        for k in range(0, cnt):
+                            w1: f32 = p1_w[t, out_i, k]
+                            rx: i64 = rx0 + k
+                            if rx >= 0 and rx < raw_w:
+                                r_acc = r_acc + w1 * f32(src[ry, rx, 0])
+                                g_acc = g_acc + w1 * f32(src[ry, rx, 1])
+                                b_acc = b_acc + w1 * f32(src[ry, rx, 2])
+                out_base: i64 = out_i * 3
+                if out_base >= 0 and out_base + 2 < tmp_w3:
+                    tmp[r, out_base] = r_acc
+                    tmp[r, out_base + 1] = g_acc
+                    tmp[r, out_base + 2] = b_acc
+        return total_rows
+
+    return stdlib_exif_lanczos_pass1_rows_f32
+
+
+@lru_cache(maxsize=1)
+def get_exif_lanczos_pass2_rows_f32() -> Any:
+    """Load-balanced row-parallel Pass-2 Lanczos-3 + CHW norm kernel (`for job in prange(0, n_tiles * 3 * tile_h)`).
+
+    Writes directly into a zero-copy 2D view `out_2d[n_tiles * 3 * tile_h, tile_w]` of the
+    `(n_tiles, 3, tile_h, tile_w)` output tensor, handling both standard (`transposed=0`, EXIF 1..4)
+    and transposed (`transposed=1`, EXIF 5..8) orientations with zero tile load imbalance.
+    """
+
+    @verified
+    def stdlib_exif_lanczos_pass2_rows_f32(
+        tmp: Slice2D[f32],
+        tile_row_off: Slice[i32],
+        p2_start: Slice2D[i32],
+        p2_cnt: Slice2D[i32],
+        p2_w: Slice3D[f32],
+        inv_s: Slice[f32],
+        bias: Slice[f32],
+        tile_h: i64,
+        transposed: i64,
+        out_2d: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(tmp) >= 1)
+        requires(rows(tmp) <= 1000000)
+        requires(cols(tmp) >= 3)
+        requires(cols(tmp) <= 12288)
+        requires(len(tile_row_off) >= 1)
+        requires(len(tile_row_off) <= 4096)
+        requires(rows(p2_start) == len(tile_row_off))
+        requires(cols(p2_start) >= 1)
+        requires(cols(p2_start) <= 4096)
+        requires(rows(p2_cnt) == len(tile_row_off))
+        requires(cols(p2_cnt) == cols(p2_start))
+        requires(dim0(p2_w) == len(tile_row_off))
+        requires(dim1(p2_w) == cols(p2_start))
+        requires(dim2(p2_w) >= 1)
+        requires(dim2(p2_w) <= 4096)
+        requires(len(inv_s) == 3)
+        requires(len(bias) == 3)
+        requires(tile_h >= 1)
+        requires(tile_h <= 4096)
+        requires(transposed >= 0)
+        requires(transposed <= 1)
+        requires(rows(out_2d) >= 3)
+        requires(rows(out_2d) <= 50331648)
+        requires(cols(out_2d) >= 1)
+        requires(cols(out_2d) <= 4096)
+        requires(finite(tmp))
+        requires(finite(p2_w))
+        requires(finite(inv_s))
+        requires(finite(bias))
+        ensures(result >= 1)
+        total_rows: i64 = rows(tmp)
+        tmp_w3: i64 = cols(tmp)
+        n_tiles: i64 = len(tile_row_off)
+        p2_out: i64 = cols(p2_start)
+        max_taps: i64 = dim2(p2_w)
+        tile_w: i64 = cols(out_2d)
+        n_jobs: i64 = rows(out_2d)
+        tile_stride: i64 = 3 * tile_h
+        zero_f: f32 = f32(0.0)
+        max_f: f32 = f32(255.0)
+        for job in prange(0, n_jobs):
+            t: i64 = job // tile_stride
+            if t < 0:
+                t = 0
+            if t >= n_tiles:
+                t = n_tiles - 1
+            rem: i64 = job - t * tile_stride
+            if rem < 0:
+                rem = 0
+            if rem >= tile_stride:
+                rem = tile_stride - 1
+            c: i64 = rem // tile_h
+            if c < 0:
+                c = 0
+            if c > 2:
+                c = 2
+            ty: i64 = rem - c * tile_h
+            if ty < 0:
+                ty = 0
+            if ty >= tile_h:
+                ty = tile_h - 1
+            sc: f32 = inv_s[c]
+            bc: f32 = bias[c]
+            base_row: i64 = i64(tile_row_off[t])
+            if transposed == 0:
+                if ty < p2_out:
+                    r0: i64 = base_row + i64(p2_start[t, ty])
+                    cnt: i64 = i64(p2_cnt[t, ty])
+                    for tx in range(0, tile_w):
+                        out_2d[job, tx] = zero_f
+                    if r0 >= 0 and r0 < total_rows and cnt >= 1 and cnt <= max_taps:
+                        if r0 + cnt <= total_rows:
+                            for k in range(0, cnt):
+                                wy: f32 = p2_w[t, ty, k]
+                                rr: i64 = r0 + k
+                                if rr >= 0 and rr < total_rows:
+                                    for tx in range(0, tile_w):
+                                        col_idx: i64 = tx * 3 + c
+                                        if col_idx >= 0 and col_idx < tmp_w3:
+                                            out_2d[job, tx] = out_2d[job, tx] + wy * tmp[rr, col_idx]
+                    for tx in range(0, tile_w):
+                        v: f32 = out_2d[job, tx]
+                        if v < zero_f:
+                            v = zero_f
+                        if v > max_f:
+                            v = max_f
+                        out_2d[job, tx] = v * sc + bc
+            else:
+                ty_col: i64 = ty * 3 + c
+                if ty_col >= 0 and ty_col < tmp_w3:
+                    for tx in range(0, tile_w):
+                        acc: f32 = zero_f
+                        if tx < p2_out:
+                            r0_t: i64 = base_row + i64(p2_start[t, tx])
+                            cnt_t: i64 = i64(p2_cnt[t, tx])
+                            if r0_t >= 0 and r0_t < total_rows and cnt_t >= 1 and cnt_t <= max_taps:
+                                if r0_t + cnt_t <= total_rows:
+                                    for k in range(0, cnt_t):
+                                        rt: i64 = r0_t + k
+                                        if rt >= 0 and rt < total_rows:
+                                            acc = acc + p2_w[t, tx, k] * tmp[rt, ty_col]
+                        if acc < zero_f:
+                            acc = zero_f
+                        if acc > max_f:
+                            acc = max_f
+                        out_2d[job, tx] = acc * sc + bc
+        return n_jobs
+
+    return stdlib_exif_lanczos_pass2_rows_f32
+
+
+def _build_lanczos3_weights_1d(
+    box0: Any,
+    box1: Any,
+    out_len: int,
+    *,
+    flip: bool = False,
+    flip_limit: int = 0,
+    relative_to_box0: bool = False,
+) -> PyTuple[Any, Any, Any]:
+    """Vectorized 1D Lanczos-3 filter table builder across `n_tiles` crops (`< 60 us` for 5 tiles)."""
+    n_tiles = int(box0.shape[0])
+    b0 = box0.astype(np.int64)
+    b1 = box1.astype(np.int64)
+    spans = np.maximum(1, b1 - b0)
+    scales = spans.astype(np.float64) / float(out_len)
+    fscales = np.maximum(1.0, scales)
+    supports = 3.0 * fscales
+    max_taps = max(1, int(np.max(np.minimum(spans, np.ceil(2.0 * supports).astype(np.int64) + 3))))
+    if max_taps > 4096:
+        max_taps = 4096
+
+    starts = np.empty((n_tiles, out_len), dtype=np.int32)
+    cnts = np.empty((n_tiles, out_len), dtype=np.int32)
+    weights = np.zeros((n_tiles, out_len, max_taps), dtype=np.float32)
+
+    out_idx = np.arange(out_len, dtype=np.float64) + 0.5
+    tap_offs = np.arange(max_taps, dtype=np.int64)[None, :]
+    for t in range(n_tiles):
+        lo_b = int(b0[t])
+        hi_b = int(b1[t])
+        sc = float(scales[t])
+        fsc = float(fscales[t])
+        sup = float(supports[t])
+        centers = float(lo_b) + out_idx * sc - 0.5
+        l_arr = np.clip(np.floor(centers - sup).astype(np.int64), lo_b, hi_b - 1)
+        r_arr = np.clip(np.ceil(centers + sup).astype(np.int64), l_arr, hi_b - 1)
+        c_arr = np.minimum(r_arr - l_arr + 1, max_taps)
+        r_arr = l_arr + c_arr - 1
+
+        ks = l_arr[:, None] + tap_offs
+        valid = tap_offs < c_arr[:, None]
+        dx = (ks.astype(np.float64) - centers[:, None]) / fsc
+        adx = np.abs(dx)
+        in_sup = valid & (adx < 3.0)
+        dx_s = np.where(in_sup, dx, 0.0)
+        wt = np.where(in_sup, np.sinc(dx_s) * np.sinc(dx_s / 3.0), 0.0)
+        wsum = wt.sum(axis=1)
+        good = wsum > 1e-12
+        safe_sum = np.where(good, wsum, 1.0)
+        wt = np.where(good[:, None], wt / safe_sum[:, None], 0.0)
+        if not bool(np.all(good)):
+            wt[~good, 0] = 1.0
+            c_arr = np.where(good, c_arr, 1)
+            r_arr = l_arr + c_arr - 1
+
+        if flip:
+            # Reverse active weights per row so Pass-1 reads stay forward-contiguous on src
+            rev_w = np.zeros_like(wt, dtype=np.float32)
+            for oi in range(out_len):
+                ci = int(c_arr[oi])
+                rev_w[oi, :ci] = wt[oi, ci - 1 :: -1].astype(np.float32)
+            weights[t] = rev_w
+            starts[t] = (flip_limit - 1 - r_arr).astype(np.int32)
+        else:
+            weights[t] = wt.astype(np.float32)
+            starts[t] = ((l_arr - lo_b) if relative_to_box0 else l_arr).astype(np.int32)
+        cnts[t] = c_arr.astype(np.int32)
+    return starts, cnts, weights
+
+
 def exif_lanczos_multicrop_norm_f32(
     image_hwc: Any,
     crop_boxes: Any,
@@ -2955,22 +3242,63 @@ def exif_lanczos_multicrop_norm_f32(
     by1 = np.clip(boxes[:, 2].astype(np.int64), by0 + 1, ori_h)
     bx0 = np.clip(boxes[:, 1].astype(np.int64), 0, ori_w - 1)
     bx1 = np.clip(boxes[:, 3].astype(np.int64), bx0 + 1, ori_w)
+
+    flip_x = ori in (2, 3, 6, 7)
+    flip_y = ori in (3, 4, 7, 8)
     if ori <= 4:
-        max_span = max(1, int(np.max(by1 - by0)))
-        tmp = np.empty((n_tiles, max_span, tw * 3), dtype=np.float32)
+        p1_b0, p1_b1, p1_out, flip_p1 = bx0, bx1, tw, flip_x
+        o_b0, o_b1, p2_out, flip_o = by0, by1, th, flip_y
+        transposed = 0
     else:
-        max_span = max(1, int(np.max(bx1 - bx0)))
-        tmp = np.empty((n_tiles, max_span, th * 3), dtype=np.float32)
+        p1_b0, p1_b1, p1_out, flip_p1 = by0, by1, th, flip_y
+        o_b0, o_b1, p2_out, flip_o = bx0, bx1, tw, flip_x
+        transposed = 1
+
+    o_spans = np.maximum(1, o_b1 - o_b0)
+    total_rows = int(np.sum(o_spans))
     out_shape_4d = (n_tiles, 3, th, tw)
-    out_shape_3d = (n_tiles, 3, th * tw)
     if out is None:
-        out_3d = np.empty(out_shape_3d, dtype=np.float32)
-        out_4d = out_3d.reshape(out_shape_4d)
+        out_4d = np.empty(out_shape_4d, dtype=np.float32)
     else:
         out_4d = _validate_vision_out_f32(out, out_shape_4d, "exif_lanczos_multicrop_norm_f32")
-        out_3d = out_4d.reshape(out_shape_3d)
+
+    if total_rows <= 1000000:
+        row_tile = np.empty(total_rows, dtype=np.int32)
+        row_ry = np.empty(total_rows, dtype=np.int32)
+        tile_row_off = np.empty(n_tiles, dtype=np.int32)
+        cur = 0
+        for t in range(n_tiles):
+            lo_o = int(o_b0[t])
+            hi_o = int(o_b1[t])
+            sp = hi_o - lo_o
+            tile_row_off[t] = cur
+            row_tile[cur : cur + sp] = t
+            ks = np.arange(lo_o, hi_o, dtype=np.int32)
+            row_ry[cur : cur + sp] = (raw_h - 1 - ks) if flip_o else ks
+            cur += sp
+
+        p1_start, p1_cnt, p1_w = _build_lanczos3_weights_1d(
+            p1_b0, p1_b1, p1_out, flip=flip_p1, flip_limit=raw_w, relative_to_box0=False
+        )
+        p2_start, p2_cnt, p2_w = _build_lanczos3_weights_1d(
+            o_b0, o_b1, p2_out, flip=False, relative_to_box0=True
+        )
+        tmp = np.empty((total_rows, p1_out * 3), dtype=np.float32)
+        get_exif_lanczos_pass1_rows_f32()(src, row_tile, row_ry, p1_start, p1_cnt, p1_w, tmp)
+        inv_s_arr = np.array([inv_s0, inv_s1, inv_s2], dtype=np.float32)
+        bias_arr = np.array([b0, b1, b2], dtype=np.float32)
+        out_2d = out_4d.reshape(n_tiles * 3 * th, tw)
+        get_exif_lanczos_pass2_rows_f32()(
+            tmp, tile_row_off, p2_start, p2_cnt, p2_w, inv_s_arr, bias_arr, th, transposed, out_2d
+        )
+        return out_4d
+
+    # Fallback for gigantic (> 1M total packed rows) multi-crop batches
+    max_span = max(1, int(np.max(o_spans)))
+    tmp_3d = np.empty((n_tiles, max_span, p1_out * 3), dtype=np.float32)
+    out_3d = out_4d.reshape((n_tiles, 3, th * tw))
     get_exif_lanczos_multicrop_norm_f32()(
-        src, boxes, tmp, out_3d, th, tw, ori, inv_s0, inv_s1, inv_s2, b0, b1, b2
+        src, boxes, tmp_3d, out_3d, th, tw, ori, inv_s0, inv_s1, inv_s2, b0, b1, b2
     )
     return out_4d
 
@@ -2987,6 +3315,8 @@ __all__ = [
     "get_qwen_vl_merge_patchify_norm_u8",
     "get_nv12_bilinear_patchify_norm_u8",
     "get_exif_lanczos_multicrop_norm_f32",
+    "get_exif_lanczos_pass1_rows_f32",
+    "get_exif_lanczos_pass2_rows_f32",
     "video_f32_to_gbr_u8",
     "patchify_norm_u8",
     "lanczos3_resize_u8",

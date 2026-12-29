@@ -203,7 +203,8 @@ def main() -> None:
         ("91/92 v91 GPU Phase 4 FA2 Backward+Autograd, Split-K GEMM, Hopper sm_90a PTX & AMD ROCm/HIP", "benchmarks/test_v91_gpu_phase4_bwd_splitk_hopper_rocm.py"),
         ("92/93 v92 GPU Phase 4.5 Ada sm_89 FP8 Tensor Core GEMM, Small-M Decode Split-K & 0-Spill FA2 GQA/F16 Backward", "benchmarks/test_v92_gpu_phase45_fp8_gqa_bwd_decode.py"),
         ("93/94 v93 Fused Multimodal Vision/Audio Ingress, AV Scan, out= Fast Paths & 32c Runtime Pool", "benchmarks/test_v93_multimodal_fusion_avscan_runtime.py"),
-        ("94/94 v94 Vectorized Q12 Bilinear, Zero-Numba Ngram Lookup, KV Slot Gather & vLLM-Omni Contracts", "benchmarks/test_v94_vllm_omni_bilinear_ngram_contracts.py"),
+        ("94/95 v94 Vectorized Q12 Bilinear, Zero-Numba Ngram Lookup, KV Slot Gather & vLLM-Omni Contracts", "benchmarks/test_v94_vllm_omni_bilinear_ngram_contracts.py"),
+        ("95/95 v95 Hardened PR #35 (Stream PCM16, BM25, Subset-Sum, HW-Popcnt Jaccard, Porter2) & P1 EXIF/Kaldi", "benchmarks/test_v95_pr35_text_bm25_jaccard_resample_and_p1.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

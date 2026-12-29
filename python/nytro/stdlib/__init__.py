@@ -5,13 +5,14 @@ Zero-proof Level-1 drop-in verified kernels across all 4 Nytro verticals:
   - `nytro.stdlib.finance` — `vwap`, `sharpe_ratio`, `weighted_mid_price`, `match_order_book`
   - `nytro.stdlib.codecs`  — `crc32`, `adler32`, `sha256`, `xxh3_128`, `chained_block_hash_sha256_i32`, `chained_block_hash_xxh3_128_i32`, `validate_utf8`, `tokenize_json`, `deflate_decode_fixed`, `scan_protobuf`, `format_i64_ascii`, `format_f64_json`, `render_tito_logprobs_json`
   - `nytro.stdlib.data`    — `nullable_sum_count`, `nullable_zscore`, `string_ascii_upper`, `ArrowColumn`
-  - `nytro.stdlib.stats`   — `all_finite_f64`, `percentiles_f64`, `top_k_f32`, `sort_f32`, `sort_f64`, `top_k_top_p_filter_f32`, `adaptive_spec_budget_f64`, `prefix_scan_i32`, `scatter_min_i32`
-  - `nytro.stdlib.audio`   — `pcm_clamp_f32`, `preemphasis_f32`, `rms_energy_f32`, `silence_trim_bounds_f32`, `polyphase_resample_f32`, `resample_linear_f32`, `float32_to_pcm16_bytes`, `pcm16_bytes_to_f32`, `pcm16_trim_preemphasis_rms_clamp_f32`, `pcm16_resample_whisper_mel_pad_f32`, `g711_ulaw_encode`, `g711_ulaw_decode`, `wsola_best_offset_f32`, `dtw_align_f32`, `hysteresis_segments_f32`, `rms_window_min_split_f32`, `fft_f32`, `ifft_f32`, `rfft_f32`, `irfft_f32`, `stft_f32`, `stft_power_f32`, `istft_f32`, `log_mel_spectrogram_f32`, `kaldi_fbank_f32`, `lfr_cmvn_f32`, `kaldi_fbank_lfr_cmvn_f32`
+  - `nytro.stdlib.stats`   — `all_finite_f64`, `percentiles_f64`, `top_k_f32`, `sort_f32`, `sort_f64`, `top_k_top_p_filter_f32`, `adaptive_spec_budget_f64`, `prefix_scan_i32`, `scatter_min_i32`, `bm25_score_csr_f64`, `subset_sum_ways_i64`, `jaccard_matrix_u64`
+  - `nytro.stdlib.audio`   — `pcm_clamp_f32`, `preemphasis_f32`, `rms_energy_f32`, `silence_trim_bounds_f32`, `polyphase_resample_f32`, `resample_linear_f32`, `pcm16_stream_resample_u8`, `float32_to_pcm16_bytes`, `pcm16_bytes_to_f32`, `pcm16_trim_preemphasis_rms_clamp_f32`, `pcm16_resample_whisper_mel_pad_f32`, `g711_ulaw_encode`, `g711_ulaw_decode`, `wsola_best_offset_f32`, `dtw_align_f32`, `hysteresis_segments_f32`, `rms_window_min_split_f32`, `fft_f32`, `ifft_f32`, `rfft_f32`, `irfft_f32`, `stft_f32`, `stft_power_f32`, `istft_f32`, `log_mel_spectrogram_f32`, `kaldi_fbank_f32`, `lfr_cmvn_f32`, `kaldi_fbank_lfr_cmvn_f32`
   - `nytro.stdlib.vision`  — `video_f32_to_gbr_u8`, `patchify_norm_u8`, `lanczos3_resize_u8`, `mrope_positions_3d_i32`, `bicubic_resize_u8`, `encode_png_uncompressed_u8`, `rgba_composite_bilinear_patchify_norm_u8`, `qwen_vl_bicubic_merge_patchify_norm_u8`, `nv12_bilinear_patchify_norm_u8`, `exif_lanczos_multicrop_norm_f32`
   - `nytro.stdlib.serving` — `lora_meta_prep_i32`, `check_interleaved_av_u8`, `apply_grammar_bitmask_f32`, `bitmask_to_csr_i32`, `radix_match_prefix_i64`, `completion_head_i32`, `token_budget_partition_i64`, `gguf_q4_0_requant_f32`, `ngram_lookup`, `kv_slot_gather_i64`
   - `nytro.stdlib.reduce`  — `rel_l1_stats_f32`, `cosine_l2_stats_f32`, `mean_var_f32`, `row_logsumexp_max_f32`, `cfg_combine_rescale_f32`
   - `nytro.stdlib.jsonfmt` — `format_i64_ascii`, `format_i64_json_array`, `format_f64_json`, `format_f64_json_array`, `render_tito_logprobs_json`
   - `nytro.stdlib.gguf`    — bit-exact verified GGUF encoders & CPU dequantizers (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`: `quantize_rows`, `dequantize_rows`)
+  - `nytro.stdlib.text`    — verified zero-allocation English Porter2 (Snowball) batch stemmer (`stem_english`, `stem_english_batch`)
 
 Every kernel is compiled once, cached with `.abi3.so.sha256`, and independently audited by
 `nytro-check` (`witnesses_bound=true`) before execution.
@@ -21,7 +22,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import audio, byteops, codecs, data, finance, gguf, jsonfmt, ml, reduce, risk, serving, stats, vision
+from . import audio, byteops, codecs, data, finance, gguf, jsonfmt, ml, reduce, risk, serving, stats, text, vision
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -126,6 +127,9 @@ def catalog() -> Dict[str, list[str]]:
             "adaptive_spec_budget_f64",
             "prefix_scan_i32",
             "scatter_min_i32",
+            "bm25_score_csr_f64",
+            "subset_sum_ways_i64",
+            "jaccard_matrix_u64",
         ],
         "audio": [
             "pcm_clamp_f32",
@@ -134,6 +138,7 @@ def catalog() -> Dict[str, list[str]]:
             "silence_trim_bounds_f32",
             "polyphase_resample_f32",
             "resample_linear_f32",
+            "pcm16_stream_resample_u8",
             "float32_to_pcm16_bytes",
             "pcm16_bytes_to_f32",
             "pcm16_trim_preemphasis_rms_clamp_f32",
@@ -199,6 +204,10 @@ def catalog() -> Dict[str, list[str]]:
             "quantize_rows",
             "dequantize_rows",
         ],
+        "text": [
+            "stem_english",
+            "stem_english_batch",
+        ],
     }
 
 
@@ -216,6 +225,7 @@ __all__ = [
     "reduce",
     "jsonfmt",
     "gguf",
+    "text",
     "verify_stdlib",
     "catalog",
 ]

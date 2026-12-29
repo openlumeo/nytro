@@ -62,11 +62,15 @@ from nytro import (
     LocalArray,
     MutSlice,
     MutSlice2D,
+    MutSlice3D,
     Slice,
     Slice2D,
     bitrev,
     cols,
     decreases,
+    dim0,
+    dim1,
+    dim2,
     ensures,
     f32,
     f64,
@@ -6261,9 +6265,411 @@ def get_kaldi_fbank_lfr_cmvn_f32() -> Any:
     return stdlib_kaldi_fbank_lfr_cmvn_f32
 
 
+@lru_cache(maxsize=1)
+def get_kaldi_fbank_lfr_cmvn_blocked_f32() -> Any:
+    """Block-parallel zero-redundant-FFT fused Kaldi FBank + LFR + CMVN kernel.
+
+    Processes `n_blocks` contiguous blocks of `blk_rows` LFR output frames in parallel
+    (`for blk in prange(0, n_blocks)`), computing each unique overlapping FFT/Mel frame
+    inside a block **exactly once** into a stack `LocalArray[f32, 2048]` and scattering
+    affine CMVN directly into `out_3d[blk, r, slot * n_mels + m]` with zero `(T, n_mels)`
+    intermediate tensor and ~10x smaller L1-hot FFT scratch buffers.
+    """
+
+    @verified
+    def stdlib_kaldi_fbank_lfr_cmvn_blocked_f32(
+        samples: Slice[f32],
+        window: Slice[f64],
+        cos_tw: Slice[f64],
+        sin_tw: Slice[f64],
+        mel_fb_t: Slice2D[f64],
+        cmvn_shift: Slice[f32],
+        cmvn_istd: Slice[f32],
+        frame_shift: i64,
+        total_frames: i64,
+        lfr_offset: i64,
+        lfr_m: i64,
+        lfr_n: i64,
+        cmvn_mode: i64,
+        log2_h: i64,
+        preemph: f64,
+        remove_dc: i64,
+        snip_edges: i64,
+        energy_floor: f64,
+        work_re: MutSlice2D[f64],
+        work_im: MutSlice2D[f64],
+        out_3d: MutSlice3D[f32],
+    ) -> i64:
+        requires(len(samples) >= 1)
+        requires(len(samples) <= 50000000)
+        requires(len(window) >= 16)
+        requires(len(window) <= 4096)
+        requires(len(cos_tw) >= 16)
+        requires(len(cos_tw) <= 4096)
+        requires(len(sin_tw) == len(cos_tw))
+        requires(rows(mel_fb_t) >= 1)
+        requires(rows(mel_fb_t) <= 2048)
+        requires(cols(mel_fb_t) >= 9)
+        requires(cols(mel_fb_t) <= 2049)
+        requires(len(cmvn_shift) >= 1)
+        requires(len(cmvn_shift) <= 262144)
+        requires(len(cmvn_istd) == len(cmvn_shift))
+        requires(frame_shift >= 1)
+        requires(frame_shift <= 65536)
+        requires(total_frames >= 1)
+        requires(total_frames <= 1000000)
+        requires(lfr_offset >= 0)
+        requires(lfr_offset <= 1000000)
+        requires(lfr_m >= 1)
+        requires(lfr_m <= 64)
+        requires(lfr_n >= 1)
+        requires(lfr_n <= 64)
+        requires(log2_h >= 3)
+        requires(log2_h <= 11)
+        requires(energy_floor > 0.0)
+        requires(rows(work_re) >= 1)
+        requires(rows(work_re) <= 65536)
+        requires(cols(work_re) == cols(mel_fb_t))
+        requires(rows(work_im) == rows(work_re))
+        requires(cols(work_im) == cols(mel_fb_t) - 1)
+        requires(dim0(out_3d) == rows(work_re))
+        requires(dim1(out_3d) >= 1)
+        requires(dim1(out_3d) <= 64)
+        requires(dim2(out_3d) >= 1)
+        requires(dim2(out_3d) <= 262144)
+        requires(finite(samples))
+        requires(finite(window))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        requires(finite(mel_fb_t))
+        requires(finite(cmvn_shift))
+        requires(finite(cmvn_istd))
+        requires(finite(preemph))
+        requires(finite(energy_floor))
+        ensures(result >= 1)
+        n_sig: i64 = len(samples)
+        frame_len: i64 = len(window)
+        padded_n: i64 = len(cos_tw)
+        n_bins: i64 = cols(mel_fb_t)
+        h: i64 = n_bins - 1
+        n_mels: i64 = rows(mel_fb_t)
+        n_blocks: i64 = dim0(out_3d)
+        blk_rows: i64 = dim1(out_3d)
+        out_dim: i64 = dim2(out_3d)
+        n_shift: i64 = len(cmvn_shift)
+        n_istd: i64 = len(cmvn_istd)
+        left_pad: i64 = (lfr_m - 1) // 2
+        log_floor_val: f32 = f32(log(energy_floor))
+        zero_d: f64 = 0.0
+        half_d: f64 = 0.5
+        brev: LocalArray[i32, 2048] = local_array(i32, 2048)
+        shift: i64 = 11 - log2_h
+        for k in range(0, h):
+            r: i64 = bitrev(k, 11) >> shift
+            if r < 0:
+                r = 0
+            if r >= h:
+                r = h - 1
+            brev[k] = i32(r)
+        b_lo: LocalArray[i32, 2048] = local_array(i32, 2048)
+        b_hi: LocalArray[i32, 2048] = local_array(i32, 2048)
+        for m in range(0, n_mels):
+            lo: i64 = n_bins
+            hi: i64 = 0
+            for b in range(0, n_bins):
+                if mel_fb_t[m, b] != zero_d:
+                    if b < lo:
+                        lo = b
+                    hi = b + 1
+            if lo >= hi:
+                lo = 0
+                hi = 0
+            b_lo[m] = i32(lo)
+            b_hi[m] = i32(hi)
+        n_quads: i64 = h >> 2
+        half_h: i64 = h >> 1
+        frame_pairs: i64 = frame_len >> 1
+        half_shift: i64 = frame_shift >> 1
+        half_flen: i64 = frame_len >> 1
+        per_sig: i64 = 2 * n_sig
+        for blk in prange(0, n_blocks):
+            mel_row: LocalArray[f32, 2048] = local_array(f32, 2048)
+            base_0: i64 = (lfr_offset + blk * blk_rows) * lfr_n - left_pad
+            f_first: i64 = base_0
+            if f_first < 0:
+                f_first = 0
+            if f_first >= total_frames:
+                f_first = total_frames - 1
+            f_last: i64 = base_0 + (blk_rows - 1) * lfr_n + (lfr_m - 1)
+            if f_last < f_first:
+                f_last = f_first
+            if f_last >= total_frames:
+                f_last = total_frames - 1
+            n_unique: i64 = f_last - f_first + 1
+            for uf in range(0, n_unique):
+                f_idx: i64 = f_first + uf
+                f_start: i64 = f_idx * frame_shift
+                if snip_edges == 0:
+                    f_start = f_start + half_shift - half_flen
+                done_load: i64 = 0
+                if f_start >= 0:
+                    if f_start + frame_len <= n_sig:
+                        mean_d: f64 = zero_d
+                        if remove_dc != 0:
+                            sum_dc: f64 = 0.0
+                            for k in range(0, frame_len):
+                                sum_dc = sum_dc + f64(samples[f_start + k])
+                            mean_d = sum_dc / f64(frame_len)
+                        prev_x: f64 = f64(samples[f_start]) - mean_d
+                        for k in range(0, frame_pairs):
+                            rev: i64 = i64(brev[k])
+                            j_e: i64 = k * 2
+                            j_o: i64 = j_e + 1
+                            if rev >= 0 and rev < h and j_o < frame_len:
+                                xe: f64 = f64(samples[f_start + j_e]) - mean_d
+                                xo: f64 = f64(samples[f_start + j_o]) - mean_d
+                                work_re[blk, rev] = (xe - preemph * prev_x) * window[j_e]
+                                work_im[blk, rev] = (xo - preemph * xe) * window[j_o]
+                                prev_x = xo
+                        k_zero: i64 = frame_pairs
+                        if frame_pairs * 2 < frame_len:
+                            if frame_pairs < h:
+                                rev_odd: i64 = i64(brev[frame_pairs])
+                                j_last: i64 = frame_pairs * 2
+                                if rev_odd >= 0 and rev_odd < h and j_last < frame_len:
+                                    xl: f64 = f64(samples[f_start + j_last]) - mean_d
+                                    work_re[blk, rev_odd] = (xl - preemph * prev_x) * window[j_last]
+                                    work_im[blk, rev_odd] = zero_d
+                            k_zero = frame_pairs + 1
+                        for k in range(k_zero, h):
+                            rev_z: i64 = i64(brev[k])
+                            if rev_z >= 0 and rev_z < h:
+                                work_re[blk, rev_z] = zero_d
+                                work_im[blk, rev_z] = zero_d
+                        done_load = 1
+                if done_load == 0:
+                    mean_b: f64 = zero_d
+                    if remove_dc != 0:
+                        sum_dcb: f64 = 0.0
+                        for k in range(0, frame_len):
+                            sb: i64 = f_start + k
+                            if sb < 0 or sb >= n_sig:
+                                rmb: i64 = sb % per_sig
+                                if rmb < 0:
+                                    rmb = rmb + per_sig
+                                if rmb >= n_sig:
+                                    rmb = per_sig - 1 - rmb
+                                sb = rmb
+                            if sb < 0:
+                                sb = 0
+                            if sb >= n_sig:
+                                sb = n_sig - 1
+                            sum_dcb = sum_dcb + f64(samples[sb])
+                        mean_b = sum_dcb / f64(frame_len)
+                    s0: i64 = f_start
+                    if s0 < 0 or s0 >= n_sig:
+                        rm0: i64 = s0 % per_sig
+                        if rm0 < 0:
+                            rm0 = rm0 + per_sig
+                        if rm0 >= n_sig:
+                            rm0 = per_sig - 1 - rm0
+                        s0 = rm0
+                    if s0 < 0:
+                        s0 = 0
+                    if s0 >= n_sig:
+                        s0 = n_sig - 1
+                    prev_b: f64 = f64(samples[s0]) - mean_b
+                    for k in range(0, h):
+                        rev_b: i64 = i64(brev[k])
+                        if rev_b >= 0 and rev_b < h:
+                            j_eb: i64 = k * 2
+                            j_ob: i64 = j_eb + 1
+                            if j_ob < frame_len:
+                                se: i64 = f_start + j_eb
+                                if se < 0 or se >= n_sig:
+                                    rme: i64 = se % per_sig
+                                    if rme < 0:
+                                        rme = rme + per_sig
+                                    if rme >= n_sig:
+                                        rme = per_sig - 1 - rme
+                                    se = rme
+                                if se < 0:
+                                    se = 0
+                                if se >= n_sig:
+                                    se = n_sig - 1
+                                so: i64 = f_start + j_ob
+                                if so < 0 or so >= n_sig:
+                                    rmo: i64 = so % per_sig
+                                    if rmo < 0:
+                                        rmo = rmo + per_sig
+                                    if rmo >= n_sig:
+                                        rmo = per_sig - 1 - rmo
+                                    so = rmo
+                                if so < 0:
+                                    so = 0
+                                if so >= n_sig:
+                                    so = n_sig - 1
+                                xeb: f64 = f64(samples[se]) - mean_b
+                                xob: f64 = f64(samples[so]) - mean_b
+                                work_re[blk, rev_b] = (xeb - preemph * prev_b) * window[j_eb]
+                                work_im[blk, rev_b] = (xob - preemph * xeb) * window[j_ob]
+                                prev_b = xob
+                            elif j_eb < frame_len:
+                                se2: i64 = f_start + j_eb
+                                if se2 < 0 or se2 >= n_sig:
+                                    rme2: i64 = se2 % per_sig
+                                    if rme2 < 0:
+                                        rme2 = rme2 + per_sig
+                                    if rme2 >= n_sig:
+                                        rme2 = per_sig - 1 - rme2
+                                    se2 = rme2
+                                if se2 < 0:
+                                    se2 = 0
+                                if se2 >= n_sig:
+                                    se2 = n_sig - 1
+                                xeb2: f64 = f64(samples[se2]) - mean_b
+                                work_re[blk, rev_b] = (xeb2 - preemph * prev_b) * window[j_eb]
+                                work_im[blk, rev_b] = zero_d
+                                prev_b = xeb2
+                            else:
+                                work_re[blk, rev_b] = zero_d
+                                work_im[blk, rev_b] = zero_d
+                # Radix-4 Stage 0 & Stage 1
+                for q in range(0, n_quads):
+                    base0: i64 = q * 4
+                    if base0 + 3 < h:
+                        w0r: f64 = work_re[blk, base0]
+                        w0i: f64 = work_im[blk, base0]
+                        w1r: f64 = work_re[blk, base0 + 1]
+                        w1i: f64 = work_im[blk, base0 + 1]
+                        w2r: f64 = work_re[blk, base0 + 2]
+                        w2i: f64 = work_im[blk, base0 + 2]
+                        w3r: f64 = work_re[blk, base0 + 3]
+                        w3i: f64 = work_im[blk, base0 + 3]
+                        t0r: f64 = w0r + w1r
+                        t0i: f64 = w0i + w1i
+                        t1r: f64 = w0r - w1r
+                        t1i: f64 = w0i - w1i
+                        t2r: f64 = w2r + w3r
+                        t2i: f64 = w2i + w3i
+                        t3r: f64 = w2r - w3r
+                        t3i: f64 = w2i - w3i
+                        work_re[blk, base0] = t0r + t2r
+                        work_im[blk, base0] = t0i + t2i
+                        work_re[blk, base0 + 2] = t0r - t2r
+                        work_im[blk, base0 + 2] = t0i - t2i
+                        work_re[blk, base0 + 1] = t1r + t3i
+                        work_im[blk, base0 + 1] = t1i - t3r
+                        work_re[blk, base0 + 3] = t1r - t3i
+                        work_im[blk, base0 + 3] = t1i + t3r
+                for s in range(2, log2_h):
+                    half: i64 = 1 << s
+                    step: i64 = half * 2
+                    n_b: i64 = h >> (s + 1)
+                    if half + half <= h and half + half <= padded_n:
+                        for bb in range(0, n_b):
+                            base: i64 = bb * step
+                            base_hi: i64 = base + half
+                            if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
+                                for j in range(0, half):
+                                    c: f64 = cos_tw[half + j]
+                                    sn: f64 = sin_tw[half + j]
+                                    br: f64 = work_re[blk, base_hi + j]
+                                    bi: f64 = work_im[blk, base_hi + j]
+                                    vr: f64 = br * c + bi * sn
+                                    vi: f64 = bi * c - br * sn
+                                    ar: f64 = work_re[blk, base + j]
+                                    ai: f64 = work_im[blk, base + j]
+                                    work_re[blk, base + j] = ar + vr
+                                    work_im[blk, base + j] = ai + vi
+                                    work_re[blk, base_hi + j] = ar - vr
+                                    work_im[blk, base_hi + j] = ai - vi
+                z0r: f64 = work_re[blk, 0]
+                z0i: f64 = work_im[blk, 0]
+                dc: f64 = z0r + z0i
+                nyq: f64 = z0r - z0i
+                work_re[blk, 0] = dc * dc
+                work_re[blk, h] = nyq * nyq
+                for k in range(1, half_h + 1):
+                    hk: i64 = h - k
+                    twk: i64 = h + k
+                    if k < h and hk >= 1 and hk < h and twk < padded_n:
+                        zkr: f64 = work_re[blk, k]
+                        zki: f64 = work_im[blk, k]
+                        zhr: f64 = work_re[blk, hk]
+                        zhi: f64 = work_im[blk, hk]
+                        er: f64 = half_d * (zkr + zhr)
+                        ei: f64 = half_d * (zki - zhi)
+                        or_: f64 = half_d * (zki + zhi)
+                        oi: f64 = half_d * (zhr - zkr)
+                        ck: f64 = cos_tw[twk]
+                        sk: f64 = sin_tw[twk]
+                        tr: f64 = ck * or_ + sk * oi
+                        ti: f64 = ck * oi - sk * or_
+                        rk1: f64 = er + tr
+                        ik1: f64 = ei + ti
+                        rk2: f64 = er - tr
+                        ik2: f64 = ti - ei
+                        work_re[blk, k] = rk1 * rk1 + ik1 * ik1
+                        work_re[blk, hk] = rk2 * rk2 + ik2 * ik2
+                for m in range(0, n_mels):
+                    fb_val: f32 = log_floor_val
+                    lo_m: i64 = i64(b_lo[m])
+                    hi_m: i64 = i64(b_hi[m])
+                    acc: f64 = zero_d
+                    if lo_m >= 0 and hi_m <= n_bins and lo_m < hi_m:
+                        for b in range(lo_m, hi_m):
+                            acc = acc + work_re[blk, b] * mel_fb_t[m, b]
+                    if acc > 0.0 and acc > energy_floor:
+                        fb_val = f32(log(acc))
+                    mel_row[m] = fb_val
+                # Scatter this unique frame's log-mel vector into all matching (r, slot) in block
+                for rr in range(0, blk_rows):
+                    row_base: i64 = base_0 + rr * lfr_n
+                    r_lo: i64 = row_base
+                    if r_lo < 0:
+                        r_lo = 0
+                    if r_lo >= total_frames:
+                        r_lo = total_frames - 1
+                    r_hi: i64 = row_base + lfr_m - 1
+                    if r_hi < 0:
+                        r_hi = 0
+                    if r_hi >= total_frames:
+                        r_hi = total_frames - 1
+                    if f_idx >= r_lo and f_idx <= r_hi:
+                        for slot in range(0, lfr_m):
+                            cf: i64 = row_base + slot
+                            if cf < 0:
+                                cf = 0
+                            if cf >= total_frames:
+                                cf = total_frames - 1
+                            if cf == f_idx:
+                                col_base: i64 = slot * n_mels
+                                for m in range(0, n_mels):
+                                    col: i64 = col_base + m
+                                    if col >= 0 and col < out_dim:
+                                        v_m: f32 = mel_row[m]
+                                        if cmvn_mode == 0:
+                                            out_3d[blk, rr, col] = v_m
+                                        elif cmvn_mode == 1:
+                                            if col < n_shift and col < n_istd:
+                                                out_3d[blk, rr, col] = (v_m - cmvn_shift[col]) * cmvn_istd[col]
+                                            else:
+                                                out_3d[blk, rr, col] = v_m
+                                        else:
+                                            if col < n_shift and col < n_istd:
+                                                out_3d[blk, rr, col] = (v_m + cmvn_shift[col]) * cmvn_istd[col]
+                                            else:
+                                                out_3d[blk, rr, col] = v_m
+        return n_blocks
+
+    return stdlib_kaldi_fbank_lfr_cmvn_blocked_f32
+
+
 _PCM16_DECODE_RESAMPLE_FN: Any = None
 _WHISPER_MEL_PAD_FN: Any = None
 _KALDI_FBANK_LFR_CMVN_FN: Any = None
+_KALDI_FBANK_LFR_CMVN_BLOCKED_FN: Any = None
 
 
 def pcm16_resample_whisper_mel_pad_f32(
@@ -6436,7 +6842,7 @@ def kaldi_fbank_lfr_cmvn_f32(
     If `mel_filters` is `None`, constructs and caches the standard Kaldi HTK Mel
     filterbank via `_kaldi_window_and_mel_f64`.
     """
-    global _KALDI_FBANK_LFR_CMVN_FN
+    global _KALDI_FBANK_LFR_CMVN_FN, _KALDI_FBANK_LFR_CMVN_BLOCKED_FN
     if np is None:
         raise ImportError("kaldi_fbank_lfr_cmvn_f32 requires numpy")
     sr = int(sample_rate)
@@ -6566,46 +6972,379 @@ def kaldi_fbank_lfr_cmvn_f32(
 
     log2_h = h.bit_length() - 1
     cos_tw, sin_tw = _fft_stage_twiddles_f64(padded_n)
-    chunk = min(t_lfr, 4096)
-    work_re = np.empty((chunk, n_bins), dtype=np.float64)
-    work_im = np.empty((chunk, h), dtype=np.float64)
-    kfn = _KALDI_FBANK_LFR_CMVN_FN
-    if kfn is None:
-        kfn = get_kaldi_fbank_lfr_cmvn_f32()
-        _KALDI_FBANK_LFR_CMVN_FN = kfn
     dc_flag = 1 if remove_dc_offset else 0
     snip_flag = 1 if snip_edges else 0
-    for start in range(0, t_lfr, chunk):
-        end = min(start + chunk, t_lfr)
-        c = end - start
-        kfn(
-            sa,
-            win,
-            cos_tw,
-            sin_tw,
-            mel_fb_t,
-            shift_arr,
-            istd_arr,
-            frame_shift,
-            total_frames,
-            start,
-            m,
-            n,
-            cmvn_mode,
-            log2_h,
-            pre_d,
-            dc_flag,
-            snip_flag,
-            floor_d,
-            work_re[:c],
-            work_im[:c],
-            out_arr[start:end],
-        )
+
+    done_lfr = 0
+    work_re_b: Any = None
+    work_im_b: Any = None
+    if t_lfr >= 80 and m > n and nm <= 2048:
+        # Block-parallel zero-redundant-overlap FFT dispatch: keep >= 40 blocks for full multi-core scaling
+        blk_rows = max(2, min(16, t_lfr // 40))
+        n_blocks = t_lfr // blk_rows
+        if n_blocks >= 1:
+            bfn = _KALDI_FBANK_LFR_CMVN_BLOCKED_FN
+            if bfn is None:
+                bfn = get_kaldi_fbank_lfr_cmvn_blocked_f32()
+                _KALDI_FBANK_LFR_CMVN_BLOCKED_FN = bfn
+            b_chunk = min(n_blocks, 4096)
+            work_re_b = np.empty((b_chunk, n_bins), dtype=np.float64)
+            work_im_b = np.empty((b_chunk, h), dtype=np.float64)
+            for b_start in range(0, n_blocks, b_chunk):
+                b_end = min(b_start + b_chunk, n_blocks)
+                bc = b_end - b_start
+                row_s = b_start * blk_rows
+                row_e = b_end * blk_rows
+                out_view_3d = out_arr[row_s:row_e].reshape(bc, blk_rows, out_dim)
+                bfn(
+                    sa,
+                    win,
+                    cos_tw,
+                    sin_tw,
+                    mel_fb_t,
+                    shift_arr,
+                    istd_arr,
+                    frame_shift,
+                    total_frames,
+                    row_s,
+                    m,
+                    n,
+                    cmvn_mode,
+                    log2_h,
+                    pre_d,
+                    dc_flag,
+                    snip_flag,
+                    floor_d,
+                    work_re_b[:bc],
+                    work_im_b[:bc],
+                    out_view_3d,
+                )
+            done_lfr = n_blocks * blk_rows
+
+    if done_lfr < t_lfr:
+        rem = t_lfr - done_lfr
+        chunk = min(rem, 4096)
+        if work_re_b is not None and work_re_b.shape[0] >= chunk:
+            work_re = work_re_b[:chunk]
+            work_im = work_im_b[:chunk]
+        else:
+            work_re = np.empty((chunk, n_bins), dtype=np.float64)
+            work_im = np.empty((chunk, h), dtype=np.float64)
+        kfn = _KALDI_FBANK_LFR_CMVN_FN
+        if kfn is None:
+            kfn = get_kaldi_fbank_lfr_cmvn_f32()
+            _KALDI_FBANK_LFR_CMVN_FN = kfn
+        for start in range(done_lfr, t_lfr, chunk):
+            end = min(start + chunk, t_lfr)
+            c = end - start
+            kfn(
+                sa,
+                win,
+                cos_tw,
+                sin_tw,
+                mel_fb_t,
+                shift_arr,
+                istd_arr,
+                frame_shift,
+                total_frames,
+                start,
+                m,
+                n,
+                cmvn_mode,
+                log2_h,
+                pre_d,
+                dc_flag,
+                snip_flag,
+                floor_d,
+                work_re[:c],
+                work_im[:c],
+                out_arr[start:end],
+            )
     return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_stream_box_downsample_u8() -> Any:
+    """Verified stateful s16le mono box-average downsampler (exact floor division).
+
+    Matches ``sum(data[i:i + step]) // step`` over signed little-endian 16-bit
+    PCM byte pairs (``Slice[u8]``) with zero intermediate ``array('h')`` allocation.
+    """
+
+    @verified
+    def stdlib_pcm16_stream_box_downsample_u8(
+        pcm: Slice[u8],
+        step: i64,
+        n_out: i64,
+        out_pcm: MutSlice[u8],
+    ) -> i64:
+        requires(len(pcm) >= 2)
+        requires(len(pcm) <= 100000000)
+        requires(step >= 1)
+        requires(step <= 64)
+        requires(n_out >= 1)
+        requires(n_out <= 50000000)
+        requires(len(out_pcm) >= n_out * 2)
+        requires(len(pcm) >= n_out * step * 2)
+        ensures(result >= 0)
+        for o in range(0, n_out):
+            o_c: i64 = o
+            if o_c < 0:
+                o_c = 0
+            if o_c >= n_out:
+                o_c = n_out - 1
+            base: i64 = o_c * step
+            acc: i64 = 0
+            for k in range(0, step):
+                idx: i64 = base + k
+                if idx < 0:
+                    idx = 0
+                if idx > 50000000:
+                    idx = 50000000
+                lo_i: i64 = idx * 2
+                if lo_i < 0:
+                    lo_i = 0
+                if lo_i > len(pcm) - 2:
+                    lo_i = len(pcm) - 2
+                hi_i: i64 = lo_i + 1
+                lo: i64 = i64(pcm[lo_i])
+                hi: i64 = i64(pcm[hi_i])
+                v: i64 = lo | (hi << 8)
+                if v >= 32768:
+                    v = v - 65536
+                acc = acc + v
+            if acc < -2097152:
+                acc = -2097152
+            if acc > 2097152:
+                acc = 2097152
+            # Exact Python floor division (//) for possibly negative acc and positive step
+            avg: i64 = acc // step
+            if avg < -2097152:
+                avg = -2097152
+            if avg > 2097152:
+                avg = 2097152
+            if acc < 0:
+                rem: i64 = acc - avg * step
+                if rem != 0:
+                    avg = avg - 1
+            if avg < -32768:
+                avg = -32768
+            if avg > 32767:
+                avg = 32767
+            uv: i64 = avg
+            if uv < 0:
+                uv = uv + 65536
+            out_lo_i: i64 = o_c * 2
+            if out_lo_i < 0:
+                out_lo_i = 0
+            if out_lo_i > len(out_pcm) - 2:
+                out_lo_i = len(out_pcm) - 2
+            out_hi_i: i64 = out_lo_i + 1
+            out_pcm[out_lo_i] = u8(uv & 255)
+            out_pcm[out_hi_i] = u8((uv >> 8) & 255)
+        return n_out
+
+    return stdlib_pcm16_stream_box_downsample_u8
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_stream_linear_resample_u8() -> Any:
+    """Verified stateful s16le mono linear resampler (truncation + exact phase carry).
+
+    Matches ``pos = pos0; while pos < n_in - 1: int(d[i] + (d[i+1]-d[i])*frac); pos += ratio``.
+    Writes the exact iterative final ``pos`` into ``out_pos[0]`` to eliminate drift.
+    """
+
+    @verified
+    def stdlib_pcm16_stream_linear_resample_u8(
+        pcm: Slice[u8],
+        n_in: i64,
+        pos0: f64,
+        ratio: f64,
+        max_out: i64,
+        out_pcm: MutSlice[u8],
+        out_pos: MutSlice[f64],
+    ) -> i64:
+        requires(len(pcm) >= 4)
+        requires(len(pcm) <= 100000000)
+        requires(n_in >= 2)
+        requires(n_in <= 50000000)
+        requires(len(pcm) >= n_in * 2)
+        requires(pos0 >= 0.0)
+        requires(pos0 <= 50000000.0)
+        requires(ratio > 0.0)
+        requires(ratio <= 1000.0)
+        requires(max_out >= 1)
+        requires(max_out <= 50000000)
+        requires(len(out_pcm) >= max_out * 2)
+        requires(len(out_pos) >= 1)
+        ensures(result >= 0)
+        ensures(result <= max_out)
+        last: f64 = f64(n_in - 1)
+        pos: f64 = pos0
+        written: i64 = 0
+        while written < max_out and pos < last:
+            i0: i64 = i64(pos)
+            if i0 < 0:
+                i0 = 0
+            if i0 > n_in - 2:
+                i0 = n_in - 2
+            i1: i64 = i0 + 1
+            frac: f64 = pos - f64(i0)
+            p0: i64 = i0 * 2
+            if p0 < 0:
+                p0 = 0
+            if p0 > len(pcm) - 2:
+                p0 = len(pcm) - 2
+            p1: i64 = i1 * 2
+            if p1 < 0:
+                p1 = 0
+            if p1 > len(pcm) - 2:
+                p1 = len(pcm) - 2
+            s0: i64 = i64(pcm[p0]) | (i64(pcm[p0 + 1]) << 8)
+            if s0 >= 32768:
+                s0 = s0 - 65536
+            if s0 < -32768:
+                s0 = -32768
+            if s0 > 32767:
+                s0 = 32767
+            s1: i64 = i64(pcm[p1]) | (i64(pcm[p1 + 1]) << 8)
+            if s1 >= 32768:
+                s1 = s1 - 65536
+            if s1 < -32768:
+                s1 = -32768
+            if s1 > 32767:
+                s1 = 32767
+            val_f: f64 = f64(s0) + f64(s1 - s0) * frac
+            val: i64 = i64(val_f)
+            if val < -32768:
+                val = -32768
+            if val > 32767:
+                val = 32767
+            uv: i64 = val
+            if uv < 0:
+                uv = uv + 65536
+            out_lo_i: i64 = written * 2
+            if out_lo_i < 0:
+                out_lo_i = 0
+            if out_lo_i > len(out_pcm) - 2:
+                out_lo_i = len(out_pcm) - 2
+            out_pcm[out_lo_i] = u8(uv & 255)
+            out_pcm[out_lo_i + 1] = u8((uv >> 8) & 255)
+            written = written + 1
+            pos = pos + ratio
+        out_pos[0] = pos
+        return written
+
+    return stdlib_pcm16_stream_linear_resample_u8
+
+
+def pcm16_stream_resample_u8(
+    pcm: bytes | bytearray | memoryview,
+    carry: bytes,
+    src_rate: int,
+    dst_rate: int,
+    pos: float = 0.0,
+) -> PyTuple[bytes, bytes, float]:
+    """Stateful s16le mono streaming resampler matching ``Resampler.__call__``.
+
+    Returns ``(out_pcm_bytes, new_carry_bytes, new_pos)`` with exact parity for
+    both integer box-average downsampling and fractional linear interpolation.
+    """
+    if src_rate <= 0 or dst_rate <= 0:
+        raise ValueError(f"src_rate and dst_rate must be positive, got {src_rate} -> {dst_rate}")
+    pos_f = float(pos)
+    if not math.isfinite(pos_f) or pos_f < 0.0:
+        raise ValueError(f"pos must be finite and >= 0.0, got {pos!r}")
+    if src_rate == dst_rate or not pcm:
+        return bytes(pcm), carry, pos_f
+    if isinstance(pcm, memoryview):
+        pcm = pcm.cast("B")
+    sample_bytes = len(pcm) - (len(pcm) % 2)
+    if sample_bytes == 0:
+        return b"", carry, pos_f
+    data = carry + (bytes(pcm[:sample_bytes]) if not isinstance(pcm, bytes) or sample_bytes != len(pcm) else pcm)
+    n_in = len(data) // 2
+    if n_in == 0:
+        return b"", data, pos_f
+    if src_rate % dst_rate == 0:
+        step = src_rate // dst_rate
+        n_out = n_in // step
+        if n_out == 0:
+            return b"", data, 0.0
+        usable_bytes = n_out * step * 2
+        if step <= 64 and n_in <= 50000000:
+            if np is not None:
+                src_arr = np.frombuffer(data, dtype=np.uint8, count=usable_bytes)
+                out_arr = np.empty(n_out * 2, dtype=np.uint8)
+                get_pcm16_stream_box_downsample_u8()(src_arr, step, n_out, out_arr)
+                return out_arr.tobytes(), data[usable_bytes:], 0.0
+            out_ba = bytearray(n_out * 2)
+            get_pcm16_stream_box_downsample_u8()(bytearray(data[:usable_bytes]), step, n_out, out_ba)
+            return bytes(out_ba), data[usable_bytes:], 0.0
+        # Exact fallback for extreme integer decimation factors (step > 64)
+        samples_i16 = array("h")
+        samples_i16.frombytes(data[:usable_bytes])
+        out_i16 = array(
+            "h",
+            (
+                max(-32768, min(32767, sum(samples_i16[i : i + step]) // step))
+                for i in range(0, n_out * step, step)
+            ),
+        )
+        return out_i16.tobytes(), data[usable_bytes:], 0.0
+    if n_in < 2:
+        return b"", data, pos_f
+    ratio = src_rate / dst_rate
+    last = float(n_in - 1)
+    if pos_f >= last:
+        keep = int(pos_f)
+        return b"", data[keep * 2 :], pos_f - keep
+    max_out = int((last - pos_f) / ratio) + 4
+    if ratio <= 1000.0 and n_in <= 50000000 and max_out <= 50000000 and pos_f <= 50000000.0:
+        if np is not None:
+            src_arr = np.frombuffer(data, dtype=np.uint8, count=n_in * 2)
+            out_arr = np.empty(max_out * 2, dtype=np.uint8)
+            out_pos = np.empty(1, dtype=np.float64)
+            written = int(
+                get_pcm16_stream_linear_resample_u8()(
+                    src_arr, n_in, pos_f, float(ratio), max_out, out_arr, out_pos
+                )
+            )
+            new_pos = float(out_pos[0])
+            keep = int(new_pos)
+            return out_arr[: written * 2].tobytes(), data[keep * 2 :], new_pos - keep
+        out_ba = bytearray(max_out * 2)
+        out_pos_p = array("d", [0.0])
+        written = int(
+            get_pcm16_stream_linear_resample_u8()(
+                bytearray(data[: n_in * 2]), n_in, pos_f, float(ratio), max_out, out_ba, out_pos_p
+            )
+        )
+        new_pos = float(out_pos_p[0])
+        keep = int(new_pos)
+        return bytes(out_ba[: written * 2]), data[keep * 2 :], new_pos - keep
+    # Exact fallback for extreme resampling ratios (> 1000x)
+    samples_i16 = array("h")
+    samples_i16.frombytes(data[: n_in * 2])
+    out_i16 = array("h")
+    cur_pos = pos_f
+    while cur_pos < last:
+        i0 = int(cur_pos)
+        frac = cur_pos - i0
+        v = int(samples_i16[i0] + (samples_i16[i0 + 1] - samples_i16[i0]) * frac)
+        out_i16.append(max(-32768, min(32767, v)))
+        cur_pos += ratio
+    keep = int(cur_pos)
+    return out_i16.tobytes(), data[keep * 2 :], cur_pos - keep
 
 
 __all__ = [
     "get_pcm_clamp_f32",
+    "get_pcm16_stream_box_downsample_u8",
+    "get_pcm16_stream_linear_resample_u8",
+    "pcm16_stream_resample_u8",
+    "get_kaldi_fbank_lfr_cmvn_blocked_f32",
     "get_preemphasis_f32",
     "get_rms_sumsq_f32",
     "get_silence_trim_bounds_f32",
