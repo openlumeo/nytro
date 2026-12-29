@@ -100,12 +100,9 @@ def get_preemphasis_f32() -> Any:
         requires(finite(coeff))
         ensures(result >= 0)
         n: i64 = len(src)
-        prev: f32 = src[0]
-        out[0] = prev
-        for i in range(1, n):
-            cur: f32 = src[i]
-            out[i] = cur - coeff * prev
-            prev = cur
+        out[0] = src[0]
+        for i in prange(1, n):
+            out[i] = src[i] - coeff * src[i - 1]
         return n
 
     return stdlib_preemphasis_f32
@@ -181,7 +178,10 @@ def pcm_clamp_f32(samples: Any, gain: float = 1.0, limit: float = 1.0) -> Any:
     g = _check_finite_f32(gain, "gain")
     lim = _check_finite_f32(limit, "limit", nonneg=True)
     if np is not None:
-        sa = np.ascontiguousarray(samples, dtype=np.float32).ravel()
+        if isinstance(samples, np.ndarray) and samples.dtype == np.float32 and samples.ndim == 1 and samples.flags.c_contiguous:
+            sa = samples
+        else:
+            sa = np.ascontiguousarray(samples, dtype=np.float32).ravel()
         if sa.size == 0:
             return np.empty(0, dtype=np.float32)
         out = np.empty(sa.size, dtype=np.float32)
@@ -200,7 +200,10 @@ def preemphasis_f32(samples: Any, coeff: float = 0.97) -> Any:
     """Apply first-order pre-emphasis FIR filter (`y[0]=x[0]`, `y[i]=x[i]-coeff*x[i-1]`)."""
     c = _check_finite_f32(coeff, "coeff")
     if np is not None:
-        sa = np.ascontiguousarray(samples, dtype=np.float32).ravel()
+        if isinstance(samples, np.ndarray) and samples.dtype == np.float32 and samples.ndim == 1 and samples.flags.c_contiguous:
+            sa = samples
+        else:
+            sa = np.ascontiguousarray(samples, dtype=np.float32).ravel()
         if sa.size == 0:
             return np.empty(0, dtype=np.float32)
         out = np.empty(sa.size, dtype=np.float32)
@@ -218,7 +221,10 @@ def preemphasis_f32(samples: Any, coeff: float = 0.97) -> Any:
 def rms_energy_f32(samples: Any) -> float:
     """Compute RMS energy of finite `f32` audio samples using an `f64` accumulator."""
     if np is not None:
-        sa = np.ascontiguousarray(samples, dtype=np.float32).ravel()
+        if isinstance(samples, np.ndarray) and samples.dtype == np.float32 and samples.ndim == 1 and samples.flags.c_contiguous:
+            sa = samples
+        else:
+            sa = np.ascontiguousarray(samples, dtype=np.float32).ravel()
         if sa.size == 0:
             return 0.0
         sumsq = float(get_rms_sumsq_f32()(sa))
@@ -235,7 +241,10 @@ def silence_trim_bounds_f32(samples: Any, threshold: float) -> PyTuple[int, int]
     """Return `(start, end)` sample indices enclosing values with `|x[i]| >= threshold`."""
     thr = _check_finite_f32(threshold, "threshold", nonneg=True)
     if np is not None:
-        sa = np.ascontiguousarray(samples, dtype=np.float32).ravel()
+        if isinstance(samples, np.ndarray) and samples.dtype == np.float32 and samples.ndim == 1 and samples.flags.c_contiguous:
+            sa = samples
+        else:
+            sa = np.ascontiguousarray(samples, dtype=np.float32).ravel()
         if sa.size == 0:
             return 0, 0
         out_bounds = np.empty(2, dtype=np.int64)

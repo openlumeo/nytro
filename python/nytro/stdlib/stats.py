@@ -124,23 +124,41 @@ def get_top_k_f32() -> Any:
         requires(finite(scores))
         ensures(result >= 0)
         n: i64 = len(scores)
-        filled: i64 = 0
-        for i in range(0, n):
+        for i in range(0, k):
+            out_vals[i] = scores[i]
+            out_idx[i] = i
+            j: i64 = i
+            while j > 0:
+                invariant(j >= 0)
+                invariant(j < k)
+                decreases(j)
+                prev: i64 = j - 1
+                if out_vals[j] > out_vals[prev]:
+                    tv: f32 = out_vals[prev]
+                    ti: i64 = out_idx[prev]
+                    out_vals[prev] = out_vals[j]
+                    out_idx[prev] = out_idx[j]
+                    out_vals[j] = tv
+                    out_idx[j] = ti
+                    j = prev
+                else:
+                    j = 0
+        last: i64 = k - 1
+        thr: f32 = out_vals[last]
+        for i in range(k, n):
             v: f32 = scores[i]
-            if filled < k:
-                pos: i64 = filled
-                out_vals[pos] = v
-                out_idx[pos] = i
-                filled += 1
-                j: i64 = pos
+            if v > thr:
+                out_vals[last] = v
+                out_idx[last] = i
+                j = last
                 while j > 0:
                     invariant(j >= 0)
                     invariant(j < k)
                     decreases(j)
-                    prev: i64 = j - 1
+                    prev = j - 1
                     if out_vals[j] > out_vals[prev]:
-                        tv: f32 = out_vals[prev]
-                        ti: i64 = out_idx[prev]
+                        tv = out_vals[prev]
+                        ti = out_idx[prev]
                         out_vals[prev] = out_vals[j]
                         out_idx[prev] = out_idx[j]
                         out_vals[j] = tv
@@ -148,28 +166,8 @@ def get_top_k_f32() -> Any:
                         j = prev
                     else:
                         j = 0
-            else:
-                last: i64 = k - 1
-                if v > out_vals[last]:
-                    out_vals[last] = v
-                    out_idx[last] = i
-                    j = last
-                    while j > 0:
-                        invariant(j >= 0)
-                        invariant(j < k)
-                        decreases(j)
-                        prev = j - 1
-                        if out_vals[j] > out_vals[prev]:
-                            tv = out_vals[prev]
-                            ti = out_idx[prev]
-                            out_vals[prev] = out_vals[j]
-                            out_idx[prev] = out_idx[j]
-                            out_vals[j] = tv
-                            out_idx[j] = ti
-                            j = prev
-                        else:
-                            j = 0
-        return filled
+                thr = out_vals[last]
+        return k
 
     return stdlib_top_k_f32
 
@@ -177,7 +175,10 @@ def get_top_k_f32() -> Any:
 def all_finite_f64(arr: Any) -> int:
     """Return `1` if every element of `arr` is finite (no NaN / +-Inf), else `0`."""
     if np is not None:
-        xa = np.ascontiguousarray(arr, dtype=np.float64).ravel()
+        if isinstance(arr, np.ndarray) and arr.dtype == np.float64 and arr.ndim == 1 and arr.flags.c_contiguous:
+            xa = arr
+        else:
+            xa = np.ascontiguousarray(arr, dtype=np.float64).ravel()
         if xa.size == 0:
             return 1
         cnt = int(get_finite_count_f64()(xa))
@@ -229,7 +230,10 @@ def top_k_f32(scores: Any, k: int) -> PyTuple[Any, Any]:
     if k_int < 1 or k_int > 64:
         raise ValueError(f"top_k_f32 expects 1 <= k <= 64, got {k_int}")
     if np is not None:
-        sa = np.ascontiguousarray(scores, dtype=np.float32).ravel()
+        if isinstance(scores, np.ndarray) and scores.dtype == np.float32 and scores.ndim == 1 and scores.flags.c_contiguous:
+            sa = scores
+        else:
+            sa = np.ascontiguousarray(scores, dtype=np.float32).ravel()
         if sa.size < k_int:
             raise ValueError(f"top_k_f32 expects len(scores) >= k, got {sa.size} < {k_int}")
         out_vals = np.empty(k_int, dtype=np.float32)

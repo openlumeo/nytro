@@ -143,6 +143,117 @@ fn emit_c_abi3_shim_all(
              if (a < 0 || b < 0) return 1;\n\
              if (a > 0 && b > INT64_MAX / a) return 1;\n\
              *out = a * b; return 0;\n\
+         }}\n\
+         #if defined(__AVX512F__) || defined(__AVX2__)\n\
+         #include <immintrin.h>\n\
+         #elif defined(__aarch64__)\n\
+         #include <arm_neon.h>\n\
+         #endif\n\
+         static inline int pyr_any_nonfinite_f32(const void *ptr, int64_t n) {{\n\
+             const uint8_t *_bp = (const uint8_t *)ptr;\n\
+             int64_t _i = 0;\n\
+         #if defined(__AVX512F__)\n\
+             {{\n\
+                 const __m512i _em = _mm512_set1_epi32((int)0x7F800000U);\n\
+                 uint32_t _badm = 0;\n\
+                 for (; _i + 32 <= n; _i += 32) {{\n\
+                     __m512i _b0 = _mm512_loadu_si512((const void *)(_bp + (size_t)_i * 4U));\n\
+                     __m512i _b1 = _mm512_loadu_si512((const void *)(_bp + (size_t)(_i + 16) * 4U));\n\
+                     _badm |= (uint32_t)_mm512_cmpeq_epi32_mask(_mm512_and_si512(_b0, _em), _em);\n\
+                     _badm |= (uint32_t)_mm512_cmpeq_epi32_mask(_mm512_and_si512(_b1, _em), _em);\n\
+                 }}\n\
+                 if (_badm != 0U) return 1;\n\
+             }}\n\
+         #elif defined(__AVX2__)\n\
+             {{\n\
+                 const __m256i _em = _mm256_set1_epi32((int)0x7F800000U);\n\
+                 __m256i _a0 = _mm256_setzero_si256(), _a1 = _mm256_setzero_si256();\n\
+                 for (; _i + 32 <= n; _i += 32) {{\n\
+                     __m256i _b0 = _mm256_loadu_si256((const __m256i *)(const void *)(_bp + (size_t)_i * 4U));\n\
+                     __m256i _b1 = _mm256_loadu_si256((const __m256i *)(const void *)(_bp + (size_t)(_i + 8) * 4U));\n\
+                     __m256i _b2 = _mm256_loadu_si256((const __m256i *)(const void *)(_bp + (size_t)(_i + 16) * 4U));\n\
+                     __m256i _b3 = _mm256_loadu_si256((const __m256i *)(const void *)(_bp + (size_t)(_i + 24) * 4U));\n\
+                     _a0 = _mm256_or_si256(_a0, _mm256_or_si256(_mm256_cmpeq_epi32(_mm256_and_si256(_b0, _em), _em), _mm256_cmpeq_epi32(_mm256_and_si256(_b1, _em), _em)));\n\
+                     _a1 = _mm256_or_si256(_a1, _mm256_or_si256(_mm256_cmpeq_epi32(_mm256_and_si256(_b2, _em), _em), _mm256_cmpeq_epi32(_mm256_and_si256(_b3, _em), _em)));\n\
+                 }}\n\
+                 __m256i _any = _mm256_or_si256(_a0, _a1);\n\
+                 if (!_mm256_testz_si256(_any, _any)) return 1;\n\
+             }}\n\
+         #elif defined(__aarch64__)\n\
+             {{\n\
+                 const uint32x4_t _em = vdupq_n_u32(0x7F800000U);\n\
+                 uint32x4_t _a0 = vdupq_n_u32(0U), _a1 = vdupq_n_u32(0U);\n\
+                 for (; _i + 16 <= n; _i += 16) {{\n\
+                     uint32x4_t _b0 = vld1q_u32((const uint32_t *)(const void *)(_bp + (size_t)_i * 4U));\n\
+                     uint32x4_t _b1 = vld1q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 4) * 4U));\n\
+                     uint32x4_t _b2 = vld1q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 8) * 4U));\n\
+                     uint32x4_t _b3 = vld1q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 12) * 4U));\n\
+                     _a0 = vorrq_u32(_a0, vorrq_u32(vceqq_u32(vandq_u32(_b0, _em), _em), vceqq_u32(vandq_u32(_b1, _em), _em)));\n\
+                     _a1 = vorrq_u32(_a1, vorrq_u32(vceqq_u32(vandq_u32(_b2, _em), _em), vceqq_u32(vandq_u32(_b3, _em), _em)));\n\
+                 }}\n\
+                 if (vmaxvq_u32(vorrq_u32(_a0, _a1)) != 0U) return 1;\n\
+             }}\n\
+         #endif\n\
+             uint32_t _bad = 0U;\n\
+             for (; _i < n; _i++) {{\n\
+                 uint32_t _u = 0U;\n\
+                 memcpy(&_u, _bp + (size_t)_i * 4U, sizeof(_u));\n\
+                 _bad |= (uint32_t)((_u & 0x7F800000U) == 0x7F800000U);\n\
+             }}\n\
+             return _bad != 0U;\n\
+         }}\n\
+         static inline int pyr_any_nonfinite_f64(const void *ptr, int64_t n) {{\n\
+             const uint8_t *_bp = (const uint8_t *)ptr;\n\
+             int64_t _i = 0;\n\
+         #if defined(__AVX512F__)\n\
+             {{\n\
+                 const __m512i _em = _mm512_set1_epi64((long long)0x7FF0000000000000LL);\n\
+                 uint32_t _badm = 0;\n\
+                 for (; _i + 16 <= n; _i += 16) {{\n\
+                     __m512i _b0 = _mm512_loadu_si512((const void *)(_bp + (size_t)_i * 8U));\n\
+                     __m512i _b1 = _mm512_loadu_si512((const void *)(_bp + (size_t)(_i + 8) * 8U));\n\
+                     _badm |= (uint32_t)_mm512_cmpeq_epi64_mask(_mm512_and_si512(_b0, _em), _em);\n\
+                     _badm |= (uint32_t)_mm512_cmpeq_epi64_mask(_mm512_and_si512(_b1, _em), _em);\n\
+                 }}\n\
+                 if (_badm != 0U) return 1;\n\
+             }}\n\
+         #elif defined(__AVX2__)\n\
+             {{\n\
+                 const __m256i _em = _mm256_set1_epi64x((long long)0x7FF0000000000000LL);\n\
+                 __m256i _a0 = _mm256_setzero_si256(), _a1 = _mm256_setzero_si256();\n\
+                 for (; _i + 16 <= n; _i += 16) {{\n\
+                     __m256i _b0 = _mm256_loadu_si256((const __m256i *)(const void *)(_bp + (size_t)_i * 8U));\n\
+                     __m256i _b1 = _mm256_loadu_si256((const __m256i *)(const void *)(_bp + (size_t)(_i + 4) * 8U));\n\
+                     __m256i _b2 = _mm256_loadu_si256((const __m256i *)(const void *)(_bp + (size_t)(_i + 8) * 8U));\n\
+                     __m256i _b3 = _mm256_loadu_si256((const __m256i *)(const void *)(_bp + (size_t)(_i + 12) * 8U));\n\
+                     _a0 = _mm256_or_si256(_a0, _mm256_or_si256(_mm256_cmpeq_epi64(_mm256_and_si256(_b0, _em), _em), _mm256_cmpeq_epi64(_mm256_and_si256(_b1, _em), _em)));\n\
+                     _a1 = _mm256_or_si256(_a1, _mm256_or_si256(_mm256_cmpeq_epi64(_mm256_and_si256(_b2, _em), _em), _mm256_cmpeq_epi64(_mm256_and_si256(_b3, _em), _em)));\n\
+                 }}\n\
+                 __m256i _any = _mm256_or_si256(_a0, _a1);\n\
+                 if (!_mm256_testz_si256(_any, _any)) return 1;\n\
+             }}\n\
+         #elif defined(__aarch64__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)\n\
+             {{\n\
+                 const uint32x4_t _em = vdupq_n_u32(0x7FF00000U);\n\
+                 uint32x4_t _a0 = vdupq_n_u32(0U), _a1 = vdupq_n_u32(0U);\n\
+                 for (; _i + 16 <= n; _i += 16) {{\n\
+                     uint32x4x2_t _d0 = vld2q_u32((const uint32_t *)(const void *)(_bp + (size_t)_i * 8U));\n\
+                     uint32x4x2_t _d1 = vld2q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 4) * 8U));\n\
+                     uint32x4x2_t _d2 = vld2q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 8) * 8U));\n\
+                     uint32x4x2_t _d3 = vld2q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 12) * 8U));\n\
+                     _a0 = vorrq_u32(_a0, vorrq_u32(vceqq_u32(vandq_u32(_d0.val[1], _em), _em), vceqq_u32(vandq_u32(_d1.val[1], _em), _em)));\n\
+                     _a1 = vorrq_u32(_a1, vorrq_u32(vceqq_u32(vandq_u32(_d2.val[1], _em), _em), vceqq_u32(vandq_u32(_d3.val[1], _em), _em)));\n\
+                 }}\n\
+                 if (vmaxvq_u32(vorrq_u32(_a0, _a1)) != 0U) return 1;\n\
+             }}\n\
+         #endif\n\
+             uint64_t _bad = 0ULL;\n\
+             for (; _i < n; _i++) {{\n\
+                 uint64_t _u = 0ULL;\n\
+                 memcpy(&_u, _bp + (size_t)_i * 8U, sizeof(_u));\n\
+                 _bad |= (uint64_t)((_u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL);\n\
+             }}\n\
+             return _bad != 0ULL;\n\
          }}"
     );
     let _ = writeln!(
@@ -1335,10 +1446,7 @@ fn emit_c_requires_check(
                         let _ = writeln!(
                             out,
                             "    if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 2))) {{\n\
-                             \x20       const uint64_t *_p = (const uint64_t *)h_{idx}.ptr;\n\
-                             \x20       uint64_t _bad = 0;\n\
-                             \x20       for (int64_t _i = 0; _i < h_{idx}.len; _i++) {{ _bad |= (uint64_t)((_p[_i] & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL); }}\n\
-                             \x20       if (_bad) {{\n\
+                             \x20       if (pyr_any_nonfinite_f64(h_{idx}.ptr, h_{idx}.len)) {{\n\
                              \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
@@ -1348,10 +1456,7 @@ fn emit_c_requires_check(
                         let _ = writeln!(
                             out,
                             "    if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 3))) {{\n\
-                             \x20       const uint32_t *_p = (const uint32_t *)h_{idx}.ptr;\n\
-                             \x20       uint64_t _bad = 0;\n\
-                             \x20       for (int64_t _i = 0; _i < h_{idx}.len; _i++) {{ _bad |= (uint64_t)((_p[_i] & 0x7F800000U) == 0x7F800000U); }}\n\
-                             \x20       if (_bad) {{\n\
+                             \x20       if (pyr_any_nonfinite_f32(h_{idx}.ptr, h_{idx}.len)) {{\n\
                              \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\

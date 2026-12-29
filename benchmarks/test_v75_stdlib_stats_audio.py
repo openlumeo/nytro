@@ -37,15 +37,28 @@ def _find_nytro_bin() -> str:
 def test_gate1_stats_numpy_and_edge_cases() -> None:
     rng = np.random.default_rng(2026)
 
-    # 1. all_finite_f64: finite, NaN, +Inf, -Inf, empty
+    # 1. all_finite_f64: finite, NaN, +Inf, -Inf, empty + SIMD/tail offsets
     assert stats.all_finite_f64(np.empty(0, dtype=np.float64)) == 1
-    for n in (1, 7, 16, 1025):
+    for n in (1, 7, 16, 135, 1025):
         arr = rng.standard_normal(n).astype(np.float64)
         assert stats.all_finite_f64(arr) == 1
-        for bad_val in (float("nan"), float("inf"), float("-inf")):
-            bad = arr.copy()
-            bad[n // 2] = bad_val
-            assert stats.all_finite_f64(bad) == 0
+        offsets = sorted({0, n // 2, n - 1} | {idx for idx in (1, 15, 16, 31, 32) if idx < n})
+        for pos in offsets:
+            for bad_val in (float("nan"), float("inf"), float("-inf")):
+                bad = arr.copy()
+                bad[pos] = bad_val
+                assert stats.all_finite_f64(bad) == 0, f"missed non-finite at pos={pos}/{n}"
+    # Boundary finite(f64) SIMD + tail check via percentiles_f64
+    base64 = np.linspace(-10.0, 10.0, 135, dtype=np.float64)
+    for pos in (0, 15, 16, 31, 32, 134):
+        bad64 = base64.copy()
+        bad64[pos] = float("nan") if pos % 2 == 0 else float("inf")
+        try:
+            stats.percentiles_f64(bad64, [0.5])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"percentiles_f64 missed non-finite at pos={pos}")
 
     # 2. percentiles_f64: match NumPy linear interpolation across edge sizes
     qs = [0.0, 0.05, 0.25, 0.5, 0.75, 0.95, 0.99, 1.0]
@@ -112,9 +125,9 @@ def test_gate2_audio_numpy_and_edge_cases() -> None:
         exp = np.clip(wav * np.float32(1.5), np.float32(-0.8), np.float32(0.8))
         assert np.max(np.abs(got - exp)) < 1e-6
 
-    # 2. preemphasis_f32
+    # 2. preemphasis_f32 (covers both serial small-N and multi-core `prange` N >= 131072)
     assert audio.preemphasis_f32(np.empty(0, dtype=np.float32)).size == 0
-    for n in (1, 2, 19, 4097):
+    for n in (1, 2, 19, 4097, 200000):
         wav = rng.uniform(-1.0, 1.0, size=n).astype(np.float32)
         got = audio.preemphasis_f32(wav, coeff=0.97)
         exp = np.empty_like(wav)
@@ -122,6 +135,18 @@ def test_gate2_audio_numpy_and_edge_cases() -> None:
         if n > 1:
             exp[1:] = wav[1:] - np.float32(0.97) * wav[:-1]
         assert np.max(np.abs(got - exp)) < 1e-6
+
+    # Boundary finite(f32) SIMD + scalar tail check across AVX-512/AVX2/NEON boundaries
+    base32 = np.linspace(-1.0, 1.0, 135, dtype=np.float32)
+    for pos in (0, 1, 15, 16, 31, 32, 63, 64, 134):
+        bad32 = base32.copy()
+        bad32[pos] = np.float32("nan") if pos % 2 == 0 else np.float32("-inf")
+        try:
+            audio.pcm_clamp_f32(bad32, gain=1.0, limit=1.0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"pcm_clamp_f32 missed non-finite at pos={pos}")
 
     # 3. rms_energy_f32 (covers SIMD AVX-512F / AVX2 / NEON + scalar tails!)
     assert audio.rms_energy_f32(np.empty(0, dtype=np.float32)) == 0.0
