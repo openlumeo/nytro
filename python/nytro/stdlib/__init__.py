@@ -3,12 +3,13 @@
 Zero-proof Level-1 drop-in verified kernels across all 4 Nytro verticals:
   - `nytro.stdlib.ml`      — `rmsnorm`, `softmax`, `gelu`, `cut_cross_entropy`, `swiglu`, `rope`, `grpo_loss`, `dpo_loss`
   - `nytro.stdlib.finance` — `vwap`, `sharpe_ratio`, `weighted_mid_price`, `match_order_book`
-  - `nytro.stdlib.codecs`  — `crc32`, `validate_utf8`, `tokenize_json`, `deflate_decode_fixed`, `scan_protobuf`
+  - `nytro.stdlib.codecs`  — `crc32`, `adler32`, `validate_utf8`, `tokenize_json`, `deflate_decode_fixed`, `scan_protobuf`
   - `nytro.stdlib.data`    — `nullable_sum_count`, `nullable_zscore`, `string_ascii_upper`, `ArrowColumn`
   - `nytro.stdlib.stats`   — `all_finite_f64`, `percentiles_f64`, `top_k_f32`
-  - `nytro.stdlib.audio`   — `pcm_clamp_f32`, `preemphasis_f32`, `rms_energy_f32`, `silence_trim_bounds_f32`, `polyphase_resample_f32`, `resample_linear_f32`, `float32_to_pcm16_bytes`, `g711_ulaw_encode`, `g711_ulaw_decode`, `wsola_best_offset_f32`, `dtw_align_f32`, `hysteresis_segments_f32`, `rms_window_min_split_f32`
-  - `nytro.stdlib.vision`  — `video_f32_to_gbr_u8`, `patchify_norm_u8`, `lanczos3_resize_u8`, `mrope_positions_3d_i32`
+  - `nytro.stdlib.audio`   — `pcm_clamp_f32`, `preemphasis_f32`, `rms_energy_f32`, `silence_trim_bounds_f32`, `polyphase_resample_f32`, `resample_linear_f32`, `float32_to_pcm16_bytes`, `g711_ulaw_encode`, `g711_ulaw_decode`, `wsola_best_offset_f32`, `dtw_align_f32`, `hysteresis_segments_f32`, `rms_window_min_split_f32`, `fft_f32`, `ifft_f32`, `rfft_f32`, `irfft_f32`, `stft_f32`, `stft_power_f32`, `istft_f32`, `log_mel_spectrogram_f32`
+  - `nytro.stdlib.vision`  — `video_f32_to_gbr_u8`, `patchify_norm_u8`, `lanczos3_resize_u8`, `mrope_positions_3d_i32`, `bicubic_resize_u8`, `encode_png_uncompressed_u8`
   - `nytro.stdlib.serving` — `lora_meta_prep_i32`, `check_interleaved_av_u8`, `apply_grammar_bitmask_f32`, `bitmask_to_csr_i32`, `radix_match_prefix_i64`, `completion_head_i32`, `token_budget_partition_i64`, `gguf_q4_0_requant_f32`
+  - `nytro.stdlib.reduce`  — `rel_l1_stats_f32`, `cosine_l2_stats_f32`, `mean_var_f32`, `row_logsumexp_max_f32`, `cfg_combine_rescale_f32`
 
 Every kernel is compiled once, cached with `.abi3.so.sha256`, and independently audited by
 `nytro-check` (`witnesses_bound=true`) before execution.
@@ -18,7 +19,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import audio, byteops, codecs, data, finance, ml, risk, serving, stats, vision
+from . import audio, byteops, codecs, data, finance, ml, reduce, risk, serving, stats, vision
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -93,7 +94,7 @@ def catalog() -> Dict[str, list[str]]:
             "apply_bps_fee",
             "mul_div_floor",
         ],
-        "codecs": ["crc32", "validate_utf8", "tokenize_json", "deflate_decode_fixed", "scan_protobuf"],
+        "codecs": ["crc32", "adler32", "validate_utf8", "tokenize_json", "deflate_decode_fixed", "scan_protobuf"],
         "data": ["nullable_sum_count", "nullable_zscore", "string_ascii_upper"],
         "stats": ["all_finite_f64", "percentiles_f64", "top_k_f32"],
         "audio": [
@@ -110,12 +111,22 @@ def catalog() -> Dict[str, list[str]]:
             "dtw_align_f32",
             "hysteresis_segments_f32",
             "rms_window_min_split_f32",
+            "fft_f32",
+            "ifft_f32",
+            "rfft_f32",
+            "irfft_f32",
+            "stft_f32",
+            "stft_power_f32",
+            "istft_f32",
+            "log_mel_spectrogram_f32",
         ],
         "vision": [
             "video_f32_to_gbr_u8",
             "patchify_norm_u8",
             "lanczos3_resize_u8",
             "mrope_positions_3d_i32",
+            "bicubic_resize_u8",
+            "encode_png_uncompressed_u8",
         ],
         "serving": [
             "lora_meta_prep_i32",
@@ -126,6 +137,13 @@ def catalog() -> Dict[str, list[str]]:
             "completion_head_i32",
             "token_budget_partition_i64",
             "gguf_q4_0_requant_f32",
+        ],
+        "reduce": [
+            "rel_l1_stats_f32",
+            "cosine_l2_stats_f32",
+            "mean_var_f32",
+            "row_logsumexp_max_f32",
+            "cfg_combine_rescale_f32",
         ],
     }
 
@@ -141,6 +159,7 @@ __all__ = [
     "stats",
     "vision",
     "serving",
+    "reduce",
     "verify_stdlib",
     "catalog",
 ]

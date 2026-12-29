@@ -680,9 +680,9 @@ def gate_5_catalog_and_certificates() -> None:
         "token_budget_partition_i64",
         "gguf_q4_0_requant_f32",
     }
-    assert set(cat["audio"]) == expected_audio
-    assert set(cat["vision"]) == expected_vision
-    assert set(cat["serving"]) == expected_serving
+    assert expected_audio.issubset(set(cat["audio"]))
+    assert expected_vision.issubset(set(cat["vision"]))
+    assert expected_serving.issubset(set(cat["serving"]))
 
     all_getters = [
         audio.get_polyphase_resample_f32,

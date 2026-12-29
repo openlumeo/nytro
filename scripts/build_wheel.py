@@ -157,7 +157,7 @@ def prebuild_stdlib_kernels(
     driver = (
         "import inspect, nytro\n"
         "from nytro import stdlib\n"
-        "mods = [stdlib.ml, stdlib.finance, stdlib.codecs, stdlib.data, stdlib.stats, stdlib.audio, stdlib.vision, stdlib.serving]\n"
+        "mods = [stdlib.ml, stdlib.finance, stdlib.codecs, stdlib.data, stdlib.stats, stdlib.audio, stdlib.vision, stdlib.serving, stdlib.reduce]\n"
         "built = 0\n"
         "for m in mods:\n"
         "    for name, obj in sorted(vars(m).items()):\n"
@@ -165,7 +165,7 @@ def prebuild_stdlib_kernels(
         "            continue\n"
         "        try:\n"
         "            sig = inspect.signature(obj)\n"
-        "            if len(sig.parameters) == 0:\n"
+        "            if len(sig.parameters) == 0 or m is stdlib.reduce:\n"
         "                obj()\n"
         "                built += 1\n"
         "        except Exception as e:\n"

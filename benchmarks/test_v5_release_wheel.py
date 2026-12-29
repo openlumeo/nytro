@@ -112,6 +112,7 @@ def verify_wheel_archive(wheel_path: Path) -> None:
         assert "nytro/stdlib/data.py" in names
         assert "nytro/stdlib/vision.py" in names
         assert "nytro/stdlib/serving.py" in names
+        assert "nytro/stdlib/reduce.py" in names
         assert f"{dist_info}/licenses/LICENSE" in names
         assert "nytro/torch_bridge.py" in names
         assert "nytro/torch_nn.py" in names
@@ -204,7 +205,7 @@ import nytro.arrow_udf as _audf
 assert os.path.realpath(_audf.__file__).startswith(venv_real), f"arrow_udf outside venv: {_audf.__file__}"
 import nytro.stdlib as _pstd
 assert os.path.realpath(_pstd.__file__).startswith(venv_real), f"stdlib outside venv: {_pstd.__file__}"
-assert set(_pstd.catalog().keys()) == {"byteops", "ml", "finance", "risk", "codecs", "data", "stats", "audio", "vision", "serving"}
+assert set(_pstd.catalog().keys()) == {"byteops", "ml", "finance", "risk", "codecs", "data", "stats", "audio", "vision", "serving", "reduce"}
 import nytro.torch_bridge as _tb
 assert os.path.realpath(_tb.__file__).startswith(venv_real), f"torch_bridge outside venv: {_tb.__file__}"
 import nytro.llm as _pllm
