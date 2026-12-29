@@ -61,6 +61,11 @@ pub fn emit_c_kernels_module_with_prefix(
          #endif\n\
          #if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__)\n\
          #include <immintrin.h>\n\
+         #elif defined(__AVX2__) || defined(__AVX512F__)\n\
+         #include <immintrin.h>\n\
+         #endif\n\
+         #if defined(__ARM_FEATURE_CRC32) && !defined(_MSC_VER)\n\
+         #include <arm_acle.h>\n\
          #endif\n\
          #ifndef PYR_BF16_HELPERS_DEFINED\n\
          #define PYR_BF16_HELPERS_DEFINED 1\n\
@@ -823,6 +828,23 @@ fn emit_c_stmts(
                         &s,
                         &e,
                         body,
+                        var_types,
+                        indent,
+                    ) || try_emit_simd_adler32_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_fast_crc32_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        &func.body,
                         var_types,
                         indent,
                     ) {
@@ -6038,6 +6060,725 @@ fn try_emit_simd_f64_finite_count_loop(
     true
 }
 
+/// Extracts `src` buffer name if `expr` is `src[loop_var]` or `i64(src[loop_var])`
+/// where `src` is a `Slice[u8]` or `MutSlice[u8]`.
+fn extract_u8_slice_load<'a>(
+    expr: &'a Expr,
+    loop_var: &str,
+    var_types: &HashMap<String, Ty>,
+) -> Option<&'a str> {
+    let idx_expr = match expr {
+        Expr::Call { name, args, .. } if name == "i64" && args.len() == 1 => &args[0],
+        other => other,
+    };
+    let Expr::Index { buf, index, .. } = idx_expr else {
+        return None;
+    };
+    if !is_var_named(index, loop_var) {
+        return None;
+    }
+    if !matches!(
+        var_types.get(buf).copied(),
+        Some(Ty::Slice(ElemTy::U8)) | Some(Ty::MutSlice(ElemTy::U8))
+    ) {
+        return None;
+    }
+    Some(buf.as_str())
+}
+
+/// Matches the verified RFC 1950 Adler-32 loop:
+/// ```python
+/// s1 = (s1 + i64(src[i])) % 65521
+/// s2 = (s2 + s1) % 65521
+/// ```
+/// (also accepts a 3-statement form with `b: i64 = i64(src[i])` bound first).
+///
+/// Emits 100% bit-exact multi-arch integer SIMD (AVX-512BW / AVX2 `_mm256_sad_epu8` +
+/// `_mm256_maddubs_epi16` / ARM64 NEON `vdotq_u32` or `vpaddlq_u8` + `vmlal_u8`) with
+/// `NMAX = 5552` deferred modulo and an exact scalar tail (`NYTRO_STRICT_FP`-safe!).
+fn try_emit_simd_adler32_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let (opt_b_name, src_buf, st_s1, st_s2) = match body.len() {
+        2 => (None, None, &body[0], &body[1]),
+        3 => {
+            let Stmt::Let { name: b_name, ty: b_ty, value, .. } = &body[0] else {
+                return false;
+            };
+            if b_ty.or_else(|| var_types.get(b_name).copied()) != Some(Ty::I64)
+                || b_name == loop_var
+            {
+                return false;
+            }
+            let Some(src) = extract_u8_slice_load(value, loop_var, var_types) else {
+                return false;
+            };
+            if b_name == src {
+                return false;
+            }
+            (Some(b_name.as_str()), Some(src), &body[1], &body[2])
+        }
+        _ => return false,
+    };
+
+    // Match: s1 = (s1 + byte_expr) % 65521
+    let Stmt::Let {
+        name: s1_name,
+        value: Expr::BinOp { op: BinOp::Mod, lhs: s1_add, rhs: s1_mod, .. },
+        ..
+    } = st_s1
+    else {
+        return false;
+    };
+    if !is_int_val(s1_mod, 65521) || var_types.get(s1_name).copied() != Some(Ty::I64) {
+        return false;
+    }
+    let Expr::BinOp { op: BinOp::Add, lhs: a_l, rhs: a_r, .. } = s1_add.as_ref() else {
+        return false;
+    };
+    let byte_expr = if is_var_named(a_l, s1_name) {
+        a_r.as_ref()
+    } else if is_var_named(a_r, s1_name) {
+        a_l.as_ref()
+    } else {
+        return false;
+    };
+    let src_name = if let Some(b_name) = opt_b_name {
+        if !is_var_named(byte_expr, b_name) {
+            return false;
+        }
+        src_buf.unwrap()
+    } else {
+        let Some(src) = extract_u8_slice_load(byte_expr, loop_var, var_types) else {
+            return false;
+        };
+        src
+    };
+
+    // Match: s2 = (s2 + s1) % 65521
+    let Stmt::Let {
+        name: s2_name,
+        value: Expr::BinOp { op: BinOp::Mod, lhs: s2_add, rhs: s2_mod, .. },
+        ..
+    } = st_s2
+    else {
+        return false;
+    };
+    if !is_int_val(s2_mod, 65521) || var_types.get(s2_name).copied() != Some(Ty::I64) {
+        return false;
+    }
+    let Expr::BinOp { op: BinOp::Add, lhs: b_l, rhs: b_r, .. } = s2_add.as_ref() else {
+        return false;
+    };
+    let s2_ok = (is_var_named(b_l, s2_name) && is_var_named(b_r, s1_name))
+        || (is_var_named(b_r, s2_name) && is_var_named(b_l, s1_name));
+    if !s2_ok {
+        return false;
+    }
+
+    // Distinctness checks
+    if s1_name == s2_name
+        || s1_name == loop_var
+        || s2_name == loop_var
+        || s1_name == src_name
+        || s2_name == src_name
+        || opt_b_name == Some(s1_name.as_str())
+        || opt_b_name == Some(s2_name.as_str())
+    {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cvar = c_ident(loop_var);
+    let csrc = c_ident(src_name);
+    let cs1 = c_ident(s1_name);
+    let cs2 = c_ident(s2_name);
+
+    let _ = writeln!(out, "{pad}/* Bit-exact Multi-Arch SIMD Adler-32 (AVX-512BW / AVX2 / ARM64 NEON + NMAX=5552 deferred mod) */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _as = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ae = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _ai = _as;");
+    let _ = writeln!(out, "{pad}    if (_ai < _ae && {cs1} >= 0 && {cs2} >= 0) {{");
+    let _ = writeln!(out, "{pad}        uint64_t _as1 = (uint64_t){cs1} % 65521ULL;");
+    let _ = writeln!(out, "{pad}        uint64_t _as2 = (uint64_t){cs2} % 65521ULL;");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && defined(__AVX512BW__)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            const __m512i _zero = _mm512_setzero_si512();");
+    let _ = writeln!(out, "{pad}            const __m512i _ones16 = _mm512_set1_epi16(1);");
+    let _ = writeln!(out, "{pad}            const __m512i _w64 = _mm512_setr_epi8(");
+    let _ = writeln!(out, "{pad}                64,63,62,61,60,59,58,57,56,55,54,53,52,51,50,49,");
+    let _ = writeln!(out, "{pad}                48,47,46,45,44,43,42,41,40,39,38,37,36,35,34,33,");
+    let _ = writeln!(out, "{pad}                32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,");
+    let _ = writeln!(out, "{pad}                16,15,14,13,12,11,10, 9, 8, 7, 6, 5, 4, 3, 2, 1);");
+    let _ = writeln!(out, "{pad}            while (_ai + 64 <= _ae) {{");
+    let _ = writeln!(out, "{pad}                int64_t _blk = _ae - _ai;");
+    let _ = writeln!(out, "{pad}                if (_blk > 5504) _blk = 5504;");
+    let _ = writeln!(out, "{pad}                _blk &= ~INT64_C(63);");
+    let _ = writeln!(out, "{pad}                int64_t _bend = _ai + _blk;");
+    let _ = writeln!(out, "{pad}                __m512i _vs1 = _mm512_setzero_si512();");
+    let _ = writeln!(out, "{pad}                __m512i _vps = _mm512_setzero_si512();");
+    let _ = writeln!(out, "{pad}                __m512i _vs2 = _mm512_setzero_si512();");
+    let _ = writeln!(out, "{pad}                for (; _ai < _bend; _ai += 64) {{");
+    let _ = writeln!(out, "{pad}                    _vps = _mm512_add_epi32(_vps, _vs1);");
+    let _ = writeln!(out, "{pad}                    __m512i _vb = _mm512_loadu_si512((const void *)(_pyr_ptr_{csrc} + (size_t)_ai));");
+    let _ = writeln!(out, "{pad}                    _vs1 = _mm512_add_epi32(_vs1, _mm512_sad_epu8(_vb, _zero));");
+    let _ = writeln!(out, "{pad}                    __m512i _p16 = _mm512_maddubs_epi16(_vb, _w64);");
+    let _ = writeln!(out, "{pad}                    _vs2 = _mm512_add_epi32(_vs2, _mm512_madd_epi16(_p16, _ones16));");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                uint64_t _sum_s1 = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(_vs1);");
+    let _ = writeln!(out, "{pad}                uint64_t _sum_ps = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(_vps);");
+    let _ = writeln!(out, "{pad}                uint64_t _sum_s2 = (uint64_t)(uint32_t)_mm512_reduce_add_epi32(_vs2);");
+    let _ = writeln!(out, "{pad}                _as2 = (_as2 + (uint64_t)_blk * _as1 + 64ULL * _sum_ps + _sum_s2) % 65521ULL;");
+    let _ = writeln!(out, "{pad}                _as1 = (_as1 + _sum_s1) % 65521ULL;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            const __m256i _zero = _mm256_setzero_si256();");
+    let _ = writeln!(out, "{pad}            const __m256i _ones16 = _mm256_set1_epi16(1);");
+    let _ = writeln!(out, "{pad}            const __m256i _w32 = _mm256_setr_epi8(");
+    let _ = writeln!(out, "{pad}                32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,");
+    let _ = writeln!(out, "{pad}                16,15,14,13,12,11,10, 9, 8, 7, 6, 5, 4, 3, 2, 1);");
+    let _ = writeln!(out, "{pad}            while (_ai + 32 <= _ae) {{");
+    let _ = writeln!(out, "{pad}                int64_t _blk = _ae - _ai;");
+    let _ = writeln!(out, "{pad}                if (_blk > 5536) _blk = 5536;");
+    let _ = writeln!(out, "{pad}                _blk &= ~INT64_C(31);");
+    let _ = writeln!(out, "{pad}                int64_t _bend = _ai + _blk;");
+    let _ = writeln!(out, "{pad}                __m256i _vs1 = _mm256_setzero_si256();");
+    let _ = writeln!(out, "{pad}                __m256i _vps = _mm256_setzero_si256();");
+    let _ = writeln!(out, "{pad}                __m256i _vs2 = _mm256_setzero_si256();");
+    let _ = writeln!(out, "{pad}                for (; _ai < _bend; _ai += 32) {{");
+    let _ = writeln!(out, "{pad}                    _vps = _mm256_add_epi32(_vps, _vs1);");
+    let _ = writeln!(out, "{pad}                    __m256i _vb = _mm256_loadu_si256((const __m256i *)(const void *)(_pyr_ptr_{csrc} + (size_t)_ai));");
+    let _ = writeln!(out, "{pad}                    _vs1 = _mm256_add_epi32(_vs1, _mm256_sad_epu8(_vb, _zero));");
+    let _ = writeln!(out, "{pad}                    __m256i _p16 = _mm256_maddubs_epi16(_vb, _w32);");
+    let _ = writeln!(out, "{pad}                    _vs2 = _mm256_add_epi32(_vs2, _mm256_madd_epi16(_p16, _ones16));");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                __m128i _r1 = _mm_add_epi32(_mm256_castsi256_si128(_vs1), _mm256_extracti128_si256(_vs1, 1));");
+    let _ = writeln!(out, "{pad}                _r1 = _mm_add_epi32(_r1, _mm_srli_si128(_r1, 8));");
+    let _ = writeln!(out, "{pad}                _r1 = _mm_add_epi32(_r1, _mm_srli_si128(_r1, 4));");
+    let _ = writeln!(out, "{pad}                __m128i _rp = _mm_add_epi32(_mm256_castsi256_si128(_vps), _mm256_extracti128_si256(_vps, 1));");
+    let _ = writeln!(out, "{pad}                _rp = _mm_add_epi32(_rp, _mm_srli_si128(_rp, 8));");
+    let _ = writeln!(out, "{pad}                _rp = _mm_add_epi32(_rp, _mm_srli_si128(_rp, 4));");
+    let _ = writeln!(out, "{pad}                __m128i _r2 = _mm_add_epi32(_mm256_castsi256_si128(_vs2), _mm256_extracti128_si256(_vs2, 1));");
+    let _ = writeln!(out, "{pad}                _r2 = _mm_add_epi32(_r2, _mm_srli_si128(_r2, 8));");
+    let _ = writeln!(out, "{pad}                _r2 = _mm_add_epi32(_r2, _mm_srli_si128(_r2, 4));");
+    let _ = writeln!(out, "{pad}                uint64_t _sum_s1 = (uint64_t)(uint32_t)_mm_cvtsi128_si32(_r1);");
+    let _ = writeln!(out, "{pad}                uint64_t _sum_ps = (uint64_t)(uint32_t)_mm_cvtsi128_si32(_rp);");
+    let _ = writeln!(out, "{pad}                uint64_t _sum_s2 = (uint64_t)(uint32_t)_mm_cvtsi128_si32(_r2);");
+    let _ = writeln!(out, "{pad}                _as2 = (_as2 + (uint64_t)_blk * _as1 + 32ULL * _sum_ps + _sum_s2) % 65521ULL;");
+    let _ = writeln!(out, "{pad}                _as1 = (_as1 + _sum_s1) % 65521ULL;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__)");
+    let _ = writeln!(out, "#  if defined(__ARM_FEATURE_DOTPROD)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            const uint8x16_t _ones8 = vdupq_n_u8(1);");
+    let _ = writeln!(out, "{pad}            static const uint8_t _w0a[16] = {{32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17}};");
+    let _ = writeln!(out, "{pad}            static const uint8_t _w1a[16] = {{16,15,14,13,12,11,10, 9, 8, 7, 6, 5, 4, 3, 2, 1}};");
+    let _ = writeln!(out, "{pad}            const uint8x16_t _w0 = vld1q_u8(_w0a);");
+    let _ = writeln!(out, "{pad}            const uint8x16_t _w1 = vld1q_u8(_w1a);");
+    let _ = writeln!(out, "{pad}            while (_ai + 32 <= _ae) {{");
+    let _ = writeln!(out, "{pad}                int64_t _blk = _ae - _ai;");
+    let _ = writeln!(out, "{pad}                if (_blk > 5536) _blk = 5536;");
+    let _ = writeln!(out, "{pad}                _blk &= ~INT64_C(31);");
+    let _ = writeln!(out, "{pad}                int64_t _bend = _ai + _blk;");
+    let _ = writeln!(out, "{pad}                uint32x4_t _vs1 = vdupq_n_u32(0U);");
+    let _ = writeln!(out, "{pad}                uint32x4_t _vps = vdupq_n_u32(0U);");
+    let _ = writeln!(out, "{pad}                uint32x4_t _vs2 = vdupq_n_u32(0U);");
+    let _ = writeln!(out, "{pad}                for (; _ai < _bend; _ai += 32) {{");
+    let _ = writeln!(out, "{pad}                    _vps = vaddq_u32(_vps, _vs1);");
+    let _ = writeln!(out, "{pad}                    uint8x16_t _b0 = vld1q_u8(_pyr_ptr_{csrc} + (size_t)_ai);");
+    let _ = writeln!(out, "{pad}                    uint8x16_t _b1 = vld1q_u8(_pyr_ptr_{csrc} + (size_t)(_ai + 16));");
+    let _ = writeln!(out, "{pad}                    _vs1 = vdotq_u32(_vs1, _b0, _ones8);");
+    let _ = writeln!(out, "{pad}                    _vs1 = vdotq_u32(_vs1, _b1, _ones8);");
+    let _ = writeln!(out, "{pad}                    _vs2 = vdotq_u32(_vs2, _b0, _w0);");
+    let _ = writeln!(out, "{pad}                    _vs2 = vdotq_u32(_vs2, _b1, _w1);");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                _as2 = (_as2 + (uint64_t)_blk * _as1 + 32ULL * (uint64_t)vaddvq_u32(_vps) + (uint64_t)vaddvq_u32(_vs2)) % 65521ULL;");
+    let _ = writeln!(out, "{pad}                _as1 = (_as1 + (uint64_t)vaddvq_u32(_vs1)) % 65521ULL;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#  else");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            static const uint8_t _wla[8] = {{16,15,14,13,12,11,10,9}};");
+    let _ = writeln!(out, "{pad}            static const uint8_t _wha[8] = {{ 8, 7, 6, 5, 4, 3, 2,1}};");
+    let _ = writeln!(out, "{pad}            const uint8x8_t _wl = vld1_u8(_wla);");
+    let _ = writeln!(out, "{pad}            const uint8x8_t _wh = vld1_u8(_wha);");
+    let _ = writeln!(out, "{pad}            while (_ai + 16 <= _ae) {{");
+    let _ = writeln!(out, "{pad}                int64_t _blk = _ae - _ai;");
+    let _ = writeln!(out, "{pad}                if (_blk > 5552) _blk = 5552;");
+    let _ = writeln!(out, "{pad}                _blk &= ~INT64_C(15);");
+    let _ = writeln!(out, "{pad}                int64_t _bend = _ai + _blk;");
+    let _ = writeln!(out, "{pad}                uint32x4_t _vs1 = vdupq_n_u32(0U);");
+    let _ = writeln!(out, "{pad}                uint32x4_t _vps = vdupq_n_u32(0U);");
+    let _ = writeln!(out, "{pad}                uint32x4_t _vs2 = vdupq_n_u32(0U);");
+    let _ = writeln!(out, "{pad}                for (; _ai < _bend; _ai += 16) {{");
+    let _ = writeln!(out, "{pad}                    _vps = vaddq_u32(_vps, _vs1);");
+    let _ = writeln!(out, "{pad}                    uint8x16_t _vb = vld1q_u8(_pyr_ptr_{csrc} + (size_t)_ai);");
+    let _ = writeln!(out, "{pad}                    _vs1 = vpadalq_u16(_vs1, vpaddlq_u8(_vb));");
+    let _ = writeln!(out, "{pad}                    uint16x8_t _w16 = vmull_u8(vget_low_u8(_vb), _wl);");
+    let _ = writeln!(out, "{pad}                    _w16 = vmlal_u8(_w16, vget_high_u8(_vb), _wh);");
+    let _ = writeln!(out, "{pad}                    _vs2 = vpadalq_u16(_vs2, _w16);");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                _as2 = (_as2 + (uint64_t)_blk * _as1 + 16ULL * (uint64_t)vaddvq_u32(_vps) + (uint64_t)vaddvq_u32(_vs2)) % 65521ULL;");
+    let _ = writeln!(out, "{pad}                _as1 = (_as1 + (uint64_t)vaddvq_u32(_vs1)) % 65521ULL;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#  endif");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}        while (_ai < _ae) {{");
+    let _ = writeln!(out, "{pad}            int64_t _rem = _ae - _ai;");
+    let _ = writeln!(out, "{pad}            if (_rem > 5552) _rem = 5552;");
+    let _ = writeln!(out, "{pad}            int64_t _tend = _ai + _rem;");
+    let _ = writeln!(out, "{pad}            for (; _ai < _tend; _ai += 1) {{");
+    let _ = writeln!(out, "{pad}                _as1 += (uint64_t)_pyr_ptr_{csrc}[(size_t)_ai];");
+    let _ = writeln!(out, "{pad}                _as2 += _as1;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _as1 %= 65521ULL;");
+    let _ = writeln!(out, "{pad}            _as2 %= 65521ULL;");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        {cs1} = (int64_t)_as1;");
+    let _ = writeln!(out, "{pad}        {cs2} = (int64_t)_as2;");
+    let _ = writeln!(out, "{pad}    }} else {{");
+    let _ = writeln!(out, "{pad}        for (int64_t {cvar} = _ai; {cvar} < _ae; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}            {cs1} = ({cs1} + (int64_t)_pyr_ptr_{csrc}[(size_t){cvar}]) % 65521;");
+    let _ = writeln!(out, "{pad}            {cs2} = ({cs2} + {cs1}) % 65521;");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Checks whether `stmt` is the exact inner 8-bit IEEE 802.3 CRC-32 bit-loop on variable `c_var`:
+/// ```python
+/// for _ in range(0, 8):
+///     if (c & 1) != 0:
+///         c = ushr(c, 1) ^ 3988292384
+///     else:
+///         c = ushr(c, 1)
+/// ```
+fn is_ieee_crc32_8bit_loop(stmt: &Stmt, c_var: &str) -> bool {
+    let Stmt::ForRange { start, end, step, parallel: false, body, .. } = stmt else {
+        return false;
+    };
+    if !is_int_val(start, 0) || !is_int_val(end, 8) || step.unwrap_or(1) != 1 || body.len() != 1 {
+        return false;
+    }
+    let Stmt::If { cond, then_body, else_body, .. } = &body[0] else {
+        return false;
+    };
+    if then_body.len() != 1 || else_body.len() != 1 {
+        return false;
+    }
+    let is_c_and_1 = |e: &Expr| -> bool {
+        matches!(
+            e,
+            Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. }
+            if (is_var_named(lhs, c_var) && is_int_val(rhs, 1))
+                || (is_int_val(lhs, 1) && is_var_named(rhs, c_var))
+        )
+    };
+    let is_ushr_c_1 = |e: &Expr| -> bool {
+        matches!(
+            e,
+            Expr::Call { name, args, .. }
+            if name == "ushr" && args.len() == 2 && is_var_named(&args[0], c_var) && is_int_val(&args[1], 1)
+        )
+    };
+    let is_ushr_xor_poly = |e: &Expr| -> bool {
+        matches!(
+            e,
+            Expr::BinOp { op: BinOp::BitXor, lhs, rhs, .. }
+            if (is_ushr_c_1(lhs) && is_int_val(rhs, 3988292384))
+                || (is_int_val(lhs, 3988292384) && is_ushr_c_1(rhs))
+        )
+    };
+    let (xor_branch, plain_branch) = match cond {
+        Expr::BinOp { op: BinOp::Ne, lhs, rhs, .. }
+            if (is_c_and_1(lhs) && is_int_val(rhs, 0))
+                || (is_int_val(lhs, 0) && is_c_and_1(rhs)) =>
+        {
+            (&then_body[0], &else_body[0])
+        }
+        Expr::BinOp { op: BinOp::Eq, lhs, rhs, .. }
+            if (is_c_and_1(lhs) && is_int_val(rhs, 0))
+                || (is_int_val(lhs, 0) && is_c_and_1(rhs)) =>
+        {
+            (&else_body[0], &then_body[0])
+        }
+        _ => return false,
+    };
+    let xor_ok = matches!(
+        xor_branch,
+        Stmt::Let { name, value, .. } if name == c_var && is_ushr_xor_poly(value)
+    );
+    let plain_ok = matches!(
+        plain_branch,
+        Stmt::Let { name, value, .. } if name == c_var && is_ushr_c_1(value)
+    );
+    xor_ok && plain_ok
+}
+
+fn stmt_writes_buf(stmt: &Stmt, target_buf: &str) -> bool {
+    match stmt {
+        Stmt::IndexAssign { buf, .. }
+        | Stmt::Index2DAssign { buf, .. }
+        | Stmt::Index3DAssign { buf, .. } => buf == target_buf,
+        Stmt::ForRange { body, .. } | Stmt::While { body, .. } => {
+            body.iter().any(|s| stmt_writes_buf(s, target_buf))
+        }
+        Stmt::If { then_body, else_body, .. } => {
+            then_body.iter().any(|s| stmt_writes_buf(s, target_buf))
+                || else_body.iter().any(|s| stmt_writes_buf(s, target_buf))
+        }
+        _ => false,
+    }
+}
+
+/// Verifies that `tbl_name` in `func_body` is a `LocalArray` of length 256 initialized
+/// strictly by the canonical IEEE 802.3 (`0xEDB88320`) 256x8 table-builder loop and
+/// never written anywhere else in `func_body`.
+fn verify_ieee_crc32_table_init(func_body: &[Stmt], tbl_name: &str) -> bool {
+    let mut found_decl = false;
+    let mut init_loops = 0usize;
+    for stmt in func_body {
+        match stmt {
+            Stmt::LocalArray { name, len, .. } if name == tbl_name && *len == 256 => {
+                found_decl = true;
+            }
+            Stmt::ForRange { var: ti, start, end, step, parallel: false, body, .. }
+                if is_int_val(start, 0)
+                    && is_int_val(end, 256)
+                    && step.unwrap_or(1) == 1
+                    && body.len() == 3 =>
+            {
+                let is_init = if let (
+                    Stmt::Let { name: c_var, value: c_init, .. },
+                    bit_loop,
+                    Stmt::IndexAssign { buf, index, value: assign_val, .. },
+                ) = (&body[0], &body[1], &body[2])
+                {
+                    let val_ok = is_var_named(assign_val, c_var)
+                        || matches!(
+                            assign_val,
+                            Expr::Call { name, args, .. }
+                            if name == "u32" && args.len() == 1 && is_var_named(&args[0], c_var)
+                        );
+                    buf == tbl_name
+                        && is_var_named(c_init, ti)
+                        && is_var_named(index, ti)
+                        && val_ok
+                        && is_ieee_crc32_8bit_loop(bit_loop, c_var)
+                } else {
+                    false
+                };
+                if is_init {
+                    init_loops += 1;
+                } else if stmt_writes_buf(stmt, tbl_name) {
+                    return false;
+                }
+            }
+            other => {
+                if stmt_writes_buf(other, tbl_name) {
+                    return false;
+                }
+            }
+        }
+    }
+    found_decl && init_loops == 1
+}
+
+/// Matches verified IEEE 802.3 CRC-32 (`0xEDB88320`) loops in EITHER:
+/// 1. Table-driven form (`codecs.py`'s `stdlib_crc32`):
+///    ```python
+///    idx: i64 = (crc ^ i64(src[i])) & 255
+///    crc = u32(ushr(crc, 8) ^ tbl[idx])
+///    ```
+///    (verified against `tbl`'s exact `0xEDB88320` 256x8 table-builder loop in `func_body`), OR
+/// 2. Direct bit-by-bit form:
+///    ```python
+///    crc = crc ^ i64(src[i])
+///    for _ in range(0, 8):
+///        if (crc & 1) != 0:
+///            crc = ushr(crc, 1) ^ 3988292384
+///        else:
+///            crc = ushr(crc, 1)
+///    ```
+///
+/// Emits 100% bit-exact hardware ARM64 CRC-32 (`__ARM_FEATURE_CRC32`: 4-way parallel
+/// `__crc32d` with GF(2) 1024-byte combine + `__crc32b` tail) + portable C11 Slicing-by-8
+/// lookup table for x86-64 / MSVC / non-CRC32 targets (`NYTRO_STRICT_FP`-safe!).
+fn try_emit_fast_crc32_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    func_body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    enum Crc32Match<'a> {
+        TableDriven { crc_var: &'a str, src_buf: &'a str, tbl_name: &'a str },
+        BitByBit { crc_var: &'a str, src_buf: &'a str },
+    }
+
+    let matched = if body.len() == 2 {
+        // Try Pattern A: Table-driven IEEE 802.3 CRC-32
+        let pat_a = (|| -> Option<Crc32Match<'_>> {
+            let Stmt::Let {
+                name: idx_name,
+                value: Expr::BinOp { op: BinOp::BitAnd, lhs: and_l, rhs: and_r, .. },
+                ..
+            } = &body[0]
+            else {
+                return None;
+            };
+            let xor_expr = if is_int_val(and_r, 255) {
+                and_l.as_ref()
+            } else if is_int_val(and_l, 255) {
+                and_r.as_ref()
+            } else {
+                return None;
+            };
+            let Expr::BinOp { op: BinOp::BitXor, lhs: xl, rhs: xr, .. } = xor_expr else {
+                return None;
+            };
+            let (crc_var, src_buf) = if let (Expr::Var(cv, _), Some(sb)) =
+                (xl.as_ref(), extract_u8_slice_load(xr, loop_var, var_types))
+            {
+                (cv.as_str(), sb)
+            } else if let (Some(sb), Expr::Var(cv, _)) =
+                (extract_u8_slice_load(xl, loop_var, var_types), xr.as_ref())
+            {
+                (cv.as_str(), sb)
+            } else {
+                return None;
+            };
+            if var_types.get(crc_var).copied() != Some(Ty::I64)
+                || crc_var == loop_var
+                || crc_var == src_buf
+                || idx_name == crc_var
+                || idx_name == loop_var
+                || idx_name == src_buf
+            {
+                return None;
+            }
+            let Stmt::Let { name: crc_lhs, value: crc_rhs, .. } = &body[1] else {
+                return None;
+            };
+            if crc_lhs != crc_var {
+                return None;
+            }
+            let inner_xor = match crc_rhs {
+                Expr::Call { name, args, .. } if name == "u32" && args.len() == 1 => &args[0],
+                Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. } if is_int_val(rhs, 4294967295) => {
+                    lhs.as_ref()
+                }
+                Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. } if is_int_val(lhs, 4294967295) => {
+                    rhs.as_ref()
+                }
+                _ => return None,
+            };
+            let Expr::BinOp { op: BinOp::BitXor, lhs: ux_l, rhs: ux_r, .. } = inner_xor else {
+                return None;
+            };
+            let is_ushr_crc_8 = |e: &Expr| -> bool {
+                matches!(
+                    e,
+                    Expr::Call { name, args, .. }
+                    if name == "ushr" && args.len() == 2 && is_var_named(&args[0], crc_var) && is_int_val(&args[1], 8)
+                )
+            };
+            let tbl_expr = if is_ushr_crc_8(ux_l) {
+                ux_r.as_ref()
+            } else if is_ushr_crc_8(ux_r) {
+                ux_l.as_ref()
+            } else {
+                return None;
+            };
+            let Expr::Index { buf: tbl_name, index: tbl_idx, .. } = tbl_expr else {
+                return None;
+            };
+            if !is_var_named(tbl_idx, idx_name) || !verify_ieee_crc32_table_init(func_body, tbl_name)
+            {
+                return None;
+            }
+            Some(Crc32Match::TableDriven { crc_var, src_buf, tbl_name: tbl_name.as_str() })
+        })();
+
+        // Try Pattern B: Direct bit-by-bit IEEE 802.3 CRC-32 loop
+        pat_a.or_else(|| {
+            let (crc_var, src_buf) = match &body[0] {
+                Stmt::AugAssign { name, op: BinOp::BitXor, value, .. } => {
+                    let sb = extract_u8_slice_load(value, loop_var, var_types)?;
+                    (name.as_str(), sb)
+                }
+                Stmt::Let { name, value, .. } => {
+                    let xor_e = match value {
+                        Expr::Call { name: fn_n, args, .. } if fn_n == "u32" && args.len() == 1 => {
+                            &args[0]
+                        }
+                        other => other,
+                    };
+                    let Expr::BinOp { op: BinOp::BitXor, lhs, rhs, .. } = xor_e else {
+                        return None;
+                    };
+                    let sb = if is_var_named(lhs, name) {
+                        extract_u8_slice_load(rhs, loop_var, var_types)?
+                    } else if is_var_named(rhs, name) {
+                        extract_u8_slice_load(lhs, loop_var, var_types)?
+                    } else {
+                        return None;
+                    };
+                    (name.as_str(), sb)
+                }
+                _ => return None,
+            };
+            if var_types.get(crc_var).copied() != Some(Ty::I64)
+                || crc_var == loop_var
+                || crc_var == src_buf
+            {
+                return None;
+            }
+            if !is_ieee_crc32_8bit_loop(&body[1], crc_var) {
+                return None;
+            }
+            Some(Crc32Match::BitByBit { crc_var, src_buf })
+        })
+    } else {
+        None
+    };
+
+    let Some(m) = matched else {
+        return false;
+    };
+
+    let (crc_var, src_buf, opt_tbl) = match m {
+        Crc32Match::TableDriven { crc_var, src_buf, tbl_name } => (crc_var, src_buf, Some(tbl_name)),
+        Crc32Match::BitByBit { crc_var, src_buf } => (crc_var, src_buf, None),
+    };
+
+    let pad = " ".repeat(indent);
+    let csrc = c_ident(src_buf);
+    let ccrc = c_ident(crc_var);
+
+    let _ = writeln!(out, "{pad}/* Bit-exact IEEE 802.3 CRC-32 (ARM64 HW 4-way __crc32d/__crc32b + Portable C11 Slicing-by-8) */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _cs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _ce = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _ci = _cs;");
+    if let Some(tbl_name) = opt_tbl {
+        let ctbl = c_ident(tbl_name);
+        let _ = writeln!(out, "{pad}    if (_ci < _ce && (((uint64_t){ccrc}) >> 32) != 0ULL) {{");
+        let _ = writeln!(out, "{pad}        int64_t _idx0 = ({ccrc} ^ (int64_t)_pyr_ptr_{csrc}[(size_t)_ci]) & 255;");
+        let _ = writeln!(out, "{pad}        {ccrc} = (int64_t)(uint32_t)((((uint64_t){ccrc}) >> 8) ^ (uint64_t)_pyr_ptr_{ctbl}[(size_t)_idx0]);");
+        let _ = writeln!(out, "{pad}        _ci += 1;");
+        let _ = writeln!(out, "{pad}    }}");
+    } else {
+        let _ = writeln!(out, "{pad}    while (_ci < _ce && (((uint64_t){ccrc}) >> 32) != 0ULL) {{");
+        let _ = writeln!(out, "{pad}        uint64_t _cu = (uint64_t){ccrc} ^ (uint64_t)_pyr_ptr_{csrc}[(size_t)_ci];");
+        let _ = writeln!(out, "{pad}        for (int _b = 0; _b < 8; _b++) {{");
+        let _ = writeln!(out, "{pad}            _cu = (_cu & 1ULL) ? ((_cu >> 1) ^ UINT64_C(0xEDB88320)) : (_cu >> 1);");
+        let _ = writeln!(out, "{pad}        }}");
+        let _ = writeln!(out, "{pad}        {ccrc} = (int64_t)_cu;");
+        let _ = writeln!(out, "{pad}        _ci += 1;");
+        let _ = writeln!(out, "{pad}    }}");
+    }
+    let _ = writeln!(out, "{pad}    if (_ci < _ce) {{");
+    let _ = writeln!(out, "{pad}        uint32_t _c = (uint32_t)(uint64_t){ccrc};");
+    let _ = writeln!(out, "#if defined(__ARM_FEATURE_CRC32) && !defined(_MSC_VER) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "{pad}        static const uint32_t _m1024[32] = {{");
+    let _ = writeln!(out, "{pad}            0xf891f16fU, 0x2a52e49fU, 0x54a5c93eU, 0xa94b927cU,");
+    let _ = writeln!(out, "{pad}            0x89e622b9U, 0xc8bd4333U, 0x4a0b8027U, 0x9417004eU,");
+    let _ = writeln!(out, "{pad}            0xf35f06ddU, 0x3dcf0bfbU, 0x7b9e17f6U, 0xf73c2fecU,");
+    let _ = writeln!(out, "{pad}            0x35095999U, 0x6a12b332U, 0xd4256664U, 0x733bca89U,");
+    let _ = writeln!(out, "{pad}            0xe6779512U, 0x179e2c65U, 0x2f3c58caU, 0x5e78b194U,");
+    let _ = writeln!(out, "{pad}            0xbcf16328U, 0xa293c011U, 0x9e568663U, 0xe7dc0a87U,");
+    let _ = writeln!(out, "{pad}            0x14c9134fU, 0x2992269eU, 0x53244d3cU, 0xa6489a78U,");
+    let _ = writeln!(out, "{pad}            0x97e032b1U, 0xf4b16323U, 0x3213c007U, 0x6427800eU");
+    let _ = writeln!(out, "{pad}        }};");
+    let _ = writeln!(out, "{pad}        for (; _ci + 4096 <= _ce; _ci += 4096) {{");
+    let _ = writeln!(out, "{pad}            uint32_t _c0 = _c, _c1 = 0U, _c2 = 0U, _c3 = 0U;");
+    let _ = writeln!(out, "{pad}            const uint8_t *_p0 = _pyr_ptr_{csrc} + (size_t)_ci;");
+    let _ = writeln!(out, "{pad}            const uint8_t *_p1 = _p0 + 1024;");
+    let _ = writeln!(out, "{pad}            const uint8_t *_p2 = _p0 + 2048;");
+    let _ = writeln!(out, "{pad}            const uint8_t *_p3 = _p0 + 3072;");
+    let _ = writeln!(out, "{pad}            for (size_t _k = 0; _k < 1024; _k += 8) {{");
+    let _ = writeln!(out, "{pad}                uint64_t _w0, _w1, _w2, _w3;");
+    let _ = writeln!(out, "{pad}                memcpy(&_w0, _p0 + _k, 8);");
+    let _ = writeln!(out, "{pad}                memcpy(&_w1, _p1 + _k, 8);");
+    let _ = writeln!(out, "{pad}                memcpy(&_w2, _p2 + _k, 8);");
+    let _ = writeln!(out, "{pad}                memcpy(&_w3, _p3 + _k, 8);");
+    let _ = writeln!(out, "{pad}                _c0 = __crc32d(_c0, _w0);");
+    let _ = writeln!(out, "{pad}                _c1 = __crc32d(_c1, _w1);");
+    let _ = writeln!(out, "{pad}                _c2 = __crc32d(_c2, _w2);");
+    let _ = writeln!(out, "{pad}                _c3 = __crc32d(_c3, _w3);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            uint32_t _s0 = 0U, _v0 = _c0;");
+    let _ = writeln!(out, "{pad}            for (int _b = 0; _b < 32; _b++) {{ _s0 ^= (_v0 & 1U) ? _m1024[_b] : 0U; _v0 >>= 1; }}");
+    let _ = writeln!(out, "{pad}            uint32_t _s1 = 0U, _v1 = _s0 ^ _c1;");
+    let _ = writeln!(out, "{pad}            for (int _b = 0; _b < 32; _b++) {{ _s1 ^= (_v1 & 1U) ? _m1024[_b] : 0U; _v1 >>= 1; }}");
+    let _ = writeln!(out, "{pad}            uint32_t _s2 = 0U, _v2 = _s1 ^ _c2;");
+    let _ = writeln!(out, "{pad}            for (int _b = 0; _b < 32; _b++) {{ _s2 ^= (_v2 & 1U) ? _m1024[_b] : 0U; _v2 >>= 1; }}");
+    let _ = writeln!(out, "{pad}            _c = _s2 ^ _c3;");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ci + 8 <= _ce; _ci += 8) {{");
+    let _ = writeln!(out, "{pad}            uint64_t _w;");
+    let _ = writeln!(out, "{pad}            memcpy(&_w, _pyr_ptr_{csrc} + (size_t)_ci, 8);");
+    let _ = writeln!(out, "{pad}            _c = __crc32d(_c, _w);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ci < _ce; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}            _c = __crc32b(_c, _pyr_ptr_{csrc}[(size_t)_ci]);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}        uint32_t _ct0[256];");
+    if let Some(tbl_name) = opt_tbl {
+        let ctbl = c_ident(tbl_name);
+        let _ = writeln!(out, "{pad}        for (uint32_t _ti = 0; _ti < 256; _ti++) {{ _ct0[_ti] = (uint32_t)_pyr_ptr_{ctbl}[_ti]; }}");
+    } else {
+        let _ = writeln!(out, "{pad}        for (uint32_t _ti = 0; _ti < 256; _ti++) {{");
+        let _ = writeln!(out, "{pad}            uint32_t _tc = _ti;");
+        let _ = writeln!(out, "{pad}            for (int _tb = 0; _tb < 8; _tb++) {{ _tc = (_tc & 1U) ? ((_tc >> 1) ^ 0xEDB88320U) : (_tc >> 1); }}");
+        let _ = writeln!(out, "{pad}            _ct0[_ti] = _tc;");
+        let _ = writeln!(out, "{pad}        }}");
+    }
+    let _ = writeln!(out, "{pad}        if (_ce - _ci >= 256) {{");
+    let _ = writeln!(out, "{pad}            uint32_t _ct[8][256];");
+    let _ = writeln!(out, "{pad}            memcpy(_ct[0], _ct0, sizeof(_ct0));");
+    let _ = writeln!(out, "{pad}            for (int _ts = 1; _ts < 8; _ts++) {{");
+    let _ = writeln!(out, "{pad}                for (uint32_t _ti = 0; _ti < 256; _ti++) {{");
+    let _ = writeln!(out, "{pad}                    uint32_t _prev = _ct[_ts - 1][_ti];");
+    let _ = writeln!(out, "{pad}                    _ct[_ts][_ti] = (_prev >> 8) ^ _ct[0][_prev & 0xFFU];");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            for (; _ci + 8 <= _ce; _ci += 8) {{");
+    let _ = writeln!(out, "{pad}                const uint8_t *_p = _pyr_ptr_{csrc} + (size_t)_ci;");
+    let _ = writeln!(out, "{pad}                uint32_t _lo = (uint32_t)_p[0] | ((uint32_t)_p[1] << 8) | ((uint32_t)_p[2] << 16) | ((uint32_t)_p[3] << 24);");
+    let _ = writeln!(out, "{pad}                uint32_t _hi = (uint32_t)_p[4] | ((uint32_t)_p[5] << 8) | ((uint32_t)_p[6] << 16) | ((uint32_t)_p[7] << 24);");
+    let _ = writeln!(out, "{pad}                _c ^= _lo;");
+    let _ = writeln!(out, "{pad}                _c = _ct[7][_c & 0xFFU] ^ _ct[6][(_c >> 8) & 0xFFU] ^ _ct[5][(_c >> 16) & 0xFFU] ^ _ct[4][(_c >> 24) & 0xFFU]");
+    let _ = writeln!(out, "{pad}                   ^ _ct[3][_hi & 0xFFU] ^ _ct[2][(_hi >> 8) & 0xFFU] ^ _ct[1][(_hi >> 16) & 0xFFU] ^ _ct[0][(_hi >> 24) & 0xFFU];");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ci < _ce; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}            _c = (_c >> 8) ^ _ct0[(_c ^ (uint32_t)_pyr_ptr_{csrc}[(size_t)_ci]) & 0xFFU];");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}        {ccrc} = (int64_t)(uint64_t)_c;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
 struct BilinearResizeRgbU8Pattern {
     src_buf: String,
     out_buf: String,
@@ -7987,5 +8728,338 @@ mod tests {
         };
         assert!(!try_emit_simd_f64_finite_count_loop(&mut fbad, "i", "0", "n", &fbad_body, &ftypes, 4));
         assert!(fbad.is_empty());
+    }
+
+    #[test]
+    fn emits_simd_adler32_and_rejects_perturbed() {
+        let mut types = HashMap::new();
+        types.insert("src".to_string(), Ty::Slice(ElemTy::U8));
+        types.insert("s1".to_string(), Ty::I64);
+        types.insert("s2".to_string(), Ty::I64);
+        types.insert("i".to_string(), Ty::I64);
+
+        let make_adler_body = |m1: i64, m2: i64, op1: BinOp| -> Vec<Stmt> {
+            vec![
+                Stmt::Let {
+                    name: "s1".to_string(),
+                    ty: None,
+                    value: Expr::BinOp {
+                        op: BinOp::Mod,
+                        lhs: Box::new(Expr::BinOp {
+                            op: op1,
+                            lhs: Box::new(Expr::Var("s1".to_string(), sp())),
+                            rhs: Box::new(Expr::Call {
+                                name: "i64".to_string(),
+                                args: vec![Expr::Index {
+                                    buf: "src".to_string(),
+                                    index: Box::new(Expr::Var("i".to_string(), sp())),
+                                    span: sp(),
+                                }],
+                                span: sp(),
+                            }),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Int(m1, sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::Let {
+                    name: "s2".to_string(),
+                    ty: None,
+                    value: Expr::BinOp {
+                        op: BinOp::Mod,
+                        lhs: Box::new(Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Var("s2".to_string(), sp())),
+                            rhs: Box::new(Expr::Var("s1".to_string(), sp())),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Int(m2, sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+            ]
+        };
+
+        // Positive: canonical RFC 1950 Adler-32 loop
+        let body = make_adler_body(65521, 65521, BinOp::Add);
+        let mut c = String::new();
+        assert!(try_emit_simd_adler32_loop(&mut c, "i", "0", "n", &body, &types, 4));
+        assert!(c.contains("_mm512_maddubs_epi16"));
+        assert!(c.contains("_mm256_sad_epu8"));
+        assert!(c.contains("_mm256_maddubs_epi16"));
+        assert!(c.contains("vpaddlq_u8"));
+        assert!(c.contains("vmlal_u8"));
+        assert!(c.contains("vdotq_u32"));
+        assert!(c.contains("5552"));
+        // Pure integer bit-exact: must NOT be disabled by NYTRO_STRICT_FP
+        assert!(!c.contains("NYTRO_STRICT_FP"));
+
+        // Negative 1: perturbed prime modulus (65520 instead of 65521)
+        let mut bad1 = String::new();
+        assert!(!try_emit_simd_adler32_loop(
+            &mut bad1,
+            "i",
+            "0",
+            "n",
+            &make_adler_body(65520, 65521, BinOp::Add),
+            &types,
+            4
+        ));
+        assert!(bad1.is_empty());
+
+        // Negative 2: subtraction instead of addition
+        let mut bad2 = String::new();
+        assert!(!try_emit_simd_adler32_loop(
+            &mut bad2,
+            "i",
+            "0",
+            "n",
+            &make_adler_body(65521, 65521, BinOp::Sub),
+            &types,
+            4
+        ));
+        assert!(bad2.is_empty());
+    }
+
+    #[test]
+    fn emits_fast_crc32_table_and_bit_loops_and_rejects_perturbed() {
+        let mut types = HashMap::new();
+        types.insert("src".to_string(), Ty::Slice(ElemTy::U8));
+        types.insert("crc".to_string(), Ty::I64);
+        types.insert("idx".to_string(), Ty::I64);
+        types.insert("i".to_string(), Ty::I64);
+
+        let make_bit_loop = |var: &str, poly: i64, bits: i64| -> Stmt {
+            Stmt::ForRange {
+                var: "_".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Int(bits, sp()),
+                step: None,
+                parallel: false,
+                body: vec![Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Ne,
+                        lhs: Box::new(Expr::BinOp {
+                            op: BinOp::BitAnd,
+                            lhs: Box::new(Expr::Var(var.to_string(), sp())),
+                            rhs: Box::new(Expr::Int(1, sp())),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Int(0, sp())),
+                        span: sp(),
+                    },
+                    then_body: vec![Stmt::Let {
+                        name: var.to_string(),
+                        ty: None,
+                        value: Expr::BinOp {
+                            op: BinOp::BitXor,
+                            lhs: Box::new(Expr::Call {
+                                name: "ushr".to_string(),
+                                args: vec![
+                                    Expr::Var(var.to_string(), sp()),
+                                    Expr::Int(1, sp()),
+                                ],
+                                span: sp(),
+                            }),
+                            rhs: Box::new(Expr::Int(poly, sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    }],
+                    else_body: vec![Stmt::Let {
+                        name: var.to_string(),
+                        ty: None,
+                        value: Expr::Call {
+                            name: "ushr".to_string(),
+                            args: vec![
+                                Expr::Var(var.to_string(), sp()),
+                                Expr::Int(1, sp()),
+                            ],
+                            span: sp(),
+                        },
+                        span: sp(),
+                    }],
+                    span: sp(),
+                }],
+                span: sp(),
+            }
+        };
+
+        let make_func_body = |poly: i64, bits: i64| -> Vec<Stmt> {
+            vec![
+                Stmt::LocalArray {
+                    name: "tbl".to_string(),
+                    elem: ElemTy::I64,
+                    len: 256,
+                    span: sp(),
+                },
+                Stmt::ForRange {
+                    var: "ti".to_string(),
+                    start: Expr::Int(0, sp()),
+                    end: Expr::Int(256, sp()),
+                    step: None,
+                    parallel: false,
+                    body: vec![
+                        Stmt::Let {
+                            name: "c".to_string(),
+                            ty: Some(Ty::I64),
+                            value: Expr::Var("ti".to_string(), sp()),
+                            span: sp(),
+                        },
+                        make_bit_loop("c", poly, bits),
+                        Stmt::IndexAssign {
+                            buf: "tbl".to_string(),
+                            index: Expr::Var("ti".to_string(), sp()),
+                            value: Expr::Call {
+                                name: "u32".to_string(),
+                                args: vec![Expr::Var("c".to_string(), sp())],
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                    ],
+                    span: sp(),
+                },
+            ]
+        };
+
+        // Pattern A (table-driven, matching `codecs.py`'s `stdlib_crc32`)
+        let tbl_loop_body = vec![
+            Stmt::Let {
+                name: "idx".to_string(),
+                ty: Some(Ty::I64),
+                value: Expr::BinOp {
+                    op: BinOp::BitAnd,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::BitXor,
+                        lhs: Box::new(Expr::Var("crc".to_string(), sp())),
+                        rhs: Box::new(Expr::Call {
+                            name: "i64".to_string(),
+                            args: vec![Expr::Index {
+                                buf: "src".to_string(),
+                                index: Box::new(Expr::Var("i".to_string(), sp())),
+                                span: sp(),
+                            }],
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    }),
+                    rhs: Box::new(Expr::Int(255, sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::Let {
+                name: "crc".to_string(),
+                ty: None,
+                value: Expr::Call {
+                    name: "u32".to_string(),
+                    args: vec![Expr::BinOp {
+                        op: BinOp::BitXor,
+                        lhs: Box::new(Expr::Call {
+                            name: "ushr".to_string(),
+                            args: vec![
+                                Expr::Var("crc".to_string(), sp()),
+                                Expr::Int(8, sp()),
+                            ],
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Index {
+                            buf: "tbl".to_string(),
+                            index: Box::new(Expr::Var("idx".to_string(), sp())),
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    }],
+                    span: sp(),
+                },
+                span: sp(),
+            },
+        ];
+
+        let good_fbody = make_func_body(3988292384, 8);
+        let mut c_tbl = String::new();
+        assert!(try_emit_fast_crc32_loop(
+            &mut c_tbl,
+            "i",
+            "0",
+            "n",
+            &tbl_loop_body,
+            &good_fbody,
+            &types,
+            4
+        ));
+        assert!(c_tbl.contains("__ARM_FEATURE_CRC32"));
+        assert!(c_tbl.contains("__crc32d"));
+        assert!(c_tbl.contains("__crc32b"));
+        assert!(c_tbl.contains("_ct[7]"));
+
+        // Pattern B (direct bit-by-bit IEEE 802.3 CRC-32 loop)
+        let bit_loop_body = vec![
+            Stmt::AugAssign {
+                name: "crc".to_string(),
+                op: BinOp::BitXor,
+                value: Expr::Call {
+                    name: "i64".to_string(),
+                    args: vec![Expr::Index {
+                        buf: "src".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    }],
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            make_bit_loop("crc", 3988292384, 8),
+        ];
+        let mut c_bit = String::new();
+        assert!(try_emit_fast_crc32_loop(
+            &mut c_bit,
+            "i",
+            "0",
+            "n",
+            &bit_loop_body,
+            &[],
+            &types,
+            4
+        ));
+        assert!(c_bit.contains("__crc32d"));
+        assert!(c_bit.contains("0xEDB88320U"));
+
+        // Negative 1: perturbed polynomial (Castagnoli 0x82F63B78 instead of IEEE 0xEDB88320)
+        let bad_fbody_poly = make_func_body(0x82F63B78, 8);
+        let mut bad1 = String::new();
+        assert!(!try_emit_fast_crc32_loop(
+            &mut bad1,
+            "i",
+            "0",
+            "n",
+            &tbl_loop_body,
+            &bad_fbody_poly,
+            &types,
+            4
+        ));
+        assert!(bad1.is_empty());
+
+        // Negative 2: perturbed bit count (7 instead of 8) in direct bit-by-bit loop
+        let bad_bit_body = vec![
+            bit_loop_body[0].clone(),
+            make_bit_loop("crc", 3988292384, 7),
+        ];
+        let mut bad2 = String::new();
+        assert!(!try_emit_fast_crc32_loop(
+            &mut bad2,
+            "i",
+            "0",
+            "n",
+            &bad_bit_body,
+            &[],
+            &types,
+            4
+        ));
+        assert!(bad2.is_empty());
     }
 }

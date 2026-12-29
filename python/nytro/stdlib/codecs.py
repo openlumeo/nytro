@@ -55,6 +55,23 @@ def get_crc32() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_adler32() -> Any:
+    @verified
+    def stdlib_adler32(src: Slice[u8]) -> i64:
+        requires(len(src) >= 1)
+        requires(len(src) <= 100000000)
+        ensures(result >= 0)
+        s1: i64 = 1
+        s2: i64 = 0
+        for i in range(0, len(src)):
+            s1 = (s1 + i64(src[i])) % 65521
+            s2 = (s2 + s1) % 65521
+        return u32((s2 << 16) | s1)
+
+    return stdlib_adler32
+
+
+@lru_cache(maxsize=1)
 def get_validate_utf8() -> Any:
     @verified
     def stdlib_validate_utf8(src: Slice[u8]) -> Tuple[i64, i64]:
@@ -206,11 +223,37 @@ def get_tokenize_json() -> Any:
     return stdlib_tokenize_json
 
 
-def crc32(data: bytes | np.ndarray) -> int:
-    buf = np.frombuffer(data, dtype=np.uint8) if isinstance(data, (bytes, bytearray, memoryview)) else np.ascontiguousarray(data, dtype=np.uint8)
-    if buf.size == 0:
+def crc32(data: Any) -> int:
+    if np is not None:
+        buf = (
+            np.frombuffer(data, dtype=np.uint8)
+            if isinstance(data, (bytes, bytearray, memoryview))
+            else np.ascontiguousarray(data, dtype=np.uint8).ravel()
+        )
+        if buf.size == 0:
+            return 0
+        return int(get_crc32()(buf))
+    mv = memoryview(data).cast("B")
+    if len(mv) == 0:
         return 0
-    return int(get_crc32()(buf))
+    return int(get_crc32()(mv))
+
+
+def adler32(data: Any) -> int:
+    """RFC 1950 Adler-32 checksum (100% bit-exact with `zlib.adler32`, multi-arch SIMD lowered)."""
+    if np is not None:
+        buf = (
+            np.frombuffer(data, dtype=np.uint8)
+            if isinstance(data, (bytes, bytearray, memoryview))
+            else np.ascontiguousarray(data, dtype=np.uint8).ravel()
+        )
+        if buf.size == 0:
+            return 1
+        return int(get_adler32()(buf))
+    mv = memoryview(data).cast("B")
+    if len(mv) == 0:
+        return 1
+    return int(get_adler32()(mv))
 
 
 def validate_utf8(data: bytes | np.ndarray) -> PyTuple[int, int]:
