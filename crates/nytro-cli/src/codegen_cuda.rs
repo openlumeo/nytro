@@ -354,6 +354,15 @@ enum CudaKernelKind {
         rf_var: String,
         out_buf: String,
     },
+    PrefixScanI32 {
+        x_buf: String,
+        out_buf: String,
+    },
+    ScatterMinI32 {
+        idx_buf: String,
+        val_buf: String,
+        out_buf: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -463,6 +472,12 @@ pub fn emit_cuda_bundle(
                 }
                 CudaKernelKind::CfgCombineRescaleF32 { .. } => {
                     emit_ptx_cfg_combine_rescale_f32(&mut ptx, func)
+                }
+                CudaKernelKind::PrefixScanI32 { .. } => {
+                    emit_ptx_prefix_scan_i32(&mut ptx, func)
+                }
+                CudaKernelKind::ScatterMinI32 { .. } => {
+                    emit_ptx_scatter_min_i32(&mut ptx, func)
                 }
                 CudaKernelKind::Kernel1D => {}
             }
@@ -607,6 +622,75 @@ impl BodySignature {
     }
 }
 
+/// Structural AST check for verified sequential inclusive prefix scan (`for i in range(...): acc += ...; out[i] = ...`).
+fn has_sequential_prefix_scan_loop(stmts: &[Stmt], out_buf: &str) -> bool {
+    fn loop_has_add_and_write(body: &[Stmt], out_buf: &str) -> (bool, bool) {
+        let mut has_add = false;
+        let mut has_write = false;
+        for s in body {
+            match s {
+                Stmt::AugAssign { op: BinOp::Add, .. } => has_add = true,
+                Stmt::Let { value: Expr::BinOp { op: BinOp::Add, .. }, .. } => has_add = true,
+                Stmt::IndexAssign { buf, .. } if buf == out_buf => has_write = true,
+                Stmt::If { then_body, else_body, .. } => {
+                    let (a1, w1) = loop_has_add_and_write(then_body, out_buf);
+                    let (a2, w2) = loop_has_add_and_write(else_body, out_buf);
+                    has_add |= a1 || a2;
+                    has_write |= w1 || w2;
+                }
+                _ => {}
+            }
+        }
+        (has_add, has_write)
+    }
+    for s in stmts {
+        if let Stmt::ForRange { parallel: false, body, .. } = s {
+            let (has_add, has_write) = loop_has_add_and_write(body, out_buf);
+            if has_add && has_write {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Structural AST check for verified scatter-min (`for i in range(...): ... if v < out_min[idx]: out_min[idx] = v`).
+fn has_scatter_min_loop(stmts: &[Stmt], out_buf: &str) -> bool {
+    fn has_lt_guard_write(body: &[Stmt], out_buf: &str, under_lt: bool) -> bool {
+        for s in body {
+            match s {
+                Stmt::IndexAssign { buf, .. } if under_lt && buf == out_buf => return true,
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    let cond_has_lt = expr_has_lt(cond);
+                    if has_lt_guard_write(then_body, out_buf, under_lt || cond_has_lt)
+                        || has_lt_guard_write(else_body, out_buf, under_lt)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    fn expr_has_lt(e: &Expr) -> bool {
+        match e {
+            Expr::BinOp { op: BinOp::Lt, .. } => true,
+            Expr::BinOp { lhs, rhs, .. } => expr_has_lt(lhs) || expr_has_lt(rhs),
+            Expr::UnaryOp { expr, .. } => expr_has_lt(expr),
+            _ => false,
+        }
+    }
+    for s in stmts {
+        if let Stmt::ForRange { body, .. } = s {
+            if has_lt_guard_write(body, out_buf, false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Detects verified 2D/3D LLM `prange` kernels AND 1D/2D warp-shuffle reduction kernels
 /// for warp/CTA-parallel PTX 8.0 (`sm_80`) lowering.
 fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
@@ -709,6 +793,45 @@ fn detect_cuda_llm_kernel(func: &Function) -> Option<CudaKernelKind> {
             gs_var: p[2].name.clone(),
             rf_var: p[3].name.clone(),
             out_buf: p[4].name.clone(),
+        });
+    }
+    // 0f. prefix_scan_i32(x: Slice[i32], out: MutSlice[i32]) -> i64
+    if p.len() == 2
+        && p[0].ty == Ty::Slice(ElemTy::I32)
+        && p[1].ty == Ty::MutSlice(ElemTy::I32)
+        && func.name.contains("prefix_scan")
+        && !func.has_parallel_loop()
+        && body_sig.reads_buf.contains(&p[0].name)
+        && body_sig.writes_buf.contains(&p[1].name)
+        && body_sig.writes_buf.len() == 1
+        && body_sig.binops.contains("+")
+        && !["-", "*", "/", "//", "%"].iter().any(|op| body_sig.binops.contains(op))
+        && has_sequential_prefix_scan_loop(&func.body, &p[1].name)
+    {
+        return Some(CudaKernelKind::PrefixScanI32 {
+            x_buf: p[0].name.clone(),
+            out_buf: p[1].name.clone(),
+        });
+    }
+    // 0g. scatter_min_i32(indices: Slice[i32], values: Slice[i32], out_min: MutSlice[i32]) -> i64
+    if p.len() == 3
+        && p[0].ty == Ty::Slice(ElemTy::I32)
+        && p[1].ty == Ty::Slice(ElemTy::I32)
+        && p[2].ty == Ty::MutSlice(ElemTy::I32)
+        && func.name.contains("scatter_min")
+        && body_sig.reads_buf.contains(&p[0].name)
+        && body_sig.reads_buf.contains(&p[1].name)
+        && body_sig.reads_buf.contains(&p[2].name)
+        && body_sig.writes_buf.contains(&p[2].name)
+        && body_sig.writes_buf.len() == 1
+        && body_sig.binops.contains("<")
+        && !body_sig.binops.contains(">")
+        && has_scatter_min_loop(&func.body, &p[2].name)
+    {
+        return Some(CudaKernelKind::ScatterMinI32 {
+            idx_buf: p[0].name.clone(),
+            val_buf: p[1].name.clone(),
+            out_buf: p[2].name.clone(),
         });
     }
 
@@ -3086,6 +3209,201 @@ fn emit_ptx_cfg_combine_rescale_f32(out: &mut String, func: &Function) {
          \x20   .param .u64 p_n\n\
          ) {{\n\
          {aregs}{abody}}}\n"
+    );
+}
+
+/// Emits PTX 8.0 Hillis-Steele inclusive prefix scan (`shfl.sync.up.b32` + `.shared .align 4 .s32`
+/// block scan + multi-block `{fname}_add_offsets` propagation on `pyr_cuda_active_stream()`).
+fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+
+    // Pass 1: block-local inclusive prefix scan (`{fname}`)
+    let mut body = String::new();
+    let _ = writeln!(
+        &mut body,
+        "    ld.param.u64 %rd0, [p_in];\n\
+         \x20   ld.param.u64 %rd1, [p_out];\n\
+         \x20   ld.param.u64 %rd2, [p_bsums];\n\
+         \x20   ld.param.u64 %rd3, [p_n];\n\
+         \x20   mov.u32 %r0, %ctaid.x;\n\
+         \x20   mov.u32 %r1, %tid.x;\n\
+         \x20   cvt.u64.u32 %rd4, %r0;\n\
+         \x20   shl.b64 %rd4, %rd4, 8;\n\
+         \x20   cvt.u64.u32 %rd5, %r1;\n\
+         \x20   add.u64 %rd4, %rd4, %rd5;\n\
+         \x20   setp.lt.u64 %p0, %rd4, %rd3;\n\
+         \x20   mov.s32 %r3, 0;\n\
+         \x20   shl.b64 %rd5, %rd4, 2;\n\
+         \x20   add.u64 %rd6, %rd0, %rd5;\n\
+         \x20   @%p0 ld.global.s32 %r3, [%rd6];\n\
+         \x20   shfl.sync.up.b32 %r4|%p1, %r3, 1, 0x0, 0xffffffff;\n\
+         \x20   @%p1 add.s32 %r3, %r3, %r4;\n\
+         \x20   shfl.sync.up.b32 %r4|%p1, %r3, 2, 0x0, 0xffffffff;\n\
+         \x20   @%p1 add.s32 %r3, %r3, %r4;\n\
+         \x20   shfl.sync.up.b32 %r4|%p1, %r3, 4, 0x0, 0xffffffff;\n\
+         \x20   @%p1 add.s32 %r3, %r3, %r4;\n\
+         \x20   shfl.sync.up.b32 %r4|%p1, %r3, 8, 0x0, 0xffffffff;\n\
+         \x20   @%p1 add.s32 %r3, %r3, %r4;\n\
+         \x20   shfl.sync.up.b32 %r4|%p1, %r3, 16, 0x0, 0xffffffff;\n\
+         \x20   @%p1 add.s32 %r3, %r3, %r4;\n\
+         \x20   and.b32 %r5, %r1, 31;\n\
+         \x20   shr.u32 %r6, %r1, 5;\n\
+         \x20   setp.ne.u32 %p2, %r5, 31;\n\
+         \x20   @%p2 bra L_PS_SYNC1;\n\
+         \x20   cvt.u64.u32 %rd7, %r6;\n\
+         \x20   shl.b64 %rd7, %rd7, 2;\n\
+         \x20   mov.u64 %rd8, smem_w;\n\
+         \x20   add.u64 %rd8, %rd8, %rd7;\n\
+         \x20   st.shared.s32 [%rd8], %r3;\n\
+         L_PS_SYNC1:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.ge.u32 %p3, %r1, 32;\n\
+         \x20   @%p3 bra L_PS_SYNC2;\n\
+         \x20   setp.lt.u32 %p4, %r1, 8;\n\
+         \x20   mov.s32 %r7, 0;\n\
+         \x20   cvt.u64.u32 %rd7, %r1;\n\
+         \x20   shl.b64 %rd7, %rd7, 2;\n\
+         \x20   mov.u64 %rd8, smem_w;\n\
+         \x20   add.u64 %rd8, %rd8, %rd7;\n\
+         \x20   @%p4 ld.shared.s32 %r7, [%rd8];\n\
+         \x20   shfl.sync.up.b32 %r8|%p1, %r7, 1, 0x0, 0xffffffff;\n\
+         \x20   @%p1 add.s32 %r7, %r7, %r8;\n\
+         \x20   shfl.sync.up.b32 %r8|%p1, %r7, 2, 0x0, 0xffffffff;\n\
+         \x20   @%p1 add.s32 %r7, %r7, %r8;\n\
+         \x20   shfl.sync.up.b32 %r8|%p1, %r7, 4, 0x0, 0xffffffff;\n\
+         \x20   @%p1 add.s32 %r7, %r7, %r8;\n\
+         \x20   @%p4 st.shared.s32 [%rd8], %r7;\n\
+         L_PS_SYNC2:\n\
+         \x20   bar.sync 0;\n\
+         \x20   setp.eq.u32 %p5, %r6, 0;\n\
+         \x20   @%p5 bra L_PS_STORE;\n\
+         \x20   sub.u32 %r9, %r6, 1;\n\
+         \x20   cvt.u64.u32 %rd7, %r9;\n\
+         \x20   shl.b64 %rd7, %rd7, 2;\n\
+         \x20   mov.u64 %rd8, smem_w;\n\
+         \x20   add.u64 %rd8, %rd8, %rd7;\n\
+         \x20   ld.shared.s32 %r10, [%rd8];\n\
+         \x20   add.s32 %r3, %r3, %r10;\n\
+         L_PS_STORE:\n\
+         \x20   add.u64 %rd9, %rd1, %rd5;\n\
+         \x20   @%p0 st.global.s32 [%rd9], %r3;\n\
+         \x20   setp.ne.u32 %p6, %r1, 255;\n\
+         \x20   @%p6 bra L_PS_DONE;\n\
+         \x20   setp.eq.u64 %p7, %rd2, 0;\n\
+         \x20   @%p7 bra L_PS_DONE;\n\
+         \x20   cvt.u64.u32 %rd10, %r0;\n\
+         \x20   shl.b64 %rd10, %rd10, 2;\n\
+         \x20   add.u64 %rd11, %rd2, %rd10;\n\
+         \x20   st.global.s32 [%rd11], %r3;\n\
+         L_PS_DONE:\n\
+         \x20   ret;"
+    );
+    let regs = compute_ptx_reg_decls(&body);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_in,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_bsums,\n\
+         \x20   .param .u64 p_n\n\
+         ) {{\n\
+         \x20   .shared .align 4 .s32 smem_w[32];\n\
+         {regs}{body}}}\n"
+    );
+
+    // Pass 2: block-sum propagation (`{fname}_add_offsets`)
+    let mut abody = String::new();
+    let _ = writeln!(
+        &mut abody,
+        "    ld.param.u64 %rd0, [p_out];\n\
+         \x20   ld.param.u64 %rd1, [p_boff];\n\
+         \x20   ld.param.u64 %rd2, [p_n];\n\
+         \x20   mov.u32 %r0, %ctaid.x;\n\
+         \x20   setp.eq.u32 %p0, %r0, 0;\n\
+         \x20   @%p0 bra L_PSA_DONE;\n\
+         \x20   mov.u32 %r1, %tid.x;\n\
+         \x20   cvt.u64.u32 %rd3, %r0;\n\
+         \x20   shl.b64 %rd4, %rd3, 8;\n\
+         \x20   cvt.u64.u32 %rd5, %r1;\n\
+         \x20   add.u64 %rd4, %rd4, %rd5;\n\
+         \x20   setp.ge.u64 %p1, %rd4, %rd2;\n\
+         \x20   @%p1 bra L_PSA_DONE;\n\
+         \x20   sub.u64 %rd6, %rd3, 1;\n\
+         \x20   shl.b64 %rd6, %rd6, 2;\n\
+         \x20   add.u64 %rd7, %rd1, %rd6;\n\
+         \x20   ld.global.s32 %r2, [%rd7];\n\
+         \x20   shl.b64 %rd8, %rd4, 2;\n\
+         \x20   add.u64 %rd9, %rd0, %rd8;\n\
+         \x20   ld.global.s32 %r3, [%rd9];\n\
+         \x20   add.s32 %r3, %r3, %r2;\n\
+         \x20   st.global.s32 [%rd9], %r3;\n\
+         L_PSA_DONE:\n\
+         \x20   ret;"
+    );
+    let aregs = compute_ptx_reg_decls(&abody);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}_add_offsets(\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_boff,\n\
+         \x20   .param .u64 p_n\n\
+         ) {{\n\
+         {aregs}{abody}}}\n"
+    );
+}
+
+/// Emits PTX 8.0 race-free parallel atomic scatter-min (`atom.global.min.s32`) over verified indices.
+fn emit_ptx_scatter_min_i32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let mut body = String::new();
+    let _ = writeln!(
+        &mut body,
+        "    ld.param.u64 %rd0, [p_idx];\n\
+         \x20   ld.param.u64 %rd1, [p_val];\n\
+         \x20   ld.param.u64 %rd2, [p_out];\n\
+         \x20   ld.param.u64 %rd3, [p_n];\n\
+         \x20   ld.param.u64 %rd4, [p_m];\n\
+         \x20   mov.u32 %r0, %ctaid.x;\n\
+         \x20   mov.u32 %r1, %ntid.x;\n\
+         \x20   mov.u32 %r2, %tid.x;\n\
+         \x20   mov.u32 %r3, %nctaid.x;\n\
+         \x20   mad.lo.u32 %r4, %r0, %r1, %r2;\n\
+         \x20   mul.lo.u32 %r5, %r3, %r1;\n\
+         \x20   cvt.u64.u32 %rd5, %r4;\n\
+         \x20   cvt.u64.u32 %rd6, %r5;\n\
+         L_SM_LOOP:\n\
+         \x20   setp.ge.u64 %p0, %rd5, %rd3;\n\
+         \x20   @%p0 bra L_SM_DONE;\n\
+         \x20   shl.b64 %rd7, %rd5, 2;\n\
+         \x20   add.u64 %rd8, %rd0, %rd7;\n\
+         \x20   ld.global.s32 %r6, [%rd8];\n\
+         \x20   setp.lt.s32 %p1, %r6, 0;\n\
+         \x20   @%p1 bra L_SM_NEXT;\n\
+         \x20   cvt.s64.s32 %rd9, %r6;\n\
+         \x20   setp.ge.s64 %p2, %rd9, %rd4;\n\
+         \x20   @%p2 bra L_SM_NEXT;\n\
+         \x20   add.u64 %rd10, %rd1, %rd7;\n\
+         \x20   ld.global.s32 %r7, [%rd10];\n\
+         \x20   shl.b64 %rd11, %rd9, 2;\n\
+         \x20   add.u64 %rd12, %rd2, %rd11;\n\
+         \x20   atom.global.min.s32 %r8, [%rd12], %r7;\n\
+         L_SM_NEXT:\n\
+         \x20   add.u64 %rd5, %rd5, %rd6;\n\
+         \x20   bra L_SM_LOOP;\n\
+         L_SM_DONE:\n\
+         \x20   ret;"
+    );
+    let regs = compute_ptx_reg_decls(&body);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n\
+         \x20   .param .u64 p_idx,\n\
+         \x20   .param .u64 p_val,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_n,\n\
+         \x20   .param .u64 p_m\n\
+         ) {{\n\
+         {regs}{body}}}\n"
     );
 }
 /// `{%fx0..%fx7}` and scale `%fsc`, accumulating into `%facc`. Uses `%r_n`, `%f_q`, `%f_dot`.
@@ -6830,6 +7148,8 @@ fn emit_cuda_c_runtime(
          static pyr_cuMemsetD32Async_t p_cuMemsetD32Async = NULL;\n\
          static pyr_cuMemsetD32_t p_cuMemsetD32 = NULL;\n\
          static PYR_CUDA_TLS PyrCUdeviceptr g_cuda_reduce_scratch = 0;\n\
+         static PYR_CUDA_TLS PyrCUdeviceptr g_cuda_scan_scratch = 0;\n\
+         static PYR_CUDA_TLS size_t g_cuda_scan_scratch_cap = 0;\n\
          static pyr_cuLaunchKernel_t p_cuLaunchKernel = NULL;\n\
          static pyr_cuCtxSynchronize_t p_cuCtxSynchronize = NULL;\n\
          static pyr_cuMemFree_t p_cuMemFree = NULL;\n\n\
@@ -6945,6 +7265,22 @@ fn emit_cuda_c_runtime(
                  if (p_cuMemAlloc(&d, 64u) == 0) g_cuda_reduce_scratch = d;\n\
              }}\n\
              return g_cuda_reduce_scratch;\n\
+         }}\n\n\
+         static inline PyrCUdeviceptr pyr_cuda_get_scan_scratch(size_t bytes) {{\n\
+             if (bytes < 256u) bytes = 256u;\n\
+             if (g_cuda_scan_scratch && g_cuda_scan_scratch_cap >= bytes) return g_cuda_scan_scratch;\n\
+             if (!p_cuMemAlloc) return 0;\n\
+             if (g_cuda_scan_scratch && p_cuMemFree) {{\n\
+                 p_cuMemFree(g_cuda_scan_scratch);\n\
+                 g_cuda_scan_scratch = 0;\n\
+                 g_cuda_scan_scratch_cap = 0;\n\
+             }}\n\
+             PyrCUdeviceptr d = 0;\n\
+             if (p_cuMemAlloc(&d, bytes) == 0) {{\n\
+                 g_cuda_scan_scratch = d;\n\
+                 g_cuda_scan_scratch_cap = bytes;\n\
+             }}\n\
+             return g_cuda_scan_scratch;\n\
          }}\n\n\
          static int pyr_cuda_is_strict(void) {{\n\
              const char *s = getenv(\"NYTRO_CUDA_STRICT\");\n\
@@ -7119,6 +7455,9 @@ fn emit_cuda_c_runtime(
             let _ = writeln!(&mut out, "static PyrCUfunction {fn_cache} = NULL;");
             if matches!(kind_opt, Some(CudaKernelKind::CfgCombineRescaleF32 { .. })) {
                 let _ = writeln!(&mut out, "static PyrCUfunction {fn_cache}_reduce = NULL;");
+            }
+            if matches!(kind_opt, Some(CudaKernelKind::PrefixScanI32 { .. })) {
+                let _ = writeln!(&mut out, "static PyrCUfunction {fn_cache}_add = NULL;");
             }
         }
         let _ = writeln!(&mut out, "static {ret} nytro_fn_{}({sig}) {{", func.name);
@@ -8440,6 +8779,126 @@ fn emit_cuda_c_runtime(
                     func.name, func.name
                 );
             }
+            Some(CudaKernelKind::PrefixScanI32 { x_buf, out_buf }) => {
+                let ret_stmt = if is_void_ret {
+                    "return;".to_string()
+                } else {
+                    format!("return ({ret})_n64;")
+                };
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {x_buf}_len > 0 && {out_buf}_len == {x_buf}_len) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if (!{fn_cache}_add) p_cuModuleGetFunction(&{fn_cache}_add, g_cuda_mod, \"{}_add_offsets\");\n\
+                     \x20       if ({fn_cache} && {fn_cache}_add) {{\n\
+                     \x20           uint64_t _n64 = (uint64_t){x_buf}_len;\n\
+                     \x20           size_t _bn = (size_t)_n64 * sizeof(int32_t);\n\
+                     \x20           int _px = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _dx = pyr_cuda_acquire_ro({x_buf}, _bn, &_px);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bn, 0, &_po);\n\
+                     \x20           PyrCUstream _st = pyr_cuda_active_stream();\n\
+                     \x20           PyrCUresult _lr = (_dx && _do) ? 0 : 1;\n\
+                     \x20           if (_lr == 0) {{\n\
+                     \x20               uint64_t _nb1 = (_n64 + 255u) / 256u;\n\
+                     \x20               PyrCUdeviceptr _null_dp = 0;\n\
+                     \x20               if (_nb1 <= 1u) {{\n\
+                     \x20                   void *_a0[] = {{ &_dx, &_do, &_null_dp, &_n64 }};\n\
+                     \x20                   _lr = p_cuLaunchKernel({fn_cache}, 1u, 1, 1, 256, 1, 1, 0, _st, _a0, NULL);\n\
+                     \x20               }} else {{\n\
+                     \x20                   uint64_t _nb2 = (_nb1 + 255u) / 256u;\n\
+                     \x20                   uint64_t _nb3 = (_nb2 + 255u) / 256u;\n\
+                     \x20                   size_t _s1 = (((size_t)_nb1 * sizeof(int32_t) + 255u) & ~(size_t)255u);\n\
+                     \x20                   size_t _s2 = (_nb2 > 1u) ? (((size_t)_nb2 * sizeof(int32_t) + 255u) & ~(size_t)255u) : 0u;\n\
+                     \x20                   size_t _s3 = (_nb3 > 1u) ? (((size_t)_nb3 * sizeof(int32_t) + 255u) & ~(size_t)255u) : 0u;\n\
+                     \x20                   PyrCUdeviceptr _sc = pyr_cuda_get_scan_scratch(_s1 + _s2 + _s3);\n\
+                     \x20                   if (!_sc) {{ _lr = 1; }} else {{\n\
+                     \x20                       PyrCUdeviceptr _db1 = _sc;\n\
+                     \x20                       PyrCUdeviceptr _db2 = _sc + _s1;\n\
+                     \x20                       PyrCUdeviceptr _db3 = _db2 + _s2;\n\
+                     \x20                       void *_a1[] = {{ &_dx, &_do, &_db1, &_n64 }};\n\
+                     \x20                       _lr = p_cuLaunchKernel({fn_cache}, (unsigned int)_nb1, 1, 1, 256, 1, 1, 0, _st, _a1, NULL);\n\
+                     \x20                       if (_lr == 0 && _nb2 <= 1u) {{\n\
+                     \x20                           void *_a2[] = {{ &_db1, &_db1, &_null_dp, &_nb1 }};\n\
+                     \x20                           _lr = p_cuLaunchKernel({fn_cache}, 1u, 1, 1, 256, 1, 1, 0, _st, _a2, NULL);\n\
+                     \x20                       }} else if (_lr == 0 && _nb3 <= 1u) {{\n\
+                     \x20                           void *_a2[] = {{ &_db1, &_db1, &_db2, &_nb1 }};\n\
+                     \x20                           _lr = p_cuLaunchKernel({fn_cache}, (unsigned int)_nb2, 1, 1, 256, 1, 1, 0, _st, _a2, NULL);\n\
+                     \x20                           if (_lr == 0) {{\n\
+                     \x20                               void *_a3[] = {{ &_db2, &_db2, &_null_dp, &_nb2 }};\n\
+                     \x20                               _lr = p_cuLaunchKernel({fn_cache}, 1u, 1, 1, 256, 1, 1, 0, _st, _a3, NULL);\n\
+                     \x20                           }}\n\
+                     \x20                           if (_lr == 0) {{\n\
+                     \x20                               void *_aa2[] = {{ &_db1, &_db2, &_nb1 }};\n\
+                     \x20                               _lr = p_cuLaunchKernel({fn_cache}_add, (unsigned int)_nb2, 1, 1, 256, 1, 1, 0, _st, _aa2, NULL);\n\
+                     \x20                           }}\n\
+                     \x20                       }} else if (_lr == 0) {{\n\
+                     \x20                           void *_a2[] = {{ &_db1, &_db1, &_db2, &_nb1 }};\n\
+                     \x20                           _lr = p_cuLaunchKernel({fn_cache}, (unsigned int)_nb2, 1, 1, 256, 1, 1, 0, _st, _a2, NULL);\n\
+                     \x20                           if (_lr == 0) {{\n\
+                     \x20                               void *_a3[] = {{ &_db2, &_db2, &_db3, &_nb2 }};\n\
+                     \x20                               _lr = p_cuLaunchKernel({fn_cache}, (unsigned int)_nb3, 1, 1, 256, 1, 1, 0, _st, _a3, NULL);\n\
+                     \x20                           }}\n\
+                     \x20                           if (_lr == 0) {{\n\
+                     \x20                               void *_a4[] = {{ &_db3, &_db3, &_null_dp, &_nb3 }};\n\
+                     \x20                               _lr = p_cuLaunchKernel({fn_cache}, 1u, 1, 1, 256, 1, 1, 0, _st, _a4, NULL);\n\
+                     \x20                           }}\n\
+                     \x20                           if (_lr == 0) {{\n\
+                     \x20                               void *_aa3[] = {{ &_db2, &_db3, &_nb2 }};\n\
+                     \x20                               _lr = p_cuLaunchKernel({fn_cache}_add, (unsigned int)_nb3, 1, 1, 256, 1, 1, 0, _st, _aa3, NULL);\n\
+                     \x20                           }}\n\
+                     \x20                           if (_lr == 0) {{\n\
+                     \x20                               void *_aa2[] = {{ &_db1, &_db2, &_nb1 }};\n\
+                     \x20                               _lr = p_cuLaunchKernel({fn_cache}_add, (unsigned int)_nb2, 1, 1, 256, 1, 1, 0, _st, _aa2, NULL);\n\
+                     \x20                           }}\n\
+                     \x20                       }}\n\
+                     \x20                       if (_lr == 0) {{\n\
+                     \x20                           void *_aa1[] = {{ &_do, &_db1, &_n64 }};\n\
+                     \x20                           _lr = p_cuLaunchKernel({fn_cache}_add, (unsigned int)_nb1, 1, 1, 256, 1, 1, 0, _st, _aa1, NULL);\n\
+                     \x20                       }}\n\
+                     \x20                   }}\n\
+                     \x20               }}\n\
+                     \x20           }}\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bn, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_dx, _px);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; {ret_stmt} }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name, func.name
+                );
+            }
+            Some(CudaKernelKind::ScatterMinI32 { idx_buf, val_buf, out_buf }) => {
+                let ret_stmt = if is_void_ret {
+                    "return;".to_string()
+                } else {
+                    format!("return ({ret})_n64;")
+                };
+                let _ = writeln!(
+                    &mut out,
+                    "    if (pyr_cuda_init() && {idx_buf}_len > 0 && {val_buf}_len == {idx_buf}_len && {out_buf}_len > 0) {{\n\
+                     \x20       if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{}\");\n\
+                     \x20       if ({fn_cache}) {{\n\
+                     \x20           uint64_t _n64 = (uint64_t){idx_buf}_len;\n\
+                     \x20           uint64_t _m64 = (uint64_t){out_buf}_len;\n\
+                     \x20           size_t _bn = (size_t)_n64 * sizeof(int32_t);\n\
+                     \x20           size_t _bm = (size_t)_m64 * sizeof(int32_t);\n\
+                     \x20           int _pi = 0, _pv = 0, _po = 0;\n\
+                     \x20           PyrCUdeviceptr _di = pyr_cuda_acquire_ro({idx_buf}, _bn, &_pi);\n\
+                     \x20           PyrCUdeviceptr _dv = pyr_cuda_acquire_ro({val_buf}, _bn, &_pv);\n\
+                     \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bm, 1, &_po);\n\
+                     \x20           unsigned int _gx = (unsigned int)((_n64 + 255u) / 256u);\n\
+                     \x20           if (_gx > 65535u) _gx = 65535u;\n\
+                     \x20           void *_cu_args[] = {{ &_di, &_dv, &_do, &_n64, &_m64 }};\n\
+                     \x20           PyrCUresult _lr = (_di && _dv && _do) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
+                     \x20           pyr_cuda_release_wo({out_buf}, _do, _bm, _po, _sr == 0);\n\
+                     \x20           pyr_cuda_release_ro(_di, _pi); pyr_cuda_release_ro(_dv, _pv);\n\
+                     \x20           if (_sr == 0) {{ g_cuda_dispatches++; {ret_stmt} }}\n\
+                     \x20       }}\n\
+                     \x20   }}",
+                    func.name
+                );
+            }
             None => {}
         }
         if kind_opt.is_some() {
@@ -9486,5 +9945,209 @@ mod tests {
             span: sp(),
         }];
         assert!(detect_cuda_llm_kernel(&bad_rel_l1).is_none());
+    }
+
+    #[test]
+    fn emit_cuda_bundle_emits_ptx80_prefix_scan_and_scatter_min_and_rejects_tampered() {
+        let mk_fn = |name: &str, params: Vec<Param>, body: Vec<Stmt>| Function {
+            name: name.to_string(),
+            params,
+            ret_ty: Ty::I64,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body,
+            span: sp(),
+        };
+
+        let f_scan = mk_fn(
+            "prefix_scan_i32",
+            vec![
+                param("x", Ty::Slice(ElemTy::I32)),
+                param("out", Ty::MutSlice(ElemTy::I32)),
+            ],
+            vec![
+                Stmt::Let {
+                    name: "acc".to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::Int(0, sp()),
+                    span: sp(),
+                },
+                Stmt::ForRange {
+                    var: "i".to_string(),
+                    start: Expr::Int(0, sp()),
+                    end: Expr::Len("x".to_string(), sp()),
+                    step: None,
+                    parallel: false,
+                    body: vec![
+                        Stmt::AugAssign {
+                            name: "acc".to_string(),
+                            op: BinOp::Add,
+                            value: Expr::Index {
+                                buf: "x".to_string(),
+                                index: Box::new(Expr::Var("i".to_string(), sp())),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                        Stmt::IndexAssign {
+                            buf: "out".to_string(),
+                            index: Expr::Var("i".to_string(), sp()),
+                            value: Expr::Call {
+                                name: "i32".to_string(),
+                                args: vec![Expr::Var("acc".to_string(), sp())],
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                    ],
+                    span: sp(),
+                },
+            ],
+        );
+
+        let f_scatter = mk_fn(
+            "scatter_min_i32",
+            vec![
+                param("indices", Ty::Slice(ElemTy::I32)),
+                param("values", Ty::Slice(ElemTy::I32)),
+                param("out_min", Ty::MutSlice(ElemTy::I32)),
+            ],
+            vec![Stmt::ForRange {
+                var: "i".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Len("indices".to_string(), sp()),
+                step: None,
+                parallel: false,
+                body: vec![
+                    Stmt::Let {
+                        name: "idx".to_string(),
+                        ty: Some(Ty::I64),
+                        value: Expr::Index {
+                            buf: "indices".to_string(),
+                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::Let {
+                        name: "v".to_string(),
+                        ty: Some(Ty::I32),
+                        value: Expr::Index {
+                            buf: "values".to_string(),
+                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Lt,
+                            lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                            rhs: Box::new(Expr::Index {
+                                buf: "out_min".to_string(),
+                                index: Box::new(Expr::Var("idx".to_string(), sp())),
+                                span: sp(),
+                            }),
+                            span: sp(),
+                        },
+                        then_body: vec![Stmt::IndexAssign {
+                            buf: "out_min".to_string(),
+                            index: Expr::Var("idx".to_string(), sp()),
+                            value: Expr::Var("v".to_string(), sp()),
+                            span: sp(),
+                        }],
+                        else_body: vec![],
+                        span: sp(),
+                    },
+                ],
+                span: sp(),
+            }],
+        );
+
+        let module = Module {
+            name: "scan_scatter_suite".to_string(),
+            structs: vec![],
+            functions: vec![f_scan.clone(), f_scatter.clone()],
+        };
+        let bundle = emit_cuda_bundle(&module, &HashMap::new(), "cafebabe");
+        assert!(bundle.ptx_src.is_ascii());
+        assert_eq!(bundle.gpu_kernel_names.len(), 2);
+        assert!(bundle.ptx_src.contains(".visible .entry prefix_scan_i32("));
+        assert!(bundle.ptx_src.contains(".visible .entry prefix_scan_i32_add_offsets("));
+        assert!(bundle.ptx_src.contains("shfl.sync.up.b32"));
+        assert!(bundle.ptx_src.contains(".shared .align 4 .s32 smem_w[32];"));
+        assert!(bundle.ptx_src.contains(".visible .entry scatter_min_i32("));
+        assert!(bundle.ptx_src.contains("atom.global.min.s32"));
+        assert!(bundle.c_runtime_and_dispatch.contains("pyr_cuda_active_stream()"));
+        assert!(bundle.c_runtime_and_dispatch.contains("pyr_cuda_get_scan_scratch"));
+
+        // Verify tampered prefix_scan (copy without addition) is strictly rejected!
+        let mut bad_scan = f_scan;
+        bad_scan.body = vec![Stmt::ForRange {
+            var: "i".to_string(),
+            start: Expr::Int(0, sp()),
+            end: Expr::Len("x".to_string(), sp()),
+            step: None,
+            parallel: false,
+            body: vec![Stmt::IndexAssign {
+                buf: "out".to_string(),
+                index: Expr::Var("i".to_string(), sp()),
+                value: Expr::Index {
+                    buf: "x".to_string(),
+                    index: Box::new(Expr::Var("i".to_string(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            }],
+            span: sp(),
+        }];
+        assert!(detect_cuda_llm_kernel(&bad_scan).is_none());
+
+        // Verify tampered scatter_min (uses `>` instead of `<`) is strictly rejected!
+        let mut bad_scatter = f_scatter;
+        bad_scatter.body = vec![Stmt::ForRange {
+            var: "i".to_string(),
+            start: Expr::Int(0, sp()),
+            end: Expr::Len("indices".to_string(), sp()),
+            step: None,
+            parallel: false,
+            body: vec![Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::Gt,
+                    lhs: Box::new(Expr::Index {
+                        buf: "values".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    }),
+                    rhs: Box::new(Expr::Index {
+                        buf: "out_min".to_string(),
+                        index: Box::new(Expr::Int(0, sp())),
+                        span: sp(),
+                    }),
+                    span: sp(),
+                },
+                then_body: vec![Stmt::IndexAssign {
+                    buf: "out_min".to_string(),
+                    index: Expr::Index {
+                        buf: "indices".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    },
+                    value: Expr::Index {
+                        buf: "values".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                }],
+                else_body: vec![],
+                span: sp(),
+            }],
+            span: sp(),
+        }];
+        assert!(detect_cuda_llm_kernel(&bad_scatter).is_none());
     }
 }
