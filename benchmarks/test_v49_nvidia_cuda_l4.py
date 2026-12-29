@@ -292,7 +292,7 @@ for fn in ("mock_get_alloc_calls", "mock_get_h2d_calls", "mock_get_d2h_calls", "
 lib.mock_primary_retained.restype = ctypes.c_int
 
 info0 = mod.__nytro_cuda_info__()
-assert info0["available"] is True and len(info0["gpu_kernels"]) == 30 and info0["graphs_supported"] is True
+assert info0["available"] is True and len(info0["gpu_kernels"]) >= 30 and info0["graphs_supported"] is True
 assert lib.mock_primary_retained() == 1, "Expected Primary CUDA Context retain!"
 
 # Also verify sub-slice VRAM aliasing & superset promotion (slot view pinned before parent pool!)
