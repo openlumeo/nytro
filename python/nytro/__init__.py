@@ -314,6 +314,27 @@ def _bin_path(name: str) -> str:
     )
 
 
+def load_verified_bundle(bundle_path, *, timeout=2.0):
+    """Recheck and load a trusted immutable Linux C11 .abi3.so bundle.
+
+    Requires Linux pidfds, POSIX_SPAWN_CLOSEFROM, default SIGCHLD and
+    exclusive ownership of checker child waits. Each call verifies
+    the binary, certificate and PyVIR via nytro-check --bundle. The SMT
+    sidecar is outside that check. The timeout in seconds covers the checker.
+    Trust the publisher, directory and checker resolution (including
+    NYTRO_NYTRO_CHECK_BIN, development builds and PATH). Bundle hashes do
+    not authenticate a publisher. Never replace files in a loaded directory.
+    """
+    if (type(timeout) not in (int, float) or not 0 < timeout <= 2147483
+            or not math.isfinite(timeout)):
+        raise ValueError("timeout must be positive and fit poll's millisecond range")
+    try:
+        from ._bundle import _load
+        return _load(_bin_path("nytro-check"), bundle_path, timeout)
+    except Exception as exc:
+        raise VerificationError(f"Bundle load failed: {exc}", code="BUNDLE_LOAD_FAILED") from exc
+
+
 def _runtime_lib_path() -> str:
     if "NYTRO_RUNTIME_LIB" in os.environ:
         return os.path.realpath(os.environ["NYTRO_RUNTIME_LIB"])

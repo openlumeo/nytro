@@ -17,6 +17,53 @@
   - `nytro.cuda_pin`, `nytro.cuda_batch`, `nytro.cuda_graph_run` — Zero-CUDA-SDK persistent VRAM pinning, deferred-sync batching, & CUDA Graph capture/replay.
   - `nytro.patch_huggingface(model)` — 1-line No-Proof-No-Patch HuggingFace hardener.
 
+## Loading a prebuilt C11 extension on Linux
+
+`nytro.load_verified_bundle(bundle_path, *, timeout=2.0)` returns a native
+module. Pass the JSON file produced by `nytro bundle <prefix>`. This example
+uses the `receipt_scan` fixture from `benchmarks/test_verified_bundle.py`.
+
+```python
+import nytro
+
+scan = nytro.load_verified_bundle("/opt/kernels/v1/receipt_scan.nytro-bundle.json")
+assert scan.literal(b"hello") == 1
+assert scan.supplementary(b"hello") == 0
+```
+
+Keep the original v1 bundle JSON, `.abi3.so`, `.pyvir` and `.pyrcert` together
+as regular files without symlinks. Each call runs `nytro-check --bundle` to
+check all three artifact hashes and verify the certificate against the PyVIR.
+The loader requires a successful exit, a matching report, and both
+`completeness_audited=true` and `witnesses_bound=true` before loading native
+code. It then compares the extension manifest with the bundle and certificate.
+The checker does not verify the `.smt2` sidecar or run an external solver.
+
+**Trust the publisher and build process before loading.** Bundle hashes cannot
+authenticate the producer or prove that machine code implements the PyVIR.
+Native initialization can run before the manifest comparison. Keep the entire
+path immutable for the lifetime of the process, including between verification
+and import. Deploy updates to a fresh directory. Use a trusted checker from
+the package, the release build directory or `PATH`, or set
+`NYTRO_NYTRO_CHECK_BIN` to its absolute path.
+
+Use Linux with a compatible CPython exposing `os.POSIX_SPAWN_CLOSEFROM`,
+`os.pidfd_open` and `signal.pidfd_send_signal`, and a kernel supporting pidfds.
+Leave `SIGCHLD` at its default and let the loader alone reap its checker child.
+The checker timeout is in seconds and excludes bundle reads in Python and
+native import. Invalid timeouts raise `ValueError`. Unsupported platforms,
+checker failures, timeouts and import failures raise `nytro.VerificationError`.
+
+To reproduce the fixture and rejection tests from the repository root, install
+the Rust toolchain, a C compiler and matching Python development headers, then run
+
+```sh
+cargo build --release --workspace
+python3 benchmarks/test_verified_bundle.py -v
+```
+
+The Python suite skips on platforms missing the required Linux APIs.
+
 ## Pre-Verified Standard Library (`nytro.stdlib`)
 - `nytro.stdlib.finance` (**19 APIs**, `--strict-fp` by default): `vwap`, `rolling_vwap`, `sharpe_ratio`, `sortino_ratio`, `max_drawdown`, `ewma_volatility`, `weighted_mid_price`, `order_book_imbalance`, `match_order_book`, `black_scholes_call`, `black_scholes_put`, `black_scholes_chain`, `implied_volatility`, `monte_carlo_var_cvar`, `check_pretrade_risk`, `pro_rata_allocate`, `apply_bps_fee`, `mul_div_floor`, `margin_requirement`.
 - `nytro.stdlib.risk`: Curated alias exporting `check_pretrade_risk`, `RISK_DECISION_NAMES`, `monte_carlo_var_cvar`, `max_drawdown`, `ewma_volatility`, `margin_requirement`, `pro_rata_allocate`, `apply_bps_fee`, `mul_div_floor`.
@@ -33,7 +80,9 @@
 - `nytro fix <file.py> [--apply] [--json]` — Self-healing CEGIS proof repair with Z3 counterexamples
 - `nytro diff-proofs <files...> [--require-smt]` — PR proof-diff gate
 - `nytro doctor [--json]` — Environment health & live compile/check self-test
-- `nytro-check <cert> --pyvir <vir> [--smt <smt2> --require-external] [--bundle <prefix>]` — Independent zero-dep TCB
+- `nytro bundle <prefix>` — Write `<prefix>.nytro-bundle.json` for a built extension.
+- `nytro-check --bundle <prefix>.nytro-bundle.json` — Independently check a bundle without loading its extension.
+- `nytro-check <cert> --pyvir <vir> [--smt <smt2> --require-external]` — Independent zero-dep TCB
 - `nytro-mcp` — Stdio JSON-RPC 2.0 MCP v2 server
 - `nytro-serve <model.gguf> [--port 8080] [--slots 4] [--backend auto|metal|cuda|c] [--api-key KEY]` — Verified OpenAI-compatible LLM server
 

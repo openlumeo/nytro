@@ -80,6 +80,24 @@ jobs:
           NYTRO_PORTABLE=1 python scripts/build_wheel.py --skip-cargo --portable
           python scripts/build_sdist.py
 
+      - name: Set up Python 3.14 for verified bundles
+        if: matrix.os == 'ubuntu-24.04'
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.14"
+
+      - name: Test verified bundles with Linux pidfd and spawn closefrom
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          python - <<'PY'
+          import sys
+          sys.path.insert(0, "benchmarks")
+          from test_verified_bundle import SUPPORTED
+          if not SUPPORTED:
+              sys.exit("Verified bundle tests require Linux pidfd and POSIX_SPAWN_CLOSEFROM")
+          PY
+          python benchmarks/test_verified_bundle.py -v
+
       - name: Upload self-contained platform wheel, sdist & SHA256SUMS
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
