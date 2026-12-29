@@ -5,8 +5,8 @@
 </h1>
 
 <p align="center">
-  <strong>Nytro (<code>v3.4.0</code>) compiles Python to C++ and GPU speed, mathematically proven safe before it runs.</strong><br>
-  Zero external Rust crates · Zero runtime Python dependencies · 98 prebuilt AOT stdlib kernels · Independent 384 KiB auditor
+  <strong>Nytro (<code>v3.9.0</code>) compiles Python to C++ and Tensor Core GPU speed, mathematically proven safe before it runs.</strong><br>
+  Zero external Rust crates · Zero CUDA SDK · Zero runtime Python dependencies · 98+ prebuilt AOT stdlib kernels · Independent 384 KiB auditor
 </p>
 
 <p align="center">
@@ -100,7 +100,7 @@ flowchart LR
     TCB -->|"1-Bit Flip"| BLK["BINARY_TAMPERED<br/>Blocked pre-dlopen"]
     TCB -->|"VERIFIED_OK"| CPU["C11 CPU (prange)<br/>461x vs Python"]
     TCB -->|"VERIFIED_OK"| MTL["Apple Metal<br/>419 tok/s (1B)"]
-    TCB -->|"VERIFIED_OK"| GPU["NVIDIA PTX 8.0<br/>7.27x vs PyTorch A100"]
+    TCB -->|"VERIFIED_OK"| GPU["NVIDIA PTX 8.0 Tensor Core<br/>1.12x vs PyTorch FlashAttn-2 (L4)"]
 
     style PY fill:#f3f6f3,stroke:#52605a,color:#0b0f08
     style IR fill:#f1ebfb,stroke:#6e4fa6,color:#0b0f08
@@ -121,12 +121,12 @@ flowchart LR
 
 ## Flagship Numbers by Persona
 
-Every figure below was live-measured on physical hardware (Apple M3 Pro CPU/Metal, NVIDIA L4, and NVIDIA A100-SXM4 40GB/80GB; `v3.4.0` CPU/Metal stdlib & hardening verified on Apple M3 Pro with live CUDA PTX 8.0 `sm_80` codegen audited). Click any persona to open its interactive cookbook with copy-paste AI agent prompts.
+Every figure below was live-measured on physical hardware (Apple M3 Pro CPU/Metal, NVIDIA L4 `sm_89`, and NVIDIA A100-SXM4 40GB/80GB; `v3.9.0` Tensor Core GEMM, FlashAttention-2, and Triton-pass PTX 8.0 kernels live-verified on NVIDIA L4 with `ptxas -v` 0 B spills and `0` CPU fallbacks). Click any persona to open its interactive cookbook with copy-paste AI agent prompts.
 
 | Persona | Headline Live Benchmarks | Key Formal Guarantees | Interactive Cookbook |
 |---|---|---|---|
 | **Quant & FinTech** | **461×** vs Python 100K VWAP (`28.23 µs`, beats `np.dot`) · **7.27×** vs PyTorch A100 1M FP64 options (`0.048 ms`) · **2.36×** vs hand C++ Max Drawdown (`68.94 µs`) · **259M fills/s** order book · **7/7** bit-exact Mac & Linux | `OVERFLOW_LOOP` (`i128`), `WHILE_TERM`, `FP_FINITE`, `--strict-fp`, 1-command SR 11-7 `nytro audit-report` | <a href="https://nytro.openlumeo.com/docs/finance" target="_blank" rel="noopener noreferrer">Quant Cookbook ↗</a> |
-| **ML & AI Systems** | **256,000×** less CCE logit VRAM on A100 (**16 GiB → 64 KiB**, zero OOM at 49K ctx) · **233.9×** `top_k_top_p` (`0.279 ms`) · **159.6×** GRPO `completion_head` · **103.6×** Ryu TITO JSON (`0.57 ms`) · **36.2×** Q22 bicubic · **31×** Kaldi FBank · **10.56×** vs PyTorch A100 GRPO & **5.12×** DPO · **1,129.1 tok/s** Llama-3.2 1B on A100 · **418.91 tok/s** 1B & **97.17 tok/s** 8B on M3 Pro Metal | `FP_FINITE` (NaN-proof RLVR), `LOG_DOMAIN_F64`, `DIV_BOUND`, `GPU_RACE_FREE`, `BATCH_INVARIANT`, 98 prebuilt AOT stdlib kernels, fork-safe shared runtime | <a href="https://nytro.openlumeo.com/docs/ai-models" target="_blank" rel="noopener noreferrer">ML &amp; LLM Cookbook ↗</a> |
+| **ML & AI Systems** | **1.12×** vs PyTorch FlashAttention-2 SDPA on L4 (`0.649 ms`, **52.9 TF**, **`+0.0 MB`**, **32.45×** vs Eager) · **97.3%** cuBLAS BF16 Tensor Core GEMM (`57.4 TF`) & **2.32×** fused LoRA+SiLU · **1.01×** vs Triton 3.8.0 SwiGLU BF16 (`224.2 GB/s`) & **11.06×** vs PyTorch RMSNorm (`228.9 GB/s`) · **256,000×** less CCE logit VRAM on A100 (**16 GiB → 64 KiB**) · **233.9×** `top_k_top_p` · **159.6×** GRPO · **1,129.1 tok/s** Llama-3.2 1B on A100 · **418.91 tok/s** 1B & **97.17 tok/s** 8B on M3 Pro Metal | `FP_FINITE` (NaN-proof RLVR), `LOG_DOMAIN_F64`, `DIV_BOUND`, `GPU_RACE_FREE`, `BATCH_INVARIANT`, GF(2) `LinearLayout` 0-bank-conflict SMEM prover & `Membar` race solver, 98+ prebuilt AOT stdlib kernels | <a href="https://nytro.openlumeo.com/docs/ai-models" target="_blank" rel="noopener noreferrer">ML &amp; LLM Cookbook ↗</a> |
 | **Backend & Security** | **58.85 GB/s** ARM64 PMULL `crc32` (`1.49×` Apple `zlib`) · **36.5 GB/s** NEON `xxh3_128` · **23.0 GB/s** `adler32` · **3.39×** O(N) radix `sort_f64` (`0.502 ms`) · **177.6 MiB/s** zero-heap RFC 1951 DEFLATE (`380/380` Z3 unsat) · **18 to 26 GB/s** LZ4 · **2.96 GB/s** UTF-8 · **130 µs** 1-bit tamper rejection | `BOUNDS_LOCAL`, `WHILE_TERM` (zip-bomb proof), `RULE CONSTANT_TIME`, HW SHA-256, pre-`dlopen` SHA-256 | <a href="https://nytro.openlumeo.com/docs/security" target="_blank" rel="noopener noreferrer">Security Cookbook ↗</a> |
 | **Data & Analytics** | **129×** vs Python 100K-row nullable Z-score UDF (`0.231 ms`, matches NumPy with zero temp mask copies) · zero-copy Arrow slices & UTF-8 strings | Zero-copy `__arrow_c_array__`, null-bitmap & non-zero slice-offset bounds, No-Proof-No-UDF | <a href="https://nytro.openlumeo.com/docs/data" target="_blank" rel="noopener noreferrer">Data Cookbook ↗</a> |
 | **AI Coding & CI/CD** | **`<20 ms`** Z3 concrete counterexamples in `nytro lsp` & `nytro-mcp` · `30/30` modules & `1,397/1,397` live Z3 unsat in CI | `SpecFreeze` (blocks spec weakening), `nytro diff-proofs` PR gate, `langchain-nytro` No-Proof-No-Tool | <a href="https://nytro.openlumeo.com/docs/ai-coding" target="_blank" rel="noopener noreferrer">AI Agents Cookbook ↗</a> |
@@ -143,6 +143,21 @@ Backed by SHA-256-pinned hardware receipts in [`benchmarks/baselines/m3_pro_v270
 | **Llama-3.1 8B Instruct** | **25.61** | **57.20** | **97.17** | 12.15 | `0` |
 
 > Full methodology, A100 FP64/LLM tables, bit-exact hex tables, and 1-command reproduction scripts: [`docs/benchmarks.md`](docs/benchmarks.md).
+
+### Live Zero-SDK NVIDIA L4 (`sm_89`) Tensor Core & Triton-Pass Benchmarks (`v3.9.0`)
+
+Measured live on NVIDIA L4 (`sm_89`, 23 GiB GDDR6, CUDA 13.0, PyTorch 2.14.1, Triton 3.8.0) with `ptxas -v` proving **0 B stack / 0 B register spills**, independent `nytro-check` TCB proof (`83/83` obligations), and **0 CPU fallbacks** ([`benchmarks/test_v88`](benchmarks/test_v88_gpu_phase2_triton_passes.py)–[`test_v90`](benchmarks/test_v90_gpu_phase35_bk64_flashattn.py)):
+
+| Verified Kernel (Pure Python `@verified`) | Nytro PTX 8.0 | Baseline (SDPA / cuBLAS / Triton / PyTorch) | Relative Speed | Extra VRAM |
+|---|---:|---:|---:|---:|
+| **FlashAttention-2 BF16 Causal `[32, 2048, 128]`** | **`0.649 ms` (`52.9 TF`)** | `0.725 ms` PyTorch SDPA (`21.06 ms` Eager) | **`1.12×` SDPA · `32.45×` Eager** | **`+0.0 MB`** (`-1,284 MB`) |
+| **FlashAttention-2 BF16 Causal `[32, 1024, 64]`** | **`0.123 ms` (`35.0 TF`)** | `0.126 ms` PyTorch SDPA (`5.20 ms` Eager) | **`1.03×` SDPA · `42.47×` Eager** | **`+0.0 MB`** (`-321 MB`) |
+| **FlashAttention-2 BF16 Full `[32, 2048, 128]`** | **`1.234 ms` (`55.7 TF`)** | `1.247 ms` PyTorch SDPA (`16.54 ms` Eager) | **`1.01×` SDPA · `13.41×` Eager** | **`+0.0 MB`** (`-1,280 MB`) |
+| **Fused Tensor Core LoRA + SiLU (`4096×4096×64`)** | **`0.172 ms`** | `0.400 ms` PyTorch `F.silu(F.linear)` | **`2.32×` faster** | **`+0.0 MB`** |
+| **Tensor Core GEMM BF16 NN (`4096³`)** | **`2.396 ms` (`57.4 TF`)** | `2.331 ms` cuBLAS (`59.0 TF`) | **`97.3%` of cuBLAS** | **`+0.0 MB`** |
+| **SwiGLU BF16 (128-bit `AxisInfo` PTX)** | **`0.449 ms` (`224.2 GB/s`)** | `0.453 ms` Triton 3.8.0 | **`1.01×` vs Triton** | **`+0.0 MB`** |
+| **RMSNorm BF16 (128-bit `AxisInfo` PTX)** | **`0.293 ms` (`228.9 GB/s`)** | `3.243 ms` PyTorch (`0.287 ms` Triton) | **`11.06×` PyTorch · `0.98×` Triton** | **`+0.0 MB`** |
+| **Decoupled-Lookback `prefix_scan_i32` (`16Mi`)** | **`0.576 ms` (`233.2 GB/s`)** | `0.581 ms` PyTorch/CUB `cumsum` | **`1.01×` vs CUB** | **`+0.0 MB`** |
 
 ---
 
