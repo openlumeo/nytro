@@ -262,6 +262,45 @@ def _build_pair(dtype_tag: str, causal: bool) -> tuple[Any, Any]:
     return _fwd, _bwd
 
 
+class _VerifiedFA2Fn:
+    """Lazy-bound `torch.autograd.Function` wrapper cached per process."""
+
+    _cls: Any = None
+
+    @classmethod
+    def get(cls) -> Any:
+        if cls._cls is not None:
+            return cls._cls
+        import torch
+
+        class _Fn(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, q_in, k_in, v_in, fwd_fn, bwd_fn, sc: float):
+                qd = q_in.detach()
+                kd = k_in.detach()
+                vd = v_in.detach()
+                out = torch.empty_like(qd)
+                lse = torch.empty((qd.shape[0], qd.shape[1]), device=qd.device, dtype=torch.float32)
+                fwd_fn(qd, kd, vd, out, lse, sc)
+                ctx.bwd_fn = bwd_fn
+                ctx.sc = sc
+                ctx.save_for_backward(qd, kd, vd, out, lse)
+                return out
+
+            @staticmethod
+            def backward(ctx, dout):
+                qd, kd, vd, out, lse = ctx.saved_tensors
+                dout_c = dout.detach().contiguous()
+                dq = torch.empty_like(qd)
+                dk = torch.empty_like(kd)
+                dv = torch.empty_like(vd)
+                ctx.bwd_fn(qd, kd, vd, out, dout_c, lse, dq, dk, dv, ctx.sc)
+                return dq, dk, dv, None, None, None
+
+        cls._cls = _Fn
+        return _Fn
+
+
 def verified_flash_attention(
     q: Any,
     k: Any,
@@ -287,24 +326,5 @@ def verified_flash_attention(
     dtype_tag = "bf16" if q3.dtype == torch.bfloat16 else "f16"
     fwd_fn, bwd_fn = _build_pair(dtype_tag, bool(is_causal))
 
-    class _VerifiedFA2Fn(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, q_in, k_in, v_in):
-            out = torch.empty_like(q_in)
-            lse = torch.empty((q_in.shape[0], q_in.shape[1]), device=q_in.device, dtype=torch.float32)
-            fwd_fn(q_in, k_in, v_in, out, lse, sc)
-            ctx.save_for_backward(q_in, k_in, v_in, out, lse)
-            return out
-
-        @staticmethod
-        def backward(ctx, dout):
-            q_in, k_in, v_in, out, lse = ctx.saved_tensors
-            dout_c = dout.contiguous()
-            dq = torch.empty_like(q_in)
-            dk = torch.empty_like(k_in)
-            dv = torch.empty_like(v_in)
-            bwd_fn(q_in, k_in, v_in, out, dout_c, lse, dq, dk, dv, sc)
-            return dq, dk, dv
-
-    out3 = _VerifiedFA2Fn.apply(q3, k3, v3)
+    out3 = _VerifiedFA2Fn.get().apply(q3, k3, v3, fwd_fn, bwd_fn, sc)
     return out3.view(b, h, sq, d) if is_4d else out3
