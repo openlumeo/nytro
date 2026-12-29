@@ -3,7 +3,7 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `nytro` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v3.1.0` (Verified Cut Cross-Entropy + 1-Line `nytro.patch_training` & Verified SwiGLU/3D RoPE/GRPO/DPO + Zero-Copy MLX Bridge + `nytro export gguf` + Homebrew Tap + Live `nytro demo` & 5 Colab Notebooks + `RULE CONSTANT_TIME` 22nd Rule) |
+| **Current Version** | `v3.4.0` (AI-Infra Production Hardening: Fork-Safe Shared Runtime + Lock-Safe ISA Cache + In-Process TCB FFI + 98-Kernel AOT Prebuilt Wheels + Full AI Dtypes & Live CUDA Stream Interop + Forward-Grad Tiled CCE + Verified Stdlib Mega-Pack: FFT/STFT/Log-Mel, Kaldi FBank, Multi-Arch GPU Warp Reductions, Pillow Q22 Bicubic/PNG, HW SHA-256/XXH3-128/PMULL CRC-32, O(N) Radix Sort/Top-K/Top-P, Ryu JSON Formatter) |
 | **License** | Nytro Non-Commercial Research License (`LICENSE`) — Free for research/non-commercial use; commercial use requires permission/license from `info@openlumeo.com` |
 | **Target Platforms** | macOS (`arm64` Apple Silicon), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Windows (`win_amd64` deferred pending live CI validation), Python `3.9`–`3.13+` (CPython Stable ABI `abi3` + Free-Threaded `3.13t` `Py_MOD_GIL_NOT_USED`) |
 | **Package Footprint** | `~2.3 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `~550 KiB` PEP 625 sdist |
