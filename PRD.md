@@ -4,7 +4,7 @@
 |---|---|
 | **Product Name** | `nytro` — Formally Verified Everyday Python Compiler, TCB & Runtime |
 | **Current Version** | `v4.1.0` (Zero-SDK Verified Ada/Hopper `sm_89` FP8 E4M3 Tensor Core GEMM `141.7 TF` / `1.04x` cuBLASLt + Small-M Decode Split-K `1.02x` cuBLAS + 0-Spill FA2 Forward+Backward+GQA/F16 Autograd + Hopper `sm_90a` WGMMA+`mbarrier`+`cp.async.bulk` + Zero-SDK AMD ROCm/HIP `--backend rocm`) |
-| **License** | Nytro Non-Commercial Research License (`LICENSE`) — Free for research/non-commercial use; commercial use requires permission/license from `info@openlumeo.com` |
+| **License** | Dual-licensed `Apache-2.0 OR MIT` (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`) |
 | **Target Platforms** | macOS (`arm64` Apple Silicon), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Windows (`win_amd64` deferred pending live CI validation), Python `3.9`–`3.13+` (CPython Stable ABI `abi3` + Free-Threaded `3.13t` `Py_MOD_GIL_NOT_USED`) |
 | **Package Footprint** | `~2.3 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `~550 KiB` PEP 625 sdist |
 | **Verification Status** | **68/68 CI stages passing (incl. permanent `test_gate_teeth.py`)**, **29/29 modules / 2,307 obligations / 1,301/1,301 live Z3 `QF_NIA` VCs `unsat`**, **22/22 proof rules in 6-layer lockstep (incl. `RULE CONSTANT_TIME`)**, **Auto-Contract Inference + Verified Reverse-Mode AD**, **Apple M3 Pro Metal Verified LLM Serving**, **Experimental `--backend cuda` (mock-ABI tested on CI; no NVIDIA GPU in CI)**, **Free-Threaded `3.13t`**, **TCB-Bound `PyVIR→C11` TV**, **VS Code `.vsix`** |

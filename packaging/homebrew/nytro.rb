@@ -2,7 +2,7 @@ class Nytro < Formula
   desc "Formally verified Python-to-C11/Metal/PTX compiler, 384 KiB TCB checker & MCP server"
   homepage "https://nytro.openlumeo.com"
   version "4.1.0"
-  license :cannot_represent
+  license any_of: ["Apache-2.0", "MIT"]
 
   on_macos do
     if Hardware::CPU.arm?
@@ -26,6 +26,8 @@ class Nytro < Formula
     bin.install "bin/nytro-check"
     bin.install "bin/nytro-mcp"
     doc.install "LICENSE" if File.exist?("LICENSE")
+    doc.install "LICENSE-APACHE" if File.exist?("LICENSE-APACHE")
+    doc.install "LICENSE-MIT" if File.exist?("LICENSE-MIT")
   end
 
   test do

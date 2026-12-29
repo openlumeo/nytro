@@ -68,14 +68,15 @@ def build_cli_tarball(out_dir: Optional[Path] = None) -> Tuple[Path, str]:
             ti.mtime = 1700000000
             tf.addfile(ti, io.BytesIO(data))
 
-        lic = ROOT / "LICENSE"
-        if lic.is_file():
-            data = lic.read_bytes()
-            ti = tarfile.TarInfo(name=f"{stem}/LICENSE")
-            ti.size = len(data)
-            ti.mode = 0o644
-            ti.mtime = 1700000000
-            tf.addfile(ti, io.BytesIO(data))
+        for lic_name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT"):
+            lic = ROOT / lic_name
+            if lic.is_file():
+                data = lic.read_bytes()
+                ti = tarfile.TarInfo(name=f"{stem}/{lic_name}")
+                ti.size = len(data)
+                ti.mode = 0o644
+                ti.mtime = 1700000000
+                tf.addfile(ti, io.BytesIO(data))
 
     sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
     (dest / f"{stem}.tar.gz.sha256").write_text(f"{sha}  {tar_path.name}\n", encoding="utf-8")
@@ -98,7 +99,7 @@ def render_homebrew_formula(
   desc "Formally verified Python-to-C11/Metal/PTX compiler, 384 KiB TCB checker & MCP server"
   homepage "https://nytro.openlumeo.com"
   version "{version}"
-  license :cannot_represent
+  license any_of: ["Apache-2.0", "MIT"]
 
   on_macos do
     if Hardware::CPU.arm?
@@ -122,6 +123,8 @@ def render_homebrew_formula(
     bin.install "bin/nytro-check"
     bin.install "bin/nytro-mcp"
     doc.install "LICENSE" if File.exist?("LICENSE")
+    doc.install "LICENSE-APACHE" if File.exist?("LICENSE-APACHE")
+    doc.install "LICENSE-MIT" if File.exist?("LICENSE-MIT")
   end
 
   test do

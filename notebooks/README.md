@@ -17,4 +17,4 @@ pip install nytro
 nytro demo
 ```
 
-> **License:** Free for non-commercial research, academic, educational, and personal use ([`LICENSE`](../LICENSE)). For commercial licensing, contact `info@openlumeo.com`.
+> **License:** Dual-licensed under `Apache-2.0 OR MIT` ([`LICENSE`](../LICENSE), [`LICENSE-APACHE`](../LICENSE-APACHE), [`LICENSE-MIT`](../LICENSE-MIT)).
