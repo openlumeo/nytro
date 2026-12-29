@@ -35,7 +35,7 @@ use pyvir_audit::{CertFnRecord, CertRule};
 /// Constant-time comparison for cryptographic material (SHA-256 hex digests, signatures, etc.)
 /// Prevents timing attacks by XORing all bytes without early exit, regardless of mismatch position.
 #[inline]
-fn constant_time_compare(expected: &str, actual: &str) -> bool {
+pub fn constant_time_compare(expected: &str, actual: &str) -> bool {
     let expected_bytes = expected.as_bytes();
     let actual_bytes = actual.as_bytes();
 
@@ -82,6 +82,28 @@ impl fmt::Display for CheckError {
     }
 }
 
+/// An immutable PyVIR input. The bundle and certificate must independently
+/// match the digest of these same bytes. Nothing is cached across inputs.
+pub struct PyvirInput<'a> {
+    text: &'a str,
+    digest: std::cell::OnceCell<String>,
+}
+
+impl<'a> PyvirInput<'a> {
+    pub fn new(text: &'a str) -> Self {
+        Self { text, digest: std::cell::OnceCell::new() }
+    }
+
+    pub fn sha256(&self) -> &str {
+        self.digest.get_or_init(|| sha256::sha256_hex(self.text.as_bytes()))
+    }
+
+    /// Verify the certificate and bind its witnesses to this input.
+    pub fn verify_certificate(&self, cert_text: &str) -> Result<CheckReport, CheckError> {
+        verify_inner(cert_text, Some(self))
+    }
+}
+
 /// Independently verifies a `.pyrcert` certificate text.
 /// If `expected_pyvir_text` is provided, checks ALL THREE:
 /// 1. `SHA256(pyvir) == PYVIR_SHA256`,
@@ -91,11 +113,18 @@ pub fn verify_certificate(
     cert_text: &str,
     expected_pyvir_text: Option<&str>,
 ) -> Result<CheckReport, CheckError> {
+    verify_inner(cert_text, expected_pyvir_text.map(PyvirInput::new).as_ref())
+}
+
+fn verify_inner(
+    cert_text: &str,
+    input: Option<&PyvirInput<'_>>,
+) -> Result<CheckReport, CheckError> {
     if cert_text.len() > MAX_CERT_BYTES {
         return Err(err(1, format!("certificate exceeds MAX_CERT_BYTES ({MAX_CERT_BYTES})")));
     }
-    if let Some(pv) = expected_pyvir_text {
-        if pv.len() > MAX_PYVIR_BYTES {
+    if let Some(pv) = input {
+        if pv.text.len() > MAX_PYVIR_BYTES {
             return Err(err(1, format!("PyVIR exceeds MAX_PYVIR_BYTES ({MAX_PYVIR_BYTES})")));
         }
     }
@@ -112,13 +141,15 @@ pub fn verify_certificate(
     let mut cur_fn_record = CertFnRecord::default();
     let mut cert_funcs: HashMap<String, CertFnRecord> = HashMap::new();
 
+    let mut tokens = Vec::new();
     for (idx, raw_line) in cert_text.lines().enumerate() {
         let line_no = idx + 1;
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens.clear();
+        tokens.extend(line.split_whitespace());
         match tokens[0] {
             "NYTRO_CERT" => {
                 let ver = req_tok(&tokens, 1, line_no)?;
@@ -245,17 +276,17 @@ pub fn verify_certificate(
     let mut pyvir_binding_verified = false;
     let mut completeness_audited = false;
     let mut semantic_witnesses_bound = false;
-    if let Some(pyvir) = expected_pyvir_text {
-        let actual = sha256::sha256_hex(pyvir.as_bytes());
+    if let Some(pyvir) = input {
+        let actual = pyvir.sha256();
         // Use constant-time comparison to prevent timing attacks on cryptographic digest
-        if !constant_time_compare(&pyvir_sha256, &actual) {
+        if !constant_time_compare(&pyvir_sha256, actual) {
             return Err(err(
                 1,
                 format!("PyVIR SHA-256 mismatch! cert={pyvir_sha256}, actual={actual}"),
             ));
         }
         pyvir_binding_verified = true;
-        pyvir_audit::audit_completeness_and_witnesses(pyvir, &cert_funcs)?;
+        pyvir_audit::audit_completeness_and_witnesses(pyvir.text, &cert_funcs)?;
         completeness_audited = true;
         semantic_witnesses_bound = true;
     }
@@ -950,6 +981,33 @@ fn err(line: usize, message: impl Into<String>) -> CheckError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_digest_reuse_still_checks_certificate_and_witnesses() {
+        let text = "pyvir v1 module test
+fn id(n: i64) -> i64 {
+  requires (n >= 1);
+  return n;
+}
+";
+        let input = PyvirInput::new(text);
+        let digest = input.sha256();
+        let cert = format!(
+            "NYTRO_CERT v1\nMODULE test\nPYVIR_SHA256 {digest}\n\
+             FUNC id OBLIGATIONS 1\nRULE NON_VACUOUS WITNESS n=1 CHECKS n>=1\nEND_FUNC\n"
+        );
+        let report = input.verify_certificate(&cert).unwrap();
+        assert_eq!(report, verify_certificate(&cert, Some(text)).unwrap());
+        assert!(report.semantic_witnesses_bound);
+
+        let wrong = cert.replace(digest, &"0".repeat(64));
+        let error = input.verify_certificate(&wrong).unwrap_err();
+        assert!(error.message.contains("PyVIR SHA-256 mismatch"));
+        let forged = cert.replace("n=1 CHECKS n>=1", "n=0 CHECKS n>=0");
+        assert!(verify_certificate(&forged, None).is_ok());
+        assert!(input.verify_certificate(&forged).is_err());
+        assert!(PyvirInput::new("other bytes").verify_certificate(&cert).is_err());
+    }
 
     #[test]
     fn accepts_valid_certificate_and_rejects_forged_overflow_or_vacuity() {

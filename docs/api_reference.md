@@ -16,6 +16,42 @@
   - `nytro.metal_pin`, `nytro.metal_batch` — Apple Silicon unified-memory pinning & 1-commit GPU batching.
   - `nytro.cuda_pin`, `nytro.cuda_batch`, `nytro.cuda_graph_run` — Zero-CUDA-SDK persistent VRAM pinning, deferred-sync batching, & CUDA Graph capture/replay.
   - `nytro.patch_huggingface(model)` — 1-line No-Proof-No-Patch HuggingFace hardener.
+  - `nytro.load_verified_bundle(bundle_path, *, timeout=2.0)` — Cross-platform PEP 740 verified bundle rechecker & loader.
+
+## Loading a Prebuilt Verified Bundle (`load_verified_bundle`)
+
+`nytro.load_verified_bundle(bundle_path, *, timeout=2.0)` re-verifies and loads
+a native extension module packaged by `nytro bundle <prefix>`:
+
+```python
+import nytro
+
+scan = nytro.load_verified_bundle("/opt/kernels/v1/receipt_scan.nytro-bundle.json")
+assert scan.literal(b"hello") == 1
+assert scan.supplementary(b"hello") == 0
+```
+
+Keep the original v1 bundle JSON, compiled extension (`.abi3.so` on Linux/macOS
+or `.pyd` on Windows), `.pyvir`, and `.pyrcert` together as regular files
+without symlinks. Every call runs `nytro-check --bundle` to check all three
+artifact SHA-256 digests in constant time and verify the certificate against the
+PyVIR, requiring exit status `0`, a matching report, `completeness_audited=true`,
+and `witnesses_bound=true` before loading native code. It then verifies the
+loaded module's `__nytro_manifest__()` against the bundle and certificate. The
+`.smt2` sidecar is outside `--bundle` verification.
+
+**Trust model:** Bundle hashes bind artifacts together, not publisher identity,
+and native initialization can run before the manifest check. Keep the bundle
+directory immutable for the lifetime of the process (deploy updates to a fresh
+directory) and resolve `nytro-check` from a trusted location (`_bin/`, build
+directory, `PATH`, or `NYTRO_NYTRO_CHECK_BIN`).
+
+On Linux Python 3.13+ with default `SIGCHLD`, the loader uses a low-overhead
+`posix_spawn` + `pidfd` + `POSIX_SPAWN_CLOSEFROM` fast path; on macOS, Windows,
+Linux Python 3.9–3.12, or custom `SIGCHLD` setups, it uses a bounded-output
+`subprocess.Popen` path with the same fail-closed timeout and reaping checks.
+Invalid timeouts raise `ValueError`; verification, timeout, or import failures
+raise `nytro.VerificationError`.
 
 ## Pre-Verified Standard Library (`nytro.stdlib`)
 - `nytro.stdlib.finance` (**19 APIs**, `--strict-fp` by default): `vwap`, `rolling_vwap`, `sharpe_ratio`, `sortino_ratio`, `max_drawdown`, `ewma_volatility`, `weighted_mid_price`, `order_book_imbalance`, `match_order_book`, `black_scholes_call`, `black_scholes_put`, `black_scholes_chain`, `implied_volatility`, `monte_carlo_var_cvar`, `check_pretrade_risk`, `pro_rata_allocate`, `apply_bps_fee`, `mul_div_floor`, `margin_requirement`.
@@ -27,6 +63,7 @@
 ## Console Commands
 - `nytro verify <file.py> [--out-dir DIR] [--strict-fp]` — Verify + self-check with `nytro-check` + emit `.pyvir`/`.pyrcert`/`.smt2`
 - `nytro build <file.py> --out-dir DIR [--backend c|rust|metal|cuda] [--strict-fp]` — Build verified `.abi3.so`
+- `nytro bundle <prefix>` — Package compiled extension + `.pyrcert` + `.pyvir` + `.smt2` into a `.nytro-bundle.json` attestation bundle
 - `nytro audit-report <target> [--smt] [--strict-fp] [--format md|json] [--out FILE]` — Generate SR 11-7 / MiFID II compliance dossier + tamper check
 - `nytro gpu-build <file.py> --out-dir DIR` — Emit `.metal`, `.ptx`, `.lean`
 - `nytro lsp` — Start built-in LSP 3.17 stdio language server

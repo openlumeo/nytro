@@ -60,6 +60,7 @@ STABILITY_TIERS: Dict[str, str] = {
     "repair_hooks": "stable",
     "proof_events": "stable",
     "conformance": "stable",
+    "load_verified_bundle": "stable",
     "translation_validation": "experimental",
     "backend:cuda": "experimental",
     "backend:rocm": "experimental",
@@ -464,6 +465,37 @@ def _bin_path(name: str) -> str:
         f"Native Nytro binary `{name}` not found in `_bin/`, `{_repo_root()}/target/release/`, or PATH. "
         "Install a prebuilt Nytro wheel or build native binaries with `cargo build --release --workspace`."
     )
+
+
+def load_verified_bundle(bundle_path: Any, *, timeout: float = 2.0) -> Any:
+    """Recheck and load a trusted immutable Nytro extension bundle (`.nytro-bundle.json`).
+
+    Works cross-platform on Linux, macOS, and Windows (using a low-overhead
+    `posix_spawn` + `pidfd` fast path on Linux Python 3.13+ with default `SIGCHLD`,
+    and a bounded-output portable `subprocess.Popen` fallback elsewhere).
+
+    Each call verifies the binary, certificate, and PyVIR via `nytro-check --bundle`,
+    requires `completeness_audited=true` and `witnesses_bound=true`, and checks the
+    loaded extension's `__nytro_manifest__()` against the bundle and certificate.
+    The `.smt2` sidecar is outside `--bundle` verification. `timeout` (in seconds)
+    bounds the `nytro-check` subprocess. Trust the publisher, directory, and checker
+    resolution (`NYTRO_NYTRO_CHECK_BIN`, build directory, or `PATH`). Never replace
+    files in a loaded directory.
+    """
+    if (
+        type(timeout) not in (int, float)
+        or not 0 < timeout <= 2147483
+        or not math.isfinite(timeout)
+    ):
+        raise ValueError("timeout must be positive and fit poll's millisecond range")
+    try:
+        from ._bundle import _load
+
+        return _load(_bin_path("nytro-check"), bundle_path, timeout)
+    except Exception as exc:
+        raise VerificationError(
+            f"Bundle load failed: {exc}", code="BUNDLE_LOAD_FAILED"
+        ) from exc
 
 
 def _runtime_lib_path() -> str:

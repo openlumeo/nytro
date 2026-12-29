@@ -11,8 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Command};
 use std::time::Instant;
 
+use nytro_checker::constant_time_compare;
 use nytro_checker::sha256::sha256_hex;
-use nytro_checker::verify_certificate;
+use nytro_checker::{verify_certificate, PyvirInput};
 
 struct ExternalOpts {
     smt_path: Option<String>,
@@ -415,7 +416,7 @@ fn verify_bundle_cli(bundle_path: &Path) {
     });
     let dir = bundle_path.parent().unwrap_or_else(|| Path::new("."));
 
-    let get_field = |key: &str| -> String {
+    let get_field = |key: &str| -> &str {
         let needle = format!("\"{key}\": \"");
         let start = txt.find(&needle).unwrap_or_else(|| {
             eprintln!("BUNDLE REJECTED: missing field `{key}`");
@@ -425,7 +426,7 @@ fn verify_bundle_cli(bundle_path: &Path) {
             eprintln!("BUNDLE REJECTED: unterminated field `{key}`");
             process::exit(1);
         });
-        txt[start..start + end].to_string()
+        &txt[start..start + end]
     };
 
     let schema = get_field("schema");
@@ -440,37 +441,38 @@ fn verify_bundle_cli(bundle_path: &Path) {
     let cert_file = get_field("pyrcert_filename");
     let cert_sha_exp = get_field("pyrcert_sha256");
 
-    let so_bytes = fs::read(dir.join(&so_file)).unwrap_or_else(|e| {
+    let so_bytes = fs::read(dir.join(so_file)).unwrap_or_else(|e| {
         eprintln!("BUNDLE REJECTED: missing `{so_file}`: {e}");
         process::exit(1);
     });
     let so_sha_act = sha256_hex(&so_bytes);
-    if so_sha_act != so_sha_exp {
+    if !constant_time_compare(so_sha_exp, &so_sha_act) {
         eprintln!(
             "BUNDLE REJECTED: BINARY TAMPERING DETECTED on `{so_file}`! expected={so_sha_exp}, actual={so_sha_act}"
         );
         process::exit(1);
     }
 
-    let cert_text = fs::read_to_string(dir.join(&cert_file)).unwrap_or_else(|e| {
+    let cert_text = fs::read_to_string(dir.join(cert_file)).unwrap_or_else(|e| {
         eprintln!("BUNDLE REJECTED: missing `{cert_file}`: {e}");
         process::exit(1);
     });
-    if sha256_hex(cert_text.as_bytes()) != cert_sha_exp {
+    if !constant_time_compare(cert_sha_exp, &sha256_hex(cert_text.as_bytes())) {
         eprintln!("BUNDLE REJECTED: certificate digest mismatch on `{cert_file}`");
         process::exit(1);
     }
 
-    let pyvir_text = fs::read_to_string(dir.join(&pyvir_file)).unwrap_or_else(|e| {
+    let pyvir_text = fs::read_to_string(dir.join(pyvir_file)).unwrap_or_else(|e| {
         eprintln!("BUNDLE REJECTED: missing `{pyvir_file}`: {e}");
         process::exit(1);
     });
-    if sha256_hex(pyvir_text.as_bytes()) != pyvir_sha_exp {
+    let pyvir = PyvirInput::new(&pyvir_text);
+    if !constant_time_compare(pyvir_sha_exp, pyvir.sha256()) {
         eprintln!("BUNDLE REJECTED: PyVIR digest mismatch on `{pyvir_file}`");
         process::exit(1);
     }
 
-    match verify_certificate(&cert_text, Some(&pyvir_text)) {
+    match pyvir.verify_certificate(&cert_text) {
         Ok(rep) => {
             let us = t0.elapsed().as_micros();
             println!(
