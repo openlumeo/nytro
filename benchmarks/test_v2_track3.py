@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Live Track 3 (`v2`) Verification & Benchmark Suite:
-1. Multi-Target Verified GPU Compilation (`gpu_ml_kernels.py` -> `.metal`, `.ptx` sm_90,
+1. Multi-Target Verified GPU Compilation (`gpu_ml_kernels.py` -> `.metal`, `.ptx` sm_80,
    `.lean`, `.pyrcert`, macOS `Metal.framework` host binary) + independent `nytro-check`!
 2. Adversarial GPU Data Race Rejection (`bad_gpu_race.py` -> `GPU_WRITE_RACE` rejected cold!).
 3. Verified 2D Matrix-Multiply (`ml_matmul_exo.py` via `BOUNDS_2D`) exactness vs NumPy `@` +
@@ -52,9 +52,11 @@ def main():
     ptx = open(os.path.join(GPU_DIR, "gpu_ml_kernels.ptx")).read()
     lean = open(os.path.join(GPU_DIR, "gpu_ml_kernels.lean")).read()
     assert "kernel void gpu_swiglu" in msl and "[[thread_position_in_grid]]" in msl
-    assert ".version 8.4" in ptx and ".target sm_90" in ptx and ".visible .entry gpu_swiglu" in ptx
+    assert ".version 8.0" in ptx and ".target sm_80" in ptx and ".visible .entry gpu_swiglu" in ptx
+    assert "TensorLean" not in ptx and "Hopper" not in ptx
     assert "theorem gpu_swiglu_gpu_race_free_out" in lean and ":= by omega" in lean
-    print("  [PASS] Verified `.metal` (Apple Silicon), `.ptx` (NVIDIA sm_90 Hopper), and `.lean` (Lean 4) emitted!")
+    assert "TensorLean" not in lean
+    print("  [PASS] Verified `.metal` (Apple Silicon), `.ptx` (NVIDIA sm_80 PTX 8.0), and `.lean` (Lean 4) emitted!")
 
     # Run the compiled macOS `Metal.framework` Objective-C host binary!
     if sys.platform == "darwin":

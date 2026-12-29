@@ -115,11 +115,14 @@ pub fn emit_lean4_theorems(module: &Module, pyvir_sha256: &str, pyrcert_text: &s
                     }
                     "GPU_RACE_FREE" if toks.len() >= 5 => {
                         let buf = sanitize_lean_id(toks[2]);
+                        let stride: u64 = toks[4].parse().unwrap_or(1).max(1);
                         let _ = writeln!(
                             &mut out,
-                            "-- TensorLean / Lean-PTX Thread-Disjointness Theorem (Zero WAW/WAR/RAW Race)\n\
+                            "-- PyVIR 1D Direct-Thread Indexing Disjointness Lemma (RULE GPU_RACE_FREE `{buf}` INJECTIVE_MAP {stride})\n\
+                             -- Scope: proves distinct 1D thread IDs map to distinct element indices for direct `buf[tid]` writes on PyVIR;\n\
+                             -- does NOT model shared-memory barriers, async copies, or Tensor Core PTX templates.\n\
                              theorem {cur_fn}_gpu_race_free_{buf}_{rule_idx} (t1 t2 : Nat) (h_diff : t1 ≠ t2) :\n\
-                             \x20   t1 * 8 ≠ t2 * 8 := by omega\n"
+                             \x20   t1 * {stride} ≠ t2 * {stride} := by omega\n"
                         );
                     }
                     "PAR_RACE_FREE" if toks.len() >= 7 => {

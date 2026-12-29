@@ -266,13 +266,26 @@ def main() -> None:
     print("  PASS: cargo build --release + 57/57 Rust tests")
     receipt["rust_tests"] = "PASS"
 
-    # 2. Live NVIDIA CUDA v3.4 benchmarks & parity
-    print("\n=== STEP 2: LIVE NVIDIA CUDA PTX 8.0 GATES ===", flush=True)
-    receipt["live_cuda_v34"] = run_live_cuda_v34_gates()
+    # 2. Live NVIDIA CUDA v3.4 benchmarks & parity (requires sm_80+: A100/L4/H100)
+    cc_str = receipt["hardware"].get("compute_cap", "0.0")
+    try:
+        cc_major = int(str(cc_str).split(".")[0])
+    except Exception:
+        cc_major = 0
+    has_sm80 = bool(receipt["hardware"].get("cuda_available")) and cc_major >= 8
+    if has_sm80:
+        print("\n=== STEP 2: LIVE NVIDIA CUDA PTX 8.0 GATES ===", flush=True)
+        receipt["live_cuda_v34"] = run_live_cuda_v34_gates()
+    else:
+        print(f"\n=== STEP 2: [SKIP-SM80-GPU] compute_cap={cc_str} (< 8.0); running full Linux x86-64 + PTX codegen gates ===", flush=True)
+        receipt["live_cuda_v34"] = {"status": "SKIPPED_CC_BELOW_80", "compute_cap": cc_str}
 
-    # 3. Full suite sweep (including live test_v49 --require-nvidia-hw + Tracks A-J + TCB + Wheel)
-    suites = [
-        ("test_v49_nvidia_cuda_l4", [sys.executable, "benchmarks/test_v49_nvidia_cuda_l4.py", "--require-nvidia-hw"]),
+    # 3. Full suite sweep (including live test_v49 when sm_80+ + Tracks A-J + TCB + Wheel)
+    suites = []
+    if has_sm80:
+        suites.append(("test_v49_nvidia_cuda_l4", [sys.executable, "benchmarks/test_v49_nvidia_cuda_l4.py", "--require-nvidia-hw"]))
+    suites.extend([
+        ("test_v2_track3_e1_hygiene", [sys.executable, "benchmarks/test_v2_track3.py"]),
         ("test_v72_msvc_soundness", [sys.executable, "benchmarks/test_v72_msvc_and_verifier_soundness.py"]),
         ("test_v74_simd_ml_cuda", [sys.executable, "benchmarks/test_v74_pr17_simd_ml_cuda.py"]),
         ("test_v75_stats_audio", [sys.executable, "benchmarks/test_v75_stdlib_stats_audio.py"]),
@@ -287,7 +300,7 @@ def main() -> None:
         ("test_v84_pcm16_kaldi_fbank", [sys.executable, "benchmarks/test_v84_pcm16_and_kaldi_fbank.py"]),
         ("test_v85_json_num_format", [sys.executable, "benchmarks/test_v85_json_num_format.py"]),
         ("test_gate_teeth", [sys.executable, "benchmarks/test_gate_teeth.py"]),
-    ]
+    ])
 
     print("\n=== STEP 3: FULL LINUX x86-64 + CUDA REGRESSION & BENCHMARK SWEEP ===", flush=True)
     for name, cmd in suites:

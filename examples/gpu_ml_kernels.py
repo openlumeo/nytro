@@ -1,9 +1,9 @@
-"""Track 3 (`T3.3` + `T3.4`): Verified Race-Free GPU Kernels (Apple Metal + NVIDIA Hopper PTX + Lean 4).
+"""Track 3 (`T3.3` + `T3.4`): Verified 1D Thread-Disjoint GPU Kernels (Apple Metal + NVIDIA PTX 8.0 sm_80 + Lean 4).
 
 Compiles the exact same frozen `PyVIR` kernels to:
 - Apple Silicon Metal Shading Language (`.metal`) + compiled `Metal.framework` host binary,
-- NVIDIA Hopper PTX (`.ptx`, `sm_90`, `TensorLean` verification target),
-- Unified Lean 4 thread-disjointness & bounds proof (`.lean`), AND
+- NVIDIA PTX 8.0 (`.ptx`, `sm_80`, forward-compatible with Ada `sm_89` / Hopper `sm_90`),
+- Lean 4 1D thread-disjointness & bounds proof (`.lean`), AND
 - Bounds-elided CPU `.abi3.so` extension (with 400-case VM differential equivalence!).
 """
 
