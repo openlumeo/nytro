@@ -214,8 +214,7 @@ def _verify_parity_on_mod(mod, label: str, is_cuda: bool = False) -> None:
         ut = torch.from_numpy(u_f32).to(device=dev, dtype=torch.bfloat16)
         ot = torch.empty_like(gt)
         if dev == "cuda":
-            with nytro.cuda_stream(torch.cuda.current_stream()):
-                fn(gt, ut, ot)
+            fn(gt, ut, ot)
             torch.cuda.synchronize()
         else:
             fn(gt, ut, ot)
@@ -227,8 +226,7 @@ def _verify_parity_on_mod(mod, label: str, is_cuda: bool = False) -> None:
         wt = torch.from_numpy(w_f32).to(device=dev, dtype=(torch.float32 if w_is_f32 else torch.bfloat16))
         ot = torch.empty_like(xt)
         if dev == "cuda":
-            with nytro.cuda_stream(torch.cuda.current_stream()):
-                fn(xt, wt, ot, np.float32(eps))
+            fn(xt, wt, ot, np.float32(eps))
             torch.cuda.synchronize()
         else:
             fn(xt, wt, ot, np.float32(eps))
@@ -346,15 +344,13 @@ def _run_live_cuda_benchmarks(cu_mod) -> None:
     o_t = torch.empty_like(g_t)
     o_ref = torch.nn.functional.silu(g_t.float()).mul(u_t.float()).to(torch.bfloat16)
 
-    with nytro.cuda_stream(torch.cuda.current_stream()):
-        cu_mod.swiglu_bf16_vec(g_t, u_t, o_t)
+    cu_mod.swiglu_bf16_vec(g_t, u_t, o_t)
     torch.cuda.synchronize()
     max_err = float((o_t.float() - o_ref.float()).abs().max().item())
     assert max_err <= 2e-2, f"Live CUDA SwiGLU BF16 mismatch: {max_err}"
 
     def run_nytro_swiglu_bf16():
-        with nytro.cuda_stream(torch.cuda.current_stream()):
-            cu_mod.swiglu_bf16_vec(g_t, u_t, o_t)
+        cu_mod.swiglu_bf16_vec(g_t, u_t, o_t)
 
     def run_pt_swiglu_bf16():
         torch.nn.functional.silu(g_t).mul_(u_t)
@@ -386,8 +382,7 @@ def _run_live_cuda_benchmarks(cu_mod) -> None:
     g16 = torch.randn(N, device="cuda", dtype=torch.float16)
     u16 = torch.randn(N, device="cuda", dtype=torch.float16)
     o16 = torch.empty_like(g16)
-    with nytro.cuda_stream(torch.cuda.current_stream()):
-        cu_mod.swiglu_f16_vec(g16, u16, o16)
+    cu_mod.swiglu_f16_vec(g16, u16, o16)
     torch.cuda.synchronize()
     o16_ref = (torch.nn.functional.silu(g16.float()) * u16.float()).half()
     err16 = float((o16.float() - o16_ref.float()).abs().max().item())
@@ -402,14 +397,13 @@ def _run_live_cuda_benchmarks(cu_mod) -> None:
     x_bf = torch.randn((M, K), device="cuda", dtype=torch.bfloat16)
     w_bf = torch.ones((K,), device="cuda", dtype=torch.bfloat16)
     y_bf = torch.empty_like(x_bf)
-    with nytro.cuda_stream(torch.cuda.current_stream()):
-        cu_mod.rmsnorm_2d_bf16_vec(x_bf, w_bf, y_bf, 1e-5)
+    cu_mod.rmsnorm_2d_bf16_vec(x_bf, w_bf, y_bf, np.float32(1e-5))
     torch.cuda.synchronize()
     y_ref = (x_bf.float() * torch.rsqrt(x_bf.float().pow(2).mean(-1, keepdim=True) + 1e-5) * w_bf.float()).to(torch.bfloat16)
     err_rms = float((y_bf.float() - y_ref.float()).abs().max().item())
     assert err_rms <= 4e-2, f"Live CUDA RMSNorm BF16 mismatch: {err_rms}"
 
-    ny_rms = bench_gpu(lambda: _call_on_stream(cu_mod.rmsnorm_2d_bf16_vec, x_bf, w_bf, y_bf, 1e-5))
+    ny_rms = bench_gpu(lambda: _call_on_stream(cu_mod.rmsnorm_2d_bf16_vec, x_bf, w_bf, y_bf, np.float32(1e-5)))
     pt_rms = bench_gpu(lambda: (x_bf.float() * torch.rsqrt(x_bf.float().pow(2).mean(-1, keepdim=True) + 1e-5) * w_bf.float()).to(torch.bfloat16))
     bytes_rms = M * K * 2 * 2
     ny_rms_gbs = bytes_rms / (ny_rms * 1e-3) / 1e9
@@ -436,8 +430,7 @@ def _run_live_cuda_benchmarks(cu_mod) -> None:
     p_l = torch.randn((B, V), device="cuda", dtype=torch.float32)
     q_l = torch.randn((B, V), device="cuda", dtype=torch.float32)
     out_l = torch.empty((B,), device="cuda", dtype=torch.float32)
-    with nytro.cuda_stream(torch.cuda.current_stream()):
-        cu_mod.spec_tv_loss_vec(p_l, q_l, out_l)
+    cu_mod.spec_tv_loss_vec(p_l, q_l, out_l)
     torch.cuda.synchronize()
     ref_l = 0.5 * (torch.softmax(p_l, dim=-1) - torch.softmax(q_l, dim=-1)).abs().sum(dim=-1)
     err_tv = float((out_l - ref_l).abs().max().item())
@@ -451,10 +444,7 @@ def _run_live_cuda_benchmarks(cu_mod) -> None:
 
 
 def _call_on_stream(fn, *args):
-    import torch
-
-    with nytro.cuda_stream(torch.cuda.current_stream()):
-        fn(*args)
+    fn(*args)
 
 
 def main() -> None:
