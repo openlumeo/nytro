@@ -4374,10 +4374,16 @@ fn msl_elem(e: ElemTy) -> &'static str {
     match e {
         ElemTy::F64 | ElemTy::F32 => "float",
         ElemTy::F16 => "half",
+        ElemTy::BF16 => "ushort",
         ElemTy::I64 => "long",
         ElemTy::I32 => "int",
+        ElemTy::I16 => "short",
         ElemTy::I8 => "char",
+        ElemTy::U64 => "ulong",
+        ElemTy::U32 => "uint",
+        ElemTy::U16 => "ushort",
         ElemTy::U8 => "uchar",
+        ElemTy::Bool => "bool",
     }
 }
 
@@ -4385,9 +4391,14 @@ fn msl_scalar(t: Ty) -> &'static str {
     match t {
         Ty::F64 | Ty::F32 => "float",
         Ty::F16 => "half",
+        Ty::BF16 => "ushort",
         Ty::I64 => "long",
         Ty::I32 => "int",
+        Ty::I16 => "short",
         Ty::I8 => "char",
+        Ty::U64 => "ulong",
+        Ty::U32 => "uint",
+        Ty::U16 => "ushort",
         Ty::U8 => "uchar",
         Ty::Bool => "bool",
         _ => "long",
@@ -4399,10 +4410,16 @@ fn elem_to_ty_m(e: ElemTy) -> Ty {
         ElemTy::F64 => Ty::F64,
         ElemTy::F32 => Ty::F32,
         ElemTy::F16 => Ty::F16,
+        ElemTy::BF16 => Ty::BF16,
         ElemTy::I64 => Ty::I64,
         ElemTy::I32 => Ty::I32,
+        ElemTy::I16 => Ty::I16,
         ElemTy::I8 => Ty::I8,
+        ElemTy::U64 => Ty::U64,
+        ElemTy::U32 => Ty::U32,
+        ElemTy::U16 => Ty::U16,
         ElemTy::U8 => Ty::U8,
+        ElemTy::Bool => Ty::Bool,
     }
 }
 
@@ -6279,7 +6296,19 @@ fn build_c_sig_and_fwd(func: &Function) -> (String, String) {
                 fwds.push(format!("_pyr_d1_{pn}"));
                 fwds.push(format!("_pyr_d2_{pn}"));
             }
-            Ty::I64 | Ty::I32 | Ty::I8 | Ty::F64 | Ty::F32 | Ty::F16 | Ty::U8 | Ty::Bool => {
+            Ty::I64
+            | Ty::I32
+            | Ty::I16
+            | Ty::I8
+            | Ty::F64
+            | Ty::F32
+            | Ty::F16
+            | Ty::BF16
+            | Ty::U64
+            | Ty::U32
+            | Ty::U16
+            | Ty::U8
+            | Ty::Bool => {
                 decls.push(format!("{} {pn}", c_scalar(p.ty)));
                 fwds.push(pn);
             }
@@ -6325,8 +6354,9 @@ fn emit_msl_cut_cross_entropy_fwd(out: &mut String, func: &Function) {
          \x20   const bool full_t = (bt + 32 <= N);\n\
          \x20   const ulong my_t = bt + (ulong)_lid;\n\
          \x20   const long my_tgt = (_lid < 32 && my_t < N) ? T[my_t] : _p.ignore_index;\n\
-         \x20   float m_t = -INFINITY;\n\
-         \x20   float s_t = 0.0f;\n\
+         \x20   const bool has_tgt = (my_tgt != _p.ignore_index && my_tgt >= 0 && (ulong)my_tgt < V);\n\
+         \x20   float m_oth = -INFINITY;\n\
+         \x20   float s_oth = 0.0f;\n\
          \x20   float z_tgt_t = 0.0f;\n\
          \x20   for (ulong bv = 0; bv < V; bv += 32) {{\n\
          \x20       const bool full_v = (bv + 32 <= V);\n\
@@ -6372,20 +6402,30 @@ fn emit_msl_cut_cross_entropy_fwd(out: &mut String, func: &Function) {
          \x20       if (_lid < 32 && my_t < N && my_tgt != _p.ignore_index) {{\n\
          \x20           const ulong v_cnt = (bv + 32 <= V) ? 32 : (V - bv);\n\
          \x20           const uint row_off = _lid * 32;\n\
-         \x20           float m_blk = Hs[row_off];\n\
-         \x20           for (ulong j = 1; j < v_cnt; j++) m_blk = max(m_blk, Hs[row_off + (uint)j]);\n\
-         \x20           float s_blk = 0.0f;\n\
+         \x20           float m_blk = -INFINITY;\n\
+         \x20           bool blk_has_oth = false;\n\
          \x20           for (ulong j = 0; j < v_cnt; j++) {{\n\
          \x20               float zv = Hs[row_off + (uint)j];\n\
-         \x20               if ((long)(bv + j) == my_tgt) z_tgt_t = zv;\n\
-         \x20               s_blk += exp(zv - m_blk);\n\
+         \x20               if (has_tgt && (long)(bv + j) == my_tgt) {{\n\
+         \x20                   z_tgt_t = zv;\n\
+         \x20               }} else {{\n\
+         \x20                   m_blk = blk_has_oth ? max(m_blk, zv) : zv;\n\
+         \x20                   blk_has_oth = true;\n\
+         \x20               }}\n\
          \x20           }}\n\
-         \x20           if (s_t == 0.0f) {{\n\
-         \x20               m_t = m_blk; s_t = s_blk;\n\
-         \x20           }} else {{\n\
-         \x20               float mn = max(m_t, m_blk);\n\
-         \x20               s_t = s_t * exp(m_t - mn) + s_blk * exp(m_blk - mn);\n\
-         \x20               m_t = mn;\n\
+         \x20           if (blk_has_oth) {{\n\
+         \x20               float s_blk = 0.0f;\n\
+         \x20               for (ulong j = 0; j < v_cnt; j++) {{\n\
+         \x20                   if (has_tgt && (long)(bv + j) == my_tgt) continue;\n\
+         \x20                   s_blk += exp(Hs[row_off + (uint)j] - m_blk);\n\
+         \x20               }}\n\
+         \x20               if (s_oth == 0.0f) {{\n\
+         \x20                   m_oth = m_blk; s_oth = s_blk;\n\
+         \x20               }} else {{\n\
+         \x20                   float mn = max(m_oth, m_blk);\n\
+         \x20                   s_oth = s_oth * exp(m_oth - mn) + s_blk * exp(m_blk - mn);\n\
+         \x20                   m_oth = mn;\n\
+         \x20               }}\n\
          \x20           }}\n\
          \x20       }}\n\
          \x20       threadgroup_barrier(mem_flags::mem_threadgroup);\n\
@@ -6394,10 +6434,32 @@ fn emit_msl_cut_cross_entropy_fwd(out: &mut String, func: &Function) {
          \x20       if (my_tgt == _p.ignore_index) {{\n\
          \x20           lse[my_t] = 0.0f;\n\
          \x20           losses[my_t] = 0.0f;\n\
+         \x20       }} else if (has_tgt) {{\n\
+         \x20           if (s_oth <= 0.0f) {{\n\
+         \x20               losses[my_t] = 0.0f;\n\
+         \x20               lse[my_t] = z_tgt_t;\n\
+         \x20           }} else {{\n\
+         \x20               float lse_oth = m_oth + log(s_oth);\n\
+         \x20               float x = lse_oth - z_tgt_t;\n\
+         \x20               float loss_val;\n\
+         \x20               if (x > 0.0f) {{\n\
+         \x20                   float u = exp(-x);\n\
+         \x20                   float y = 1.0f + u;\n\
+         \x20                   float dm = y - 1.0f;\n\
+         \x20                   float l1p = (dm <= 0.0f) ? u : (log(y) * (u / dm));\n\
+         \x20                   loss_val = x + l1p;\n\
+         \x20               }} else {{\n\
+         \x20                   float u = exp(x);\n\
+         \x20                   float y = 1.0f + u;\n\
+         \x20                   float dm = y - 1.0f;\n\
+         \x20                   loss_val = (dm <= 0.0f) ? u : (log(y) * (u / dm));\n\
+         \x20               }}\n\
+         \x20               losses[my_t] = loss_val;\n\
+         \x20               lse[my_t] = z_tgt_t + loss_val;\n\
+         \x20           }}\n\
          \x20       }} else {{\n\
-         \x20           float lse_val = m_t + log(s_t);\n\
-         \x20           lse[my_t] = lse_val;\n\
-         \x20           losses[my_t] = (my_tgt >= 0 && (ulong)my_tgt < V) ? (lse_val - z_tgt_t) : 0.0f;\n\
+         \x20           lse[my_t] = (s_oth > 0.0f) ? (m_oth + log(s_oth)) : 0.0f;\n\
+         \x20           losses[my_t] = 0.0f;\n\
          \x20       }}\n\
          \x20   }}\n\
          }}\n"
@@ -6444,15 +6506,24 @@ fn emit_msl_cut_cross_entropy_bwd_dh(out: &mut String, func: &Function) {
          \x20       const ulong D4 = D >> 2;\n\
          \x20       float4 reg_dh[8];\n\
          \x20       for (int c = 0; c < 8; c++) reg_dh[c] = float4(0.0f);\n\
+         \x20       float p_oth_sum = 0.0f;\n\
          \x20       for (ulong v = 0; v < V; v++) {{\n\
+         \x20           if ((long)v == tgt) continue;\n\
          \x20           device const float4 *W4 = (device const float4 *)(W + v * _p.w_cols);\n\
          \x20           float acc = 0.0f;\n\
          \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) acc += dot(H4[k], W4[k]);\n\
          \x20           float zv = simd_sum(acc);\n\
-         \x20           float p = exp(min(zv - lse_t, 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float p = exp(min(zv - lse_t, 0.0f));\n\
+         \x20           p_oth_sum += p;\n\
          \x20           float g = dl * p;\n\
          \x20           int c = 0;\n\
          \x20           for (ulong k = (ulong)_lane; k < D4; k += 32, c++) reg_dh[c] = fma(float4(g), W4[k], reg_dh[c]);\n\
+         \x20       }}\n\
+         \x20       {{\n\
+         \x20           device const float4 *W4t = (device const float4 *)(W + (ulong)tgt * _p.w_cols);\n\
+         \x20           float g_tgt = -dl * p_oth_sum;\n\
+         \x20           int c = 0;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32, c++) reg_dh[c] = fma(float4(g_tgt), W4t[k], reg_dh[c]);\n\
          \x20       }}\n\
          \x20       int c = 0;\n\
          \x20       for (ulong k = (ulong)_lane; k < D4; k += 32, c++) dH4[k] = reg_dh[c];\n\
@@ -6461,25 +6532,41 @@ fn emit_msl_cut_cross_entropy_bwd_dh(out: &mut String, func: &Function) {
          \x20       device float4 *dH4 = (device float4 *)dHt;\n\
          \x20       const ulong D4 = D >> 2;\n\
          \x20       for (ulong k = (ulong)_lane; k < D4; k += 32) dH4[k] = float4(0.0f);\n\
+         \x20       float p_oth_sum = 0.0f;\n\
          \x20       for (ulong v = 0; v < V; v++) {{\n\
+         \x20           if ((long)v == tgt) continue;\n\
          \x20           device const float4 *W4 = (device const float4 *)(W + v * _p.w_cols);\n\
          \x20           float acc = 0.0f;\n\
          \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) acc += dot(H4[k], W4[k]);\n\
          \x20           float zv = simd_sum(acc);\n\
-         \x20           float p = exp(min(zv - lse_t, 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float p = exp(min(zv - lse_t, 0.0f));\n\
+         \x20           p_oth_sum += p;\n\
          \x20           float g = dl * p;\n\
          \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) dH4[k] = fma(float4(g), W4[k], dH4[k]);\n\
          \x20       }}\n\
+         \x20       {{\n\
+         \x20           device const float4 *W4t = (device const float4 *)(W + (ulong)tgt * _p.w_cols);\n\
+         \x20           float g_tgt = -dl * p_oth_sum;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D4; k += 32) dH4[k] = fma(float4(g_tgt), W4t[k], dH4[k]);\n\
+         \x20       }}\n\
          \x20   }} else {{\n\
          \x20       for (ulong k = (ulong)_lane; k < D; k += 32) dHt[k] = 0.0f;\n\
+         \x20       float p_oth_sum = 0.0f;\n\
          \x20       for (ulong v = 0; v < V; v++) {{\n\
+         \x20           if ((long)v == tgt) continue;\n\
          \x20           device const float *Wv = W + v * _p.w_cols;\n\
          \x20           float acc = 0.0f;\n\
          \x20           for (ulong k = (ulong)_lane; k < D; k += 32) acc = fma(Ht[k], Wv[k], acc);\n\
          \x20           float zv = simd_sum(acc);\n\
-         \x20           float p = exp(min(zv - lse_t, 0.0f)) - ((long)v == tgt ? 1.0f : 0.0f);\n\
+         \x20           float p = exp(min(zv - lse_t, 0.0f));\n\
+         \x20           p_oth_sum += p;\n\
          \x20           float g = dl * p;\n\
          \x20           for (ulong k = (ulong)_lane; k < D; k += 32) dHt[k] = fma(g, Wv[k], dHt[k]);\n\
+         \x20       }}\n\
+         \x20       {{\n\
+         \x20           device const float *Wvt = W + (ulong)tgt * _p.w_cols;\n\
+         \x20           float g_tgt = -dl * p_oth_sum;\n\
+         \x20           for (ulong k = (ulong)_lane; k < D; k += 32) dHt[k] = fma(g_tgt, Wvt[k], dHt[k]);\n\
          \x20       }}\n\
          \x20   }}\n\
          }}\n"

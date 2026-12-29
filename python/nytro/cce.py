@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
 import nytro
-from nytro.torch_bridge import RegisteredOpSpec, register_custom_op, verify_module_manifest
+from nytro.torch_bridge import RegisteredOpSpec, register_custom_op, sync_cuda_stream, verify_module_manifest
 
 _VERIFIED_CCE_SRC = '''"""Self-contained Nytro formally verified Cut Cross-Entropy kernels (fwd + bwd)."""
 from nytro import (
@@ -83,29 +83,63 @@ def cut_cross_entropy_fwd_f32(
             losses[t] = f32(0.0)
             lse[t] = f32(0.0)
         else:
-            z0: f32 = f32(0.0)
-            for k in range(0, d):
-                z0 += hidden[t, k] * weight[0, k]
-            m: f32 = z0
-            s: f32 = f32(1.0)
-            z_tgt: f32 = z0
-            for v in range(1, v_size):
+            has_tgt: i64 = 0
+            if tgt >= 0 and tgt < v_size:
+                has_tgt = 1
+            has_oth: i64 = 0
+            m_oth: f32 = f32(0.0)
+            s_oth: f32 = f32(1.0)
+            z_tgt: f32 = f32(0.0)
+            for v in range(0, v_size):
                 zv: f32 = f32(0.0)
                 for k in range(0, d):
                     zv += hidden[t, k] * weight[v, k]
-                if v == tgt:
+                if has_tgt == 1 and v == tgt:
                     z_tgt = zv
-                m_new: f32 = max(m, zv)
-                alpha: f32 = exp(m - m_new)
-                p: f32 = exp(zv - m_new)
-                s = s * alpha + p
-                m = m_new
-            lse_t: f32 = m + log(s)
-            lse[t] = lse_t
-            if tgt >= 0 and tgt < v_size:
-                losses[t] = lse_t - z_tgt
+                else:
+                    if has_oth == 0:
+                        m_oth = zv
+                        s_oth = f32(1.0)
+                        has_oth = 1
+                    else:
+                        m_new: f32 = max(m_oth, zv)
+                        alpha: f32 = exp(m_oth - m_new)
+                        p: f32 = exp(zv - m_new)
+                        s_oth = s_oth * alpha + p
+                        m_oth = m_new
+            if has_tgt == 1:
+                if has_oth == 0:
+                    losses[t] = f32(0.0)
+                    lse[t] = z_tgt
+                else:
+                    lse_oth: f32 = m_oth + log(s_oth)
+                    dx: f32 = lse_oth - z_tgt
+                    loss_val: f32 = f32(0.0)
+                    if dx > f32(0.0):
+                        neg_dx: f32 = -dx
+                        u_hi: f32 = exp(neg_dx)
+                        y_hi: f32 = f32(1.0) + u_hi
+                        dm_hi: f32 = y_hi - f32(1.0)
+                        if dm_hi <= f32(0.0):
+                            loss_val = dx + u_hi
+                        else:
+                            loss_val = dx + log(y_hi) * (u_hi / dm_hi)
+                    else:
+                        u_lo: f32 = exp(dx)
+                        y_lo: f32 = f32(1.0) + u_lo
+                        dm_lo: f32 = y_lo - f32(1.0)
+                        if dm_lo <= f32(0.0):
+                            loss_val = u_lo
+                        else:
+                            loss_val = log(y_lo) * (u_lo / dm_lo)
+                    losses[t] = loss_val
+                    lse[t] = z_tgt + loss_val
             else:
                 losses[t] = f32(0.0)
+                if has_oth == 1:
+                    lse[t] = m_oth + log(s_oth)
+                else:
+                    lse[t] = f32(0.0)
     return n
 
 
@@ -146,17 +180,21 @@ def cut_cross_entropy_bwd_dh_f32(
         dl: f32 = dloss[t]
         if tgt != ignore_index and tgt >= 0 and tgt < v_size:
             lse_t: f32 = lse[t]
+            p_oth_sum: f32 = f32(0.0)
             for v in range(0, v_size):
-                zv: f32 = f32(0.0)
-                for k in range(0, d):
-                    zv += hidden[t, k] * weight[v, k]
-                diff: f32 = min(zv - lse_t, f32(0.0))
-                p: f32 = exp(diff)
-                if v == tgt:
-                    p = p - f32(1.0)
-                g: f32 = dl * p
-                for k in range(0, d):
-                    d_hidden[t, k] = d_hidden[t, k] + g * weight[v, k]
+                if v != tgt:
+                    zv: f32 = f32(0.0)
+                    for k in range(0, d):
+                        zv += hidden[t, k] * weight[v, k]
+                    diff: f32 = min(zv - lse_t, f32(0.0))
+                    p: f32 = exp(diff)
+                    p_oth_sum = p_oth_sum + p
+                    g: f32 = dl * p
+                    for k in range(0, d):
+                        d_hidden[t, k] = d_hidden[t, k] + g * weight[v, k]
+            g_tgt: f32 = (-dl) * p_oth_sum
+            for k in range(0, d):
+                d_hidden[t, k] = d_hidden[t, k] + g_tgt * weight[tgt, k]
     return n
 
 
@@ -207,6 +245,69 @@ def cut_cross_entropy_bwd_dw_f32(
                 for k in range(0, d):
                     d_weight[v, k] = d_weight[v, k] + g * hidden[t, k]
     return v_size
+
+
+@verified
+def cut_cross_entropy_bwd_dw_tgt_kahan_f32(
+    hidden: Slice2D[f32],
+    weight: Slice2D[f32],
+    targets: Slice[i64],
+    lse: Slice[f32],
+    losses: Slice[f32],
+    dloss: Slice[f32],
+    d_weight: MutSlice2D[f32],
+    ignore_index: i64,
+) -> i64:
+    requires(rows(hidden) >= 1)
+    requires(cols(hidden) >= 1)
+    requires(rows(weight) >= 1)
+    requires(cols(weight) == cols(hidden))
+    requires(len(targets) == rows(hidden))
+    requires(len(lse) == rows(hidden))
+    requires(len(losses) == rows(hidden))
+    requires(len(dloss) == rows(hidden))
+    requires(rows(d_weight) == rows(weight))
+    requires(cols(d_weight) == cols(weight))
+    requires(finite(hidden))
+    requires(finite(weight))
+    requires(finite(lse))
+    requires(finite(losses))
+    requires(finite(dloss))
+    requires(finite(d_weight))
+    ensures(result >= 1)
+    ensures(finite(d_weight))
+
+    n: i64 = rows(hidden)
+    d: i64 = cols(hidden)
+    v_size: i64 = rows(weight)
+    for t in range(0, n):
+        tgt: i64 = targets[t]
+        if tgt != ignore_index and tgt >= 0 and tgt < v_size:
+            loss_t: f32 = losses[t]
+            if loss_t >= f32(0.0):
+                zv: f32 = f32(0.0)
+                for k in range(0, d):
+                    zv += hidden[t, k] * weight[tgt, k]
+                diff_naive: f32 = min(zv - lse[t], f32(0.0))
+                p_naive: f32 = exp(diff_naive) - f32(1.0)
+                neg_loss: f32 = min(-loss_t, f32(0.0))
+                u: f32 = exp(neg_loss)
+                p_exact: f32 = f32(0.0)
+                if u >= f32(1.0):
+                    p_exact = neg_loss
+                else:
+                    if loss_t < f32(0.7):
+                        lu: f32 = log(u)
+                        if lu < f32(0.0):
+                            p_exact = (u - f32(1.0)) * (neg_loss / lu)
+                        else:
+                            p_exact = neg_loss
+                    else:
+                        p_exact = u - f32(1.0)
+                delta_g: f32 = dloss[t] * (p_exact - p_naive)
+                for k in range(0, d):
+                    d_weight[tgt, k] = d_weight[tgt, k] + delta_g * hidden[t, k]
+    return n
 '''
 
 _CCE_MODS: Dict[str, Tuple[Any, str, str, str]] = {}
@@ -405,6 +506,7 @@ def cut_cross_entropy_backward(
     lse: Any,
     dloss: Any,
     *,
+    losses: Optional[Any] = None,
     ignore_index: int = -100,
     backend: str = "auto",
 ) -> Tuple[Any, Any]:
@@ -429,6 +531,11 @@ def cut_cross_entropy_backward(
     mod = get_cce_module(backend)
     mod.cut_cross_entropy_bwd_dh_f32(h2d, w_arr, t1d, lse1d, dl1d, d_hidden, int(ignore_index))
     mod.cut_cross_entropy_bwd_dw_f32(h2d, w_arr, t1d, lse1d, dl1d, d_weight, int(ignore_index))
+    if losses is not None and hasattr(mod, "cut_cross_entropy_bwd_dw_tgt_kahan_f32"):
+        loss1d = np.ascontiguousarray(losses, dtype=np.float32).reshape(-1)
+        mod.cut_cross_entropy_bwd_dw_tgt_kahan_f32(
+            h2d, w_arr, t1d, lse1d, loss1d, dl1d, d_weight, int(ignore_index)
+        )
     return d_hidden.reshape(orig_h_shape), d_weight
 
 
@@ -442,7 +549,9 @@ def _ensure_torch_cce_ops(backend: str = "auto") -> Tuple[str, RegisteredOpSpec,
     import torch  # type: ignore
 
     mod, cert, pyvir, _resolved = _build_or_load_cce(backend)
-    ns = f"nytro_cce_{backend}"
+    pyvir_prefix = mod.__nytro_manifest__()["pyvir_sha256"][:12]
+    # Version namespace & op names with PyVIR SHA-256 prefix (eliminates stale Inductor disk caches!)
+    ns = f"nytro_cce_{backend}_{pyvir_prefix}"
 
     def _as_contig(t: Any) -> Any:
         if hasattr(t, "detach"):
@@ -455,6 +564,7 @@ def _ensure_torch_cce_ops(backend: str = "auto") -> Tuple[str, RegisteredOpSpec,
         weight: Any,
         targets: Any,
         lse: Any,
+        losses: Any,
         ignore_index: int,
     ) -> Tuple[Any, Any]:
         dl = _as_contig(grad_losses).to(dtype=torch.float32)
@@ -462,10 +572,28 @@ def _ensure_torch_cce_ops(backend: str = "auto") -> Tuple[str, RegisteredOpSpec,
         wc = _as_contig(weight).to(dtype=torch.float32)
         tc = _as_contig(targets).to(dtype=torch.int64)
         lc = _as_contig(lse).to(dtype=torch.float32)
+        lossc = _as_contig(losses).to(dtype=torch.float32)
         dh = torch.zeros_like(hc)
         dw = torch.zeros_like(wc)
+        sync_cuda_stream(mod, hc, wc, tc, lc, dl, dh, dw, torch_mod=torch)
         mod.cut_cross_entropy_bwd_dh_f32(hc, wc, tc, lc, dl, dh, int(ignore_index))
         mod.cut_cross_entropy_bwd_dw_f32(hc, wc, tc, lc, dl, dw, int(ignore_index))
+        if not getattr(hc, "is_cuda", False) and hasattr(mod, "cut_cross_entropy_bwd_dw_tgt_kahan_f32"):
+            mod.cut_cross_entropy_bwd_dw_tgt_kahan_f32(
+                hc, wc, tc, lc, lossc, dl, dw, int(ignore_index)
+            )
+        elif getattr(hc, "is_cuda", False):
+            valid = (tc != int(ignore_index)) & (tc >= 0) & (tc < wc.shape[0]) & (lossc >= 0.0)
+            if bool(valid.any()):
+                v_idx = torch.nonzero(valid, as_tuple=False).squeeze(-1)
+                v_tgt = tc.index_select(0, v_idx)
+                v_h = hc.index_select(0, v_idx)
+                v_w = wc.index_select(0, v_tgt)
+                v_z = (v_h * v_w).sum(dim=-1)
+                p_naive = torch.exp((v_z - lc.index_select(0, v_idx)).clamp_max(0.0)) - 1.0
+                p_exact = torch.expm1(-lossc.index_select(0, v_idx))
+                delta_g = dl.index_select(0, v_idx) * (p_exact - p_naive)
+                dw.index_add_(0, v_tgt, v_h * delta_g.unsqueeze(-1))
         return dh.to(dtype=hidden.dtype), dw.to(dtype=weight.dtype)
 
     def cce_bwd_fake(
@@ -474,19 +602,20 @@ def _ensure_torch_cce_ops(backend: str = "auto") -> Tuple[str, RegisteredOpSpec,
         weight: Any,
         targets: Any,
         lse: Any,
+        losses: Any,
         ignore_index: int,
     ) -> Tuple[Any, Any]:
-        del grad_losses, targets, lse, ignore_index
+        del grad_losses, targets, lse, losses, ignore_index
         return torch.empty_like(hidden), torch.empty_like(weight)
 
     bwd_spec = register_custom_op(
-        f"{ns}::cut_cross_entropy_bwd",
+        f"{ns}::cut_cross_entropy_bwd_{pyvir_prefix}",
         mod,
         cce_bwd_kernel,
         fake_impl=cce_bwd_fake,
         schema=(
             "(Tensor grad_losses, Tensor hidden, Tensor weight, Tensor targets, "
-            "Tensor lse, int ignore_index) -> (Tensor, Tensor)"
+            "Tensor lse, Tensor losses, int ignore_index) -> (Tensor, Tensor)"
         ),
         cert_path=cert,
         pyvir_path=pyvir,
@@ -501,6 +630,7 @@ def _ensure_torch_cce_ops(backend: str = "auto") -> Tuple[str, RegisteredOpSpec,
         tc = _as_contig(targets).to(dtype=torch.int64)
         losses = torch.empty((hc.shape[0],), dtype=torch.float32, device=hc.device)
         lse = torch.empty((hc.shape[0],), dtype=torch.float32, device=hc.device)
+        sync_cuda_stream(mod, hc, wc, tc, losses, lse, torch_mod=torch)
         mod.cut_cross_entropy_fwd_f32(hc, wc, tc, losses, lse, int(ignore_index))
         return losses.to(dtype=hidden.dtype), lse
 
@@ -515,18 +645,18 @@ def _ensure_torch_cce_ops(backend: str = "auto") -> Tuple[str, RegisteredOpSpec,
 
     def cce_setup(ctx: Any, inputs: Tuple[Any, ...], output: Tuple[Any, Any]) -> None:
         hidden, weight, targets, ignore_index = inputs
-        _losses, lse = output
+        losses, lse = output
         ctx.ignore_index = int(ignore_index)
-        ctx.save_for_backward(hidden, weight, targets, lse)
+        ctx.save_for_backward(hidden, weight, targets, lse, losses)
 
     def cce_bwd(ctx: Any, grad_losses: Any, _grad_lse: Any) -> Tuple[Any, Any, None, None]:
-        hidden, weight, targets, lse = ctx.saved_tensors
+        hidden, weight, targets, lse, losses = ctx.saved_tensors
         dl = torch.zeros_like(lse, dtype=hidden.dtype) if grad_losses is None else grad_losses
-        dh, dw = bwd_spec.op_callable(dl, hidden, weight, targets, lse, int(ctx.ignore_index))
+        dh, dw = bwd_spec.op_callable(dl, hidden, weight, targets, lse, losses, int(ctx.ignore_index))
         return dh, dw, None, None
 
     fwd_spec = register_custom_op(
-        f"{ns}::cut_cross_entropy_fwd",
+        f"{ns}::cut_cross_entropy_fwd_{pyvir_prefix}",
         mod,
         cce_fwd_kernel,
         fake_impl=cce_fwd_fake,
@@ -561,12 +691,11 @@ def cut_cross_entropy_loss(
 
     import torch  # type: ignore
 
-    ns, _fwd_spec, _bwd_spec = _ensure_torch_cce_ops(backend)
+    _ns, fwd_spec, _bwd_spec = _ensure_torch_cce_ops(backend)
     orig_t_shape = targets.shape
     h2d = hidden.reshape(-1, hidden.shape[-1])
     t1d = targets.reshape(-1)
-    op = getattr(torch.ops, ns).cut_cross_entropy_fwd
-    losses, _lse = op(h2d, weight, t1d, int(ignore_index))
+    losses, _lse = fwd_spec.op_callable(h2d, weight, t1d, int(ignore_index))
 
     if reduction == "none":
         return losses.reshape(orig_t_shape)

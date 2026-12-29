@@ -107,6 +107,12 @@ fn emit_c_abi3_shim_all(
     let _ = writeln!(&mut out, "#include <stddef.h>");
     let _ = writeln!(&mut out, "#include <stdbool.h>");
     let _ = writeln!(&mut out, "#include <string.h>");
+    let _ = writeln!(&mut out, "#include <math.h>");
+    let _ = writeln!(
+        &mut out,
+        "#define PYR_ACCEPT_CUDA_DLPACK {}",
+        if embedded_cuda_c.is_some() { 1 } else { 0 }
+    );
     let _ = writeln!(
         &mut out,
         "#ifdef _WIN32\n\
@@ -254,6 +260,26 @@ fn emit_c_abi3_shim_all(
                  _bad |= (uint64_t)((_u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL);\n\
              }}\n\
              return _bad != 0ULL;\n\
+         }}\n\
+         static inline int pyr_any_nonfinite_f16(const void *ptr, int64_t n) {{\n\
+             const uint8_t *_bp = (const uint8_t *)ptr;\n\
+             uint32_t _bad = 0U;\n\
+             for (int64_t _i = 0; _i < n; _i++) {{\n\
+                 uint16_t _u = 0U;\n\
+                 memcpy(&_u, _bp + (size_t)_i * 2U, sizeof(_u));\n\
+                 _bad |= (uint32_t)((_u & 0x7C00U) == 0x7C00U);\n\
+             }}\n\
+             return _bad != 0U;\n\
+         }}\n\
+         static inline int pyr_any_nonfinite_bf16(const void *ptr, int64_t n) {{\n\
+             const uint8_t *_bp = (const uint8_t *)ptr;\n\
+             uint32_t _bad = 0U;\n\
+             for (int64_t _i = 0; _i < n; _i++) {{\n\
+                 uint16_t _u = 0U;\n\
+                 memcpy(&_u, _bp + (size_t)_i * 2U, sizeof(_u));\n\
+                 _bad |= (uint32_t)((_u & 0x7F80U) == 0x7F80U);\n\
+             }}\n\
+             return _bad != 0U;\n\
          }}"
     );
     let _ = writeln!(
@@ -295,6 +321,36 @@ fn emit_c_abi3_shim_all(
          }}\n\
          static inline float pyr_f16_to_f32(pyr_f16_t h) {{ return pyr_abi_f16_bits_to_f32(h); }}\n\
          static inline pyr_f16_t pyr_f32_to_f16(float x) {{ return pyr_abi_f32_to_f16_bits(x); }}\n\
+         #endif\n\
+         #ifndef PYR_BF16_HELPERS_DEFINED\n\
+         #define PYR_BF16_HELPERS_DEFINED 1\n\
+         typedef uint16_t pyr_bf16_t;\n\
+         static inline float pyr_bf16_to_f32(pyr_bf16_t b) {{\n\
+             uint32_t u = ((uint32_t)b) << 16;\n\
+             float f = 0.0f;\n\
+             memcpy(&f, &u, sizeof(f));\n\
+             return f;\n\
+         }}\n\
+         static inline pyr_bf16_t pyr_f32_to_bf16(float x) {{\n\
+             uint32_t u = 0U;\n\
+             memcpy(&u, &x, sizeof(u));\n\
+             if ((u & 0x7F800000U) == 0x7F800000U && (u & 0x007FFFFFU) != 0U) {{\n\
+                 return (uint16_t)((u >> 16) | 0x0040U);\n\
+             }}\n\
+             uint32_t lsb = (u >> 16) & 1U;\n\
+             uint32_t bias = 0x7FFFU + lsb;\n\
+             return (uint16_t)((u + bias) >> 16);\n\
+         }}\n\
+         static inline uint32_t pyr_f32_to_u32(float x) {{\n\
+             uint32_t u = 0U;\n\
+             memcpy(&u, &x, sizeof(u));\n\
+             return u;\n\
+         }}\n\
+         static inline float pyr_u32_to_f32(uint32_t u) {{\n\
+             float f = 0.0f;\n\
+             memcpy(&f, &u, sizeof(f));\n\
+             return f;\n\
+         }}\n\
          #endif"
     );
     let _ = writeln!(&mut out);
@@ -352,7 +408,7 @@ fn emit_c_abi3_shim_all(
          typedef struct {{\n\
          \x20   void *ptr; int64_t len; int64_t rows; int64_t cols; int64_t d0; int64_t d1; int64_t d2; uintptr_t blo; size_t blen;\n\
          \x20   int kind; /* 0=none, 1=pybuf, 2=dlpack, 3=arrow */\n\
-         \x20   int got_borrow; uint8_t is_mut;\n\
+         \x20   int got_borrow; uint8_t is_mut; uint8_t is_device;\n\
          \x20   Py_buffer view; PyObject *owned_cap;\n\
          }} PyrSliceHandle;\n\n\
          static inline int nytro_match_fmt(const char *fmt, int expect_kind) {{\n\
@@ -365,7 +421,39 @@ fn emit_c_abi3_shim_all(
          \x20   if (expect_kind == 3) return fmt[0] == 'f';\n\
          \x20   if (expect_kind == 4) return fmt[0] == 'i' || fmt[0] == 'l';\n\
          \x20   if (expect_kind == 5) return fmt[0] == 'e';\n\
-         \x20   return fmt[0] == 'b';\n\
+         \x20   if (expect_kind == 6) return fmt[0] == 'b';\n\
+         \x20   if (expect_kind == 7) return fmt[0] == 'h';\n\
+         \x20   if (expect_kind == 8) return fmt[0] == 'H';\n\
+         \x20   if (expect_kind == 9) return fmt[0] == 'I' || fmt[0] == 'L';\n\
+         \x20   if (expect_kind == 10) return fmt[0] == 'Q' || fmt[0] == 'L';\n\
+         \x20   if (expect_kind == 11) return fmt[0] == 'E';\n\
+         \x20   if (expect_kind == 12) return fmt[0] == '?';\n\
+         \x20   return 0;\n\
+         }}\n\n\
+         static inline int nytro_match_dlpack_dtype(PyrDLDataType dt, int expect_kind) {{\n\
+         \x20   if (dt.lanes != 1) return 0;\n\
+         \x20   return (\n\
+         \x20       (expect_kind == 0 && dt.code == 2 && dt.bits == 64) ||\n\
+         \x20       (expect_kind == 1 && dt.code == 0 && dt.bits == 64) ||\n\
+         \x20       (expect_kind == 2 && dt.code == 1 && dt.bits == 8) ||\n\
+         \x20       (expect_kind == 3 && dt.code == 2 && dt.bits == 32) ||\n\
+         \x20       (expect_kind == 4 && dt.code == 0 && dt.bits == 32) ||\n\
+         \x20       (expect_kind == 5 && dt.code == 2 && dt.bits == 16) ||\n\
+         \x20       (expect_kind == 6 && dt.code == 0 && dt.bits == 8) ||\n\
+         \x20       (expect_kind == 7 && dt.code == 0 && dt.bits == 16) ||\n\
+         \x20       (expect_kind == 8 && dt.code == 1 && dt.bits == 16) ||\n\
+         \x20       (expect_kind == 9 && dt.code == 1 && dt.bits == 32) ||\n\
+         \x20       (expect_kind == 10 && dt.code == 1 && dt.bits == 64) ||\n\
+         \x20       (expect_kind == 11 && dt.code == 4 && dt.bits == 16) ||\n\
+         \x20       (expect_kind == 12 && dt.code == 6 && dt.bits == 8)\n\
+         \x20   );\n\
+         }}\n\n\
+         static inline int nytro_dlpack_dev_ok(int32_t dev_type) {{\n\
+         \x20   if (dev_type == 1) return 1;\n\
+         #if PYR_ACCEPT_CUDA_DLPACK\n\
+         \x20   if (dev_type == 2) return 1;\n\
+         #endif\n\
+         \x20   return 0;\n\
          }}\n\n\
          static inline int pyr_attest_match_bounds(const void *ptr, int64_t len, int64_t lo, int64_t hi);\n\
          static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind);\n\n\
@@ -374,14 +462,16 @@ fn emit_c_abi3_shim_all(
          \x20   const char *fn_name, const char *arg_name, PyrSliceHandle *h\n\
          ) {{\n\
          \x20   h->ptr = NULL; h->len = 0; h->blo = 0; h->blen = 0;\n\
-         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->owned_cap = NULL;\n\
+         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->owned_cap = NULL;\n\
          \x20   if (expect_kind == 2 && itemsize == 1 && !is_mut && PyBytes_CheckExact(obj)) {{\n\
          \x20       char *_bp = NULL; Py_ssize_t _bn = 0;\n\
          \x20       if (PyBytes_AsStringAndSize(obj, &_bp, &_bn) != 0) return -1;\n\
          \x20       h->ptr = (void *)_bp; h->len = (int64_t)_bn; h->blo = (uintptr_t)_bp; h->blen = (size_t)_bn;\n\
          \x20   }} else {{\n\
          \x20   int flags = PyBUF_STRIDES | PyBUF_FORMAT | (is_mut ? PyBUF_WRITABLE : 0);\n\
-         \x20   if (PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
+         \x20   /* Fast-path: check PyObject_CheckBuffer first so torch.Tensor goes straight to __dlpack__ with ZERO TypeError exception overhead */\n\
+         \x20   int _has_buf = PyObject_CheckBuffer(obj);\n\
+         \x20   if (_has_buf && PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
          \x20       h->kind = 1;\n\
          \x20       if (h->view.ndim != 1 || h->view.itemsize != itemsize || !nytro_match_fmt(h->view.format, expect_kind)) {{\n\
          \x20           PyErr_Format(PyExc_TypeError, \"%s: argument `%s` has wrong dtype/ndim\", fn_name, arg_name);\n\
@@ -404,7 +494,7 @@ fn emit_c_abi3_shim_all(
          \x20       h->ptr = h->view.buf; h->len = (int64_t)h->view.shape[0];\n\
          \x20   }} else {{\n\
          \x20       PyObject *saved_err_type = NULL, *saved_err_val = NULL, *saved_err_tb = NULL;\n\
-         \x20       PyErr_Fetch(&saved_err_type, &saved_err_val, &saved_err_tb);\n\
+         \x20       if (_has_buf) PyErr_Fetch(&saved_err_type, &saved_err_val, &saved_err_tb);\n\
          \x20       /* Fallback 1: Zero-Copy DLPack (`dltensor` PyCapsule or `__dlpack__()` protocol) */\n\
          \x20       PyObject *dl_cap = NULL;\n\
          \x20       if (PyCapsule_IsValid(obj, \"dltensor\")) {{\n\
@@ -417,20 +507,11 @@ fn emit_c_abi3_shim_all(
          \x20       if (dl_cap) {{\n\
          \x20           Py_XDECREF(saved_err_type); Py_XDECREF(saved_err_val); Py_XDECREF(saved_err_tb);\n\
          \x20           PyrDLManagedTensor *mt = (PyrDLManagedTensor *)PyCapsule_GetPointer(dl_cap, \"dltensor\");\n\
-         \x20           if (!mt || mt->dl_tensor.device.device_type != 1 || mt->dl_tensor.ndim != 1) {{\n\
-         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 1D CPU tensor\", fn_name, arg_name);\n\
+         \x20           if (!mt || !nytro_dlpack_dev_ok(mt->dl_tensor.device.device_type) || mt->dl_tensor.ndim != 1) {{\n\
+         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 1D CPU/CUDA tensor\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
-         \x20           PyrDLDataType dt = mt->dl_tensor.dtype;\n\
-         \x20           int dt_ok = (dt.lanes == 1) && (\n\
-         \x20               (expect_kind == 0 && dt.code == 2 && dt.bits == 64) ||\n\
-         \x20               (expect_kind == 1 && dt.code == 0 && dt.bits == 64) ||\n\
-         \x20               (expect_kind == 2 && dt.code == 1 && dt.bits == 8) ||\n\
-         \x20               (expect_kind == 3 && dt.code == 2 && dt.bits == 32) ||\n\
-         \x20               (expect_kind == 4 && dt.code == 0 && dt.bits == 32) ||\n\
-         \x20               (expect_kind == 5 && dt.code == 2 && dt.bits == 16) ||\n\
-         \x20               (expect_kind == 6 && dt.code == 0 && dt.bits == 8));\n\
-         \x20           if (!dt_ok) {{\n\
+         \x20           if (!nytro_match_dlpack_dtype(mt->dl_tensor.dtype, expect_kind)) {{\n\
          \x20               PyErr_Format(PyExc_TypeError, \"%s: DLPack `%s` dtype mismatch\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
@@ -453,6 +534,7 @@ fn emit_c_abi3_shim_all(
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           h->kind = 2;\n\
+         \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
          \x20           h->ptr = (n > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->len = n;\n\
          \x20           h->blo = (uintptr_t)h->ptr;\n\
@@ -486,7 +568,11 @@ fn emit_c_abi3_shim_all(
          \x20               (expect_kind == 3 && sc->format[0] == 'f') ||\n\
          \x20               (expect_kind == 4 && sc->format[0] == 'i') ||\n\
          \x20               (expect_kind == 5 && sc->format[0] == 'e') ||\n\
-         \x20               (expect_kind == 6 && sc->format[0] == 'c'));\n\
+         \x20               (expect_kind == 6 && sc->format[0] == 'c') ||\n\
+         \x20               (expect_kind == 7 && sc->format[0] == 's') ||\n\
+         \x20               (expect_kind == 8 && sc->format[0] == 'S') ||\n\
+         \x20               (expect_kind == 9 && sc->format[0] == 'I') ||\n\
+         \x20               (expect_kind == 10 && sc->format[0] == 'L'));\n\
          \x20           if (!fmt_ok || !ar || ar->n_buffers < 2 || !ar->buffers || ar->null_count != 0 || ar->length < 0 || ar->offset < 0 || (ar->length > 0 && !ar->buffers[1])) {{\n\
          \x20               PyErr_Format(PyExc_ValueError, \"%s: Arrow `%s` dtype/null/shape mismatch\", fn_name, arg_name);\n\
          \x20               return -1;\n\
@@ -502,7 +588,8 @@ fn emit_c_abi3_shim_all(
          \x20           h->blo = (uintptr_t)h->ptr;\n\
          \x20           h->blen = ar_blen;\n\
          \x20       }} else {{\n\
-         \x20           PyErr_Restore(saved_err_type, saved_err_val, saved_err_tb);\n\
+         \x20           if (saved_err_type) PyErr_Restore(saved_err_type, saved_err_val, saved_err_tb);\n\
+         \x20           else PyErr_Format(PyExc_TypeError, \"%s: argument `%s` does not support buffer, DLPack, or Arrow protocol\", fn_name, arg_name);\n\
          \x20           return -1;\n\
          \x20       }}\n\
          \x20   }}\n\
@@ -524,9 +611,10 @@ fn emit_c_abi3_shim_all(
          \x20   const char *fn_name, const char *arg_name, PyrSliceHandle *h\n\
          ) {{\n\
          \x20   h->ptr = NULL; h->len = 0; h->rows = 0; h->cols = 0; h->blo = 0; h->blen = 0;\n\
-         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->owned_cap = NULL;\n\
+         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->owned_cap = NULL;\n\
          \x20   int flags = PyBUF_STRIDES | PyBUF_FORMAT | (is_mut ? PyBUF_WRITABLE : 0);\n\
-         \x20   if (PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
+         \x20   int _has_buf = PyObject_CheckBuffer(obj);\n\
+         \x20   if (_has_buf && PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
          \x20       h->kind = 1;\n\
          \x20       if (h->view.ndim != 2 || h->view.itemsize != itemsize || !nytro_match_fmt(h->view.format, expect_kind)) {{\n\
          \x20           PyErr_Format(PyExc_TypeError, \"%s: argument `%s` must be 2D array with matching dtype\", fn_name, arg_name);\n\
@@ -545,7 +633,7 @@ fn emit_c_abi3_shim_all(
          \x20       h->ptr = h->view.buf; h->rows = r; h->cols = c; h->len = r * c;\n\
          \x20   }} else {{\n\
          \x20       PyObject *saved_err_type = NULL, *saved_err_val = NULL, *saved_err_tb = NULL;\n\
-         \x20       PyErr_Fetch(&saved_err_type, &saved_err_val, &saved_err_tb);\n\
+         \x20       if (_has_buf) PyErr_Fetch(&saved_err_type, &saved_err_val, &saved_err_tb);\n\
          \x20       PyObject *dl_cap = NULL;\n\
          \x20       if (PyCapsule_IsValid(obj, \"dltensor\")) {{\n\
          \x20           dl_cap = obj;\n\
@@ -557,20 +645,11 @@ fn emit_c_abi3_shim_all(
          \x20       if (dl_cap) {{\n\
          \x20           Py_XDECREF(saved_err_type); Py_XDECREF(saved_err_val); Py_XDECREF(saved_err_tb);\n\
          \x20           PyrDLManagedTensor *mt = (PyrDLManagedTensor *)PyCapsule_GetPointer(dl_cap, \"dltensor\");\n\
-         \x20           if (!mt || mt->dl_tensor.device.device_type != 1 || mt->dl_tensor.ndim != 2) {{\n\
-         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 2D CPU tensor\", fn_name, arg_name);\n\
+         \x20           if (!mt || !nytro_dlpack_dev_ok(mt->dl_tensor.device.device_type) || mt->dl_tensor.ndim != 2) {{\n\
+         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 2D CPU/CUDA tensor\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
-         \x20           PyrDLDataType dt = mt->dl_tensor.dtype;\n\
-         \x20           int dt_ok = (dt.lanes == 1) && (\n\
-         \x20               (expect_kind == 0 && dt.code == 2 && dt.bits == 64) ||\n\
-         \x20               (expect_kind == 1 && dt.code == 0 && dt.bits == 64) ||\n\
-         \x20               (expect_kind == 2 && dt.code == 1 && dt.bits == 8) ||\n\
-         \x20               (expect_kind == 3 && dt.code == 2 && dt.bits == 32) ||\n\
-         \x20               (expect_kind == 4 && dt.code == 0 && dt.bits == 32) ||\n\
-         \x20               (expect_kind == 5 && dt.code == 2 && dt.bits == 16) ||\n\
-         \x20               (expect_kind == 6 && dt.code == 0 && dt.bits == 8));\n\
-         \x20           if (!dt_ok) {{\n\
+         \x20           if (!nytro_match_dlpack_dtype(mt->dl_tensor.dtype, expect_kind)) {{\n\
          \x20               PyErr_Format(PyExc_TypeError, \"%s: DLPack 2D `%s` dtype mismatch\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
@@ -591,12 +670,14 @@ fn emit_c_abi3_shim_all(
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           h->kind = 2;\n\
+         \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
          \x20           h->ptr = (total2 > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->rows = r; h->cols = c; h->len = total2;\n\
          \x20           h->blo = (uintptr_t)h->ptr;\n\
          \x20           h->blen = dl2_blen;\n\
          \x20       }} else {{\n\
-         \x20           PyErr_Restore(saved_err_type, saved_err_val, saved_err_tb);\n\
+         \x20           if (saved_err_type) PyErr_Restore(saved_err_type, saved_err_val, saved_err_tb);\n\
+         \x20           else PyErr_Format(PyExc_TypeError, \"%s: argument `%s` does not support 2D buffer or DLPack protocol\", fn_name, arg_name);\n\
          \x20           return -1;\n\
          \x20       }}\n\
          \x20   }}\n\
@@ -612,9 +693,10 @@ fn emit_c_abi3_shim_all(
          \x20   const char *fn_name, const char *arg_name, PyrSliceHandle *h\n\
          ) {{\n\
          \x20   h->ptr = NULL; h->len = 0; h->rows = 0; h->cols = 0; h->d0 = 0; h->d1 = 0; h->d2 = 0;\n\
-         \x20   h->blo = 0; h->blen = 0; h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->owned_cap = NULL;\n\
+         \x20   h->blo = 0; h->blen = 0; h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->owned_cap = NULL;\n\
          \x20   int flags = PyBUF_STRIDES | PyBUF_FORMAT | (is_mut ? PyBUF_WRITABLE : 0);\n\
-         \x20   if (PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
+         \x20   int _has_buf = PyObject_CheckBuffer(obj);\n\
+         \x20   if (_has_buf && PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
          \x20       h->kind = 1;\n\
          \x20       if (h->view.ndim != 3 || h->view.itemsize != itemsize || !nytro_match_fmt(h->view.format, expect_kind)) {{\n\
          \x20           PyErr_Format(PyExc_TypeError, \"%s: argument `%s` must be 3D array with matching dtype\", fn_name, arg_name);\n\
@@ -636,7 +718,7 @@ fn emit_c_abi3_shim_all(
          \x20       h->ptr = h->view.buf; h->d0 = d0; h->d1 = d1; h->d2 = d2; h->len = d0 * d1 * d2;\n\
          \x20   }} else {{\n\
          \x20       PyObject *saved_err_type = NULL, *saved_err_val = NULL, *saved_err_tb = NULL;\n\
-         \x20       PyErr_Fetch(&saved_err_type, &saved_err_val, &saved_err_tb);\n\
+         \x20       if (_has_buf) PyErr_Fetch(&saved_err_type, &saved_err_val, &saved_err_tb);\n\
          \x20       PyObject *dl_cap = NULL;\n\
          \x20       if (PyCapsule_IsValid(obj, \"dltensor\")) {{\n\
          \x20           dl_cap = obj;\n\
@@ -648,20 +730,11 @@ fn emit_c_abi3_shim_all(
          \x20       if (dl_cap) {{\n\
          \x20           Py_XDECREF(saved_err_type); Py_XDECREF(saved_err_val); Py_XDECREF(saved_err_tb);\n\
          \x20           PyrDLManagedTensor *mt = (PyrDLManagedTensor *)PyCapsule_GetPointer(dl_cap, \"dltensor\");\n\
-         \x20           if (!mt || mt->dl_tensor.device.device_type != 1 || mt->dl_tensor.ndim != 3) {{\n\
-         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 3D CPU tensor\", fn_name, arg_name);\n\
+         \x20           if (!mt || !nytro_dlpack_dev_ok(mt->dl_tensor.device.device_type) || mt->dl_tensor.ndim != 3) {{\n\
+         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 3D CPU/CUDA tensor\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
-         \x20           PyrDLDataType dt = mt->dl_tensor.dtype;\n\
-         \x20           int dt_ok = (dt.lanes == 1) && (\n\
-         \x20               (expect_kind == 0 && dt.code == 2 && dt.bits == 64) ||\n\
-         \x20               (expect_kind == 1 && dt.code == 0 && dt.bits == 64) ||\n\
-         \x20               (expect_kind == 2 && dt.code == 1 && dt.bits == 8) ||\n\
-         \x20               (expect_kind == 3 && dt.code == 2 && dt.bits == 32) ||\n\
-         \x20               (expect_kind == 4 && dt.code == 0 && dt.bits == 32) ||\n\
-         \x20               (expect_kind == 5 && dt.code == 2 && dt.bits == 16) ||\n\
-         \x20               (expect_kind == 6 && dt.code == 0 && dt.bits == 8));\n\
-         \x20           if (!dt_ok) {{\n\
+         \x20           if (!nytro_match_dlpack_dtype(mt->dl_tensor.dtype, expect_kind)) {{\n\
          \x20               PyErr_Format(PyExc_TypeError, \"%s: DLPack 3D `%s` dtype mismatch\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
@@ -686,12 +759,14 @@ fn emit_c_abi3_shim_all(
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           h->kind = 2;\n\
+         \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
          \x20           h->ptr = (total3 > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->d0 = d0; h->d1 = d1; h->d2 = d2; h->len = total3;\n\
          \x20           h->blo = (uintptr_t)h->ptr;\n\
          \x20           h->blen = dl3_blen;\n\
          \x20       }} else {{\n\
-         \x20           PyErr_Restore(saved_err_type, saved_err_val, saved_err_tb);\n\
+         \x20           if (saved_err_type) PyErr_Restore(saved_err_type, saved_err_val, saved_err_tb);\n\
+         \x20           else PyErr_Format(PyExc_TypeError, \"%s: argument `%s` does not support 3D buffer or DLPack protocol\", fn_name, arg_name);\n\
          \x20           return -1;\n\
          \x20       }}\n\
          \x20   }}\n\
@@ -706,8 +781,9 @@ fn emit_c_abi3_shim_all(
 
     // Emit each METH_FASTCALL wrapper
     let is_rust_extern = embedded_c_kernels.is_none();
+    let has_cuda = embedded_cuda_c.is_some();
     for f in &module.functions {
-        emit_c_wrapper(&mut out, f, is_rust_extern);
+        emit_c_wrapper(&mut out, f, is_rust_extern, has_cuda);
     }
 
     // Emit `__nytro_manifest__()` exposing cryptographic PyVIR SHA-256 binding
@@ -955,6 +1031,10 @@ fn emit_c_abi3_shim_all(
             &mut out,
             "    {{\"__nytro_cuda_graph_reset__\", nytro_cuda_graph_reset_fn, METH_NOARGS, \"Destroy all cached CUDA Graph executables\"}},"
         );
+        let _ = writeln!(
+            &mut out,
+            "    {{\"__nytro_set_cuda_stream__\", nytro_cuda_set_stream_fn, METH_O, \"Set thread-local active CUDA CUstream pointer (e.g. torch.cuda.current_stream().cuda_stream)\"}},"
+        );
     }
     let _ = writeln!(&mut out, "    {{NULL, NULL, 0, NULL}}");
     let _ = writeln!(&mut out, "}};\n");
@@ -1019,22 +1099,27 @@ fn emit_rust_extern_decl(out: &mut String, f: &Function) {
             }
             Ty::I64 => args.push(format!("int64_t arg_{}", p.name)),
             Ty::I32 => args.push(format!("int32_t arg_{}", p.name)),
+            Ty::I16 => args.push(format!("int16_t arg_{}", p.name)),
             Ty::I8 => args.push(format!("int8_t arg_{}", p.name)),
             Ty::F64 => args.push(format!("double arg_{}", p.name)),
             Ty::F32 => args.push(format!("float arg_{}", p.name)),
             Ty::F16 => args.push(format!("uint16_t arg_{}", p.name)),
+            Ty::BF16 => args.push(format!("uint16_t arg_{}", p.name)),
+            Ty::U64 => args.push(format!("uint64_t arg_{}", p.name)),
+            Ty::U32 => args.push(format!("uint32_t arg_{}", p.name)),
+            Ty::U16 => args.push(format!("uint16_t arg_{}", p.name)),
             Ty::U8 => args.push(format!("uint8_t arg_{}", p.name)),
             Ty::Bool => args.push(format!("bool arg_{}", p.name)),
             Ty::Void => {}
         }
     }
     for (idx, &t) in f.ret_tuple.iter().enumerate() {
-        let ct = if t == Ty::F16 { "uint16_t" } else { c_ret(t) };
+        let ct = if matches!(t, Ty::F16 | Ty::BF16) { "uint16_t" } else { c_ret(t) };
         args.push(format!("{ct} *_pyr_ret_{idx}"));
     }
     let ret_s = if !f.ret_tuple.is_empty() {
         "void"
-    } else if f.ret_ty == Ty::F16 {
+    } else if matches!(f.ret_ty, Ty::F16 | Ty::BF16) {
         "uint16_t"
     } else {
         c_ret(f.ret_ty)
@@ -1048,7 +1133,25 @@ fn emit_rust_extern_decl(out: &mut String, f: &Function) {
     );
 }
 
-fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
+fn fmt_kind_for(e: ElemTy) -> i32 {
+    match e {
+        ElemTy::F64 => 0,
+        ElemTy::I64 => 1,
+        ElemTy::U8 => 2,
+        ElemTy::F32 => 3,
+        ElemTy::I32 => 4,
+        ElemTy::F16 => 5,
+        ElemTy::I8 => 6,
+        ElemTy::I16 => 7,
+        ElemTy::U16 => 8,
+        ElemTy::U32 => 9,
+        ElemTy::U64 => 10,
+        ElemTy::BF16 => 11,
+        ElemTy::Bool => 12,
+    }
+}
+
+fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda: bool) {
     let _ = writeln!(
         out,
         "static PyObject *pywrap_{}(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {{",
@@ -1069,7 +1172,7 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
         match p.ty {
             Ty::Slice(e) | Ty::MutSlice(e) => {
                 slice_indices.push((idx, p.name.as_str(), e, p.ty.is_mut_slice()));
-                let _ = writeln!(out, "    PyrSliceHandle h_{idx}; h_{idx}.kind = 0; h_{idx}.got_borrow = 0; h_{idx}.owned_cap = NULL;");
+                let _ = writeln!(out, "    PyrSliceHandle h_{idx}; h_{idx}.kind = 0; h_{idx}.got_borrow = 0; h_{idx}.is_device = 0; h_{idx}.owned_cap = NULL;");
                 let _ = writeln!(out, "    int64_t len_{} = 0;", p.name);
             }
             Ty::Slice2D(e) | Ty::MutSlice2D(e) => {
@@ -1093,6 +1196,9 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
             Ty::I32 => {
                 let _ = writeln!(out, "    int32_t arg_{} = 0;", p.name);
             }
+            Ty::I16 => {
+                let _ = writeln!(out, "    int16_t arg_{} = 0;", p.name);
+            }
             Ty::I8 => {
                 let _ = writeln!(out, "    int8_t arg_{} = 0;", p.name);
             }
@@ -1104,6 +1210,18 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
             }
             Ty::F16 => {
                 let _ = writeln!(out, "    pyr_f16_t arg_{} = pyr_f32_to_f16(0.0f);", p.name);
+            }
+            Ty::BF16 => {
+                let _ = writeln!(out, "    pyr_bf16_t arg_{} = pyr_f32_to_bf16(0.0f);", p.name);
+            }
+            Ty::U64 => {
+                let _ = writeln!(out, "    uint64_t arg_{} = 0;", p.name);
+            }
+            Ty::U32 => {
+                let _ = writeln!(out, "    uint32_t arg_{} = 0;", p.name);
+            }
+            Ty::U16 => {
+                let _ = writeln!(out, "    uint16_t arg_{} = 0;", p.name);
             }
             Ty::U8 => {
                 let _ = writeln!(out, "    uint8_t arg_{} = 0;", p.name);
@@ -1122,15 +1240,7 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
         match p.ty {
             Ty::Slice(e) | Ty::MutSlice(e) => {
                 let is_mut: u8 = if p.ty.is_mut_slice() { 1 } else { 0 };
-                let fmt_kind = match e {
-                    ElemTy::F64 => 0,
-                    ElemTy::I64 => 1,
-                    ElemTy::U8 => 2,
-                    ElemTy::F32 => 3,
-                    ElemTy::I32 => 4,
-                    ElemTy::F16 => 5,
-                    ElemTy::I8 => 6,
-                };
+                let fmt_kind = fmt_kind_for(e);
                 let itemsize = e.byte_size();
                 let _ = writeln!(
                     out,
@@ -1142,15 +1252,7 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
             }
             Ty::Slice2D(e) | Ty::MutSlice2D(e) => {
                 let is_mut: u8 = if p.ty.is_mut_slice() { 1 } else { 0 };
-                let fmt_kind = match e {
-                    ElemTy::F64 => 0,
-                    ElemTy::I64 => 1,
-                    ElemTy::U8 => 2,
-                    ElemTy::F32 => 3,
-                    ElemTy::I32 => 4,
-                    ElemTy::F16 => 5,
-                    ElemTy::I8 => 6,
-                };
+                let fmt_kind = fmt_kind_for(e);
                 let itemsize = e.byte_size();
                 let _ = writeln!(
                     out,
@@ -1164,15 +1266,7 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
             }
             Ty::Slice3D(e) | Ty::MutSlice3D(e) => {
                 let is_mut: u8 = if p.ty.is_mut_slice() { 1 } else { 0 };
-                let fmt_kind = match e {
-                    ElemTy::F64 => 0,
-                    ElemTy::I64 => 1,
-                    ElemTy::U8 => 2,
-                    ElemTy::F32 => 3,
-                    ElemTy::I32 => 4,
-                    ElemTy::F16 => 5,
-                    ElemTy::I8 => 6,
-                };
+                let fmt_kind = fmt_kind_for(e);
                 let itemsize = e.byte_size();
                 let _ = writeln!(
                     out,
@@ -1199,6 +1293,15 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
                     "    {{ long long _v = PyLong_AsLongLong(args[{idx}]);\n\
                      \x20     if ((_v == -1 && PyErr_Occurred()) || _v < -2147483648LL || _v > 2147483647LL) {{ PyErr_SetString(PyExc_ValueError, \"i32 out of range\"); goto cleanup; }}\n\
                      \x20     arg_{} = (int32_t)_v; }}",
+                    p.name
+                );
+            }
+            Ty::I16 => {
+                let _ = writeln!(
+                    out,
+                    "    {{ long long _v = PyLong_AsLongLong(args[{idx}]);\n\
+                     \x20     if ((_v == -1 && PyErr_Occurred()) || _v < -32768LL || _v > 32767LL) {{ PyErr_SetString(PyExc_ValueError, \"i16 out of range\"); goto cleanup; }}\n\
+                     \x20     arg_{} = (int16_t)_v; }}",
                     p.name
                 );
             }
@@ -1237,6 +1340,42 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
                     p.name
                 );
             }
+            Ty::BF16 => {
+                let _ = writeln!(
+                    out,
+                    "    {{ double _v = PyFloat_AsDouble(args[{idx}]);\n\
+                     \x20     if (_v == -1.0 && PyErr_Occurred()) goto cleanup;\n\
+                     \x20     arg_{} = pyr_f32_to_bf16((float)_v); }}",
+                    p.name
+                );
+            }
+            Ty::U64 => {
+                let _ = writeln!(
+                    out,
+                    "    {{ unsigned long long _v = PyLong_AsUnsignedLongLong(args[{idx}]);\n\
+                     \x20     if (_v == (unsigned long long)-1 && PyErr_Occurred()) goto cleanup;\n\
+                     \x20     arg_{} = (uint64_t)_v; }}",
+                    p.name
+                );
+            }
+            Ty::U32 => {
+                let _ = writeln!(
+                    out,
+                    "    {{ long long _v = PyLong_AsLongLong(args[{idx}]);\n\
+                     \x20     if ((_v == -1 && PyErr_Occurred()) || _v < 0 || _v > 4294967295LL) {{ PyErr_SetString(PyExc_ValueError, \"u32 out of range\"); goto cleanup; }}\n\
+                     \x20     arg_{} = (uint32_t)_v; }}",
+                    p.name
+                );
+            }
+            Ty::U16 => {
+                let _ = writeln!(
+                    out,
+                    "    {{ long long _v = PyLong_AsLongLong(args[{idx}]);\n\
+                     \x20     if ((_v == -1 && PyErr_Occurred()) || _v < 0 || _v > 65535LL) {{ PyErr_SetString(PyExc_ValueError, \"u16 out of range\"); goto cleanup; }}\n\
+                     \x20     arg_{} = (uint16_t)_v; }}",
+                    p.name
+                );
+            }
             Ty::U8 => {
                 let _ = writeln!(
                     out,
@@ -1255,7 +1394,7 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
 
     // Dynamic boundary checks for `requires(...)` (guarantees soundness even from untrusted Python!)
     for (req, _) in &f.requires {
-        emit_c_requires_check(out, req, &slice_indices, &f.name);
+        emit_c_requires_check(out, req, &slice_indices, &f.params, &f.name);
     }
 
     // Build native call arguments
@@ -1299,16 +1438,37 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
         }
     }
 
-    // Release GIL unconditionally for multi-core `prange` kernels or payloads >= 64 KiB
-    let gil_cond = if f.has_parallel_loop() { "1" } else { "total_bytes >= 65536" };
+    // Wire zero-copy live CUDA device pointers when CUDA backend is enabled
+    if has_cuda && !slice_indices.is_empty() {
+        let _ = writeln!(out, "    int _any_cuda_dev = 0, _all_cuda_dev = 1;");
+        let _ = writeln!(out, "    pyr_cuda_live_dev_reset();");
+        for &(idx, _, _, _) in &slice_indices {
+            let _ = writeln!(
+                out,
+                "    if (h_{idx}.is_device) {{ _any_cuda_dev = 1; pyr_cuda_live_dev_register(h_{idx}.ptr); }} else {{ _all_cuda_dev = 0; }}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "    if (_any_cuda_dev) pyr_cuda_live_dev_set_all_device(_all_cuda_dev);"
+        );
+    }
+
+    // Release GIL only when payload >= 64 KiB (avoids GIL drop/reacquire overhead on tiny prange calls!)
+    let gil_cond = if has_cuda && !slice_indices.is_empty() {
+        "total_bytes >= 65536 && !_any_cuda_dev"
+    } else {
+        "total_bytes >= 65536"
+    };
     if !f.ret_tuple.is_empty() {
         for (idx, &rt) in f.ret_tuple.iter().enumerate() {
-            let ct = if is_rust_extern && rt == Ty::F16 { "uint16_t" } else { c_ret(rt) };
+            let ct = if is_rust_extern && matches!(rt, Ty::F16 | Ty::BF16) { "uint16_t" } else { c_ret(rt) };
             let init = match rt {
                 Ty::F64 => "0.0",
                 Ty::F32 => "0.0f",
                 Ty::Bool => "false",
                 Ty::F16 if !is_rust_extern => "pyr_f32_to_f16(0.0f)",
+                Ty::BF16 if !is_rust_extern => "pyr_f32_to_bf16(0.0f)",
                 _ => "0",
             };
             let _ = writeln!(out, "    {ct} _ret_{idx} = {init};");
@@ -1328,6 +1488,14 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
             f.name,
             call_args.join(", ")
         );
+        if has_cuda && !slice_indices.is_empty() {
+            let _ = writeln!(
+                out,
+                "    {{ int _derr = pyr_cuda_live_dev_take_error(); pyr_cuda_live_dev_reset();\n\
+                 \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro CUDA dispatch failed on live GPU device tensor(s) in {}: %s\", g_cuda_last_err); goto cleanup; }} }}",
+                f.name
+            );
+        }
         let k = f.ret_tuple.len();
         let _ = writeln!(out, "    py_ret = PyTuple_New({k});");
         let _ = writeln!(out, "    if (!py_ret) goto cleanup;");
@@ -1342,7 +1510,11 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
                         format!("PyFloat_FromDouble((double)pyr_f16_to_f32(_ret_{idx}))")
                     }
                 }
-                Ty::I64 | Ty::I32 | Ty::I8 | Ty::U8 => format!("PyLong_FromLongLong((long long)_ret_{idx})"),
+                Ty::BF16 => format!("PyFloat_FromDouble((double)pyr_bf16_to_f32(_ret_{idx}))"),
+                Ty::U64 | Ty::U32 => format!("PyLong_FromUnsignedLongLong((unsigned long long)_ret_{idx})"),
+                Ty::I64 | Ty::I32 | Ty::I16 | Ty::I8 | Ty::U16 | Ty::U8 => {
+                    format!("PyLong_FromLongLong((long long)_ret_{idx})")
+                }
                 Ty::Bool => format!("PyBool_FromLong(_ret_{idx} ? 1 : 0)"),
                 _ => "Py_None".to_string(),
             };
@@ -1362,16 +1534,24 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
                  \x20       PyEval_RestoreThread(_save);\n\
                  \x20   }} else {{\n\
                  \x20       nytro_fn_{}({});\n\
-                 \x20   }}\n\
-                 \x20   Py_INCREF(Py_None); py_ret = Py_None;",
+                 \x20   }}",
                 f.name,
                 call_args.join(", "),
                 f.name,
                 call_args.join(", ")
             );
+            if has_cuda && !slice_indices.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    {{ int _derr = pyr_cuda_live_dev_take_error(); pyr_cuda_live_dev_reset();\n\
+                     \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro CUDA dispatch failed on live GPU device tensor(s) in {}: %s\", g_cuda_last_err); goto cleanup; }} }}",
+                    f.name
+                );
+            }
+            let _ = writeln!(out, "    Py_INCREF(Py_None); py_ret = Py_None;");
         }
         rt => {
-            let ct = if is_rust_extern && rt == Ty::F16 { "uint16_t" } else { c_ret(rt) };
+            let ct = if is_rust_extern && matches!(rt, Ty::F16 | Ty::BF16) { "uint16_t" } else { c_ret(rt) };
             let _ = writeln!(out, "    {ct} _res;");
             let _ = writeln!(
                 out,
@@ -1387,6 +1567,14 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
                 f.name,
                 call_args.join(", ")
             );
+            if has_cuda && !slice_indices.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    {{ int _derr = pyr_cuda_live_dev_take_error(); pyr_cuda_live_dev_reset();\n\
+                     \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro CUDA dispatch failed on live GPU device tensor(s) in {}: %s\", g_cuda_last_err); goto cleanup; }} }}",
+                    f.name
+                );
+            }
             let box_expr = match rt {
                 Ty::F64 => "PyFloat_FromDouble(_res)",
                 Ty::F32 => "PyFloat_FromDouble((double)_res)",
@@ -1397,7 +1585,11 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool) {
                         "PyFloat_FromDouble((double)pyr_f16_to_f32(_res))"
                     }
                 }
-                Ty::I64 | Ty::I32 | Ty::I8 | Ty::U8 => "PyLong_FromLongLong((long long)_res)",
+                Ty::BF16 => "PyFloat_FromDouble((double)pyr_bf16_to_f32(_res))",
+                Ty::U64 | Ty::U32 => "PyLong_FromUnsignedLongLong((unsigned long long)_res)",
+                Ty::I64 | Ty::I32 | Ty::I16 | Ty::I8 | Ty::U16 | Ty::U8 => {
+                    "PyLong_FromLongLong((long long)_res)"
+                }
                 Ty::Bool => "PyBool_FromLong(_res ? 1 : 0)",
                 _ => "Py_None",
             };
@@ -1419,12 +1611,13 @@ fn emit_c_requires_check(
     out: &mut String,
     req: &Expr,
     slices: &[(usize, &str, ElemTy, bool)],
+    params: &[crate::pyvir::Param],
     fn_name: &str,
 ) {
     match req {
         Expr::BinOp { op: BinOp::And, lhs, rhs, .. } => {
-            emit_c_requires_check(out, lhs, slices, fn_name);
-            emit_c_requires_check(out, rhs, slices, fn_name);
+            emit_c_requires_check(out, lhs, slices, params, fn_name);
+            emit_c_requires_check(out, rhs, slices, params, fn_name);
         }
         Expr::Call { name, args, .. } if name == "shape_2d" && args.len() == 3 => {
             if let (Expr::Var(buf, _), Expr::Var(r, _), Expr::Var(c, _)) =
@@ -1445,7 +1638,7 @@ fn emit_c_requires_check(
                     if ety == ElemTy::F64 {
                         let _ = writeln!(
                             out,
-                            "    if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 2))) {{\n\
+                            "    if (!h_{idx}.is_device && !(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 2))) {{\n\
                              \x20       if (pyr_any_nonfinite_f64(h_{idx}.ptr, h_{idx}.len)) {{\n\
                              \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                              \x20           goto cleanup;\n\
@@ -1455,18 +1648,40 @@ fn emit_c_requires_check(
                     } else if ety == ElemTy::F32 {
                         let _ = writeln!(
                             out,
-                            "    if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 3))) {{\n\
+                            "    if (!h_{idx}.is_device && !(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 3))) {{\n\
                              \x20       if (pyr_any_nonfinite_f32(h_{idx}.ptr, h_{idx}.len)) {{\n\
                              \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
                              \x20   }}"
                         );
+                    } else if ety == ElemTy::F16 {
+                        let _ = writeln!(
+                            out,
+                            "    if (!h_{idx}.is_device && pyr_any_nonfinite_f16(h_{idx}.ptr, h_{idx}.len)) {{\n\
+                             \x20       PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (f16 NaN/Inf rejected)\");\n\
+                             \x20       goto cleanup;\n\
+                             \x20   }}"
+                        );
+                    } else if ety == ElemTy::BF16 {
+                        let _ = writeln!(
+                            out,
+                            "    if (!h_{idx}.is_device && pyr_any_nonfinite_bf16(h_{idx}.ptr, h_{idx}.len)) {{\n\
+                             \x20       PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (bf16 NaN/Inf rejected)\");\n\
+                             \x20       goto cleanup;\n\
+                             \x20   }}"
+                        );
                     }
                 } else {
+                    let pty = params.iter().find(|p| p.name == *v).map(|p| p.ty);
+                    let f_expr = match pty {
+                        Some(Ty::F16) => format!("pyr_f16_to_f32(arg_{v})"),
+                        Some(Ty::BF16) => format!("pyr_bf16_to_f32(arg_{v})"),
+                        _ => format!("(double)arg_{v}"),
+                    };
                     let _ = writeln!(
                         out,
-                        "    if (!isfinite((double)arg_{v})) {{\n\
+                        "    if (!isfinite({f_expr})) {{\n\
                          \x20       PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                          \x20       goto cleanup;\n\
                          \x20   }}"
@@ -1479,38 +1694,70 @@ fn emit_c_requires_check(
                 (&args[0], c_const_i64(&args[1]), c_const_i64(&args[2]))
             {
                 if let Some(&(idx, _, ety, _)) = slices.iter().find(|s| s.1 == buf) {
-                    if ety == ElemTy::I64 {
-                        let _ = writeln!(
-                            out,
-                            "    if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_bounds(h_{idx}.ptr, len_{buf}, {lo}LL, {hi}LL))) {{\n\
-                             \x20       const int64_t *_p = (const int64_t *)h_{idx}.ptr;\n\
-                             \x20       const uint64_t _ulo = (uint64_t)({lo}LL);\n\
-                             \x20       const uint64_t _span = (uint64_t)({hi}LL) - _ulo;\n\
-                             \x20       uint64_t _bad = 0;\n\
-                             \x20       for (int64_t _i = 0; _i < len_{buf}; _i++) {{\n\
-                             \x20           _bad |= (uint64_t)(((uint64_t)_p[_i] - _ulo) > _span);\n\
-                             \x20       }}\n\
-                             \x20       if (_bad) {{\n\
-                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\
-                             \x20           goto cleanup;\n\
-                             \x20       }}\n\
-                             \x20   }}"
-                        );
-                    } else if ety == ElemTy::I32 {
-                        let _ = writeln!(
-                            out,
-                            "    {{ const int32_t *_p = (const int32_t *)h_{idx}.ptr;\n\
-                             \x20     const uint64_t _ulo = (uint64_t)({lo}LL);\n\
-                             \x20     const uint64_t _span = (uint64_t)({hi}LL) - _ulo;\n\
-                             \x20     uint64_t _bad = 0;\n\
-                             \x20     for (int64_t _i = 0; _i < len_{buf}; _i++) {{\n\
-                             \x20         _bad |= (uint64_t)(((uint64_t)(int64_t)_p[_i] - _ulo) > _span);\n\
-                             \x20     }}\n\
-                             \x20     if (_bad) {{\n\
-                             \x20         PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\
-                             \x20         goto cleanup;\n\
-                             \x20     }} }}"
-                        );
+                    match ety {
+                        ElemTy::I64 => {
+                            let _ = writeln!(
+                                out,
+                                "    if (!h_{idx}.is_device && !(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_bounds(h_{idx}.ptr, len_{buf}, {lo}LL, {hi}LL))) {{\n\
+                                 \x20       const int64_t *_p = (const int64_t *)h_{idx}.ptr;\n\
+                                 \x20       uint64_t _bad = 0;\n\
+                                 \x20       for (int64_t _i = 0; _i < len_{buf}; _i++) {{\n\
+                                 \x20           _bad |= (uint64_t)((_p[_i] < {lo}LL) | (_p[_i] > {hi}LL));\n\
+                                 \x20       }}\n\
+                                 \x20       if (_bad) {{\n\
+                                 \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\
+                                 \x20           goto cleanup;\n\
+                                 \x20       }}\n\
+                                 \x20   }}"
+                            );
+                        }
+                        ElemTy::I32 | ElemTy::I16 | ElemTy::I8 | ElemTy::U32 | ElemTy::U16 | ElemTy::U8 => {
+                            let cty = c_elem(ety);
+                            let _ = writeln!(
+                                out,
+                                "    if (!h_{idx}.is_device) {{\n\
+                                 \x20       const {cty} *_p = (const {cty} *)h_{idx}.ptr;\n\
+                                 \x20       uint64_t _bad = 0;\n\
+                                 \x20       for (int64_t _i = 0; _i < len_{buf}; _i++) {{\n\
+                                 \x20           int64_t _v = (int64_t)_p[_i];\n\
+                                 \x20           _bad |= (uint64_t)((_v < {lo}LL) | (_v > {hi}LL));\n\
+                                 \x20       }}\n\
+                                 \x20       if (_bad) {{\n\
+                                 \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\
+                                 \x20           goto cleanup;\n\
+                                 \x20       }}\n\
+                                 \x20   }}"
+                            );
+                        }
+                        ElemTy::U64 => {
+                            if hi < 0 {
+                                let _ = writeln!(
+                                    out,
+                                    "    if (!h_{idx}.is_device && len_{buf} > 0) {{\n\
+                                     \x20       PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\
+                                     \x20       goto cleanup;\n\
+                                     \x20   }}"
+                                );
+                            } else {
+                                let ulo = lo.max(0) as u64;
+                                let uhi = hi as u64;
+                                let _ = writeln!(
+                                    out,
+                                    "    if (!h_{idx}.is_device) {{\n\
+                                     \x20       const uint64_t *_p = (const uint64_t *)h_{idx}.ptr;\n\
+                                     \x20       uint64_t _bad = 0;\n\
+                                     \x20       for (int64_t _i = 0; _i < len_{buf}; _i++) {{\n\
+                                     \x20           _bad |= (uint64_t)((_p[_i] < {ulo}ULL) | (_p[_i] > {uhi}ULL));\n\
+                                     \x20       }}\n\
+                                     \x20       if (_bad) {{\n\
+                                     \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: all_in({buf}, {lo}, {hi})\");\n\
+                                     \x20           goto cleanup;\n\
+                                     \x20       }}\n\
+                                     \x20   }}"
+                                );
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1543,7 +1790,10 @@ fn emit_c_pred(e: &Expr) -> Option<String> {
         Expr::Dim2(buf, _) => Some(format!("dim2_{buf}")),
         Expr::UnaryOp { op: UnaryOp::Neg, expr, .. } => Some(format!("(-({}))", emit_c_pred(expr)?)),
         Expr::Call { name, args, .. }
-            if matches!(name.as_str(), "f32" | "f64" | "i64" | "i32") && args.len() == 1 =>
+            if matches!(
+                name.as_str(),
+                "f32" | "f64" | "f16" | "bf16" | "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8"
+            ) && args.len() == 1 =>
         {
             emit_c_pred(&args[0])
         }
@@ -1583,10 +1833,16 @@ fn c_elem(e: ElemTy) -> &'static str {
         ElemTy::F64 => "double",
         ElemTy::F32 => "float",
         ElemTy::F16 => "pyr_f16_t",
+        ElemTy::BF16 => "pyr_bf16_t",
         ElemTy::I64 => "int64_t",
         ElemTy::I32 => "int32_t",
+        ElemTy::I16 => "int16_t",
         ElemTy::I8 => "int8_t",
+        ElemTy::U64 => "uint64_t",
+        ElemTy::U32 => "uint32_t",
+        ElemTy::U16 => "uint16_t",
         ElemTy::U8 => "uint8_t",
+        ElemTy::Bool => "bool",
     }
 }
 
@@ -1594,10 +1850,15 @@ fn c_ret(t: Ty) -> &'static str {
     match t {
         Ty::I64 => "int64_t",
         Ty::I32 => "int32_t",
+        Ty::I16 => "int16_t",
         Ty::I8 => "int8_t",
         Ty::F64 => "double",
         Ty::F32 => "float",
         Ty::F16 => "pyr_f16_t",
+        Ty::BF16 => "pyr_bf16_t",
+        Ty::U64 => "uint64_t",
+        Ty::U32 => "uint32_t",
+        Ty::U16 => "uint16_t",
         Ty::U8 => "uint8_t",
         Ty::Bool => "bool",
         Ty::Void => "void",

@@ -1786,4 +1786,152 @@ def good_mul_ge(x: Slice[f32], rows: i64, cols: i64) -> f32:
             "384 KiB nytro-checker TCB must reject tampered mul_ge witness len_x=3 < 2*2"
         );
     }
+
+    #[test]
+    fn track_b_soundness_holes_and_fast_dlpack_abi3_seam() {
+        let py = r#"
+from nytro import verified, Slice, MutSlice, f16, bf16, u8, i8, i16, u16, u32, u64, i64, requires, finite, all_in, prange
+
+@verified
+def check_f16_bf16_and_all_in(
+    a: Slice[f16],
+    b: Slice[bf16],
+    idx_u8: Slice[u8],
+    idx_i8: Slice[i8],
+    idx_u16: Slice[u16],
+    idx_u64: Slice[u64],
+    out: MutSlice[i16],
+) -> i64:
+    requires(len(a) >= 1 and len(b) == len(a) and len(out) == len(a))
+    requires(len(idx_u8) == len(a) and len(idx_i8) == len(a))
+    requires(len(idx_u16) == len(a) and len(idx_u64) == len(a))
+    requires(finite(a))
+    requires(finite(b))
+    requires(all_in(idx_u8, 0, 10))
+    requires(all_in(idx_i8, 0, 10))
+    requires(all_in(idx_u16, 0, 100))
+    requires(all_in(idx_u64, 0, 1000))
+    for i in prange(0, len(a)):
+        out[i] = i16(idx_u8[i] + idx_i8[i])
+    return len(a)
+"#;
+        let mut m = frontend::parse_python_module("soundness_mod", py).expect("parse");
+        let ae = aegraph::optimize_module(&mut m);
+        let v = verifier::verify_module_with_aegraph(&m, Some(&ae)).expect("verify");
+        let pyvir = m.to_canonical_pyvir();
+        nytro_checker::verify_certificate(&v.pyrcert_text, Some(&pyvir))
+            .expect("nytro-checker must audit new dtypes");
+
+        let c_kernels = codegen_c_kernels::emit_c_kernels_module(&m, &v.fn_var_types, &v.simd_reducible_loops);
+        let abi3 = codegen_c_abi3::emit_c_abi3_shim_with_backend(&m, &v.pyvir_sha256, "test.pyrcert", Some(&c_kernels));
+        // Soundness Hole #1: runtime finite checks for f16 & bf16
+        assert!(abi3.contains("pyr_any_nonfinite_f16(h_0.ptr, h_0.len)"), "missing f16 finite check");
+        assert!(abi3.contains("pyr_any_nonfinite_bf16(h_1.ptr, h_1.len)"), "missing bf16 finite check");
+        // Soundness Hole #2: runtime all_in checks for u8, i8, u16, u64
+        assert!(abi3.contains("const uint8_t *_p = (const uint8_t *)h_2.ptr"), "missing u8 all_in check");
+        assert!(abi3.contains("const int8_t *_p = (const int8_t *)h_3.ptr"), "missing i8 all_in check");
+        assert!(abi3.contains("const uint16_t *_p = (const uint16_t *)h_4.ptr"), "missing u16 all_in check");
+        assert!(abi3.contains("const uint64_t *_p = (const uint64_t *)h_5.ptr"), "missing u64 all_in check");
+        // Fast-path PyObject_CheckBuffer before PyObject_GetBuffer
+        assert!(abi3.contains("PyObject_CheckBuffer(obj)"), "missing PyObject_CheckBuffer fast path");
+        // Conditional prange GIL release (must NOT be unconditional `if (1)`)
+        assert!(!abi3.contains("if (1) {\n        PyThreadState *_save"), "prange GIL release must be conditional on total_bytes >= 65536");
+        assert!(abi3.contains("if (total_bytes >= 65536)"), "missing conditional GIL release");
+    }
+
+    #[test]
+    fn track_b_disjunctive_or_clamp_and_new_builtins() {
+        let py = r#"
+from nytro import verified, Slice, MutSlice, f32, u32, i64, requires, isfinite, isnan, isinf, f32_to_u32, u32_to_f32
+
+@verified
+def clamp_and_mask(
+    logits: Slice[f32],
+    bins: Slice[i64],
+    mask: MutSlice[bool],
+    bits_out: MutSlice[u32],
+    rt_out: MutSlice[f32],
+) -> i64:
+    requires(len(logits) >= 1)
+    requires(len(bins) == len(logits))
+    requires(len(mask) == len(logits))
+    requires(len(bits_out) == len(logits))
+    requires(len(rt_out) == len(logits))
+    n: i64 = len(logits)
+    cnt: i64 = 0
+    for i in range(0, n):
+        b: i64 = bins[i]
+        if b < 0 or b >= n:
+            b = n - 1
+        v: f32 = logits[b]
+        ok: bool = isfinite(v) and (not isnan(v)) and (not isinf(v))
+        mask[i] = ok
+        u: u32 = f32_to_u32(v)
+        bits_out[i] = u
+        rt_out[i] = u32_to_f32(u)
+        if ok:
+            cnt = cnt + 1
+    return cnt
+"#;
+        let mut m = frontend::parse_python_module("clamp_mask_mod", py).expect("parse");
+        let ae = aegraph::optimize_module(&mut m);
+        let v = verifier::verify_module_with_aegraph(&m, Some(&ae))
+            .expect("verifier must accept disjunctive `or` clamp + isfinite/isnan/isinf + bitcast + Slice[bool]");
+        let pyvir = m.to_canonical_pyvir();
+        let rep = nytro_checker::verify_certificate(&v.pyrcert_text, Some(&pyvir))
+            .expect("nytro-checker TCB must independently accept disjunctive `or` clamp + builtins");
+        assert!(rep.semantic_witnesses_bound);
+
+        let rs = codegen_rust::emit_rust_module(&m, &v.fn_var_types, &v.simd_reducible_loops);
+        assert!(rs.contains(".is_finite()") && rs.contains(".to_bits()") && rs.contains("f32::from_bits"));
+    }
+
+    #[test]
+    fn track_b_cuda_live_device_pointer_and_stream_interop_seam() {
+        let py = r#"
+from nytro import verified, Slice2D, MutSlice2D, Slice, f32, i64, rows, cols, requires, prange, sqrt
+
+@verified
+def rmsnorm_cuda_probe(x: Slice2D[f32], w: Slice[f32], out: MutSlice2D[f32], eps: f32) -> i64:
+    requires(rows(x) >= 1 and cols(x) >= 1)
+    requires(len(w) == cols(x) and rows(out) == rows(x) and cols(out) == cols(x))
+    requires(eps > 0.0)
+    r: i64 = rows(x)
+    c: i64 = cols(x)
+    for i in prange(0, r):
+        s: f32 = f32(0.0)
+        for j in range(0, c):
+            v: f32 = x[i, j]
+            s = s + v * v
+        inv: f32 = f32(1.0) / sqrt(s / f32(c) + eps)
+        for j in range(0, c):
+            out[i, j] = x[i, j] * inv * w[j]
+    return r
+"#;
+        let mut m = frontend::parse_python_module("cuda_interop_mod", py).expect("parse");
+        let ae = aegraph::optimize_module(&mut m);
+        let v = verifier::verify_module_with_aegraph(&m, Some(&ae)).expect("verify");
+        let c_kernels = codegen_c_kernels::emit_c_kernels_module_with_prefix(
+            &m,
+            &v.fn_var_types,
+            &v.simd_reducible_loops,
+            "nytro_cpu_fn_",
+        );
+        let cuda_bundle = codegen_cuda::emit_cuda_bundle(&m, &v.fn_var_types, &v.pyvir_sha256);
+        let abi3 = codegen_c_abi3::emit_c_abi3_shim_with_cuda(
+            &m,
+            &v.pyvir_sha256,
+            "cuda_interop_mod.pyrcert",
+            &c_kernels,
+            &cuda_bundle.c_runtime_and_dispatch,
+        );
+        assert!(abi3.contains("#define PYR_ACCEPT_CUDA_DLPACK 1"));
+        assert!(abi3.contains("if (dev_type == 2) return 1;"));
+        assert!(abi3.contains("__nytro_set_cuda_stream__"));
+        assert!(abi3.contains("pyr_cuda_set_active_stream"));
+        assert!(abi3.contains("pyr_cuda_active_stream(), _cu_args"));
+        assert!(abi3.contains("pyr_cuda_live_dev_register"));
+        assert!(abi3.contains("if (g_cuda_live_dev_all_device)"));
+        assert!(abi3.contains("if (pyr_cuda_is_live_dev_ptr(hptr))"));
+    }
 }

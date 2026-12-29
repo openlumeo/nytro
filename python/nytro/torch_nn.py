@@ -22,6 +22,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+import ctypes.util
 import hashlib
 import hmac
 import importlib.machinery
@@ -303,8 +304,23 @@ def _cache_root() -> Path:
     return base / "torch_nn" / f"{nytro.__version__}_{src_hash}"
 
 
+def _has_libcuda() -> bool:
+    if platform.system() != "Linux":
+        return False
+    if ctypes.util.find_library("cuda") is not None:
+        return True
+    for candidate in (
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+        "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
+        "/usr/lib64/libcuda.so.1",
+    ):
+        if os.path.exists(candidate):
+            return True
+    return False
+
+
 def _build_or_load_backend(backend: str) -> Tuple[Any, str, str]:
-    """Compile (once, cached) and load the verified `.abi3.so` for `backend` (`c` or `metal`)."""
+    """Compile (once, cached) and load the verified `.abi3.so` for `backend` (`c`, `metal`, or `cuda`)."""
     if backend in _BACKEND_MODS:
         return _BACKEND_MODS[backend]
 
@@ -317,7 +333,8 @@ def _build_or_load_backend(backend: str) -> Tuple[Any, str, str]:
     cert_path = out_dir / f"{mod_name}.pyrcert"
     pyvir_path = out_dir / f"{mod_name}.pyvir"
 
-    cache_hit = so_path.is_file() and cert_path.is_file() and pyvir_path.is_file()
+    # Treat missing `.abi3.so.sha256` sidecar gracefully as a cache miss (rebuilds & writes sidecar cleanly).
+    cache_hit = so_path.is_file() and so_sha_path.is_file() and cert_path.is_file() and pyvir_path.is_file()
     if not cache_hit:
         src_path.write_text(_VERIFIED_TORCH_NN_SRC, encoding="utf-8")
         cli = nytro._bin_path("nytro")
@@ -343,12 +360,7 @@ def _build_or_load_backend(backend: str) -> Tuple[Any, str, str]:
             code="TCB_REJECTED",
         )
     actual_so_sha = hashlib.sha256(so_path.read_bytes()).hexdigest()
-    if cache_hit:
-        if not so_sha_path.is_file():
-            raise nytro.VerificationError(
-                f"Missing binary integrity sidecar `{so_sha_path}` for cached `torch_nn` ({backend})",
-                code="BINARY_TAMPERED",
-            )
+    if cache_hit and so_sha_path.is_file():
         expected_so_sha = so_sha_path.read_text(encoding="utf-8").strip()
         if not hmac.compare_digest(expected_so_sha, actual_so_sha):
             raise nytro.VerificationError(
@@ -429,18 +441,19 @@ class _HybridVerifiedModule:
 
 
 def _ensure_registered(backend: str = "auto") -> Tuple[str, Dict[str, RegisteredOpSpec]]:
-    if backend not in ("auto", "c", "metal"):
-        raise ValueError(f"Unsupported backend `{backend}` (expected 'auto', 'c', or 'metal')")
+    if backend not in ("auto", "c", "metal", "cuda"):
+        raise ValueError(f"Unsupported backend `{backend}` (expected 'auto', 'c', 'metal', or 'cuda')")
     if backend in _REGISTERED_NS:
         return _REGISTERED_NS[backend]
 
     import torch  # type: ignore
 
-    ns = f"nytro_nn_{backend}"
     if backend == "c":
         mod, cert, pyvir = _build_or_load_backend("c")
     elif backend == "metal":
         mod, cert, pyvir = _build_or_load_backend("metal")
+    elif backend == "cuda":
+        mod, cert, pyvir = _build_or_load_backend("cuda")
     else:
         c_mod, cert, pyvir = _build_or_load_backend("c")
         if platform.system() == "Darwin" and platform.machine() == "arm64":
@@ -449,9 +462,17 @@ def _ensure_registered(backend: str = "auto") -> Tuple[str, Dict[str, Registered
                 mod = _HybridVerifiedModule(c_mod, m_mod)
             else:
                 mod = c_mod
+        elif _has_libcuda():
+            cu_mod, cu_cert, cu_pyvir = _build_or_load_backend("cuda")
+            if hasattr(cu_mod, "__nytro_cuda_info__") and cu_mod.__nytro_cuda_info__().get("available", False):
+                mod, cert, pyvir = cu_mod, cu_cert, cu_pyvir
+            else:
+                mod = c_mod
         else:
             mod = c_mod
 
+    pyvir_prefix = mod.__nytro_manifest__()["pyvir_sha256"][:12]
+    ns = f"nytro_nn_{backend}_{pyvir_prefix}"
     specs = register_transformer_ops(
         mod,
         mod,
@@ -464,7 +485,7 @@ def _ensure_registered(backend: str = "auto") -> Tuple[str, Dict[str, Registered
 
 
 def get_proof_summary(backend: str = "auto") -> Dict[str, Any]:
-    """Return cryptographic PyVIR SHA-256, backend routing, and Metal telemetry for `backend`."""
+    """Return cryptographic PyVIR SHA-256, backend routing, and Metal/CUDA telemetry for `backend`."""
     ns, specs = _ensure_registered(backend)
     first = next(iter(specs.values()))
     summary: Dict[str, Any] = {
@@ -477,6 +498,10 @@ def get_proof_summary(backend: str = "auto") -> Dict[str, Any]:
         m_mod = _BACKEND_MODS["metal"][0]
         if hasattr(m_mod, "__nytro_metal_info__"):
             summary["metal"] = m_mod.__nytro_metal_info__()
+    if "cuda" in _BACKEND_MODS:
+        cu_mod = _BACKEND_MODS["cuda"][0]
+        if hasattr(cu_mod, "__nytro_cuda_info__"):
+            summary["cuda"] = cu_mod.__nytro_cuda_info__()
     return summary
 
 

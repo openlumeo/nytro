@@ -3638,10 +3638,16 @@ fn c_public_elem(e: ElemTy) -> &'static str {
         ElemTy::F64 => "double",
         ElemTy::F32 => "float",
         ElemTy::F16 => "nytro_f16_bits_t",
+        ElemTy::BF16 => "uint16_t",
         ElemTy::I64 => "int64_t",
         ElemTy::I32 => "int32_t",
+        ElemTy::I16 => "int16_t",
         ElemTy::I8 => "int8_t",
+        ElemTy::U64 => "uint64_t",
+        ElemTy::U32 => "uint32_t",
+        ElemTy::U16 => "uint16_t",
         ElemTy::U8 => "uint8_t",
+        ElemTy::Bool => "bool",
     }
 }
 
@@ -3650,10 +3656,16 @@ fn c_internal_elem(e: ElemTy) -> &'static str {
         ElemTy::F64 => "double",
         ElemTy::F32 => "float",
         ElemTy::F16 => "pyr_f16_t",
+        ElemTy::BF16 => "pyr_bf16_t",
         ElemTy::I64 => "int64_t",
         ElemTy::I32 => "int32_t",
+        ElemTy::I16 => "int16_t",
         ElemTy::I8 => "int8_t",
+        ElemTy::U64 => "uint64_t",
+        ElemTy::U32 => "uint32_t",
+        ElemTy::U16 => "uint16_t",
         ElemTy::U8 => "uint8_t",
+        ElemTy::Bool => "bool",
     }
 }
 
@@ -3661,10 +3673,15 @@ fn c_public_scalar(t: Ty) -> &'static str {
     match t {
         Ty::I64 => "int64_t",
         Ty::I32 => "int32_t",
+        Ty::I16 => "int16_t",
         Ty::I8 => "int8_t",
         Ty::F64 => "double",
         Ty::F32 => "float",
         Ty::F16 => "nytro_f16_bits_t",
+        Ty::BF16 => "uint16_t",
+        Ty::U64 => "uint64_t",
+        Ty::U32 => "uint32_t",
+        Ty::U16 => "uint16_t",
         Ty::U8 => "uint8_t",
         Ty::Bool => "bool",
         Ty::Void => "void",
@@ -3676,11 +3693,16 @@ fn rs_elem(e: ElemTy) -> &'static str {
     match e {
         ElemTy::F64 => "f64",
         ElemTy::F32 => "f32",
-        ElemTy::F16 => "u16",
+        ElemTy::F16 | ElemTy::BF16 => "u16",
         ElemTy::I64 => "i64",
         ElemTy::I32 => "i32",
+        ElemTy::I16 => "i16",
         ElemTy::I8 => "i8",
+        ElemTy::U64 => "u64",
+        ElemTy::U32 => "u32",
+        ElemTy::U16 => "u16",
         ElemTy::U8 => "u8",
+        ElemTy::Bool => "bool",
     }
 }
 
@@ -3688,10 +3710,14 @@ fn rs_scalar(t: Ty) -> &'static str {
     match t {
         Ty::I64 => "i64",
         Ty::I32 => "i32",
+        Ty::I16 => "i16",
         Ty::I8 => "i8",
         Ty::F64 => "f64",
         Ty::F32 => "f32",
-        Ty::F16 => "u16",
+        Ty::F16 | Ty::BF16 => "u16",
+        Ty::U64 => "u64",
+        Ty::U32 => "u32",
+        Ty::U16 => "u16",
         Ty::U8 => "u8",
         Ty::Bool => "bool",
         _ => "i64",

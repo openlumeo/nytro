@@ -712,11 +712,60 @@ impl<'a> FnVerifier<'a> {
                         i32::MAX
                     );
                 }
+                Ty::I16 => {
+                    env.graph.add_lower(&p.name, i16::MIN as i128);
+                    env.graph.add_upper(&p.name, i16::MAX as i128);
+                    let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", p.name);
+                    let _ = writeln!(
+                        &mut self.smt2_buf,
+                        "(assert (and (<= {} {}) (<= {} {})))",
+                        smt_int(i16::MIN as i128),
+                        p.name,
+                        p.name,
+                        i16::MAX
+                    );
+                }
                 Ty::I8 => {
                     env.graph.add_lower(&p.name, -128);
                     env.graph.add_upper(&p.name, 127);
                     let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", p.name);
                     let _ = writeln!(&mut self.smt2_buf, "(assert (and (<= (- 128) {}) (<= {} 127)))", p.name, p.name);
+                }
+                Ty::U64 => {
+                    env.graph.add_lower(&p.name, 0);
+                    env.graph.add_upper(&p.name, u64::MAX as i128);
+                    let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", p.name);
+                    let _ = writeln!(
+                        &mut self.smt2_buf,
+                        "(assert (and (<= 0 {}) (<= {} {})))",
+                        p.name,
+                        p.name,
+                        u64::MAX
+                    );
+                }
+                Ty::U32 => {
+                    env.graph.add_lower(&p.name, 0);
+                    env.graph.add_upper(&p.name, u32::MAX as i128);
+                    let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", p.name);
+                    let _ = writeln!(
+                        &mut self.smt2_buf,
+                        "(assert (and (<= 0 {}) (<= {} {})))",
+                        p.name,
+                        p.name,
+                        u32::MAX
+                    );
+                }
+                Ty::U16 => {
+                    env.graph.add_lower(&p.name, 0);
+                    env.graph.add_upper(&p.name, u16::MAX as i128);
+                    let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", p.name);
+                    let _ = writeln!(
+                        &mut self.smt2_buf,
+                        "(assert (and (<= 0 {}) (<= {} {})))",
+                        p.name,
+                        p.name,
+                        u16::MAX
+                    );
                 }
                 Ty::U8 => {
                     env.graph.add_lower(&p.name, 0);
@@ -724,20 +773,15 @@ impl<'a> FnVerifier<'a> {
                     let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", p.name);
                     let _ = writeln!(&mut self.smt2_buf, "(assert (and (<= 0 {}) (<= {} 255)))", p.name, p.name);
                 }
-                Ty::F64 | Ty::F32 | Ty::F16 => {
+                Ty::F64 | Ty::F32 | Ty::F16 | Ty::BF16 => {
                     env.f64_signs.insert(p.name.clone(), F64Sign::Any);
                 }
                 Ty::Slice(ety) | Ty::MutSlice(ety) => {
                     let len_node = format!("len_{}", p.name);
                     env.graph.add_lower(&len_node, 0);
                     env.graph.add_upper(&len_node, DEFAULT_MAX_LEN);
-                    if ety == ElemTy::U8 {
-                        env.elem_bounds.insert(p.name.clone(), (0, 255));
-                    } else if ety == ElemTy::I8 {
-                        env.elem_bounds.insert(p.name.clone(), (-128, 127));
-                    } else if ety == ElemTy::I32 {
-                        env.elem_bounds
-                            .insert(p.name.clone(), (i32::MIN as i128, i32::MAX as i128));
+                    if let Some(eb) = default_elem_int_bounds(ety) {
+                        env.elem_bounds.insert(p.name.clone(), eb);
                     }
                     let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", len_node);
                     let _ = writeln!(&mut self.smt2_buf, "(assert (>= {} 0))", len_node);
@@ -749,13 +793,8 @@ impl<'a> FnVerifier<'a> {
                     env.graph.add_upper(&r_node, DEFAULT_MAX_LEN);
                     env.graph.add_lower(&c_node, 0);
                     env.graph.add_upper(&c_node, DEFAULT_MAX_LEN);
-                    if ety == ElemTy::U8 {
-                        env.elem_bounds.insert(p.name.clone(), (0, 255));
-                    } else if ety == ElemTy::I8 {
-                        env.elem_bounds.insert(p.name.clone(), (-128, 127));
-                    } else if ety == ElemTy::I32 {
-                        env.elem_bounds
-                            .insert(p.name.clone(), (i32::MIN as i128, i32::MAX as i128));
+                    if let Some(eb) = default_elem_int_bounds(ety) {
+                        env.elem_bounds.insert(p.name.clone(), eb);
                     }
                     let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", r_node);
                     let _ = writeln!(&mut self.smt2_buf, "(assert (>= {} 0))", r_node);
@@ -770,13 +809,8 @@ impl<'a> FnVerifier<'a> {
                         let _ = writeln!(&mut self.smt2_buf, "(declare-const {} Int)", d_node);
                         let _ = writeln!(&mut self.smt2_buf, "(assert (>= {} 0))", d_node);
                     }
-                    if ety == ElemTy::U8 {
-                        env.elem_bounds.insert(p.name.clone(), (0, 255));
-                    } else if ety == ElemTy::I8 {
-                        env.elem_bounds.insert(p.name.clone(), (-128, 127));
-                    } else if ety == ElemTy::I32 {
-                        env.elem_bounds
-                            .insert(p.name.clone(), (i32::MIN as i128, i32::MAX as i128));
+                    if let Some(eb) = default_elem_int_bounds(ety) {
+                        env.elem_bounds.insert(p.name.clone(), eb);
                     }
                 }
                 Ty::Bool | Ty::Void => {}
@@ -1166,10 +1200,13 @@ impl<'a> FnVerifier<'a> {
                 }
                 Err(self.fail("BAD_SPEC", span, "invalid `fp_reassoc_tol(tol)` syntax", None))
             }
-            // Floating-point finiteness contract: `requires(finite(x))` (scalar or float slice)
-            Expr::Call { name, args, .. } if name == "finite" && args.len() == 1 => {
+            // Floating-point finiteness contract or runtime branch guard: `finite(x)` / `isfinite(x)`
+            Expr::Call { name, args, .. } if matches!(name.as_str(), "finite" | "isfinite") && args.len() == 1 => {
                 if let Expr::Var(v, _) = &args[0] {
                     env.finite_vars.insert(v.clone());
+                    return Ok(());
+                }
+                if name == "isfinite" {
                     return Ok(());
                 }
                 Err(self.fail("BAD_SPEC", span, "invalid `finite(var)` syntax", None))
@@ -1518,7 +1555,7 @@ impl<'a> FnVerifier<'a> {
                 self.all_var_types.insert(name.clone(), Ty::MutSlice(*elem));
                 env.graph.forget_and_set_interval(&len_node, *len as i128, *len as i128);
                 env.graph.close();
-                if matches!(elem, ElemTy::F64 | ElemTy::F32 | ElemTy::F16) {
+                if matches!(elem, ElemTy::F64 | ElemTy::F32 | ElemTy::F16 | ElemTy::BF16) {
                     env.finite_vars.insert(name.clone());
                 }
                 Ok(())
@@ -2377,29 +2414,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 let ety = buf_ty.elem_ty().unwrap();
                 self.verify_bounds_3d_native(env, buf, i0, i1, i2, *span)?;
-                match ety {
-                    ElemTy::F64 => Ok((Ty::F64, None, F64Sign::Any)),
-                    ElemTy::F32 => Ok((Ty::F32, None, F64Sign::Any)),
-                    ElemTy::F16 => Ok((Ty::F16, None, F64Sign::Any)),
-                    ElemTy::I8 => Ok((Ty::I8, Some((-128, 127)), F64Sign::Any)),
-                    ElemTy::U8 => Ok((Ty::U8, Some((0, 255)), F64Sign::Any)),
-                    ElemTy::I32 => {
-                        let b = env
-                            .elem_bounds
-                            .get(buf)
-                            .copied()
-                            .unwrap_or((i32::MIN as i128, i32::MAX as i128));
-                        Ok((Ty::I32, Some(b), F64Sign::Any))
-                    }
-                    ElemTy::I64 => {
-                        let b = env
-                            .elem_bounds
-                            .get(buf)
-                            .copied()
-                            .unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                        Ok((Ty::I64, Some(b), F64Sign::Any))
-                    }
-                }
+                Ok(elem_read_result(env, buf, ety))
             }
             Expr::Index2D { buf, row, col, span } => {
                 let buf_ty = env.types.get(buf).copied().ok_or_else(|| {
@@ -2415,29 +2430,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 let ety = buf_ty.elem_ty().unwrap();
                 self.verify_bounds_2d_native(env, buf, row, col, *span)?;
-                match ety {
-                    ElemTy::F64 => Ok((Ty::F64, None, F64Sign::Any)),
-                    ElemTy::F32 => Ok((Ty::F32, None, F64Sign::Any)),
-                    ElemTy::F16 => Ok((Ty::F16, None, F64Sign::Any)),
-                    ElemTy::I8 => Ok((Ty::I8, Some((-128, 127)), F64Sign::Any)),
-                    ElemTy::U8 => Ok((Ty::U8, Some((0, 255)), F64Sign::Any)),
-                    ElemTy::I32 => {
-                        let b = env
-                            .elem_bounds
-                            .get(buf)
-                            .copied()
-                            .unwrap_or((i32::MIN as i128, i32::MAX as i128));
-                        Ok((Ty::I32, Some(b), F64Sign::Any))
-                    }
-                    ElemTy::I64 => {
-                        let b = env
-                            .elem_bounds
-                            .get(buf)
-                            .copied()
-                            .unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                        Ok((Ty::I64, Some(b), F64Sign::Any))
-                    }
-                }
+                Ok(elem_read_result(env, buf, ety))
             }
             Expr::Index { buf, index, span } => {
                 let buf_ty = env.types.get(buf).copied().ok_or_else(|| {
@@ -2447,29 +2440,7 @@ impl<'a> FnVerifier<'a> {
                     self.fail("NOT_INDEXABLE", *span, format!("`{buf}` is not a Slice"), None)
                 })?;
                 self.verify_bounds(env, buf, index, *span)?;
-                match ety {
-                    ElemTy::F64 => Ok((Ty::F64, None, F64Sign::Any)),
-                    ElemTy::F32 => Ok((Ty::F32, None, F64Sign::Any)),
-                    ElemTy::F16 => Ok((Ty::F16, None, F64Sign::Any)),
-                    ElemTy::I8 => Ok((Ty::I8, Some((-128, 127)), F64Sign::Any)),
-                    ElemTy::U8 => Ok((Ty::U8, Some((0, 255)), F64Sign::Any)),
-                    ElemTy::I32 => {
-                        let b = env
-                            .elem_bounds
-                            .get(buf)
-                            .copied()
-                            .unwrap_or((i32::MIN as i128, i32::MAX as i128));
-                        Ok((Ty::I32, Some(b), F64Sign::Any))
-                    }
-                    ElemTy::I64 => {
-                        let b = env
-                            .elem_bounds
-                            .get(buf)
-                            .copied()
-                            .unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                        Ok((Ty::I64, Some(b), F64Sign::Any))
-                    }
-                }
+                Ok(elem_read_result(env, buf, ety))
             }
             Expr::UnaryOp { op, expr, span } => {
                 let (ty, iv, fs) = self.verify_expr(env, expr, *span)?;
@@ -2485,7 +2456,7 @@ impl<'a> FnVerifier<'a> {
                                 F64Sign::StrictNeg => F64Sign::StrictPos,
                                 _ => F64Sign::Any,
                             };
-                            Ok((if matches!(ty, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 }, None, nfs))
+                            Ok((if matches!(ty, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 }, None, nfs))
                         }
                     }
                     UnaryOp::Not => Ok((Ty::Bool, None, F64Sign::Any)),
@@ -2525,7 +2496,7 @@ impl<'a> FnVerifier<'a> {
                             }
                         }
                         BinOp::Div => {
-                            let effective_rfs = if rfs == F64Sign::Any && rt.is_int() && res_ty != Ty::F16 {
+                            let effective_rfs = if rfs == F64Sign::Any && rt.is_int() && !matches!(res_ty, Ty::F16 | Ty::BF16) {
                                 match ri {
                                     Some((lo, _)) if lo > 0 => F64Sign::StrictPos,
                                     Some((_, hi)) if hi < 0 => F64Sign::StrictNeg,
@@ -2571,33 +2542,84 @@ impl<'a> FnVerifier<'a> {
                 }
 
                 // Integer arithmetic
-                let (alo, ahi) = li.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                let (blo, bhi) = ri.unwrap_or((i64::MIN as i128, i64::MAX as i128));
+                let is_u64_op = lt == Ty::U64 || rt == Ty::U64;
+                let (alo, ahi) = li.unwrap_or(if lt == Ty::U64 {
+                    (0, u64::MAX as i128)
+                } else {
+                    (i64::MIN as i128, i64::MAX as i128)
+                });
+                let (blo, bhi) = ri.unwrap_or(if rt == Ty::U64 {
+                    (0, u64::MAX as i128)
+                } else {
+                    (i64::MIN as i128, i64::MAX as i128)
+                });
                 match op {
                     BinOp::Add => {
-                        let (lo, hi) = self.check_int_binop("add", alo, ahi, blo, bhi, *span)?;
-                        Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                        if is_u64_op {
+                            let lo = alo.saturating_add(blo);
+                            let hi = ahi.saturating_add(bhi);
+                            if lo < 0 || hi > u64::MAX as i128 {
+                                return Err(self.fail(
+                                    "INT_OVERFLOW",
+                                    *span,
+                                    format!("u64 addition interval [{lo}, {hi}] may overflow u64"),
+                                    Some(format!("sum = {hi}")),
+                                ));
+                            }
+                            Ok((Ty::U64, Some((lo, hi)), F64Sign::Any))
+                        } else {
+                            let (lo, hi) = self.check_int_binop("add", alo, ahi, blo, bhi, *span)?;
+                            Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                        }
                     }
                     BinOp::Sub => {
-                        let (mut lo, mut hi) = self.check_int_binop("sub", alo, ahi, blo, bhi, *span)?;
-                        if let (Some(LinAtom::VarPlus(a, oa)), Some(LinAtom::VarPlus(b, ob))) =
-                            (extract_lin_atom(lhs), extract_lin_atom(rhs))
-                        {
-                            if let Some(d) = env.graph.max_diff(&b, &a) {
-                                lo = lo.max((-d).saturating_add(oa - ob));
+                        if is_u64_op {
+                            let lo = alo.saturating_sub(bhi);
+                            let hi = ahi.saturating_sub(blo);
+                            if lo < 0 || hi > u64::MAX as i128 {
+                                return Err(self.fail(
+                                    "INT_OVERFLOW",
+                                    *span,
+                                    format!("u64 subtraction interval [{lo}, {hi}] may underflow/overflow u64"),
+                                    Some(format!("diff = {lo}")),
+                                ));
                             }
-                            if let Some(d) = env.graph.max_diff(&a, &b) {
-                                hi = hi.min(d.saturating_add(oa - ob));
+                            Ok((Ty::U64, Some((lo, hi)), F64Sign::Any))
+                        } else {
+                            let (mut lo, mut hi) = self.check_int_binop("sub", alo, ahi, blo, bhi, *span)?;
+                            if let (Some(LinAtom::VarPlus(a, oa)), Some(LinAtom::VarPlus(b, ob))) =
+                                (extract_lin_atom(lhs), extract_lin_atom(rhs))
+                            {
+                                if let Some(d) = env.graph.max_diff(&b, &a) {
+                                    lo = lo.max((-d).saturating_add(oa - ob));
+                                }
+                                if let Some(d) = env.graph.max_diff(&a, &b) {
+                                    hi = hi.min(d.saturating_add(oa - ob));
+                                }
+                                if lo > hi {
+                                    lo = hi;
+                                }
                             }
-                            if lo > hi {
-                                lo = hi;
-                            }
+                            Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
                         }
-                        Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
                     }
                     BinOp::Mul => {
-                        let (lo, hi) = self.check_int_binop("mul", alo, ahi, blo, bhi, *span)?;
-                        Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                        if is_u64_op {
+                            let lo = alo.saturating_mul(blo);
+                            let hi = ahi.saturating_mul(bhi);
+                            if alo < 0 || blo < 0 || hi > u64::MAX as i128 {
+                                return Err(self.fail(
+                                    "INT_OVERFLOW",
+                                    *span,
+                                    format!("u64 multiplication interval [{lo}, {hi}] may overflow u64"),
+                                    Some(format!("prod = {hi}")),
+                                ));
+                            }
+                            Ok((Ty::U64, Some((lo, hi)), F64Sign::Any))
+                        } else {
+                            let (lo, hi) = self.check_int_binop("mul", alo, ahi, blo, bhi, *span)?;
+                            Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                        }
                     }
                     BinOp::FloorDiv | BinOp::Div | BinOp::Mod => {
                         if blo <= 0 && bhi >= 0 {
@@ -2621,36 +2643,51 @@ impl<'a> FnVerifier<'a> {
                             (0, bhi - 1)
                         } else if alo >= 0 && blo > 0 {
                             (alo / bhi, ahi / blo)
+                        } else if is_u64_op {
+                            (0, u64::MAX as i128)
                         } else {
                             (i64::MIN as i128, i64::MAX as i128)
                         };
-                        Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                        Ok((if is_u64_op { Ty::U64 } else { Ty::I64 }, Some((lo, hi)), F64Sign::Any))
                     }
                     BinOp::BitAnd => {
                         let (lo, hi) = if blo >= 0 && bhi >= 0 {
                             (0, bhi)
                         } else if alo >= 0 && ahi >= 0 {
                             (0, ahi)
+                        } else if is_u64_op {
+                            (0, u64::MAX as i128)
                         } else {
                             (i64::MIN as i128, i64::MAX as i128)
                         };
-                        Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                        Ok((if is_u64_op { Ty::U64 } else { Ty::I64 }, Some((lo, hi)), F64Sign::Any))
                     }
                     BinOp::BitOr | BinOp::BitXor => {
-                        let lo = if alo >= 0 && blo >= 0 { 0 } else { i64::MIN as i128 };
-                        let hi = if alo >= 0 && blo >= 0 {
-                            let m = ahi.max(bhi);
+                        if is_u64_op {
+                            let m = ahi.max(bhi).max(0);
                             let pow2_mask = if m <= 0 {
                                 0
                             } else {
                                 let bits = 128 - m.leading_zeros();
-                                if bits >= 63 { i64::MAX as i128 } else { (1i128 << bits) - 1 }
+                                if bits >= 64 { u64::MAX as i128 } else { (1i128 << bits) - 1 }
                             };
-                            pow2_mask.min(i64::MAX as i128)
+                            Ok((Ty::U64, Some((0, pow2_mask.min(u64::MAX as i128))), F64Sign::Any))
                         } else {
-                            i64::MAX as i128
-                        };
-                        Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                            let lo = if alo >= 0 && blo >= 0 { 0 } else { i64::MIN as i128 };
+                            let hi = if alo >= 0 && blo >= 0 {
+                                let m = ahi.max(bhi);
+                                let pow2_mask = if m <= 0 {
+                                    0
+                                } else {
+                                    let bits = 128 - m.leading_zeros();
+                                    if bits >= 63 { i64::MAX as i128 } else { (1i128 << bits) - 1 }
+                                };
+                                pow2_mask.min(i64::MAX as i128)
+                            } else {
+                                i64::MAX as i128
+                            };
+                            Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                        }
                     }
                     BinOp::Shl | BinOp::Shr => {
                         if blo < 0 || bhi > 63 {
@@ -2664,14 +2701,23 @@ impl<'a> FnVerifier<'a> {
                                 Some(format!("shift = {bhi}")),
                             ));
                         }
-                        let (lo, hi) = if *op == BinOp::Shr && alo >= 0 {
-                            (alo >> bhi.min(62), ahi >> blo.min(62))
-                        } else if *op == BinOp::Shl && alo >= 0 && ahi <= 127 && bhi <= 56 {
-                            (alo << blo, ahi << bhi)
+                        if is_u64_op {
+                            let (lo, hi) = if *op == BinOp::Shr && alo >= 0 {
+                                (alo >> bhi.min(63), ahi >> blo.min(63))
+                            } else {
+                                (0, u64::MAX as i128)
+                            };
+                            Ok((Ty::U64, Some((lo, hi)), F64Sign::Any))
                         } else {
-                            (i64::MIN as i128, i64::MAX as i128)
-                        };
-                        Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                            let (lo, hi) = if *op == BinOp::Shr && alo >= 0 {
+                                (alo >> bhi.min(62), ahi >> blo.min(62))
+                            } else if *op == BinOp::Shl && alo >= 0 && ahi <= 127 && bhi <= 56 {
+                                (alo << blo, ahi << bhi)
+                            } else {
+                                (i64::MIN as i128, i64::MAX as i128)
+                            };
+                            Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
+                        }
                     }
                     _ => Ok((Ty::I64, Some((i64::MIN as i128, i64::MAX as i128)), F64Sign::Any)),
                 }
@@ -2680,7 +2726,7 @@ impl<'a> FnVerifier<'a> {
                 match name.as_str() {
                     "exp" if args.len() == 1 => {
                         let (at, _, _) = self.verify_expr(env, &args[0], *span)?;
-                        Ok((if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 }, None, F64Sign::StrictPos))
+                        Ok((if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 }, None, F64Sign::StrictPos))
                     }
                     "sqrt" if args.len() == 1 => {
                         let (at, _, s) = self.verify_expr(env, &args[0], *span)?;
@@ -2702,7 +2748,7 @@ impl<'a> FnVerifier<'a> {
                                     ));
                             }
                         };
-                        Ok((if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 }, None, out))
+                        Ok((if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 }, None, out))
                     }
                     "log" if args.len() == 1 => {
                         let (at, _, s) = self.verify_expr(env, &args[0], *span)?;
@@ -2721,36 +2767,58 @@ impl<'a> FnVerifier<'a> {
                                 ));
                         }
                         self.rules.push("RULE LOG_DOMAIN_F64 SIGN STRICT_POS".to_string());
-                        Ok((if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 }, None, F64Sign::Any))
+                        Ok((if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 }, None, F64Sign::Any))
                     }
                     "tanh" if args.len() == 1 => {
                         let (at, _, s) = self.verify_expr(env, &args[0], *span)?;
-                        Ok((if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 }, None, s))
+                        Ok((if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 }, None, s))
                     }
                     "sin" | "cos" if args.len() == 1 => {
                         let (at, _, _) = self.verify_expr(env, &args[0], *span)?;
-                        Ok((if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 }, None, F64Sign::Any))
+                        Ok((if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 }, None, F64Sign::Any))
                     }
                     "abs" if args.len() == 1 => {
                         let (t, iv, _) = self.verify_expr(env, &args[0], *span)?;
                         if t.is_float() {
-                            Ok((if t == Ty::F16 { Ty::F32 } else { t }, None, F64Sign::NonNeg))
+                            Ok((if matches!(t, Ty::F16 | Ty::BF16) { Ty::F32 } else { t }, None, F64Sign::NonNeg))
                         } else {
                             let (lo, hi) = iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                             let max_mag = lo.abs().max(hi.abs()).min(i64::MAX as i128);
                             Ok((Ty::I64, Some((0, max_mag)), F64Sign::Any))
                         }
                     }
-                    "f64" | "float" | "f32" | "f16" if args.len() == 1 => {
+                    "isfinite" | "isnan" | "isinf" if args.len() == 1 => {
+                        let (t, _, _) = self.verify_expr(env, &args[0], *span)?;
+                        if !t.is_float() {
+                            return Err(self.fail(
+                                "TYPE_ERROR",
+                                *span,
+                                format!("`{name}(...)` requires a floating-point argument, got `{t}`"),
+                                None,
+                            ));
+                        }
+                        Ok((Ty::Bool, None, F64Sign::Any))
+                    }
+                    "f32_to_u32" if args.len() == 1 => {
+                        let _ = self.verify_expr(env, &args[0], *span)?;
+                        Ok((Ty::U32, Some((0, u32::MAX as i128)), F64Sign::Any))
+                    }
+                    "u32_to_f32" if args.len() == 1 => {
+                        let _ = self.verify_expr(env, &args[0], *span)?;
+                        Ok((Ty::F32, None, F64Sign::Any))
+                    }
+                    "f64" | "float" | "f32" | "f16" | "bf16" if args.len() == 1 => {
                         let (t, iv, fs) = self.verify_expr(env, &args[0], *span)?;
                         let dst = match name.as_str() {
                             "f32" => Ty::F32,
                             "f16" => Ty::F16,
+                            "bf16" => Ty::BF16,
                             _ => Ty::F64,
                         };
+                        let is_narrow = matches!(dst, Ty::F16 | Ty::BF16);
                         if t.is_float() {
-                            // Narrowing to f16 can round a small StrictPos down to +0.0 -> NonNeg!
-                            let out_s = if dst == Ty::F16 {
+                            // Narrowing to f16/bf16 can round a small StrictPos down to +0.0 -> NonNeg!
+                            let out_s = if is_narrow {
                                 match fs {
                                     F64Sign::StrictPos | F64Sign::NonNeg => F64Sign::NonNeg,
                                     _ => F64Sign::Any,
@@ -2761,9 +2829,9 @@ impl<'a> FnVerifier<'a> {
                             return Ok((dst, None, out_s));
                         }
                         let s = match iv {
-                            Some((lo, _)) if lo > 0 && dst != Ty::F16 => F64Sign::StrictPos,
+                            Some((lo, _)) if lo > 0 && !is_narrow => F64Sign::StrictPos,
                             Some((lo, _)) if lo >= 0 => F64Sign::NonNeg,
-                            Some((_, hi)) if hi < 0 && dst != Ty::F16 => F64Sign::StrictNeg,
+                            Some((_, hi)) if hi < 0 && !is_narrow => F64Sign::StrictNeg,
                             _ => F64Sign::Any,
                         };
                         Ok((dst, None, s))
@@ -2784,9 +2852,37 @@ impl<'a> FnVerifier<'a> {
                         };
                         Ok((Ty::I32, Some(clamped), F64Sign::Any))
                     }
+                    "i16" if args.len() == 1 => {
+                        let (_, iv, _) = self.verify_expr(env, &args[0], *span)?;
+                        let clamped = match iv {
+                            Some((lo, hi))
+                                if lo >= i16::MIN as i128 && hi <= i16::MAX as i128 =>
+                            {
+                                (lo, hi)
+                            }
+                            _ => (i16::MIN as i128, i16::MAX as i128),
+                        };
+                        Ok((Ty::I16, Some(clamped), F64Sign::Any))
+                    }
+                    "u16" if args.len() == 1 => {
+                        let (_, iv, _) = self.verify_expr(env, &args[0], *span)?;
+                        let clamped = match iv {
+                            Some((lo, hi)) if lo >= 0 && hi <= u16::MAX as i128 => (lo, hi),
+                            _ => (0, u16::MAX as i128),
+                        };
+                        Ok((Ty::U16, Some(clamped), F64Sign::Any))
+                    }
                     "u32" if args.len() == 1 => {
                         let _ = self.verify_expr(env, &args[0], *span)?;
                         Ok((Ty::I64, Some((0, 0xFFFF_FFFF)), F64Sign::Any))
+                    }
+                    "u64" if args.len() == 1 => {
+                        let (_, iv, _) = self.verify_expr(env, &args[0], *span)?;
+                        let clamped = match iv {
+                            Some((lo, hi)) if lo >= 0 && hi <= u64::MAX as i128 => (lo, hi),
+                            _ => (0, u64::MAX as i128),
+                        };
+                        Ok((Ty::U64, Some(clamped), F64Sign::Any))
                     }
                     "ushr" if args.len() == 2 => {
                         let (_, _, _) = self.verify_expr(env, &args[0], *span)?;
@@ -3586,6 +3682,73 @@ impl<'a> FnVerifier<'a> {
     }
 }
 
+fn default_elem_int_bounds(ety: ElemTy) -> Option<(i128, i128)> {
+    match ety {
+        ElemTy::U8 => Some((0, 255)),
+        ElemTy::I8 => Some((-128, 127)),
+        ElemTy::U16 => Some((0, u16::MAX as i128)),
+        ElemTy::I16 => Some((i16::MIN as i128, i16::MAX as i128)),
+        ElemTy::U32 => Some((0, u32::MAX as i128)),
+        ElemTy::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
+        ElemTy::U64 => Some((0, u64::MAX as i128)),
+        ElemTy::I64 | ElemTy::F64 | ElemTy::F32 | ElemTy::F16 | ElemTy::BF16 | ElemTy::Bool => None,
+    }
+}
+
+fn elem_read_result(env: &FluxEnv, buf: &str, ety: ElemTy) -> (Ty, Option<(i128, i128)>, F64Sign) {
+    match ety {
+        ElemTy::F64 => (Ty::F64, None, F64Sign::Any),
+        ElemTy::F32 => (Ty::F32, None, F64Sign::Any),
+        ElemTy::F16 => (Ty::F16, None, F64Sign::Any),
+        ElemTy::BF16 => (Ty::BF16, None, F64Sign::Any),
+        ElemTy::Bool => (Ty::Bool, None, F64Sign::Any),
+        ElemTy::I8 => {
+            let b = env.elem_bounds.get(buf).copied().unwrap_or((-128, 127));
+            (Ty::I8, Some((b.0.max(-128), b.1.min(127))), F64Sign::Any)
+        }
+        ElemTy::U8 => {
+            let b = env.elem_bounds.get(buf).copied().unwrap_or((0, 255));
+            (Ty::U8, Some((b.0.max(0), b.1.min(255))), F64Sign::Any)
+        }
+        ElemTy::I16 => {
+            let b = env
+                .elem_bounds
+                .get(buf)
+                .copied()
+                .unwrap_or((i16::MIN as i128, i16::MAX as i128));
+            (Ty::I16, Some((b.0.max(i16::MIN as i128), b.1.min(i16::MAX as i128))), F64Sign::Any)
+        }
+        ElemTy::U16 => {
+            let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u16::MAX as i128));
+            (Ty::U16, Some((b.0.max(0), b.1.min(u16::MAX as i128))), F64Sign::Any)
+        }
+        ElemTy::I32 => {
+            let b = env
+                .elem_bounds
+                .get(buf)
+                .copied()
+                .unwrap_or((i32::MIN as i128, i32::MAX as i128));
+            (Ty::I32, Some(b), F64Sign::Any)
+        }
+        ElemTy::U32 => {
+            let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u32::MAX as i128));
+            (Ty::U32, Some((b.0.max(0), b.1.min(u32::MAX as i128))), F64Sign::Any)
+        }
+        ElemTy::I64 => {
+            let b = env
+                .elem_bounds
+                .get(buf)
+                .copied()
+                .unwrap_or((i64::MIN as i128, i64::MAX as i128));
+            (Ty::I64, Some(b), F64Sign::Any)
+        }
+        ElemTy::U64 => {
+            let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u64::MAX as i128));
+            (Ty::U64, Some((b.0.max(0), b.1.min(u64::MAX as i128))), F64Sign::Any)
+        }
+    }
+}
+
 fn is_expr_finite(env: &FluxEnv, expr: &Expr) -> bool {
     match expr {
         Expr::Int(_, _) | Expr::Bool(_, _) => true,
@@ -3597,13 +3760,27 @@ fn is_expr_finite(env: &FluxEnv, expr: &Expr) -> bool {
         | Expr::Dim1(_, _)
         | Expr::Dim2(_, _) => true,
         Expr::Var(v, _) => {
-            env.types.get(v).map(|t| t.is_int()).unwrap_or(false) || env.finite_vars.contains(v)
+            env.types.get(v).map(|t| t.is_int() || *t == Ty::Bool).unwrap_or(false)
+                || env.finite_vars.contains(v)
         }
         Expr::Index { buf, .. } | Expr::Index2D { buf, .. } | Expr::Index3D { buf, .. } => {
             env.types
                 .get(buf)
                 .and_then(|t| t.elem_ty())
-                .map(|e| matches!(e, ElemTy::I64 | ElemTy::I32 | ElemTy::I8 | ElemTy::U8))
+                .map(|e| {
+                    matches!(
+                        e,
+                        ElemTy::I64
+                            | ElemTy::I32
+                            | ElemTy::I16
+                            | ElemTy::I8
+                            | ElemTy::U64
+                            | ElemTy::U32
+                            | ElemTy::U16
+                            | ElemTy::U8
+                            | ElemTy::Bool
+                    )
+                })
                 .unwrap_or(false)
                 || env.finite_vars.contains(buf)
         }
@@ -3616,6 +3793,8 @@ fn is_expr_finite(env: &FluxEnv, expr: &Expr) -> bool {
                     && is_expr_finite(env, &args[0])
                     && expr_float_upper(env, &args[0]).map(|u| u <= 80.0).unwrap_or(false)
             }
+            "u32_to_f32" => false,
+            "isfinite" | "isnan" | "isinf" => true,
             _ => args.iter().all(|a| is_expr_finite(env, a)),
         },
     }
@@ -3738,13 +3917,16 @@ fn is_float_cmp(e: &Expr, env: &FluxEnv) -> bool {
     let Expr::BinOp { op, lhs, rhs, .. } = e else {
         return false;
     };
+    if matches!(op, BinOp::And | BinOp::Or) {
+        return is_float_cmp(lhs, env) || is_float_cmp(rhs, env);
+    }
     if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne) {
         return false;
     }
     let expr_is_float = |x: &Expr| match x {
         Expr::Float(_, _) => true,
         Expr::Var(v, _) => env.types.get(v).map(|t| t.is_float()).unwrap_or(false),
-        Expr::Call { name, .. } if matches!(name.as_str(), "f32" | "f64" | "float") => true,
+        Expr::Call { name, .. } if matches!(name.as_str(), "f32" | "f64" | "f16" | "bf16" | "float") => true,
         _ => false,
     };
     expr_is_float(lhs) || expr_is_float(rhs)
@@ -3804,24 +3986,42 @@ fn flip_cmp(op: BinOp) -> BinOp {
 }
 
 fn negate_cmp(e: &Expr) -> Option<Expr> {
-    if let Expr::BinOp { op, lhs, rhs, span } = e {
-        let neg = match op {
-            BinOp::Lt => BinOp::Ge,
-            BinOp::Le => BinOp::Gt,
-            BinOp::Gt => BinOp::Le,
-            BinOp::Ge => BinOp::Lt,
-            BinOp::Eq => BinOp::Ne,
-            BinOp::Ne => BinOp::Eq,
-            _ => return None,
-        };
-        return Some(Expr::BinOp {
-            op: neg,
-            lhs: lhs.clone(),
-            rhs: rhs.clone(),
-            span: *span,
-        });
+    match e {
+        Expr::BinOp { op: BinOp::Or, lhs, rhs, span } => {
+            // De Morgan's Law: !(A or B) == (!A and !B)
+            // Enables disjunctive clamp propagation: `if b < 0 or b >= n: b = n` -> else has `b >= 0 and b < n`!
+            match (negate_cmp(lhs), negate_cmp(rhs)) {
+                (Some(l), Some(r)) => Some(Expr::BinOp {
+                    op: BinOp::And,
+                    lhs: Box::new(l),
+                    rhs: Box::new(r),
+                    span: *span,
+                }),
+                (Some(l), None) => Some(l),
+                (None, Some(r)) => Some(r),
+                (None, None) => None,
+            }
+        }
+        Expr::UnaryOp { op: UnaryOp::Not, expr, .. } => Some((**expr).clone()),
+        Expr::BinOp { op, lhs, rhs, span } => {
+            let neg = match op {
+                BinOp::Lt => BinOp::Ge,
+                BinOp::Le => BinOp::Gt,
+                BinOp::Gt => BinOp::Le,
+                BinOp::Ge => BinOp::Lt,
+                BinOp::Eq => BinOp::Ne,
+                BinOp::Ne => BinOp::Eq,
+                _ => return None,
+            };
+            Some(Expr::BinOp {
+                op: neg,
+                lhs: lhs.clone(),
+                rhs: rhs.clone(),
+                span: *span,
+            })
+        }
+        _ => None,
     }
-    None
 }
 
 fn cmp_sym(op: BinOp) -> Option<&'static str> {

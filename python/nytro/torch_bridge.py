@@ -69,6 +69,20 @@ def _is_real_torch(torch_mod: Any) -> bool:
     return hasattr(torch_mod, "Tensor") and hasattr(torch_mod.library, "infer_schema")
 
 
+def sync_cuda_stream(mod: Any, *tensors: Any, torch_mod: Any = None) -> None:
+    """Propagate PyTorch's active `CUstream` into a CUDA-backed Nytro module before dispatch."""
+    set_stream = getattr(mod, "__nytro_set_cuda_stream__", None)
+    if set_stream is None:
+        return
+    for t in tensors:
+        if getattr(t, "is_cuda", False):
+            torch = _ensure_torch(torch_mod)
+            if hasattr(torch, "cuda") and hasattr(torch.cuda, "current_stream"):
+                stream = torch.cuda.current_stream(t.device)
+                set_stream(int(stream.cuda_stream))
+            return
+
+
 def register_custom_op(
     qualname: str,
     verified_mod: Any,
@@ -150,6 +164,7 @@ def register_transformer_ops(
         dy, xc, wc, rc = _as_contig(grad_out), _as_contig(x), _as_contig(w), _as_contig(rstd)
         dx = torch.empty_like(xc)
         dw = torch.empty_like(wc)
+        sync_cuda_stream(autograd_mod, dy, xc, wc, rc, dx, dw, torch_mod=torch)
         autograd_mod.rmsnorm_2d_bwd_dx_f32(dy, xc, wc, rc, dx)
         autograd_mod.rmsnorm_2d_bwd_dw_f32(dy, xc, rc, dw)
         return dx, dw
@@ -172,6 +187,7 @@ def register_transformer_ops(
         xc, wc = _as_contig(x), _as_contig(w)
         out = torch.empty_like(xc)
         rstd = torch.empty((xc.shape[0],), dtype=xc.dtype, device=xc.device)
+        sync_cuda_stream(autograd_mod, xc, wc, out, rstd, torch_mod=torch)
         autograd_mod.rmsnorm_2d_fwd_f32(xc, wc, out, rstd, float(eps))
         return out, rstd
 
@@ -195,6 +211,7 @@ def register_transformer_ops(
     def gelu_bwd_kernel(grad_out: Any, x: Any) -> Any:
         xc, dy = _as_contig(x), _as_contig(grad_out)
         dx = torch.empty_like(xc)
+        sync_cuda_stream(autograd_mod, xc, dy, dx, torch_mod=torch)
         autograd_mod.gelu_tanh_bwd_f32(xc.reshape(-1), dy.reshape(-1), dx.reshape(-1))
         return dx
 
@@ -215,6 +232,7 @@ def register_transformer_ops(
     def gelu_fwd(x: Any) -> Any:
         xc = _as_contig(x)
         out = torch.empty_like(xc)
+        sync_cuda_stream(fwd_mod, xc, out, torch_mod=torch)
         fwd_mod.gelu_tanh_f32(xc.reshape(-1), out.reshape(-1))
         return out
 
@@ -237,6 +255,7 @@ def register_transformer_ops(
     def lsm_bwd_kernel(grad_out: Any, y: Any) -> Any:
         dy, yc = _as_contig(grad_out), _as_contig(y)
         dx = torch.empty_like(yc)
+        sync_cuda_stream(autograd_mod, dy, yc, dx, torch_mod=torch)
         autograd_mod.log_softmax_2d_bwd_f32(dy, yc, dx)
         return dx
 
@@ -257,6 +276,7 @@ def register_transformer_ops(
     def lsm_fwd(x: Any) -> Any:
         xc = _as_contig(x)
         out = torch.empty_like(xc)
+        sync_cuda_stream(fwd_mod, xc, out, torch_mod=torch)
         fwd_mod.log_softmax_2d_f32(xc, out)
         return out
 
@@ -289,6 +309,7 @@ def register_transformer_ops(
         dq = torch.empty_like(qc)
         dk = torch.empty_like(kc)
         dv = torch.empty_like(vc)
+        sync_cuda_stream(autograd_mod, qc, kc, vc, oc, lc, do, dq, dk, dv, torch_mod=torch)
         autograd_mod.flash_attn_causal_bwd_f32(qc, kc, vc, oc, lc, do, dq, dk, dv, float(scale))
         return dq, dk, dv
 
@@ -312,6 +333,7 @@ def register_transformer_ops(
         qc, kc, vc = _as_contig(q), _as_contig(k), _as_contig(v)
         out = torch.empty_like(qc)
         lse = torch.empty((qc.shape[0], qc.shape[1]), dtype=qc.dtype, device=qc.device)
+        sync_cuda_stream(autograd_mod, qc, kc, vc, out, lse, torch_mod=torch)
         autograd_mod.flash_attn_causal_fwd_lse_f32(qc, kc, vc, out, lse, float(scale))
         return out, lse
 

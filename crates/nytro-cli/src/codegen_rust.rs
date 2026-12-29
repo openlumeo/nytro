@@ -58,6 +58,19 @@ pub fn emit_rust_module(
          \x20   let eh = ((exp + 15) as u16) << 10; let mh = (mant >> 13) as u16; let rem = mant & 0x1FFF;\n\
          \x20   let ru = rem > 0x1000 || (rem == 0x1000 && (mh & 1) != 0);\n\
          \x20   sign | (eh + mh + u16::from(ru))\n\
+         }}\n\
+         #[inline(always)]\n\
+         fn pyr_bf16_to_f32(b: u16) -> f32 {{\n\
+         \x20   f32::from_bits((b as u32) << 16)\n\
+         }}\n\
+         #[inline(always)]\n\
+         fn pyr_f32_to_bf16(x: f32) -> u16 {{\n\
+         \x20   let u = x.to_bits();\n\
+         \x20   if (u & 0x7F80_0000) == 0x7F80_0000 && (u & 0x007F_FFFF) != 0 {{\n\
+         \x20       return ((u >> 16) | 0x0040) as u16;\n\
+         \x20   }}\n\
+         \x20   let lsb = (u >> 16) & 1;\n\
+         \x20   ((u.wrapping_add(0x7FFF + lsb)) >> 16) as u16\n\
          }}\n"
     );
     let _ = writeln!(&mut out);
@@ -111,10 +124,15 @@ fn emit_rust_function(
             }
             Ty::I64 => c_params.push(format!("{}: i64", p.name)),
             Ty::I32 => c_params.push(format!("{}: i32", p.name)),
+            Ty::I16 => c_params.push(format!("{}: i16", p.name)),
             Ty::I8 => c_params.push(format!("{}: i8", p.name)),
             Ty::F64 => c_params.push(format!("{}: f64", p.name)),
             Ty::F32 => c_params.push(format!("{}: f32", p.name)),
             Ty::F16 => c_params.push(format!("{}: u16", p.name)),
+            Ty::BF16 => c_params.push(format!("{}: u16", p.name)),
+            Ty::U64 => c_params.push(format!("{}: u64", p.name)),
+            Ty::U32 => c_params.push(format!("{}: u32", p.name)),
+            Ty::U16 => c_params.push(format!("{}: u16", p.name)),
             Ty::U8 => c_params.push(format!("{}: u8", p.name)),
             Ty::Bool => c_params.push(format!("{}: bool", p.name)),
             Ty::Void => {}
@@ -244,9 +262,13 @@ fn emit_rust_function(
         let init = match ty {
             Ty::F64 => "0.0f64",
             Ty::F32 => "0.0f32",
-            Ty::F16 => "0u16",
+            Ty::F16 | Ty::BF16 => "0u16",
             Ty::I32 => "0i32",
+            Ty::I16 => "0i16",
             Ty::I8 => "0i8",
+            Ty::U64 => "0u64",
+            Ty::U32 => "0u32",
+            Ty::U16 => "0u16",
             Ty::U8 => "0u8",
             Ty::Bool => "false",
             _ => "0i64",
@@ -290,11 +312,16 @@ fn emit_rust_stmts(
                 let (rt, zero) = match elem {
                     ElemTy::F64 => ("f64", "0.0f64"),
                     ElemTy::F32 => ("f32", "0.0f32"),
-                    ElemTy::F16 => ("u16", "0u16"),
+                    ElemTy::F16 | ElemTy::BF16 => ("u16", "0u16"),
                     ElemTy::I64 => ("i64", "0i64"),
                     ElemTy::I32 => ("i32", "0i32"),
+                    ElemTy::I16 => ("i16", "0i16"),
                     ElemTy::I8 => ("i8", "0i8"),
+                    ElemTy::U64 => ("u64", "0u64"),
+                    ElemTy::U32 => ("u32", "0u32"),
+                    ElemTy::U16 => ("u16", "0u16"),
                     ElemTy::U8 => ("u8", "0u8"),
+                    ElemTy::Bool => ("bool", "false"),
                 };
                 let _ = writeln!(out, "{pad}let mut {name}_arr: [{rt}; {len}] = [{zero}; {len}];");
                 let _ = writeln!(out, "{pad}let {name}: &mut [{rt}] = &mut {name}_arr[..];");
@@ -319,15 +346,7 @@ fn emit_rust_stmts(
                     .get(buf)
                     .and_then(|t| t.elem_ty())
                     .unwrap_or(ElemTy::F64);
-                let target_ty = match ety {
-                    ElemTy::F64 => Ty::F64,
-                    ElemTy::F32 => Ty::F32,
-                    ElemTy::F16 => Ty::F16,
-                    ElemTy::I64 => Ty::I64,
-                    ElemTy::I32 => Ty::I32,
-                    ElemTy::I8 => Ty::I8,
-                    ElemTy::U8 => Ty::U8,
-                };
+                let target_ty = elem_to_ty(ety);
                 let idx_s = emit_rust_expr(index, var_types, in_par);
                 let val_s = emit_rust_expr(value, var_types, in_par);
                 let coerced = coerce_expr(&val_s, infer_expr_ty(value, var_types), target_ty);
@@ -348,15 +367,7 @@ fn emit_rust_stmts(
                     .get(buf)
                     .and_then(|t| t.elem_ty())
                     .unwrap_or(ElemTy::F64);
-                let target_ty = match ety {
-                    ElemTy::F64 => Ty::F64,
-                    ElemTy::F32 => Ty::F32,
-                    ElemTy::F16 => Ty::F16,
-                    ElemTy::I64 => Ty::I64,
-                    ElemTy::I32 => Ty::I32,
-                    ElemTy::I8 => Ty::I8,
-                    ElemTy::U8 => Ty::U8,
-                };
+                let target_ty = elem_to_ty(ety);
                 let r_s = emit_rust_expr(row, var_types, in_par);
                 let c_s = emit_rust_expr(col, var_types, in_par);
                 let val_s = emit_rust_expr(value, var_types, in_par);
@@ -375,15 +386,7 @@ fn emit_rust_stmts(
             }
             Stmt::Index3DAssign { buf, i0, i1, i2, value, .. } => {
                 let ety = var_types.get(buf).and_then(|t| t.elem_ty()).unwrap_or(ElemTy::F64);
-                let target_ty = match ety {
-                    ElemTy::F64 => Ty::F64,
-                    ElemTy::F32 => Ty::F32,
-                    ElemTy::F16 => Ty::F16,
-                    ElemTy::I64 => Ty::I64,
-                    ElemTy::I32 => Ty::I32,
-                    ElemTy::I8 => Ty::I8,
-                    ElemTy::U8 => Ty::U8,
-                };
+                let target_ty = elem_to_ty(ety);
                 let s0 = emit_rust_expr(i0, var_types, in_par);
                 let s1 = emit_rust_expr(i1, var_types, in_par);
                 let s2 = emit_rust_expr(i2, var_types, in_par);
@@ -640,7 +643,31 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
                 };
                 return format!("(({lf}) {sym} ({rf}))");
             }
-            // Promote u8 <-> i64 seamlessly to i64 in integer expressions
+            if lt == Ty::U64 || rt == Ty::U64 {
+                let lu = coerce_expr(&ls, lt, Ty::U64);
+                let ru = coerce_expr(&rs, rt, Ty::U64);
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div | BinOp::FloorDiv => "/",
+                    BinOp::Mod => "%",
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    _ => "+",
+                };
+                return format!("(({lu}) {sym} ({ru}))");
+            }
+            // Promote u8/u16/u32/i8/i16/i32 <-> i64 seamlessly to i64 in integer expressions
             let li = coerce_expr(&ls, lt, Ty::I64);
             let ri = coerce_expr(&rs, rt, Ty::I64);
             let sym = match op {
@@ -667,32 +694,32 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
         Expr::Call { name, args, .. } => match name.as_str() {
             "exp" => {
                 let at = infer_expr_ty(&args[0], var_types);
-                let ft = if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 };
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
                 format!("(({}).exp())", coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, ft))
             }
             "sqrt" => {
                 let at = infer_expr_ty(&args[0], var_types);
-                let ft = if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 };
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
                 format!("(({}).sqrt())", coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, ft))
             }
             "log" => {
                 let at = infer_expr_ty(&args[0], var_types);
-                let ft = if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 };
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
                 format!("(({}).ln())", coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, ft))
             }
             "tanh" => {
                 let at = infer_expr_ty(&args[0], var_types);
-                let ft = if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 };
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
                 format!("(({}).tanh())", coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, ft))
             }
             "sin" => {
                 let at = infer_expr_ty(&args[0], var_types);
-                let ft = if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 };
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
                 format!("(({}).sin())", coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, ft))
             }
             "cos" => {
                 let at = infer_expr_ty(&args[0], var_types);
-                let ft = if matches!(at, Ty::F32 | Ty::F16) { Ty::F32 } else { Ty::F64 };
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
                 format!("(({}).cos())", coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, ft))
             }
             "abs" => {
@@ -700,9 +727,38 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
                 let inner = emit_rust_expr(&args[0], var_types, in_par);
                 if at == Ty::F16 {
                     format!("(pyr_f16_to_f32({inner}).abs())")
+                } else if at == Ty::BF16 {
+                    format!("(pyr_bf16_to_f32({inner}).abs())")
                 } else {
                     format!("(({inner}).abs())")
                 }
+            }
+            "isfinite" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let inner = emit_rust_expr(&args[0], var_types, in_par);
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
+                format!("(({}).is_finite())", coerce_expr(&inner, at, ft))
+            }
+            "isnan" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let inner = emit_rust_expr(&args[0], var_types, in_par);
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
+                format!("(({}).is_nan())", coerce_expr(&inner, at, ft))
+            }
+            "isinf" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let inner = emit_rust_expr(&args[0], var_types, in_par);
+                let ft = if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) { Ty::F32 } else { Ty::F64 };
+                format!("(({}).is_infinite())", coerce_expr(&inner, at, ft))
+            }
+            "f32_to_u32" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let f = coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::F32);
+                format!("(({f}).to_bits())")
+            }
+            "u32_to_f32" => {
+                let inner = emit_rust_expr(&args[0], var_types, in_par);
+                format!("f32::from_bits(({inner}) as u32)")
             }
             "f64" | "float" => {
                 let at = infer_expr_ty(&args[0], var_types);
@@ -716,6 +772,10 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::F16)
             }
+            "bf16" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::BF16)
+            }
             "i64" | "int" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::I64)
@@ -724,9 +784,21 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::I32)
             }
+            "i16" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::I16)
+            }
             "i8" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::I8)
+            }
+            "u64" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::U64)
+            }
+            "u16" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::U16)
             }
             "u8" => {
                 let at = infer_expr_ty(&args[0], var_types);
@@ -775,15 +847,7 @@ fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty {
         Expr::Bool(_, _) => Ty::Bool,
         Expr::Var(n, _) => var_types.get(n).copied().unwrap_or(Ty::I64),
         Expr::Index { buf, .. } | Expr::Index2D { buf, .. } | Expr::Index3D { buf, .. } => {
-            match var_types.get(buf).and_then(|t| t.elem_ty()) {
-                Some(ElemTy::F64) => Ty::F64,
-                Some(ElemTy::F32) => Ty::F32,
-                Some(ElemTy::F16) => Ty::F16,
-                Some(ElemTy::I32) => Ty::I32,
-                Some(ElemTy::I8) => Ty::I8,
-                Some(ElemTy::U8) => Ty::U8,
-                _ => Ty::I64,
-            }
+            var_types.get(buf).and_then(|t| t.elem_ty()).map(elem_to_ty).unwrap_or(Ty::I64)
         }
         Expr::UnaryOp { op: UnaryOp::Not, .. } => Ty::Bool,
         Expr::UnaryOp { expr, .. } => infer_expr_ty(expr, var_types),
@@ -798,6 +862,8 @@ fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty {
                 let rt = infer_expr_ty(rhs, var_types);
                 if lt.is_float() || rt.is_float() {
                     crate::pyvir::float_binop_ty(lt, rt, lhs, rhs)
+                } else if lt == Ty::U64 || rt == Ty::U64 {
+                    Ty::U64
                 } else {
                     Ty::I64
                 }
@@ -805,20 +871,29 @@ fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty {
         }
         Expr::Call { name, args, .. } => match name.as_str() {
             "f64" | "float" => Ty::F64,
-            "f32" => Ty::F32,
+            "f32" | "u32_to_f32" => Ty::F32,
             "f16" => Ty::F16,
+            "bf16" => Ty::BF16,
             "i8" => Ty::I8,
             "u8" => Ty::U8,
+            "i16" => Ty::I16,
+            "u16" => Ty::U16,
             "i32" => Ty::I32,
+            "u64" => Ty::U64,
+            "f32_to_u32" => Ty::U32,
+            "isfinite" | "isnan" | "isinf" => Ty::Bool,
             "i64" | "int" => Ty::I64,
             "exp" | "sqrt" | "log" | "tanh" | "sin" | "cos" if !args.is_empty() => {
-                if matches!(infer_expr_ty(&args[0], var_types), Ty::F32 | Ty::F16) {
+                if matches!(infer_expr_ty(&args[0], var_types), Ty::F32 | Ty::F16 | Ty::BF16) {
                     Ty::F32
                 } else {
                     Ty::F64
                 }
             }
-            "abs" if !args.is_empty() => infer_expr_ty(&args[0], var_types),
+            "abs" if !args.is_empty() => {
+                let t = infer_expr_ty(&args[0], var_types);
+                if matches!(t, Ty::F16 | Ty::BF16) { Ty::F32 } else { t }
+            }
             "min" | "max" if args.len() >= 2 => {
                 let lt = infer_expr_ty(&args[0], var_types);
                 let rt = infer_expr_ty(&args[1], var_types);
@@ -833,17 +908,57 @@ fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty {
     }
 }
 
+fn elem_to_ty(e: ElemTy) -> Ty {
+    match e {
+        ElemTy::F64 => Ty::F64,
+        ElemTy::F32 => Ty::F32,
+        ElemTy::F16 => Ty::F16,
+        ElemTy::BF16 => Ty::BF16,
+        ElemTy::I64 => Ty::I64,
+        ElemTy::I32 => Ty::I32,
+        ElemTy::I16 => Ty::I16,
+        ElemTy::I8 => Ty::I8,
+        ElemTy::U64 => Ty::U64,
+        ElemTy::U32 => Ty::U32,
+        ElemTy::U16 => Ty::U16,
+        ElemTy::U8 => Ty::U8,
+        ElemTy::Bool => Ty::Bool,
+    }
+}
+
 fn coerce_expr(expr_s: &str, from: Ty, to: Ty) -> String {
     if from == to {
         expr_s.to_string()
+    } else if to == Ty::F16 {
+        let f = if from == Ty::F32 {
+            expr_s.to_string()
+        } else if from == Ty::BF16 {
+            format!("pyr_bf16_to_f32({expr_s})")
+        } else {
+            format!("(({expr_s}) as f32)")
+        };
+        format!("pyr_f32_to_f16({f})")
+    } else if to == Ty::BF16 {
+        let f = if from == Ty::F32 {
+            expr_s.to_string()
+        } else if from == Ty::F16 {
+            format!("pyr_f16_to_f32({expr_s})")
+        } else {
+            format!("(({expr_s}) as f32)")
+        };
+        format!("pyr_f32_to_bf16({f})")
     } else if from == Ty::F16 {
         if to == Ty::F32 {
             format!("pyr_f16_to_f32({expr_s})")
         } else {
             format!("(pyr_f16_to_f32({expr_s}) as {})", rust_scalar(to))
         }
-    } else if to == Ty::F16 {
-        format!("pyr_f32_to_f16(({expr_s}) as f32)")
+    } else if from == Ty::BF16 {
+        if to == Ty::F32 {
+            format!("pyr_bf16_to_f32({expr_s})")
+        } else {
+            format!("(pyr_bf16_to_f32({expr_s}) as {})", rust_scalar(to))
+        }
     } else {
         format!("(({expr_s}) as {})", rust_scalar(to))
     }
@@ -853,11 +968,16 @@ fn rust_elem(e: ElemTy) -> &'static str {
     match e {
         ElemTy::F64 => "f64",
         ElemTy::F32 => "f32",
-        ElemTy::F16 => "u16",
+        ElemTy::F16 | ElemTy::BF16 => "u16",
         ElemTy::I64 => "i64",
         ElemTy::I32 => "i32",
+        ElemTy::I16 => "i16",
         ElemTy::I8 => "i8",
+        ElemTy::U64 => "u64",
+        ElemTy::U32 => "u32",
+        ElemTy::U16 => "u16",
         ElemTy::U8 => "u8",
+        ElemTy::Bool => "bool",
     }
 }
 
@@ -865,10 +985,14 @@ fn rust_scalar(t: Ty) -> &'static str {
     match t {
         Ty::I64 => "i64",
         Ty::I32 => "i32",
+        Ty::I16 => "i16",
         Ty::I8 => "i8",
         Ty::F64 => "f64",
         Ty::F32 => "f32",
-        Ty::F16 => "u16",
+        Ty::F16 | Ty::BF16 => "u16",
+        Ty::U64 => "u64",
+        Ty::U32 => "u32",
+        Ty::U16 => "u16",
         Ty::U8 => "u8",
         Ty::Bool => "bool",
         _ => "i64",
@@ -996,9 +1120,13 @@ fn emit_par_for_rust(
         let init = match ty {
             Ty::F64 => "0.0f64",
             Ty::F32 => "0.0f32",
-            Ty::F16 => "0u16",
+            Ty::F16 | Ty::BF16 => "0u16",
             Ty::I32 => "0i32",
+            Ty::I16 => "0i16",
             Ty::I8 => "0i8",
+            Ty::U64 => "0u64",
+            Ty::U32 => "0u32",
+            Ty::U16 => "0u16",
             Ty::U8 => "0u8",
             Ty::Bool => "false",
             _ => "0i64",
