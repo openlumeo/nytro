@@ -366,7 +366,7 @@ def gate_2_xxh3_128_and_chained() -> None:
 
 
 def gate_3_codegen_and_zero_numpy() -> None:
-    cache_dir = Path(os.environ.get("NYTRO_CACHE_DIR", str(Path.home() / ".cache" / "nytro")))
+    cache_dir = Path(nytro.manifest(codecs.get_sha256())["so_path"]).parent
 
     sha_cs = list(cache_dir.glob("*stdlib_sha256*.c"))
     csha_cs = list(cache_dir.glob("*stdlib_chained_block_hash_sha256_i32*.c"))

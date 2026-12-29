@@ -261,7 +261,7 @@ def gate_2_simd_adler32_and_crc32() -> None:
         assert codecs.crc32(ff) == (zlib.crc32(ff) & 0xFFFFFFFF), f"all-0xFF crc32 failed at {n}"
 
     # Verify generated C11 cache contains our multi-arch SIMD adler32 + fast HW/Slicing-by-8 crc32 lowerings
-    cache_dir = Path(os.environ.get("NYTRO_CACHE_DIR", str(Path.home() / ".cache" / "nytro")))
+    cache_dir = Path(nytro.manifest(codecs.get_adler32_seeded())["so_path"]).parent
     adler_cs = list(cache_dir.glob("*stdlib_adler32*.c"))
     crc_cs = list(cache_dir.glob("*stdlib_crc32*.c"))
     assert adler_cs, f"No generated C file found for stdlib_adler32 in {cache_dir}"
