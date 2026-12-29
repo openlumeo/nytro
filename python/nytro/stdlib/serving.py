@@ -34,6 +34,7 @@ except ImportError:
     np = None  # type: ignore[assignment]
 
 from nytro import (
+    LocalArray,
     MutSlice,
     MutSlice2D,
     Slice,
@@ -47,6 +48,7 @@ from nytro import (
     finite,
     i32,
     i64,
+    local_array,
     popcount,
     prange,
     requires,
@@ -212,6 +214,48 @@ def get_check_interleaved_av_u8() -> Any:
         return 0
 
     return stdlib_check_interleaved_av_u8
+
+
+@lru_cache(maxsize=1)
+def get_check_interleaved_av_spans_u8() -> Any:
+    """Per-span O(N) zero-alloc interleave detector matching `vllm_omni` `audio_in_video.py` (`per_span=True`)."""
+
+    @verified
+    def stdlib_check_interleaved_av_spans_u8(is_video: Slice[u8], is_audio: Slice[u8]) -> i64:
+        requires(len(is_video) >= 1)
+        requires(len(is_video) == len(is_audio))
+        requires(len(is_video) <= 50000000)
+        ensures(result >= 0)
+        ensures(result <= 1)
+        n: i64 = len(is_video)
+        v_first: i64 = n
+        v_last: i64 = -1
+        a_first: i64 = n
+        a_last: i64 = -1
+        for i in range(0, n):
+            v: i64 = i64(is_video[i])
+            a: i64 = i64(is_audio[i])
+            if v == 0 and a == 0:
+                if v_first < a_last and a_first < v_last:
+                    return 1
+                v_first = n
+                v_last = -1
+                a_first = n
+                a_last = -1
+            else:
+                if v != 0:
+                    if v_first == n:
+                        v_first = i
+                    v_last = i
+                if a != 0:
+                    if a_first == n:
+                        a_first = i
+                    a_last = i
+        if v_first < a_last and a_first < v_last:
+            return 1
+        return 0
+
+    return stdlib_check_interleaved_av_spans_u8
 
 
 @lru_cache(maxsize=1)
@@ -842,8 +886,16 @@ def lora_meta_prep_i32(
     return out_token_lora, out_sorted_idx, out_num_per_lora, out_start_loc
 
 
-def check_interleaved_av_u8(is_video: Any, is_audio: Any) -> bool:
-    """O(N) zero-alloc run detector returning `True` iff video and audio token spans interleave."""
+def check_interleaved_av_u8(is_video: Any, is_audio: Any, *, per_span: bool = False) -> bool:
+    """O(N) zero-alloc run detector returning `True` iff video and audio token spans interleave.
+
+    Modes:
+      - `per_span=False` (default): global sequence check across all positions.
+      - `per_span=True`: checks each contiguous `(is_video | is_audio)` span independently
+        (`video_first < audio_last and audio_first < video_last`), matching
+        `vllm_omni.model_executor.models.common.audio_in_video.check_interleaved_audio_video`.
+    """
+    kfn = get_check_interleaved_av_spans_u8() if per_span else get_check_interleaved_av_u8()
     if np is not None:
         if isinstance(is_video, np.ndarray) and is_video.ndim == 1 and is_video.flags.c_contiguous:
             if is_video.dtype == np.uint8:
@@ -871,7 +923,7 @@ def check_interleaved_av_u8(is_video: Any, is_audio: Any) -> bool:
             raise ValueError(f"is_video ({va.size}) and is_audio ({aa.size}) length mismatch")
         if va.size == 0:
             return False
-        return bool(get_check_interleaved_av_u8()(va, aa))
+        return bool(kfn(va, aa))
 
     va_py = array("B", (1 if v else 0 for v in is_video))
     aa_py = array("B", (1 if a else 0 for a in is_audio))
@@ -879,7 +931,7 @@ def check_interleaved_av_u8(is_video: Any, is_audio: Any) -> bool:
         raise ValueError(f"is_video ({len(va_py)}) and is_audio ({len(aa_py)}) length mismatch")
     if len(va_py) == 0:
         return False
-    return bool(get_check_interleaved_av_u8()(va_py, aa_py))
+    return bool(kfn(va_py, aa_py))
 
 
 def apply_grammar_bitmask_f32(
@@ -1074,15 +1126,452 @@ def gguf_q4_0_requant_f32(weights_2d: Any) -> Any:
     return out
 
 
+@lru_cache(maxsize=1)
+def get_ngram_lookup_i32() -> Any:
+    """Verified O(N) KMP n-gram suffix matcher over `Slice[i32]` (zero-Numba replacement for vLLM/vLLM-Omni)."""
+
+    @verified
+    def stdlib_ngram_lookup_i32(
+        origin_tokens: Slice[i32],
+        min_ngram: i64,
+        max_ngram: i64,
+        max_model_len: i64,
+        k: i64,
+        out_span: MutSlice[i64],
+    ) -> i64:
+        requires(len(origin_tokens) >= 1)
+        requires(len(origin_tokens) <= 10000000)
+        requires(min_ngram >= 1)
+        requires(min_ngram <= 4096)
+        requires(max_ngram >= min_ngram)
+        requires(max_ngram <= 4096)
+        requires(max_model_len >= 0)
+        requires(max_model_len <= 100000000)
+        requires(k >= 0)
+        requires(k <= 1000000)
+        requires(len(out_span) >= 2)
+        ensures(result >= 0)
+        total_token: i64 = len(origin_tokens)
+        if total_token < min_ngram:
+            out_span[0] = 0
+            out_span[1] = 0
+            return 0
+        eff_k: i64 = k
+        rem_model: i64 = max_model_len - total_token
+        if rem_model < eff_k:
+            eff_k = rem_model
+        if eff_k <= 0:
+            out_span[0] = 0
+            out_span[1] = 0
+            return 0
+        lps: LocalArray[i32, 4096] = local_array(i32, 4096)
+        for z in range(0, max_ngram):
+            lps[z] = i32(0)
+        longest_ngram: i64 = 0
+        position: i64 = 0
+        prev_lps: i64 = 0
+        i: i64 = 1
+        max_steps: i64 = total_token * 2 + 2
+        for _step in range(0, max_steps):
+            if i >= total_token:
+                break
+            idx_a: i64 = total_token - 1 - prev_lps
+            idx_b: i64 = total_token - 1 - i
+            if idx_a < 0 or idx_a >= total_token or idx_b < 0 or idx_b >= total_token:
+                break
+            if origin_tokens[idx_a] == origin_tokens[idx_b]:
+                prev_lps = prev_lps + 1
+                if prev_lps >= longest_ngram:
+                    longest_ngram = prev_lps
+                    position = i
+                if i < max_ngram:
+                    lps[i] = i32(prev_lps)
+                if prev_lps == max_ngram:
+                    prev_lps = i64(lps[max_ngram - 1])
+                    if prev_lps < 0:
+                        prev_lps = 0
+                    if prev_lps >= max_ngram:
+                        prev_lps = max_ngram - 1
+                i = i + 1
+            elif prev_lps != 0:
+                p_idx: i64 = prev_lps - 1
+                if p_idx < 0:
+                    p_idx = 0
+                if p_idx >= max_ngram:
+                    p_idx = max_ngram - 1
+                prev_lps = i64(lps[p_idx])
+                if prev_lps < 0:
+                    prev_lps = 0
+                if prev_lps >= max_ngram:
+                    prev_lps = max_ngram - 1
+            else:
+                i = i + 1
+        if longest_ngram < min_ngram:
+            out_span[0] = 0
+            out_span[1] = 0
+            return 0
+        start_pos: i64 = total_token - 1 - position + longest_ngram
+        if start_pos < 0:
+            start_pos = 0
+        if start_pos > total_token:
+            start_pos = total_token
+        avail: i64 = total_token - start_pos
+        if avail < eff_k:
+            eff_k = avail
+        if eff_k < 0:
+            eff_k = 0
+        out_span[0] = start_pos
+        out_span[1] = eff_k
+        return eff_k
+
+    return stdlib_ngram_lookup_i32
+
+
+@lru_cache(maxsize=1)
+def get_ngram_lookup_i64() -> Any:
+    """Verified O(N) KMP n-gram suffix matcher over `Slice[i64]` (zero-Numba replacement for vLLM/vLLM-Omni)."""
+
+    @verified
+    def stdlib_ngram_lookup_i64(
+        origin_tokens: Slice[i64],
+        min_ngram: i64,
+        max_ngram: i64,
+        max_model_len: i64,
+        k: i64,
+        out_span: MutSlice[i64],
+    ) -> i64:
+        requires(len(origin_tokens) >= 1)
+        requires(len(origin_tokens) <= 10000000)
+        requires(min_ngram >= 1)
+        requires(min_ngram <= 4096)
+        requires(max_ngram >= min_ngram)
+        requires(max_ngram <= 4096)
+        requires(max_model_len >= 0)
+        requires(max_model_len <= 100000000)
+        requires(k >= 0)
+        requires(k <= 1000000)
+        requires(len(out_span) >= 2)
+        ensures(result >= 0)
+        total_token: i64 = len(origin_tokens)
+        if total_token < min_ngram:
+            out_span[0] = 0
+            out_span[1] = 0
+            return 0
+        eff_k: i64 = k
+        rem_model: i64 = max_model_len - total_token
+        if rem_model < eff_k:
+            eff_k = rem_model
+        if eff_k <= 0:
+            out_span[0] = 0
+            out_span[1] = 0
+            return 0
+        lps: LocalArray[i32, 4096] = local_array(i32, 4096)
+        for z in range(0, max_ngram):
+            lps[z] = i32(0)
+        longest_ngram: i64 = 0
+        position: i64 = 0
+        prev_lps: i64 = 0
+        i: i64 = 1
+        max_steps: i64 = total_token * 2 + 2
+        for _step in range(0, max_steps):
+            if i >= total_token:
+                break
+            idx_a: i64 = total_token - 1 - prev_lps
+            idx_b: i64 = total_token - 1 - i
+            if idx_a < 0 or idx_a >= total_token or idx_b < 0 or idx_b >= total_token:
+                break
+            if origin_tokens[idx_a] == origin_tokens[idx_b]:
+                prev_lps = prev_lps + 1
+                if prev_lps >= longest_ngram:
+                    longest_ngram = prev_lps
+                    position = i
+                if i < max_ngram:
+                    lps[i] = i32(prev_lps)
+                if prev_lps == max_ngram:
+                    prev_lps = i64(lps[max_ngram - 1])
+                    if prev_lps < 0:
+                        prev_lps = 0
+                    if prev_lps >= max_ngram:
+                        prev_lps = max_ngram - 1
+                i = i + 1
+            elif prev_lps != 0:
+                p_idx: i64 = prev_lps - 1
+                if p_idx < 0:
+                    p_idx = 0
+                if p_idx >= max_ngram:
+                    p_idx = max_ngram - 1
+                prev_lps = i64(lps[p_idx])
+                if prev_lps < 0:
+                    prev_lps = 0
+                if prev_lps >= max_ngram:
+                    prev_lps = max_ngram - 1
+            else:
+                i = i + 1
+        if longest_ngram < min_ngram:
+            out_span[0] = 0
+            out_span[1] = 0
+            return 0
+        start_pos: i64 = total_token - 1 - position + longest_ngram
+        if start_pos < 0:
+            start_pos = 0
+        if start_pos > total_token:
+            start_pos = total_token
+        avail: i64 = total_token - start_pos
+        if avail < eff_k:
+            eff_k = avail
+        if eff_k < 0:
+            eff_k = 0
+        out_span[0] = start_pos
+        out_span[1] = eff_k
+        return eff_k
+
+    return stdlib_ngram_lookup_i64
+
+
+@lru_cache(maxsize=1)
+def get_kv_slot_gather_i64() -> Any:
+    """Verified single-pass CSR KV-cache slot gather (`block_id * block_size + offset`) with zero division/mod in the token loop."""
+
+    @verified
+    def stdlib_kv_slot_gather_i64(
+        flat_blocks: Slice[i64],
+        block_offsets: Slice[i64],
+        block_counts: Slice[i64],
+        start_pos: Slice[i64],
+        sched_counts: Slice[i64],
+        out_offsets: Slice[i64],
+        block_size: i64,
+        out_slots: MutSlice[i64],
+    ) -> i64:
+        requires(len(flat_blocks) >= 1)
+        requires(len(flat_blocks) <= 50000000)
+        requires(len(block_offsets) >= 1)
+        requires(len(block_offsets) <= 1000000)
+        requires(len(block_counts) == len(block_offsets))
+        requires(len(start_pos) == len(block_offsets))
+        requires(len(sched_counts) == len(block_offsets))
+        requires(len(out_offsets) == len(block_offsets))
+        requires(block_size >= 1)
+        requires(block_size <= 65536)
+        requires(len(out_slots) >= 1)
+        requires(len(out_slots) <= 50000000)
+        ensures(result >= -1)
+        n_reqs: i64 = len(block_offsets)
+        n_fb: i64 = len(flat_blocks)
+        n_out: i64 = len(out_slots)
+        # Validate every request's bounds before writing (returns -1 on out-of-range block/pos)
+        for r in range(0, n_reqs):
+            cnt: i64 = sched_counts[r]
+            if cnt < 0 or cnt > 10000000:
+                return -1
+            if cnt > 0:
+                sp: i64 = start_pos[r]
+                bo: i64 = block_offsets[r]
+                bc: i64 = block_counts[r]
+                oo: i64 = out_offsets[r]
+                if sp < 0 or sp > 100000000 or bo < 0 or bc < 0 or oo < 0:
+                    return -1
+                if bo > n_fb or bc > n_fb - bo or oo > n_out or cnt > n_out - oo:
+                    return -1
+                last_blk: i64 = (sp + cnt - 1) // block_size
+                if last_blk >= bc:
+                    return -1
+        total_written: i64 = 0
+        for r in range(0, n_reqs):
+            cnt: i64 = sched_counts[r]
+            if cnt > 0 and cnt <= 10000000:
+                sp: i64 = start_pos[r]
+                bo: i64 = block_offsets[r]
+                oo: i64 = out_offsets[r]
+                if sp >= 0 and sp <= 100000000 and bo >= 0 and bo <= n_fb and oo >= 0 and oo <= n_out:
+                    blk_idx: i64 = sp // block_size
+                    rem: i64 = sp - blk_idx * block_size
+                    for j in range(0, cnt):
+                        fb_i: i64 = bo + blk_idx
+                        out_i: i64 = oo + j
+                        if fb_i >= 0 and fb_i < n_fb and out_i >= 0 and out_i < n_out:
+                            bid: i64 = flat_blocks[fb_i]
+                            if bid < 0 or bid > 1000000000:
+                                return -1
+                            out_slots[out_i] = bid * block_size + rem
+                        rem = rem + 1
+                        if rem == block_size:
+                            rem = 0
+                            blk_idx = blk_idx + 1
+                    total_written = total_written + cnt
+        return total_written
+
+    return stdlib_kv_slot_gather_i64
+
+
+_NGRAM_I32_FN: Any = None
+_NGRAM_I64_FN: Any = None
+_KV_SLOT_GATHER_FN: Any = None
+
+
+def ngram_lookup(
+    origin_tokens: Any,
+    min_ngram: int,
+    max_ngram: int,
+    max_model_len: int,
+    k: int,
+) -> Any:
+    """Drop-in zero-Numba replacement for `vllm_omni.core.sched.ngram_lookup.find_longest_matched_ngram_and_propose_tokens`.
+
+    Finds the longest suffix n-gram in `[min_ngram, max_ngram]` matching an earlier position in
+    `origin_tokens` (earliest original position on tie) via verified O(N) KMP and returns the
+    zero-copy proposed token slice of length `<= min(k, max_model_len - len(origin_tokens))`.
+    """
+    global _NGRAM_I32_FN, _NGRAM_I64_FN
+    min_n = int(min_ngram)
+    max_n = int(max_ngram)
+    max_ml = int(max_model_len)
+    ki = int(k)
+    if min_n < 1 or min_n > 4096:
+        raise ValueError(f"min_ngram must be in [1, 4096], got {min_n}")
+    if max_n < min_n or max_n > 4096:
+        raise ValueError(f"max_ngram must be in [{min_n}, 4096], got {max_n}")
+    if max_ml < 0 or max_ml > 100000000:
+        raise ValueError(f"max_model_len must be in [0, 100000000], got {max_ml}")
+    if ki < 0 or ki > 1000000:
+        raise ValueError(f"k must be in [0, 1000000], got {ki}")
+
+    if np is not None:
+        if isinstance(origin_tokens, np.ndarray) and origin_tokens.ndim == 1 and origin_tokens.flags.c_contiguous:
+            if origin_tokens.dtype == np.int32:
+                toks = origin_tokens
+                use_i32 = True
+            elif origin_tokens.dtype == np.int64:
+                toks = origin_tokens
+                use_i32 = False
+            else:
+                toks = np.ascontiguousarray(origin_tokens, dtype=np.int64).ravel()
+                use_i32 = False
+        else:
+            arr = np.asarray(origin_tokens)
+            if arr.dtype == np.int32:
+                toks = np.ascontiguousarray(arr, dtype=np.int32).ravel()
+                use_i32 = True
+            else:
+                toks = np.ascontiguousarray(arr, dtype=np.int64).ravel()
+                use_i32 = False
+        n = int(toks.size)
+        if n < min_n or ki <= 0 or max_ml - n <= 0:
+            return toks[:0]
+        span = np.empty(2, dtype=np.int64)
+        if use_i32:
+            fn = _NGRAM_I32_FN
+            if fn is None:
+                fn = get_ngram_lookup_i32()
+                _NGRAM_I32_FN = fn
+        else:
+            fn = _NGRAM_I64_FN
+            if fn is None:
+                fn = get_ngram_lookup_i64()
+                _NGRAM_I64_FN = fn
+        out_k = int(fn(toks, min_n, max_n, max_ml, ki, span))
+        if out_k <= 0:
+            return toks[:0]
+        st = int(span[0])
+        return toks[st : st + out_k]
+
+    toks_py = array("q", (int(v) for v in origin_tokens))
+    n = len(toks_py)
+    if n < min_n or ki <= 0 or max_ml - n <= 0:
+        return []
+    span_py = array("q", [0, 0])
+    fn = _NGRAM_I64_FN
+    if fn is None:
+        fn = get_ngram_lookup_i64()
+        _NGRAM_I64_FN = fn
+    out_k = int(fn(toks_py, min_n, max_n, max_ml, ki, span_py))
+    if out_k <= 0:
+        return []
+    st = int(span_py[0])
+    return list(toks_py[st : st + out_k])
+
+
+def kv_slot_gather_i64(
+    flat_blocks: Any,
+    block_offsets: Any,
+    block_counts: Any,
+    start_pos: Any,
+    sched_counts: Any,
+    block_size: int,
+    out: Optional[Any] = None,
+) -> Any:
+    """Single-pass verified KV-cache slot gather (`MRv2FullAttentionGroupView.step_slots_cpu` replacement).
+
+    Maps per-request `(start_pos[r] + j)` to `flat_blocks[block_offsets[r] + pos // bs] * bs + pos % bs`
+    with zero intermediate `np.arange` / `concatenate` allocations and zero inner-loop division/modulo.
+    Raises `ValueError` if any scheduled position exceeds its request's recorded block count.
+    """
+    global _KV_SLOT_GATHER_FN
+    bs = int(block_size)
+    if bs < 1 or bs > 65536:
+        raise ValueError(f"block_size must be in [1, 65536], got {bs}")
+    if np is None:
+        raise ImportError("kv_slot_gather_i64 requires numpy")
+    fb = np.ascontiguousarray(flat_blocks, dtype=np.int64).ravel()
+    bo = np.ascontiguousarray(block_offsets, dtype=np.int64).ravel()
+    bc = np.ascontiguousarray(block_counts, dtype=np.int64).ravel()
+    sp = np.ascontiguousarray(start_pos, dtype=np.int64).ravel()
+    sc = np.ascontiguousarray(sched_counts, dtype=np.int64).ravel()
+    n_reqs = int(bo.size)
+    if bc.size != n_reqs or sp.size != n_reqs or sc.size != n_reqs:
+        raise ValueError("block_offsets, block_counts, start_pos, and sched_counts must have equal length")
+    if n_reqs == 0:
+        if out is not None:
+            if not (isinstance(out, np.ndarray) and out.dtype == np.int64 and out.ndim == 1 and out.flags.c_contiguous and out.flags.writeable):
+                raise ValueError("out must be a writable C-contiguous 1D int64 numpy.ndarray")
+            return out[:0]
+        return np.empty(0, dtype=np.int64)
+    if np.any(sc < 0):
+        raise ValueError("sched_counts must be non-negative")
+    oo = np.empty(n_reqs, dtype=np.int64)
+    oo[0] = 0
+    if n_reqs > 1:
+        np.cumsum(sc[:-1], out=oo[1:])
+    total_tokens = int(oo[-1] + sc[-1])
+    if total_tokens == 0:
+        if out is not None:
+            if not (isinstance(out, np.ndarray) and out.dtype == np.int64 and out.ndim == 1 and out.flags.c_contiguous and out.flags.writeable):
+                raise ValueError("out must be a writable C-contiguous 1D int64 numpy.ndarray")
+            return out[:0]
+        return np.empty(0, dtype=np.int64)
+    if fb.size == 0:
+        raise ValueError("flat_blocks cannot be empty when scheduled tokens > 0")
+    if out is None:
+        out_arr = np.empty(total_tokens, dtype=np.int64)
+    else:
+        if not (isinstance(out, np.ndarray) and out.dtype == np.int64 and out.ndim == 1 and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError("out must be a writable C-contiguous 1D int64 numpy.ndarray")
+        if out.size < total_tokens:
+            raise ValueError(f"out length must be >= {total_tokens}, got {out.size}")
+        out_arr = out[:total_tokens]
+    fn = _KV_SLOT_GATHER_FN
+    if fn is None:
+        fn = get_kv_slot_gather_i64()
+        _KV_SLOT_GATHER_FN = fn
+    written = int(fn(fb, bo, bc, sp, sc, oo, bs, out_arr))
+    if written < 0:
+        raise ValueError("kv_slot_gather_i64: scheduled token position exceeds recorded blocks or invalid block id")
+    return out_arr
+
+
 __all__ = [
     "get_lora_meta_prep_i32",
     "get_check_interleaved_av_u8",
+    "get_check_interleaved_av_spans_u8",
     "get_apply_grammar_bitmask_f32",
     "get_bitmask_to_csr_i32",
     "get_radix_match_prefix_i64",
     "get_completion_head_i32",
     "get_token_budget_partition_i64",
     "get_gguf_q4_0_requant_f32",
+    "get_ngram_lookup_i32",
+    "get_ngram_lookup_i64",
+    "get_kv_slot_gather_i64",
     "lora_meta_prep_i32",
     "check_interleaved_av_u8",
     "apply_grammar_bitmask_f32",
@@ -1091,4 +1580,6 @@ __all__ = [
     "completion_head_i32",
     "token_budget_partition_i64",
     "gguf_q4_0_requant_f32",
+    "ngram_lookup",
+    "kv_slot_gather_i64",
 ]

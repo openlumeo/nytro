@@ -7121,7 +7121,7 @@ fn emit_par_simd_f32_reduction(
         let cgs = c_ident(gs);
         let _ = writeln!(out, "{pad}        _rctx.gs = {cgs};");
     }
-    let _ = writeln!(out, "{pad}        int64_t _nc = (_pre - _prs) / INT64_C(2048);");
+    let _ = writeln!(out, "{pad}        int64_t _nc = (_pre - _prs) / INT64_C(16384);");
     let _ = writeln!(out, "{pad}        if (_nc < INT64_C(16)) _nc = INT64_C(16);");
     let _ = writeln!(out, "{pad}        if (_nc > INT64_C(128)) _nc = INT64_C(128);");
     let _ = writeln!(out, "{pad}        _rctx.rs = _prs; _rctx.re = _pre; _rctx.n_chunks = _nc;");
@@ -10184,6 +10184,103 @@ fn emit_bilinear_resize_rgb_u8_c(
          \x20   const int64_t _max_y = (_ih - 1) * 4096;\n\
          \x20   const size_t _in_stride = (size_t)_iw * 3u;\n\
          \x20   const size_t _out_stride = (size_t)_ow * 3u;\n\
+         \x20   if (_iw <= 4096 && _iw <= _ow * 4) {{\n\
+         \x20       uint32_t _row_v[4096u * 3u + 4u];\n\
+         \x20       _row_v[_in_stride] = 0u;\n\
+         \x20       _row_v[_in_stride + 1u] = 0u;\n\
+         \x20       _row_v[_in_stride + 2u] = 0u;\n\
+         \x20       _row_v[_in_stride + 3u] = 0u;\n\
+         \x20       for (int64_t _oy = _r_lo; _oy < _r_hi; _oy++) {{\n\
+         \x20           int64_t _fy = ((2 * _oy + 1) * _ih * 2048) / _oh - 2048;\n\
+         \x20           if (_fy < 0) _fy = 0;\n\
+         \x20           if (_fy > _max_y) _fy = _max_y;\n\
+         \x20           int64_t _y0 = _fy >> 12;\n\
+         \x20           if (_y0 < 0) _y0 = 0;\n\
+         \x20           if (_y0 >= _ih) _y0 = _ih - 1;\n\
+         \x20           int64_t _y1 = _y0 + 1;\n\
+         \x20           if (_y1 >= _ih) _y1 = _ih - 1;\n\
+         \x20           const uint32_t _wy = (uint32_t)(_fy & 4095);\n\
+         \x20           const uint32_t _iwy = 4096u - _wy;\n\
+         \x20           const uint8_t * restrict _r0 = _src + (size_t)_y0 * _in_stride;\n\
+         \x20           const uint8_t * restrict _r1 = _src + (size_t)_y1 * _in_stride;\n\
+         \x20           uint8_t * restrict _dst = _out + (size_t)_oy * _out_stride;\n\
+         \x20           size_t _k = 0u;\n\
+         #if defined(__AVX512F__) && (defined(__FMA__) || defined(_MSC_VER))\n\
+         \x20           const __m512i _viwy512 = _mm512_set1_epi32((int)_iwy);\n\
+         \x20           const __m512i _vwy512 = _mm512_set1_epi32((int)_wy);\n\
+         \x20           for (; _k + 16u <= _in_stride; _k += 16u) {{\n\
+         \x20               __m512i _a0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(_r0 + _k)));\n\
+         \x20               __m512i _a1 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(_r1 + _k)));\n\
+         \x20               __m512i _vv = _mm512_add_epi32(_mm512_mullo_epi32(_a0, _viwy512), _mm512_mullo_epi32(_a1, _vwy512));\n\
+         \x20               _mm512_storeu_si512((__m512i *)(_row_v + _k), _vv);\n\
+         \x20           }}\n\
+         #elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))\n\
+         \x20           const __m256i _viwy256 = _mm256_set1_epi32((int)_iwy);\n\
+         \x20           const __m256i _vwy256 = _mm256_set1_epi32((int)_wy);\n\
+         \x20           for (; _k + 8u <= _in_stride; _k += 8u) {{\n\
+         \x20               __m256i _a0 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(_r0 + _k)));\n\
+         \x20               __m256i _a1 = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(_r1 + _k)));\n\
+         \x20               __m256i _vv = _mm256_add_epi32(_mm256_mullo_epi32(_a0, _viwy256), _mm256_mullo_epi32(_a1, _vwy256));\n\
+         \x20               _mm256_storeu_si256((__m256i *)(_row_v + _k), _vv);\n\
+         \x20           }}\n\
+         #elif defined(__aarch64__)\n\
+         \x20           const uint16_t _iwy16 = (uint16_t)_iwy;\n\
+         \x20           const uint16_t _wy16 = (uint16_t)_wy;\n\
+         \x20           for (; _k + 8u <= _in_stride; _k += 8u) {{\n\
+         \x20               uint16x8_t _a0 = vmovl_u8(vld1_u8(_r0 + _k));\n\
+         \x20               uint16x8_t _a1 = vmovl_u8(vld1_u8(_r1 + _k));\n\
+         \x20               uint32x4_t _vlo = vmlal_n_u16(vmull_n_u16(vget_low_u16(_a0), _iwy16), vget_low_u16(_a1), _wy16);\n\
+         \x20               uint32x4_t _vhi = vmlal_n_u16(vmull_n_u16(vget_high_u16(_a0), _iwy16), vget_high_u16(_a1), _wy16);\n\
+         \x20               vst1q_u32(_row_v + _k, _vlo);\n\
+         \x20               vst1q_u32(_row_v + _k + 4u, _vhi);\n\
+         \x20           }}\n\
+         #endif\n\
+         \x20           for (; _k < _in_stride; _k++) {{\n\
+         \x20               _row_v[_k] = (uint32_t)_r0[_k] * _iwy + (uint32_t)_r1[_k] * _wy;\n\
+         \x20           }}\n\
+         #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))\n\
+         \x20           const __m128i _vrnd128 = _mm_set1_epi32(8388608);\n\
+         \x20           for (int64_t _ox = 0; _ox < _ow; _ox++) {{\n\
+         \x20               const size_t _o0 = (size_t)_xtab[_ox].x0 * 3u;\n\
+         \x20               const size_t _o1 = (size_t)_xtab[_ox].x1 * 3u;\n\
+         \x20               const __m128i _v0 = _mm_loadu_si128((const __m128i *)(_row_v + _o0));\n\
+         \x20               const __m128i _v1 = _mm_loadu_si128((const __m128i *)(_row_v + _o1));\n\
+         \x20               const __m128i _acc = _mm_add_epi32(_mm_add_epi32(_mm_mullo_epi32(_v0, _mm_set1_epi32((int)_xtab[_ox].iwx)), _mm_mullo_epi32(_v1, _mm_set1_epi32((int)_xtab[_ox].wx))), _vrnd128);\n\
+         \x20               const __m128i _res = _mm_srli_epi32(_acc, 24);\n\
+         \x20               uint8_t * restrict _d = _dst + (size_t)_ox * 3u;\n\
+         \x20               _d[0] = (uint8_t)_mm_cvtsi128_si32(_res);\n\
+         \x20               _d[1] = (uint8_t)_mm_extract_epi32(_res, 1);\n\
+         \x20               _d[2] = (uint8_t)_mm_extract_epi32(_res, 2);\n\
+         \x20           }}\n\
+         #elif defined(__aarch64__)\n\
+         \x20           const uint32x4_t _vrnd128 = vdupq_n_u32(8388608u);\n\
+         \x20           for (int64_t _ox = 0; _ox < _ow; _ox++) {{\n\
+         \x20               const size_t _o0 = (size_t)_xtab[_ox].x0 * 3u;\n\
+         \x20               const size_t _o1 = (size_t)_xtab[_ox].x1 * 3u;\n\
+         \x20               const uint32x4_t _v0 = vld1q_u32(_row_v + _o0);\n\
+         \x20               const uint32x4_t _v1 = vld1q_u32(_row_v + _o1);\n\
+         \x20               const uint32x4_t _acc = vmlaq_n_u32(vmlaq_n_u32(_vrnd128, _v0, (uint32_t)_xtab[_ox].iwx), _v1, (uint32_t)_xtab[_ox].wx);\n\
+         \x20               const uint32x4_t _res = vshrq_n_u32(_acc, 24);\n\
+         \x20               uint8_t * restrict _d = _dst + (size_t)_ox * 3u;\n\
+         \x20               _d[0] = (uint8_t)vgetq_lane_u32(_res, 0);\n\
+         \x20               _d[1] = (uint8_t)vgetq_lane_u32(_res, 1);\n\
+         \x20               _d[2] = (uint8_t)vgetq_lane_u32(_res, 2);\n\
+         \x20           }}\n\
+         #else\n\
+         \x20           for (int64_t _ox = 0; _ox < _ow; _ox++) {{\n\
+         \x20               const size_t _o0 = (size_t)_xtab[_ox].x0 * 3u;\n\
+         \x20               const size_t _o1 = (size_t)_xtab[_ox].x1 * 3u;\n\
+         \x20               const uint32_t _wx = (uint32_t)_xtab[_ox].wx;\n\
+         \x20               const uint32_t _iwx = (uint32_t)_xtab[_ox].iwx;\n\
+         \x20               uint8_t * restrict _d = _dst + (size_t)_ox * 3u;\n\
+         \x20               _d[0] = (uint8_t)((_row_v[_o0] * _iwx + _row_v[_o1] * _wx + 8388608u) >> 24);\n\
+         \x20               _d[1] = (uint8_t)((_row_v[_o0 + 1u] * _iwx + _row_v[_o1 + 1u] * _wx + 8388608u) >> 24);\n\
+         \x20               _d[2] = (uint8_t)((_row_v[_o0 + 2u] * _iwx + _row_v[_o1 + 2u] * _wx + 8388608u) >> 24);\n\
+         \x20           }}\n\
+         #endif\n\
+         \x20       }}\n\
+         \x20       return;\n\
+         \x20   }}\n\
          \x20   for (int64_t _oy = _r_lo; _oy < _r_hi; _oy++) {{\n\
          \x20       int64_t _fy = ((2 * _oy + 1) * _ih * 2048) / _oh - 2048;\n\
          \x20       if (_fy < 0) _fy = 0;\n\
@@ -10274,10 +10371,10 @@ fn emit_bilinear_resize_rgb_u8_c(
         "{pad}            _PyrBilinCtx_{pid} _ctx = {{ _pyr_ptr_{src}, _pyr_ptr_{dst}, {ih}, {iw}, {oh}, {ow}, _xtab }};"
     );
     if parallel {
-        let _ = writeln!(out, "{pad}            if ({oh} >= 32) {{");
+        let _ = writeln!(out, "{pad}            if ({oh} * {ow} >= INT64_C(32768) && {oh} >= 32) {{");
         let _ = writeln!(
             out,
-            "{pad}                nytro_parallel_for(0, {oh}, 1, 1, _pyr_bilin_q12_worker_{pid}, &_ctx);"
+            "{pad}                nytro_parallel_for(0, {oh}, 1, 8, _pyr_bilin_q12_worker_{pid}, &_ctx);"
         );
         let _ = writeln!(out, "{pad}            }} else {{");
         let _ = writeln!(out, "{pad}                _pyr_bilin_q12_worker_{pid}(0, {oh}, &_ctx);");

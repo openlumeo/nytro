@@ -165,6 +165,53 @@ def get_quantile_sorted_f64() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_quantile_sorted_nearest_rank_f64() -> Any:
+    """Verified discrete nearest-rank quantile (`ceil(q * N) - 1`, matching `vllm-omni` `clients/utils.py`)."""
+
+    @verified
+    def stdlib_quantile_sorted_nearest_rank_f64(
+        sorted_x: Slice[f64],
+        qs: Slice[f64],
+        out: MutSlice[f64],
+    ) -> i64:
+        requires(len(sorted_x) >= 1)
+        requires(len(qs) >= 1)
+        requires(len(out) == len(qs))
+        requires(len(sorted_x) <= 50000000)
+        requires(len(qs) <= 1000000)
+        requires(finite(sorted_x))
+        requires(finite(qs))
+        ensures(result >= 0)
+        n: i64 = len(sorted_x)
+        m: i64 = len(qs)
+        last: i64 = n - 1
+        n_f: f64 = f64(n)
+        for j in range(0, m):
+            q: f64 = qs[j]
+            if q < 0.0:
+                q = 0.0
+            if q > 1.0:
+                q = 1.0
+            pos: f64 = q * n_f
+            c_idx: i64 = i64(pos)
+            if c_idx < 0:
+                c_idx = 0
+            if c_idx > n:
+                c_idx = n
+            if f64(c_idx) < pos:
+                c_idx = c_idx + 1
+            idx: i64 = c_idx - 1
+            if idx < 0:
+                idx = 0
+            if idx > last:
+                idx = last
+            out[j] = sorted_x[idx]
+        return m
+
+    return stdlib_quantile_sorted_nearest_rank_f64
+
+
+@lru_cache(maxsize=1)
 def get_top_k_f32() -> Any:
     @verified
     def stdlib_top_k_f32(
@@ -271,8 +318,20 @@ def all_finite_f32(arr: Any) -> int:
     return 1 if cnt == n else 0
 
 
-def percentiles_f64(arr: Any, qs: Sequence[float]) -> Any:
-    """Compute linear-interpolated quantiles (`q in [0, 1]`) over `arr`."""
+def percentiles_f64(arr: Any, qs: Sequence[float], *, method: str = "linear") -> Any:
+    """Compute quantiles (`q in [0, 1]`) over `arr`.
+
+    Supported `method` values:
+      - `"linear"` (default): linear interpolation between adjacent order statistics (matches `np.quantile`)
+      - `"nearest_rank"`: discrete `sorted[clamp(ceil(q * N) - 1, 0, N - 1)]` (matches `vllm-omni` `clients/utils.py`)
+    """
+    m_norm = str(method).strip().lower()
+    if m_norm == "linear":
+        kfn = get_quantile_sorted_f64()
+    elif m_norm == "nearest_rank":
+        kfn = get_quantile_sorted_nearest_rank_f64()
+    else:
+        raise ValueError(f"Unsupported method {method!r}; expected 'linear' or 'nearest_rank'")
     if np is not None:
         xa = np.ascontiguousarray(arr, dtype=np.float64).ravel()
         if xa.size == 0:
@@ -286,7 +345,7 @@ def percentiles_f64(arr: Any, qs: Sequence[float]) -> Any:
                 raise ValueError(f"quantiles must be finite and in [0, 1], got {q_val!r}")
         xs = np.sort(xa)
         out = np.empty_like(qa)
-        get_quantile_sorted_f64()(xs, qa, out)
+        kfn(xs, qa, out)
         return out
 
     xs_py = array("d", sorted(float(v) for v in arr))
@@ -299,7 +358,7 @@ def percentiles_f64(arr: Any, qs: Sequence[float]) -> Any:
         if not math.isfinite(q_val) or q_val < 0.0 or q_val > 1.0:
             raise ValueError(f"quantiles must be finite and in [0, 1], got {q_val!r}")
     out_py = array("d", [0.0]) * len(qa_py)
-    get_quantile_sorted_f64()(xs_py, qa_py, out_py)
+    kfn(xs_py, qa_py, out_py)
     return list(out_py)
 
 
@@ -1724,7 +1783,9 @@ def scatter_min_i32(
 
 __all__ = [
     "get_finite_count_f64",
+    "get_finite_count_f32",
     "get_quantile_sorted_f64",
+    "get_quantile_sorted_nearest_rank_f64",
     "get_top_k_f32",
     "get_sort_f32",
     "get_sort_f64",

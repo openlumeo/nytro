@@ -202,7 +202,8 @@ def main() -> None:
         ("90/91 v90 GPU Phase 3.5 `BK=64` NT GEMM, Fused ReLU/SiLU Epilogues & Verified Tensor Core FlashAttention-2", "benchmarks/test_v90_gpu_phase35_bk64_flashattn.py"),
         ("91/92 v91 GPU Phase 4 FA2 Backward+Autograd, Split-K GEMM, Hopper sm_90a PTX & AMD ROCm/HIP", "benchmarks/test_v91_gpu_phase4_bwd_splitk_hopper_rocm.py"),
         ("92/93 v92 GPU Phase 4.5 Ada sm_89 FP8 Tensor Core GEMM, Small-M Decode Split-K & 0-Spill FA2 GQA/F16 Backward", "benchmarks/test_v92_gpu_phase45_fp8_gqa_bwd_decode.py"),
-        ("93/93 v93 Fused Multimodal Vision/Audio Ingress, AV Scan, out= Fast Paths & 32c Runtime Pool", "benchmarks/test_v93_multimodal_fusion_avscan_runtime.py"),
+        ("93/94 v93 Fused Multimodal Vision/Audio Ingress, AV Scan, out= Fast Paths & 32c Runtime Pool", "benchmarks/test_v93_multimodal_fusion_avscan_runtime.py"),
+        ("94/94 v94 Vectorized Q12 Bilinear, Zero-Numba Ngram Lookup, KV Slot Gather & vLLM-Omni Contracts", "benchmarks/test_v94_vllm_omni_bilinear_ngram_contracts.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

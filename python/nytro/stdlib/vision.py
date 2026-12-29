@@ -1734,6 +1734,138 @@ def get_qwen_vl_bicubic_merge_patchify_norm_u8() -> Any:
     return stdlib_qwen_vl_bicubic_merge_patchify_norm_u8
 
 
+@lru_cache(maxsize=1)
+def get_qwen_vl_merge_patchify_norm_u8() -> Any:
+    """Single-pass `prange` RGB `u8` -> Qwen2-VL `(mgr, mgc, br, bc) x (ch, t, dy, dx)` normalized `f32` packer.
+
+    Paired with Pillow-exact `bicubic_resize_u8` when `antialias=True` is requested on
+    `qwen_vl_bicubic_merge_patchify_norm_u8` (zero NumPy 9D transpose/reshape allocations).
+    """
+
+    @verified
+    def stdlib_qwen_vl_merge_patchify_norm_u8(
+        src: Slice3D[u8],
+        out: MutSlice2D[f32],
+        grid_h: i64,
+        grid_w: i64,
+        patch_size: i64,
+        merge_size: i64,
+        temporal_patch_size: i64,
+        inv_s0: f32,
+        inv_s1: f32,
+        inv_s2: f32,
+        b0: f32,
+        b1: f32,
+        b2: f32,
+    ) -> i64:
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) == 3)
+        requires(dim0(src) <= 4096)
+        requires(dim1(src) <= 4096)
+        requires(grid_h >= 1)
+        requires(grid_w >= 1)
+        requires(grid_h <= 4096)
+        requires(grid_w <= 4096)
+        requires(patch_size >= 1)
+        requires(patch_size <= 256)
+        requires(merge_size >= 1)
+        requires(merge_size <= 16)
+        requires(temporal_patch_size >= 1)
+        requires(temporal_patch_size <= 16)
+        requires(dim0(src) == grid_h * patch_size)
+        requires(dim1(src) == grid_w * patch_size)
+        requires(rows(out) == grid_h * grid_w)
+        requires(cols(out) >= 3)
+        requires(cols(out) <= 1048576)
+        requires(finite(inv_s0))
+        requires(finite(inv_s1))
+        requires(finite(inv_s2))
+        requires(finite(b0))
+        requires(finite(b1))
+        requires(finite(b2))
+        ensures(result >= 1)
+        ih: i64 = dim0(src)
+        iw: i64 = dim1(src)
+        n_patches: i64 = rows(out)
+        out_cols: i64 = cols(out)
+        merge_area: i64 = merge_size * merge_size
+        merge_grid_h: i64 = grid_h // merge_size
+        merge_grid_w: i64 = grid_w // merge_size
+        plane_stride: i64 = patch_size * patch_size
+        ch_stride: i64 = temporal_patch_size * plane_stride
+        for p in prange(0, n_patches):
+            mp: i64 = p // merge_area
+            if mp < 0:
+                mp = 0
+            if mp > n_patches:
+                mp = n_patches
+            inner: i64 = p - mp * merge_area
+            if inner < 0:
+                inner = 0
+            if inner >= merge_area:
+                inner = merge_area - 1
+            br: i64 = inner // merge_size
+            if br < 0:
+                br = 0
+            if br >= merge_size:
+                br = merge_size - 1
+            bc: i64 = inner - br * merge_size
+            mgr: i64 = 0
+            mgc: i64 = 0
+            if merge_grid_w >= 1:
+                mgr = mp // merge_grid_w
+                mgc = mp - mgr * merge_grid_w
+            if mgr < 0:
+                mgr = 0
+            if mgr >= merge_grid_h:
+                mgr = merge_grid_h - 1
+            if mgc < 0:
+                mgc = 0
+            if mgc >= merge_grid_w:
+                mgc = merge_grid_w - 1
+            pr: i64 = mgr * merge_size + br
+            pc: i64 = mgc * merge_size + bc
+            if pr < 0:
+                pr = 0
+            if pr >= grid_h:
+                pr = grid_h - 1
+            if pc < 0:
+                pc = 0
+            if pc >= grid_w:
+                pc = grid_w - 1
+            oy_base: i64 = pr * patch_size
+            ox_base: i64 = pc * patch_size
+            for dy in range(0, patch_size):
+                oy: i64 = oy_base + dy
+                if oy < 0:
+                    oy = 0
+                if oy >= ih:
+                    oy = ih - 1
+                row_off: i64 = dy * patch_size
+                for dx in range(0, patch_size):
+                    ox: i64 = ox_base + dx
+                    if ox < 0:
+                        ox = 0
+                    if ox >= iw:
+                        ox = iw - 1
+                    nr: f32 = f32(src[oy, ox, 0]) * inv_s0 + b0
+                    ng: f32 = f32(src[oy, ox, 1]) * inv_s1 + b1
+                    nb: f32 = f32(src[oy, ox, 2]) * inv_s2 + b2
+                    pix_off: i64 = row_off + dx
+                    for t in range(0, temporal_patch_size):
+                        c_r: i64 = t * plane_stride + pix_off
+                        c_g: i64 = ch_stride + c_r
+                        c_b: i64 = ch_stride + c_g
+                        if c_r >= 0 and c_r < out_cols and c_g >= 0 and c_g < out_cols and c_b >= 0 and c_b < out_cols:
+                            out[p, c_r] = nr
+                            out[p, c_g] = ng
+                            out[p, c_b] = nb
+        return n_patches
+
+    return stdlib_qwen_vl_merge_patchify_norm_u8
+
+
 def qwen_vl_bicubic_merge_patchify_norm_u8(
     image_hwc: Any,
     out_h: int,
@@ -1744,17 +1876,21 @@ def qwen_vl_bicubic_merge_patchify_norm_u8(
     mean: PyTuple[float, float, float] = (0.48145466, 0.4578275, 0.40821073),
     std: PyTuple[float, float, float] = (0.26862954, 0.26130258, 0.27577711),
     out: Optional[Any] = None,
+    *,
+    antialias: bool = False,
 ) -> Any:
-    """Single-pass fused Catmull-Rom bicubic resize + norm + 2x2 merge + temporal pack (0 intermediates).
+    """Fused Catmull-Rom / Pillow-exact antialiased bicubic resize + norm + 2x2 merge + temporal pack.
 
     Output shape is `[grid_h * grid_w, 3 * temporal_patch_size * patch_size * patch_size]`
     matching `Qwen2VLImageProcessor` / `Qwen2_5_VLImageProcessor` flatten layout:
       - rows ordered by `(mgr, mgc, br, bc)` (`merge_size x merge_size` spatial merge blocks)
       - cols ordered by `(ch, t, dy, dx)` (CHW with single frame duplicated across `t`).
 
-    Contract note: uses fixed 4x4 non-antialiased Catmull-Rom (`a = -0.5`) with edge clamping
-    (not Pillow's wider antialiased downscale filter). For workloads requiring exact Pillow
-    downscale antialiasing (e.g., dense OCR), compose `vision.bicubic_resize_u8` instead.
+    Modes:
+      - `antialias=False` (default): single-pass zero-intermediate 4x4 Catmull-Rom (`a = -0.5`).
+      - `antialias=True`: Pillow-exact Keys cubic antialiased downscale (`bicubic_resize_u8`) +
+        fused verified `prange` Qwen2-VL merge/patchify/norm (0-bit exact with `PIL.Image.Resampling.BICUBIC`,
+        recommended for OCR / dense small-text VLM workloads).
     """
     if np is None:
         raise ImportError("qwen_vl_bicubic_merge_patchify_norm_u8 requires numpy")
@@ -1807,9 +1943,15 @@ def qwen_vl_bicubic_merge_patchify_norm_u8(
         out_arr = np.empty(out_shape, dtype=np.float32)
     else:
         out_arr = _validate_vision_out_f32(out, out_shape, "qwen_vl_bicubic_merge_patchify_norm_u8")
-    get_qwen_vl_bicubic_merge_patchify_norm_u8()(
-        src, out_arr, oh, ow, grid_h, grid_w, ps, ms, tp, inv_s0, inv_s1, inv_s2, b0, b1, b2
-    )
+    if antialias:
+        resized = src if (src.shape[0] == oh and src.shape[1] == ow) else bicubic_resize_u8(src, oh, ow)
+        get_qwen_vl_merge_patchify_norm_u8()(
+            resized, out_arr, grid_h, grid_w, ps, ms, tp, inv_s0, inv_s1, inv_s2, b0, b1, b2
+        )
+    else:
+        get_qwen_vl_bicubic_merge_patchify_norm_u8()(
+            src, out_arr, oh, ow, grid_h, grid_w, ps, ms, tp, inv_s0, inv_s1, inv_s2, b0, b1, b2
+        )
     return out_arr
 
 
@@ -2842,6 +2984,7 @@ __all__ = [
     "get_png_pack_stored_deflate_u8",
     "get_rgba_composite_bilinear_patchify_norm_u8",
     "get_qwen_vl_bicubic_merge_patchify_norm_u8",
+    "get_qwen_vl_merge_patchify_norm_u8",
     "get_nv12_bilinear_patchify_norm_u8",
     "get_exif_lanczos_multicrop_norm_f32",
     "video_f32_to_gbr_u8",
