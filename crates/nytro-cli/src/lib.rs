@@ -132,6 +132,20 @@ fn is_msvc_compiler(cc_bin: &str) -> bool {
     stem.eq_ignore_ascii_case("cl")
 }
 
+fn is_clang18_x86_64(cc_bin: &str) -> bool {
+    if !cfg!(target_arch = "x86_64") {
+        return false;
+    }
+    if !cc_bin.to_ascii_lowercase().contains("clang") {
+        return false;
+    }
+    let Ok(out) = Command::new(cc_bin).arg("--version").output() else {
+        return false;
+    };
+    let s = String::from_utf8_lossy(&out.stdout);
+    !s.contains("Apple clang") && s.contains("clang version 18.")
+}
+
 fn detect_c_compiler() -> String {
     if let Ok(custom_cc) = env::var("CC") {
         let trimmed = custom_cc.trim();
@@ -567,6 +581,11 @@ pub fn compile_python_file_with_options(
                         cc_cmd.arg("-march=native");
                     }
                 }
+                // Work around upstream LLVM 18.1.x x86_64 SLP vectorizer miscompilation of
+                // 4-wide signed 64-bit bounds clamps (`(k < 0) || (k >= n)`) under AVX2/SSE4.2.
+                if is_clang18_x86_64(&cc_bin) {
+                    cc_cmd.arg("-fno-slp-vectorize");
+                }
                 if cfg!(target_os = "macos") {
                     let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
                     cc_cmd.args([
@@ -756,6 +775,11 @@ pub fn compile_python_file_with_options(
                         cc_cmd.arg("-march=native");
                     }
                 }
+                // Work around upstream LLVM 18.1.x x86_64 SLP vectorizer miscompilation of
+                // 4-wide signed 64-bit bounds clamps (`(k < 0) || (k >= n)`) under AVX2/SSE4.2.
+                if is_clang18_x86_64(&cc_bin) {
+                    cc_cmd.arg("-fno-slp-vectorize");
+                }
                 if cfg!(target_os = "macos") {
                     let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
                     cc_cmd.args([
@@ -839,6 +863,11 @@ pub fn compile_python_file_with_options(
                     } else if cfg!(target_arch = "x86_64") {
                         cc_cmd.arg("-march=native");
                     }
+                }
+                // Work around upstream LLVM 18.1.x x86_64 SLP vectorizer miscompilation of
+                // 4-wide signed 64-bit bounds clamps (`(k < 0) || (k >= n)`) under AVX2/SSE4.2.
+                if is_clang18_x86_64(&cc_bin) {
+                    cc_cmd.arg("-fno-slp-vectorize");
                 }
                 if cfg!(target_os = "macos") {
                     let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
@@ -1389,6 +1418,9 @@ pub fn compile_native_library_with_options(
                 } else if cfg!(target_arch = "x86_64") {
                     obj_cmd.arg("-march=native");
                 }
+            }
+            if is_clang18_x86_64(&cc_bin) {
+                obj_cmd.arg("-fno-slp-vectorize");
             }
             let obj_out = obj_cmd
                 .arg("-I")
