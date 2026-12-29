@@ -26,7 +26,7 @@ fn main() {
     }
     if args.len() < 2 || args[0] == "-h" || args[0] == "--help" {
         eprintln!(
-            "Usage:\n  nytro verify <file.py> [--out-dir <dir>]\n  nytro build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda] [--strict-fp] [--emit-c-lib] [--emit-rust-crate] [--hard-realtime] [--emit-header-only] [--runtime-lib <path>] [--python-include <dir>]\n  nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  nytro bundle <build_dir>/<module>\n  nytro lsp"
+            "Usage:\n  nytro verify <file.py> [--out-dir <dir>]\n  nytro build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda|rocm] [--strict-fp] [--emit-c-lib] [--emit-rust-crate] [--hard-realtime] [--emit-header-only] [--runtime-lib <path>] [--python-include <dir>]\n  nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  nytro bundle <build_dir>/<module>\n  nytro lsp"
         );
         process::exit(1);
     }

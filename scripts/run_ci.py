@@ -199,7 +199,8 @@ def main() -> None:
         ("87/88 v87 GPU Phase 1 GeneralStructuredPTX, Split-K LSE & Decoupled Lookback", "benchmarks/test_v87_gpu_phase1_general_ptx.py"),
         ("88/89 v88 GPU Phase 2 Triton Passes (AxisInfo 128-bit, GF(2), Membar)", "benchmarks/test_v88_gpu_phase2_triton_passes.py"),
         ("89/90 v89 GPU Phase 3 Verified Tensor Core (`mma.sync.m16n8k16` + 3-stage `cp.async`)", "benchmarks/test_v89_gpu_phase3_tensorcore.py"),
-        ("90/90 v90 GPU Phase 3.5 `BK=64` NT GEMM, Fused ReLU/SiLU Epilogues & Verified Tensor Core FlashAttention-2", "benchmarks/test_v90_gpu_phase35_bk64_flashattn.py"),
+        ("90/91 v90 GPU Phase 3.5 `BK=64` NT GEMM, Fused ReLU/SiLU Epilogues & Verified Tensor Core FlashAttention-2", "benchmarks/test_v90_gpu_phase35_bk64_flashattn.py"),
+        ("91/91 v91 GPU Phase 4 FA2 Backward+Autograd, Split-K GEMM, Hopper sm_90a PTX & AMD ROCm/HIP", "benchmarks/test_v91_gpu_phase4_bwd_splitk_hopper_rocm.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

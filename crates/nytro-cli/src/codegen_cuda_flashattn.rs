@@ -36,6 +36,7 @@ pub struct TensorCoreFlashAttnPlan {
     pub k_buf: String,
     pub v_buf: String,
     pub out_buf: String,
+    pub lse_buf: Option<String>,
     pub kv_groups_var: Option<String>,
     pub scale_var: String,
     pub in_elem: ElemTy,  // BF16 or F16
@@ -260,9 +261,10 @@ pub fn detect_cuda_tensorcore_flashattn(
     }
 
     // Parameters: 3 ro Slice3D[bf16|f16] (q, k, v), 1 wo MutSlice3D[bf16|f16|f32] (out),
-    // optional 1 i64 (kv_groups), and 1 f32 (scale).
+    // optional 1 wo MutSlice2D[f32] (lse), optional 1 i64 (kv_groups), and 1 f32 (scale).
     let mut ro_3d: Vec<(String, ElemTy)> = Vec::new();
     let mut wo_3d: Vec<(String, ElemTy)> = Vec::new();
+    let mut wo_2d_f32: Vec<String> = Vec::new();
     let mut i64_params: Vec<String> = Vec::new();
     let mut f32_params: Vec<String> = Vec::new();
     for p in &func.params {
@@ -273,14 +275,16 @@ pub fn detect_cuda_tensorcore_flashattn(
             Ty::MutSlice3D(e) if matches!(e, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16) => {
                 wo_3d.push((p.name.clone(), e));
             }
+            Ty::MutSlice2D(ElemTy::F32) => wo_2d_f32.push(p.name.clone()),
             Ty::I64 => i64_params.push(p.name.clone()),
             Ty::F32 => f32_params.push(p.name.clone()),
             _ => return None,
         }
     }
-    if ro_3d.len() != 3 || wo_3d.len() != 1 || i64_params.len() > 1 || f32_params.len() != 1 {
+    if ro_3d.len() != 3 || wo_3d.len() != 1 || wo_2d_f32.len() > 1 || i64_params.len() > 1 || f32_params.len() != 1 {
         return None;
     }
+    let lse_buf = wo_2d_f32.into_iter().next();
     let in_elem = ro_3d[0].1;
     if ro_3d[1].1 != in_elem || ro_3d[2].1 != in_elem {
         return None;
@@ -410,14 +414,8 @@ pub fn detect_cuda_tensorcore_flashattn(
         }
     };
 
-    // === Style A: Exact 3-pass FP32-accumulating attention (supports BF16/F16/F32 output) ===
-    // 0: `m_i: f32 = f32(-1e30)`
-    // 1: `for j in range(0, end_j): s = 0; for d: s += q*k; m_i = max(m_i, s * scale)`
-    // 2: `l_i: f32 = f32(0.0)`
-    // 3: `for j in range(0, end_j): s2 = 0; for d: s2 += q*k; l_i += exp(s2 * scale - m_i)`
-    // 4: optional `inv_l: f32 = f32(1.0) / l_i`
-    // 4/5: `for t in range(0, hd): acc = 0; for j in range(0, end_j): s3 = 0; for d: s3 += q*k; acc += exp(s3*scale - m_i) * f32(v[kv_h, j, t]); out[h, i, t] = cast(acc * inv_l | acc / l_i)`
-    if i_stmts.len() == 5 || i_stmts.len() == 6 {
+    // === Style A: Exact 3-pass FP32-accumulating attention (supports BF16/F16/F32 output + optional LSE) ===
+    if (5..=7).contains(&i_stmts.len()) {
         let try_style_a = || -> Option<bool> {
             let Stmt::Let { name: m_var, value: m_init, .. } = i_stmts[0] else {
                 return None;
@@ -529,9 +527,46 @@ pub fn detect_cuda_tensorcore_flashattn(
                 return None;
             }
 
+            // Optional `lse[h, i] = m_i + log(l_i | max(l_i, eps))` (required iff `lse_buf` is present!)
+            let mut next_idx = 4usize;
+            if let Some(ref lb) = lse_buf {
+                if next_idx >= i_stmts.len() {
+                    return None;
+                }
+                let ok_lse = match i_stmts[next_idx] {
+                    Stmt::Index2DAssign { buf, row, col, value, .. }
+                        if buf == lb && is_var(row, h_var) && is_var(col, i_var) =>
+                    {
+                        let is_log_l = |e: &Expr| -> bool {
+                            matches!(
+                                e,
+                                Expr::Call { name, args, .. } if name == "log" && args.len() == 1
+                                    && (is_var(&args[0], l_var)
+                                        || matches!(&args[0], Expr::Call { name: mn, args: ma, .. }
+                                            if mn == "max" && ma.len() == 2
+                                                && (is_var(&ma[0], l_var) || is_var(&ma[1], l_var)))
+                                        || matches!(&args[0], Expr::BinOp { op: BinOp::Add, lhs, rhs, .. }
+                                            if is_var(lhs, l_var) || is_var(rhs, l_var)))
+                            )
+                        };
+                        matches!(
+                            value,
+                            Expr::BinOp { op: BinOp::Add, lhs, rhs, .. }
+                                if (is_var(lhs, m_var) && is_log_l(rhs))
+                                    || (is_var(rhs, m_var) && is_log_l(lhs))
+                        )
+                    }
+                    _ => false,
+                };
+                if !ok_lse {
+                    return None;
+                }
+                next_idx += 1;
+            }
+
             // Optional `inv_l = f32(1.0) / l_i`
-            let (inv_l_var, out_loop) = if i_stmts.len() == 6 {
-                let Stmt::Let { name: inv_v, value: inv_e, .. } = i_stmts[4] else {
+            let (inv_l_var, out_loop) = if next_idx + 2 == i_stmts.len() {
+                let Stmt::Let { name: inv_v, value: inv_e, .. } = i_stmts[next_idx] else {
                     return None;
                 };
                 let ok_inv = matches!(
@@ -542,9 +577,11 @@ pub fn detect_cuda_tensorcore_flashattn(
                 if !ok_inv {
                     return None;
                 }
-                (Some(inv_v.as_str()), i_stmts[5])
+                (Some(inv_v.as_str()), i_stmts[next_idx + 1])
+            } else if next_idx + 1 == i_stmts.len() {
+                (None, i_stmts[next_idx])
             } else {
-                (None, i_stmts[4])
+                return None;
             };
 
             // Pass 3: `for t in range(0, hd): acc = 0; for j in range(0, end_j): ...; out[h, i, t] = cast(acc * inv_l | acc / l_i)`
@@ -662,6 +699,7 @@ pub fn detect_cuda_tensorcore_flashattn(
                 k_buf,
                 v_buf,
                 out_buf,
+                lse_buf,
                 kv_groups_var,
                 scale_var,
                 in_elem,
@@ -673,7 +711,7 @@ pub fn detect_cuda_tensorcore_flashattn(
     }
 
     // === Style B: Online-softmax attention (for `out: MutSlice3D[f32]`, matching `ml_flash_attention_v2.py`) ===
-    if out_elem == ElemTy::F32 && i_stmts.len() == 8 {
+    if lse_buf.is_none() && out_elem == ElemTy::F32 && i_stmts.len() == 8 {
         let try_style_b = || -> Option<bool> {
             let s0 = match_qk_dot_pair(
                 i_stmts[0], i_stmts[1], &q_buf, &k_buf, h_var, kv_h_var, i_var, true, None, &aliases,
@@ -891,6 +929,7 @@ pub fn detect_cuda_tensorcore_flashattn(
                 k_buf,
                 v_buf,
                 out_buf,
+                lse_buf: None,
                 kv_groups_var,
                 scale_var,
                 in_elem,
@@ -1563,13 +1602,32 @@ fn emit_ptx_flashattn_tc_dim(
          L_FA_DONE:"
     );
 
-    // 8. Final Normalization (`O *= 1 / l`) + Vectorized Coalesced Epilogue Store!
+    // 8. Optional Natural-Log LSE Store (`lse[h, q] = (m_log2 + log2(l)) * ln(2)`) + Final Normalization!
+    let _ = writeln!(
+        &mut body,
+        "    setp.lt.u64 %p9, %rd19, %rd4;    // g_q0 < Sq\n\
+         \x20   setp.lt.u64 %p10, %rd20, %rd4;   // g_q1 < Sq"
+    );
+    if plan.lse_buf.is_some() {
+        let _ = writeln!(
+            &mut body,
+            "    setp.eq.u32 %p13, %r4, 0;        // tid_in_grp == 0\n\
+             \x20   and.pred %p14, %p9, %p13;\n\
+             \x20   and.pred %p15, %p10, %p13;\n\
+             \x20   lg2.approx.f32 %f{f_t0}, %f{f_l0}; add.f32 %f{f_t0}, %f{f_m0}, %f{f_t0}; mul.f32 %f{f_t0}, %f{f_t0}, 0f3F317218;\n\
+             \x20   lg2.approx.f32 %f{f_t1}, %f{f_l1}; add.f32 %f{f_t1}, %f{f_m1}, %f{f_t1}; mul.f32 %f{f_t1}, %f{f_t1}, 0f3F317218;\n\
+             \x20   ld.param.u64 %rd37, [p_lse];\n\
+             \x20   cvt.u64.u32 %rd38, %r6;          // h\n\
+             \x20   mad.lo.u64 %rd39, %rd38, %rd4, %rd19; shl.b64 %rd39, %rd39, 2; add.u64 %rd39, %rd37, %rd39;\n\
+             \x20   @%p14 st.global.f32 [%rd39], %f{f_t0};\n\
+             \x20   mad.lo.u64 %rd39, %rd38, %rd4, %rd20; shl.b64 %rd39, %rd39, 2; add.u64 %rd39, %rd37, %rd39;\n\
+             \x20   @%p15 st.global.f32 [%rd39], %f{f_t1};"
+        );
+    }
     let _ = writeln!(
         &mut body,
         "    rcp.approx.f32 %f{f_l0}, %f{f_l0};\n\
          \x20   rcp.approx.f32 %f{f_l1}, %f{f_l1};\n\
-         \x20   setp.lt.u64 %p9, %rd19, %rd4;    // g_q0 < Sq\n\
-         \x20   setp.lt.u64 %p10, %rd20, %rd4;   // g_q1 < Sq\n\
          \x20   shl.b64 %rd37, %rd19, {};        // g_q0 * D * out_bytes\n\
          \x20   shl.b64 %rd38, %rd20, {};        // g_q1 * D * out_bytes\n\
          \x20   shl.b64 %rd39, %rd21, {out_shift}; // (tid_in_grp*2) * out_bytes\n\
@@ -1622,13 +1680,18 @@ fn emit_ptx_flashattn_tc_dim(
     let _ = writeln!(&mut body, "    ret;");
 
     let regs = compute_regs_fn(&body);
+    let lse_param = if plan.lse_buf.is_some() {
+        "\n    .param .u64 p_lse,"
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
         ".visible .entry {entry_name}(\n\
          \x20   .param .u64 p_q,\n\
          \x20   .param .u64 p_k,\n\
          \x20   .param .u64 p_v,\n\
-         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_out,{lse_param}\n\
          \x20   .param .u64 p_sq,\n\
          \x20   .param .u64 p_sk,\n\
          \x20   .param .u64 p_kvg,\n\
@@ -1744,8 +1807,23 @@ fn emit_ptx_flashattn_gpu_fallback(
          \x20   mov.f32 %f1, %f7;\n\
          \x20   add.u64 %rd19, %rd19, 1;\n\
          \x20   bra L_FAFB_P1_J;\n\
-         L_FAFB_P1_END:\n\
-         \x20   rcp.approx.f32 %f2, %f2;         // inv_l"
+         L_FAFB_P1_END:"
+    );
+    if plan.lse_buf.is_some() {
+        let _ = writeln!(
+            &mut body,
+            "    setp.eq.u32 %p4, %r0, 0;\n\
+             \x20   @!%p4 bra L_FAFB_LSE_SKIP;\n\
+             \x20   lg2.approx.f32 %f12, %f2; mul.f32 %f12, %f12, 0f3F317218; add.f32 %f12, %f1, %f12;\n\
+             \x20   ld.param.u64 %rd29, [p_lse];\n\
+             \x20   shl.b64 %rd30, %rd12, 2; add.u64 %rd29, %rd29, %rd30;\n\
+             \x20   st.global.f32 [%rd29], %f12;\n\
+             L_FAFB_LSE_SKIP:"
+        );
+    }
+    let _ = writeln!(
+        &mut body,
+        "    rcp.approx.f32 %f2, %f2;         // inv_l"
     );
 
     // Pass 2: for each 32-element chunk of D (`d_base = 0, 32, 64, ...`), lane computes `out[h, i, d_base + lane]`
@@ -1831,13 +1909,18 @@ fn emit_ptx_flashattn_gpu_fallback(
     );
 
     let regs = compute_regs_fn(&body);
+    let lse_param = if plan.lse_buf.is_some() {
+        "\n    .param .u64 p_lse,"
+    } else {
+        ""
+    };
     let _ = writeln!(
         out,
         ".visible .entry {fname}_fa_fb(\n\
          \x20   .param .u64 p_q,\n\
          \x20   .param .u64 p_k,\n\
          \x20   .param .u64 p_v,\n\
-         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_out,{lse_param}\n\
          \x20   .param .u64 p_sq,\n\
          \x20   .param .u64 p_sk,\n\
          \x20   .param .u64 p_d,\n\
@@ -1901,22 +1984,59 @@ pub fn emit_c_dispatch_tensorcore_flashattn(
          \x20               PyrCUdeviceptr _dq = pyr_cuda_acquire_ro({q}, _bsz_q, &_pq);\n\
          \x20               PyrCUdeviceptr _dk = pyr_cuda_acquire_ro({k}, _bsz_k, &_pk);\n\
          \x20               PyrCUdeviceptr _dv = pyr_cuda_acquire_ro({v}, _bsz_v, &_pv);\n\
-         \x20               PyrCUdeviceptr _do = pyr_cuda_acquire_wo({o}, _bsz_o, 1, &_po);\n\
-         \x20               PyrCUresult _lr = 1;\n\
-         \x20               if (_dq && _dk && _dv && _do) {{\n\
+         \x20               PyrCUdeviceptr _do = pyr_cuda_acquire_wo({o}, _bsz_o, 1, &_po);"
+    );
+    if let Some(ref lse_name) = plan.lse_buf {
+        let lse_c = c_ident(lse_name);
+        let _ = writeln!(
+            out,
+            "                int _plse = 0;\n\
+             \x20               size_t _bsz_lse = (size_t){lse_c}_rows * (size_t){lse_c}_cols * sizeof(float);\n\
+             \x20               PyrCUdeviceptr _dlse = pyr_cuda_acquire_wo({lse_c}, _bsz_lse, 1, &_plse);"
+        );
+    }
+    let ok_cond = if plan.lse_buf.is_some() {
+        "_dq && _dk && _dv && _do && _dlse"
+    } else {
+        "_dq && _dk && _dv && _do"
+    };
+    let tc_args = if plan.lse_buf.is_some() {
+        "&_dq, &_dk, &_dv, &_do, &_dlse, &_fa_sq, &_fa_sk, &_fa_kvg, &_fa_scale"
+    } else {
+        "&_dq, &_dk, &_dv, &_do, &_fa_sq, &_fa_sk, &_fa_kvg, &_fa_scale"
+    };
+    let fb_args = if plan.lse_buf.is_some() {
+        "&_dq, &_dk, &_dv, &_do, &_dlse, &_fa_sq, &_fa_sk, &_fa_d, &_fa_kvg, &_fa_scale"
+    } else {
+        "&_dq, &_dk, &_dv, &_do, &_fa_sq, &_fa_sk, &_fa_d, &_fa_kvg, &_fa_scale"
+    };
+    let _ = writeln!(
+        out,
+        "                PyrCUresult _lr = 1;\n\
+         \x20               if ({ok_cond}) {{\n\
          \x20                   int _aligned = (((_dq | _dk | _dv) & 15ULL) == 0ULL) && ((_do & {out_align_mask}) == 0ULL);\n\
          \x20                   if (_aligned && (_fa_d == 64ULL || _fa_d == 128ULL)) {{\n\
-         \x20                       void *_tc_args[] = {{ &_dq, &_dk, &_dv, &_do, &_fa_sq, &_fa_sk, &_fa_kvg, &_fa_scale }};\n\
+         \x20                       void *_tc_args[] = {{ {tc_args} }};\n\
          \x20                       unsigned int _gq = (unsigned int)((_fa_sq + 63ULL) >> 6);\n\
          \x20                       PyrCUfunction _kfn = (_fa_d == 64ULL) ? {fn64} : {fn128};\n\
          \x20                       _lr = p_cuLaunchKernel(_kfn, _gq, (unsigned int)_fa_hq, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _tc_args, NULL);\n\
          \x20                   }} else {{\n\
-         \x20                       void *_fb_args[] = {{ &_dq, &_dk, &_dv, &_do, &_fa_sq, &_fa_sk, &_fa_d, &_fa_kvg, &_fa_scale }};\n\
+         \x20                       void *_fb_args[] = {{ {fb_args} }};\n\
          \x20                       _lr = p_cuLaunchKernel({fnfb}, (unsigned int)_fa_sq, (unsigned int)_fa_hq, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _fb_args, NULL);\n\
          \x20                   }}\n\
          \x20               }}\n\
-         \x20               PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
-         \x20               pyr_cuda_release_wo({o}, _do, _bsz_o, _po, _sr == 0);\n\
+         \x20               PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);"
+    );
+    if let Some(ref lse_name) = plan.lse_buf {
+        let lse_c = c_ident(lse_name);
+        let _ = writeln!(
+            out,
+            "                pyr_cuda_release_wo({lse_c}, _dlse, _bsz_lse, _plse, _sr == 0);"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "                pyr_cuda_release_wo({o}, _do, _bsz_o, _po, _sr == 0);\n\
          \x20               pyr_cuda_release_ro(_dv, _pv);\n\
          \x20               pyr_cuda_release_ro(_dk, _pk);\n\
          \x20               pyr_cuda_release_ro(_dq, _pq);"

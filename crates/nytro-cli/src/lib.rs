@@ -8,6 +8,7 @@ pub mod codegen_cuda;
 pub mod codegen_gpu;
 pub mod codegen_lean4;
 pub mod codegen_metal;
+pub mod codegen_rocm;
 pub mod codegen_rust;
 pub mod frontend;
 pub mod gpu_passes;
@@ -33,6 +34,8 @@ pub enum CodegenBackend {
     Metal,
     /// Dynamic `libcuda` NVIDIA PTX GPU backend (`dlopen("libcuda.so.1")` + verified C11 CPU fallback).
     Cuda,
+    /// Dynamic `libamdhip64.so` + `libhiprtc.so` AMD ROCm/HIP GPU backend (CDNA MFMA + wave64 + verified C11 CPU fallback).
+    Rocm,
 }
 
 impl CodegenBackend {
@@ -42,6 +45,7 @@ impl CodegenBackend {
             CodegenBackend::Rust => "rust",
             CodegenBackend::Metal => "metal",
             CodegenBackend::Cuda => "cuda",
+            CodegenBackend::Rocm => "rocm",
         }
     }
 
@@ -51,7 +55,8 @@ impl CodegenBackend {
             "rust" | "rs" => Ok(CodegenBackend::Rust),
             "metal" | "gpu" | "mps" => Ok(CodegenBackend::Metal),
             "cuda" | "ptx" | "nvidia" => Ok(CodegenBackend::Cuda),
-            other => Err(format!("unknown backend `{other}` (expected `c`, `rust`, `metal`, or `cuda`)")),
+            "rocm" | "hip" | "amd" => Ok(CodegenBackend::Rocm),
+            other => Err(format!("unknown backend `{other}` (expected `c`, `rust`, `metal`, `cuda`, or `rocm`)")),
         }
     }
 
@@ -831,6 +836,11 @@ pub fn compile_python_file_with_options(
             let ptx_path = out_dir.join(format!("{module_name}.ptx"));
             cas::write_file_atomic(&ptx_path, cuda_bundle.ptx_src.as_bytes())
                 .map_err(|e| e.to_string())?;
+            if let Some(ref sm90a_ptx) = cuda_bundle.hopper_ptx_src {
+                let sm90a_path = out_dir.join(format!("{module_name}.sm90a.ptx"));
+                cas::write_file_atomic(&sm90a_path, sm90a_ptx.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
 
             let shim_src = codegen_c_abi3::emit_c_abi3_shim_with_cuda(
                 &module,
@@ -894,6 +904,89 @@ pub fn compile_python_file_with_options(
                     let _ = fs::remove_file(&so_tmp);
                     return Err(format!(
                         "{cc_bin} CUDA build failed:\n{}",
+                        String::from_utf8_lossy(&cc_out.stderr)
+                    ));
+                }
+            }
+            replace_file_atomic(&so_tmp, &so_path)?;
+        }
+        CodegenBackend::Rocm => {
+            // Dynamic `libamdhip64.so` + `libhiprtc.so` AMD ROCm/HIP runtime + verified C11 CPU fallback!
+            let c_kernels = codegen_c_kernels::emit_c_kernels_module_with_prefix(
+                &module,
+                &verified.fn_var_types,
+                &verified.simd_reducible_loops,
+                "nytro_cpu_fn_",
+            );
+            let rocm_bundle = codegen_rocm::emit_rocm_bundle(
+                &module,
+                &verified.fn_var_types,
+                &verified.pyvir_sha256,
+            );
+            let hip_path = out_dir.join(format!("{module_name}.hip"));
+            cas::write_file_atomic(&hip_path, rocm_bundle.hip_src.as_bytes())
+                .map_err(|e| e.to_string())?;
+
+            let shim_src = codegen_c_abi3::emit_c_abi3_shim_with_rocm(
+                &module,
+                &verified.pyvir_sha256,
+                &cert_fname,
+                &c_kernels,
+                &rocm_bundle.c_runtime_and_dispatch,
+            );
+            cas::write_file_atomic(&c_path, shim_src.as_bytes()).map_err(|e| e.to_string())?;
+
+            if is_msvc_compiler(&cc_bin) {
+                invoke_msvc_shared_build(
+                    &cc_bin,
+                    python_include,
+                    &c_path,
+                    &[],
+                    &so_tmp,
+                    strict_fp,
+                    portable_mode,
+                    "ROCm",
+                )?;
+            } else {
+                let mut cc_cmd = Command::new(&cc_bin);
+                cc_cmd.args(["-std=gnu11", "-O3", "-fPIC", "-shared"]);
+                if strict_fp {
+                    cc_cmd.args(["-ffp-contract=off", "-fno-fast-math", "-DNYTRO_STRICT_FP"]);
+                }
+                if !portable_mode {
+                    if cfg!(target_arch = "aarch64") {
+                        cc_cmd.arg("-mcpu=native");
+                    } else if cfg!(target_arch = "x86_64") {
+                        cc_cmd.arg("-march=native");
+                    }
+                }
+                if is_clang18_x86_64(&cc_bin) {
+                    cc_cmd.arg("-fno-slp-vectorize");
+                }
+                if cfg!(target_os = "macos") {
+                    let export_sym = format!("-Wl,-exported_symbol,_PyInit_{module_name}");
+                    cc_cmd.args([
+                        "-undefined",
+                        "dynamic_lookup",
+                        "-Wl,-dead_strip",
+                        &export_sym,
+                    ]);
+                } else {
+                    cc_cmd.args(["-Wl,--gc-sections"]);
+                }
+                cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
+                if !cfg!(target_os = "macos") {
+                    cc_cmd.args(["-lpthread", "-ldl"]);
+                }
+                let cc_out = cc_cmd
+                    .arg("-o")
+                    .arg(&so_tmp)
+                    .output()
+                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                if !cc_out.status.success() {
+                    let _ = fs::remove_file(&so_tmp);
+                    return Err(format!(
+                        "{cc_bin} ROCm build failed:\n{}",
                         String::from_utf8_lossy(&cc_out.stderr)
                     ));
                 }
@@ -1010,7 +1103,9 @@ pub fn compile_native_library_with_options(
     let gpu_backend = match backend {
         CodegenBackend::Cuda => codegen_c_native::NativeGpuBackend::Cuda,
         CodegenBackend::Metal => codegen_c_native::NativeGpuBackend::Metal,
-        CodegenBackend::C11 | CodegenBackend::Rust => codegen_c_native::NativeGpuBackend::Cpu,
+        CodegenBackend::C11 | CodegenBackend::Rust | CodegenBackend::Rocm => {
+            codegen_c_native::NativeGpuBackend::Cpu
+        }
     };
     let effective_backend = match gpu_backend {
         codegen_c_native::NativeGpuBackend::Cuda => CodegenBackend::Cuda,

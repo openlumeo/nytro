@@ -1333,10 +1333,14 @@ pub fn emit_ptx_tensorcore_gemm(
     out.push_str(&fb);
     let _ = writeln!(out, "}}\n");
 
-    // 3. For `NT` layout (`nn.Linear` / MLP / FFN / LoRA), also emit the `BK=64` full-128B-cache-line
-    //    2-stage Tensor Core kernel (`BM=128, BN=64, BK=64`, 128 threads, 48 KiB static `.shared`)!
+    // 3. For `NT` layout (`nn.Linear` / MLP / FFN / LoRA), also emit:
+    //    - `{fname}_bk64`: `BK=64` full-128B-cache-line 2-stage Tensor Core kernel (`BM=128, BN=64, BK=64`)
+    //    - `{fname}_splitk` + `{fname}_splitk_red`: Deterministic Split-K Tensor Core GEMM for
+    //      small-M decode / narrow-N tall-K shapes (`grid_m*grid_n < 2*SMs`, `K >= 1024`)!
     if plan.layout == TcLayout::NT {
-        emit_ptx_tensorcore_gemm_nt_bk64(out, func, plan, bias_elem, &ptx_params, compute_regs_fn);
+        emit_ptx_tensorcore_gemm_nt_bk64(out, func, plan, bias_elem, &ptx_params, false, compute_regs_fn);
+        emit_ptx_tensorcore_gemm_nt_bk64(out, func, plan, bias_elem, &ptx_params, true, compute_regs_fn);
+        emit_ptx_tensorcore_splitk_reduce(out, func, plan, bias_elem, compute_regs_fn);
     }
 }
 
@@ -1371,6 +1375,7 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
     plan: &TensorCoreGemmPlan,
     bias_elem: Option<ElemTy>,
     ptx_params: &[String],
+    is_splitk: bool,
     compute_regs_fn: fn(&str) -> String,
 ) {
     let swz_a = synthesize_smem_swizzle(128, 64, 2, 8).expect("128x64 half swizzle");
@@ -1394,13 +1399,17 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
     } else {
         "f16.f16"
     };
-    let out_shift = if plan.out_elem == ElemTy::F32 { 2 } else { 1 };
-    let ep_align_mask: u64 = if plan.out_elem == ElemTy::F32 { 7 } else { 3 };
+    let out_shift = if is_splitk || plan.out_elem == ElemTy::F32 { 2 } else { 1 };
+    let ep_align_mask: u64 = if is_splitk || plan.out_elem == ElemTy::F32 { 7 } else { 3 };
+    let effective_bias = if is_splitk { None } else { bias_elem };
+    let effective_act = if is_splitk { EpAct::None } else { plan.ep_act };
+    let effective_out_elem = if is_splitk { ElemTy::F32 } else { plan.out_elem };
 
     let mut body = String::with_capacity(20480);
+    let mode_tag = if is_splitk { "Phase4 Split-K BK=64" } else { "Phase3.5 TensorCore BK=64" };
     let _ = writeln!(
         &mut body,
-        "    // Phase3.5 TensorCore BK=64: mma.sync.aligned.m16n8k16.row.col.f32.{mma_in_ty}.f32 layout=NT BM=128 BN=64 BK=64 stages=2\n\
+        "    // {mode_tag}: mma.sync.aligned.m16n8k16.row.col.f32.{mma_in_ty}.f32 layout=NT BM=128 BN=64 BK=64 stages=2\n\
          \x20   // Phase2 LinearLayout A64: {}\n\
          \x20   // Phase2 LinearLayout B64: {}\n\
          \x20   // Phase2 Alloc64: {}",
@@ -1412,12 +1421,23 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
     let _ = writeln!(&mut body, "    ld.param.u64 %rd0, [p_a];");
     let _ = writeln!(&mut body, "    ld.param.u64 %rd1, [p_b];");
     let _ = writeln!(&mut body, "    ld.param.u64 %rd2, [p_out];");
-    if plan.bias_buf.is_some() {
+    if effective_bias.is_some() {
         let _ = writeln!(&mut body, "    ld.param.u64 %rd3, [p_bias];");
     }
     let _ = writeln!(&mut body, "    ld.param.u64 %rd4, [p_m];");
     let _ = writeln!(&mut body, "    ld.param.u64 %rd5, [p_n];");
     let _ = writeln!(&mut body, "    ld.param.u64 %rd6, [p_k];");
+    if is_splitk {
+        // Advance `%rd2` (`p_out` = FP32 workspace) to slice `ctaid.y * M * N * 4`!
+        let _ = writeln!(
+            &mut body,
+            "    mov.u32 %r83, %ctaid.y; cvt.u64.u32 %rd60, %r83;\n\
+             \x20   mul.lo.u64 %rd61, %rd4, %rd5;\n\
+             \x20   mul.lo.u64 %rd61, %rd61, %rd60;\n\
+             \x20   shl.b64 %rd61, %rd61, 2;\n\
+             \x20   add.u64 %rd2, %rd2, %rd61;       // ws_slice = ws + sk_idx * M * N * 4B"
+        );
+    }
 
     // 128 threads = 4 warps arranged 2 (M) x 2 (N); L2 swizzle GROUP_M = 8
     // Grid launched as `(grid_m * grid_n, 1, 1)` where `grid_m = (M+127)/128`, `grid_n = (N+63)/64`
@@ -1553,18 +1573,33 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
         let _ = writeln!(body, "{lbl_skip}:\n    cp.async.commit_group;");
     };
 
-    // 2-stage pipeline (`stage_read` toggles `0 <-> 24576`)
-    let _ = writeln!(
-        &mut body,
-        "    add.u64 %rd40, %rd6, 63; shr.u64 %rd40, %rd40, 6; // n_tiles64\n\
-         \x20   mov.u64 %rd41, 0; mov.u64 %rd42, 0;"
-    );
+    // 2-stage pipeline (`stage_read` toggles `0 <-> 24576`), slicing `[t_start, t_end)` when `is_splitk`!
+    if is_splitk {
+        let _ = writeln!(
+            &mut body,
+            "    add.u64 %rd62, %rd6, 63; shr.u64 %rd62, %rd62, 6; // n_tiles_total\n\
+             \x20   mov.u32 %r83, %ctaid.y;  cvt.u64.u32 %rd60, %r83; // sk_idx\n\
+             \x20   mov.u32 %r84, %nctaid.y; cvt.u64.u32 %rd63, %r84; // split_k\n\
+             \x20   mul.lo.u64 %rd43, %rd60, %rd62; div.u64 %rd43, %rd43, %rd63; // t_start\n\
+             \x20   add.u64 %rd61, %rd60, 1;\n\
+             \x20   mul.lo.u64 %rd40, %rd61, %rd62; div.u64 %rd40, %rd40, %rd63; // t_end\n\
+             \x20   setp.ge.u64 %p11, %rd43, %rd40;\n\
+             \x20   @%p11 bra L_TC64_KDONE;\n\
+             \x20   mov.u64 %rd41, %rd43; mov.u64 %rd42, 0;"
+        );
+    } else {
+        let _ = writeln!(
+            &mut body,
+            "    add.u64 %rd40, %rd6, 63; shr.u64 %rd40, %rd40, 6; // n_tiles64\n\
+             \x20   mov.u64 %rd43, 0;\n\
+             \x20   mov.u64 %rd41, 0; mov.u64 %rd42, 0;"
+        );
+    }
     emit_cp64(&mut body, "%rd41", "%rd42", "L_TC64_PRO0");
     let _ = writeln!(
         &mut body,
         "    cp.async.wait_group 0;\n\
          \x20   bar.sync 0;\n\
-         \x20   mov.u64 %rd43, 0;\n\
          \x20   mov.u64 %rd44, 0;                // stage_read (0 or 24576)\n\
          L_TC64_KLOOP:\n\
          \x20   setp.ge.u64 %p11, %rd43, %rd40;\n\
@@ -1572,6 +1607,14 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
          \x20   add.u64 %rd41, %rd43, 1;\n\
          \x20   xor.b64 %rd45, %rd44, 24576;     // stage_write"
     );
+    if is_splitk {
+        // Guard prefetch against `t_end` so Split-K slices never read beyond their partition!
+        let _ = writeln!(
+            &mut body,
+            "    setp.ge.u64 %p12, %rd41, %rd40;\n\
+             \x20   @%p12 bra L_TC64_KPF;"
+        );
+    }
     emit_cp64(&mut body, "%rd41", "%rd45", "L_TC64_KPF");
 
     // 4 `k_sub` steps (`ks = 0, 1, 2, 3`, XOR offsets `0, 32, 64, 96`) -> 64 MMAs between barriers!
@@ -1687,7 +1730,7 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
                  \x20   setp.lt.u64 %p14, %rd53, %rd5;\n\
                  \x20   setp.lt.u64 %p15, %rd54, %rd5;"
             );
-            if let Some(be) = bias_elem {
+            if let Some(be) = effective_bias {
                 let b_shift = if be == ElemTy::F32 { 2 } else { 1 };
                 let _ = writeln!(
                     body,
@@ -1724,14 +1767,14 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
                 let d0 = (mi * 4 + ni) * 4;
                 let (d1, d2, d3) = (d0 + 1, d0 + 2, d0 + 3);
                 let (m0_off, m1_off) = (mi * 16, mi * 16 + 8);
-                if bias_elem.is_some() {
+                if effective_bias.is_some() {
                     let _ = writeln!(body, "    add.f32 %f{d0}, %f{d0}, %f64; add.f32 %f{d1}, %f{d1}, %f65;");
                     let _ = writeln!(body, "    add.f32 %f{d2}, %f{d2}, %f64; add.f32 %f{d3}, %f{d3}, %f65;");
                 }
-                emit_ep_act(body, plan.ep_act, d0, 66);
-                emit_ep_act(body, plan.ep_act, d1, 66);
-                emit_ep_act(body, plan.ep_act, d2, 66);
-                emit_ep_act(body, plan.ep_act, d3, 66);
+                emit_ep_act(body, effective_act, d0, 66);
+                emit_ep_act(body, effective_act, d1, 66);
+                emit_ep_act(body, effective_act, d2, 66);
+                emit_ep_act(body, effective_act, d3, 66);
 
                 let emit_pair = |body: &mut String, m_off: usize, f_lo: usize, f_hi: usize| {
                     let _ = writeln!(
@@ -1743,7 +1786,7 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
                          \x20   shl.b64 %rd58, %rd58, {out_shift}; add.u64 %rd58, %rd2, %rd58;"
                     );
                     if vectorized {
-                        match plan.out_elem {
+                        match effective_out_elem {
                             ElemTy::F32 => {
                                 let _ = writeln!(body, "    @%p17 st.global.v2.f32 [%rd58], {{%f{f_lo}, %f{f_hi}}};");
                             }
@@ -1757,7 +1800,7 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
                         }
                     } else {
                         let _ = writeln!(body, "    and.pred %p18, %p16, %p15;\n    add.u64 %rd59, %rd58, {};", 1 << out_shift);
-                        match plan.out_elem {
+                        match effective_out_elem {
                             ElemTy::F32 => {
                                 let _ = writeln!(body, "    @%p17 st.global.f32 [%rd58], %f{f_lo};\n    @%p18 st.global.f32 [%rd59], %f{f_hi};");
                             }
@@ -1784,12 +1827,132 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
     let _ = writeln!(&mut body, "    ret;");
 
     let regs = compute_regs_fn(&body);
+    let suffix = if is_splitk { "splitk" } else { "bk64" };
+    let entry_params: Vec<String> = if is_splitk {
+        vec![
+            ".param .u64 p_a".into(),
+            ".param .u64 p_b".into(),
+            ".param .u64 p_out".into(),
+            ".param .u64 p_m".into(),
+            ".param .u64 p_n".into(),
+            ".param .u64 p_k".into(),
+        ]
+    } else {
+        ptx_params.to_vec()
+    };
     let _ = writeln!(
         out,
-        ".visible .entry {fname}_bk64(\n    {}\n) {{",
-        ptx_params.join(",\n    ")
+        ".visible .entry {fname}_{suffix}(\n    {}\n) {{",
+        entry_params.join(",\n    ")
     );
     let _ = writeln!(out, "    .shared .align 128 .b8 tc_smem64[49152];");
+    out.push_str(&regs);
+    out.push_str(&body);
+    let _ = writeln!(out, "}}\n");
+}
+
+/// Deterministic FP32 Split-K reduction + optional 1D bias + optional fused ReLU/SiLU epilogue.
+fn emit_ptx_tensorcore_splitk_reduce(
+    out: &mut String,
+    func: &Function,
+    plan: &TensorCoreGemmPlan,
+    bias_elem: Option<ElemTy>,
+    compute_regs_fn: fn(&str) -> String,
+) {
+    let fname = &func.name;
+    let out_shift: usize = if plan.out_elem == ElemTy::F32 { 2 } else { 1 };
+    let mut params = vec![".param .u64 p_ws", ".param .u64 p_out"];
+    if bias_elem.is_some() {
+        params.push(".param .u64 p_bias");
+    }
+    params.push(".param .u64 p_mn");
+    params.push(".param .u64 p_n");
+    params.push(".param .u32 p_sk");
+
+    let mut body = String::with_capacity(2048);
+    let _ = writeln!(
+        &mut body,
+        "    ld.param.u64 %rd0, [p_ws];\n\
+         \x20   ld.param.u64 %rd1, [p_out];"
+    );
+    if bias_elem.is_some() {
+        let _ = writeln!(&mut body, "    ld.param.u64 %rd2, [p_bias];");
+    }
+    let _ = writeln!(
+        &mut body,
+        "    ld.param.u64 %rd3, [p_mn];\n\
+         \x20   ld.param.u64 %rd4, [p_n];\n\
+         \x20   ld.param.u32 %r0, [p_sk];\n\
+         \x20   mov.u32 %r1, %ctaid.x; mov.u32 %r2, %ntid.x; mov.u32 %r3, %tid.x;\n\
+         \x20   mad.lo.u32 %r4, %r1, %r2, %r3;\n\
+         \x20   cvt.u64.u32 %rd5, %r4;           // idx\n\
+         \x20   setp.ge.u64 %p0, %rd5, %rd3;\n\
+         \x20   @%p0 bra L_SKR_DONE;\n\
+         \x20   mov.f32 %f0, 0f00000000;         // deterministic sum over s = 0..sk-1\n\
+         \x20   shl.b64 %rd6, %rd3, 2;           // slice_bytes = MN * 4\n\
+         \x20   shl.b64 %rd7, %rd5, 2; add.u64 %rd7, %rd0, %rd7; // cur_ws\n\
+         \x20   mov.u32 %r5, 0;\n\
+         L_SKR_LOOP:\n\
+         \x20   setp.ge.u32 %p1, %r5, %r0;\n\
+         \x20   @%p1 bra L_SKR_SUM_DONE;\n\
+         \x20   ld.global.f32 %f1, [%rd7];\n\
+         \x20   add.f32 %f0, %f0, %f1;\n\
+         \x20   add.u64 %rd7, %rd7, %rd6;\n\
+         \x20   add.u32 %r5, %r5, 1;\n\
+         \x20   bra L_SKR_LOOP;\n\
+         L_SKR_SUM_DONE:"
+    );
+    if let Some(be) = bias_elem {
+        let b_shift: usize = if be == ElemTy::F32 { 2 } else { 1 };
+        let _ = writeln!(
+            &mut body,
+            "    rem.u64 %rd8, %rd5, %rd4;\n\
+             \x20   shl.b64 %rd8, %rd8, {b_shift}; add.u64 %rd8, %rd2, %rd8;"
+        );
+        match be {
+            ElemTy::F32 => {
+                let _ = writeln!(&mut body, "    ld.global.f32 %f2, [%rd8]; add.f32 %f0, %f0, %f2;");
+            }
+            ElemTy::BF16 => {
+                let _ = writeln!(
+                    &mut body,
+                    "    ld.global.u16 %r6, [%rd8]; shl.b32 %r6, %r6, 16; mov.b32 %f2, %r6; add.f32 %f0, %f0, %f2;"
+                );
+            }
+            ElemTy::F16 => {
+                let _ = writeln!(
+                    &mut body,
+                    "    ld.global.b16 %rs0, [%rd8]; cvt.f32.f16 %f2, %rs0; add.f32 %f0, %f0, %f2;"
+                );
+            }
+            _ => {}
+        }
+    }
+    emit_ep_act(&mut body, plan.ep_act, 0, 3);
+    let _ = writeln!(
+        &mut body,
+        "    shl.b64 %rd9, %rd5, {out_shift}; add.u64 %rd9, %rd1, %rd9;"
+    );
+    match plan.out_elem {
+        ElemTy::F32 => {
+            let _ = writeln!(&mut body, "    st.global.f32 [%rd9], %f0;");
+        }
+        ElemTy::BF16 => {
+            let _ = writeln!(&mut body, "    cvt.rn.bf16.f32 %rs1, %f0; st.global.b16 [%rd9], %rs1;");
+        }
+        ElemTy::F16 => {
+            let _ = writeln!(&mut body, "    cvt.rn.f16.f32 %rs1, %f0; st.global.b16 [%rd9], %rs1;");
+        }
+        _ => unreachable!(),
+    }
+    let _ = writeln!(&mut body, "L_SKR_DONE:\n    ret;");
+
+    let regs = compute_regs_fn(&body);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}_splitk_red(\n    {}\n) {{",
+        params.join(",\n    ")
+    );
     out.push_str(&regs);
     out.push_str(&body);
     let _ = writeln!(out, "}}\n");
@@ -1809,6 +1972,8 @@ pub fn emit_c_dispatch_tensorcore_gemm(
     let fname = &func.name;
     let fn_fb = format!("{fn_cache}_fb");
     let fn_bk64 = format!("{fn_cache}_bk64");
+    let fn_sk = format!("{fn_cache}_sk");
+    let fn_skr = format!("{fn_cache}_skr");
     let a = c_ident(&plan.a_buf);
     let b = c_ident(&plan.b_buf);
     let o = c_ident(&plan.out_buf);
@@ -1818,6 +1983,8 @@ pub fn emit_c_dispatch_tensorcore_gemm(
     let _ = writeln!(out, "    static PyrCUfunction {fn_fb} = NULL;");
     if plan.layout == TcLayout::NT {
         let _ = writeln!(out, "    static PyrCUfunction {fn_bk64} = NULL;");
+        let _ = writeln!(out, "    static PyrCUfunction {fn_sk} = NULL;");
+        let _ = writeln!(out, "    static PyrCUfunction {fn_skr} = NULL;");
     }
     let _ = writeln!(out, "    if (pyr_cuda_init()) {{");
     let _ = writeln!(
@@ -1828,7 +1995,9 @@ pub fn emit_c_dispatch_tensorcore_gemm(
     if plan.layout == TcLayout::NT {
         let _ = writeln!(
             out,
-            "        if (!{fn_bk64}) p_cuModuleGetFunction(&{fn_bk64}, g_cuda_mod, \"{fname}_bk64\");"
+            "        if (!{fn_bk64}) p_cuModuleGetFunction(&{fn_bk64}, g_cuda_mod, \"{fname}_bk64\");\n\
+             \x20       if (!{fn_sk}) p_cuModuleGetFunction(&{fn_sk}, g_cuda_mod, \"{fname}_splitk\");\n\
+             \x20       if (!{fn_skr}) p_cuModuleGetFunction(&{fn_skr}, g_cuda_mod, \"{fname}_splitk_red\");"
         );
     }
     let _ = writeln!(out, "        if ({fn_cache} && {fn_fb}) {{");
@@ -1884,14 +2053,40 @@ pub fn emit_c_dispatch_tensorcore_gemm(
         TcLayout::NN => "(((_da | _db) & 15ULL) == 0ULL) && ((_tc_k & 7ULL) == 0ULL) && ((_tc_n & 7ULL) == 0ULL)",
     };
     if plan.layout == TcLayout::NT {
+        let red_args = if plan.bias_buf.is_some() {
+            "&_dws, &_do, &_dbias, &_tc_mn, &_tc_n, &_sk_u32"
+        } else {
+            "&_dws, &_do, &_tc_mn, &_tc_n, &_sk_u32"
+        };
         let _ = writeln!(
             out,
             "                PyrCUresult _lr = 1;\n\
              \x20               if ({ok_cond}) {{\n\
-             \x20                   if (({align_cond}) && {fn_bk64} && _tc_k >= 128ULL && (_tc_m <= 2048ULL || _tc_n <= 1024ULL)) {{\n\
-             \x20                       unsigned int _gm = (unsigned int)((_tc_m + 127ULL) >> 7);\n\
-             \x20                       unsigned int _gn = (unsigned int)((_tc_n + 63ULL) >> 6);\n\
-             \x20                       _lr = p_cuLaunchKernel({fn_bk64}, _gm * _gn, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                   unsigned int _gm64 = (unsigned int)((_tc_m + 127ULL) >> 7);\n\
+             \x20                   unsigned int _gn64 = (unsigned int)((_tc_n + 63ULL) >> 6);\n\
+             \x20                   unsigned int _base_ctas = _gm64 * _gn64;\n\
+             \x20                   unsigned int _target_ctas = (unsigned int)(g_cuda_sm_count > 0 ? g_cuda_sm_count * 2 : 116);\n\
+             \x20                   uint64_t _tc_mn = _tc_m * _tc_n;\n\
+             \x20                   if (({align_cond}) && {fn_sk} && {fn_skr} && _tc_k >= 1024ULL && (_tc_k & 63ULL) == 0ULL && _base_ctas < _target_ctas && _tc_mn <= (1ULL << 20)) {{\n\
+             \x20                       unsigned int _sk_u32 = (_target_ctas + _base_ctas - 1u) / _base_ctas;\n\
+             \x20                       if (_sk_u32 > 8u) _sk_u32 = 8u;\n\
+             \x20                       if (_sk_u32 < 2u) _sk_u32 = 2u;\n\
+             \x20                       unsigned int _max_sk = (unsigned int)((_tc_k >> 6) / 4ULL);\n\
+             \x20                       if (_sk_u32 > _max_sk) _sk_u32 = _max_sk;\n\
+             \x20                       PyrCUdeviceptr _dws = (_sk_u32 >= 2u) ? pyr_cuda_get_ws((size_t)_sk_u32 * (size_t)_tc_mn * sizeof(float)) : 0;\n\
+             \x20                       if (_dws) {{\n\
+             \x20                           void *_sk_args[] = {{ &_da, &_db, &_dws, &_tc_m, &_tc_n, &_tc_k }};\n\
+             \x20                           void *_red_args[] = {{ {red_args} }};\n\
+             \x20                           _lr = p_cuLaunchKernel({fn_sk}, _base_ctas, _sk_u32, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _sk_args, NULL);\n\
+             \x20                           if (_lr == 0) {{\n\
+             \x20                               unsigned int _gr = (unsigned int)((_tc_mn + 255ULL) >> 8);\n\
+             \x20                               _lr = p_cuLaunchKernel({fn_skr}, _gr, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _red_args, NULL);\n\
+             \x20                           }}\n\
+             \x20                       }} else {{\n\
+             \x20                           _lr = p_cuLaunchKernel({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                       }}\n\
+             \x20                   }} else if (({align_cond}) && {fn_bk64} && _tc_k >= 128ULL && (_tc_m <= 2048ULL || _tc_n <= 1024ULL)) {{\n\
+             \x20                       _lr = p_cuLaunchKernel({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
              \x20                   }} else if ({align_cond}) {{\n\
              \x20                       unsigned int _gm = (unsigned int)((_tc_m + 127ULL) >> 7);\n\
              \x20                       unsigned int _gn = (unsigned int)((_tc_n + 127ULL) >> 7);\n\

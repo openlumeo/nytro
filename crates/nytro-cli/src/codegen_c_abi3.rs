@@ -45,6 +45,7 @@ pub fn emit_c_abi3_shim_full(
         embedded_c_kernels,
         embedded_metal_objc,
         None,
+        None,
     )
 }
 
@@ -62,6 +63,25 @@ pub fn emit_c_abi3_shim_with_cuda(
         Some(embedded_c_kernels),
         None,
         Some(embedded_cuda_c),
+        None,
+    )
+}
+
+pub fn emit_c_abi3_shim_with_rocm(
+    module: &Module,
+    pyvir_sha256: &str,
+    cert_filename: &str,
+    embedded_c_kernels: &str,
+    embedded_rocm_c: &str,
+) -> String {
+    emit_c_abi3_shim_all(
+        module,
+        pyvir_sha256,
+        cert_filename,
+        Some(embedded_c_kernels),
+        None,
+        None,
+        Some(embedded_rocm_c),
     )
 }
 
@@ -72,11 +92,14 @@ fn emit_c_abi3_shim_all(
     embedded_c_kernels: Option<&str>,
     embedded_metal_objc: Option<&str>,
     embedded_cuda_c: Option<&str>,
+    embedded_rocm_c: Option<&str>,
 ) -> String {
     let backend_name = if embedded_metal_objc.is_some() {
         "metal"
     } else if embedded_cuda_c.is_some() {
         "cuda"
+    } else if embedded_rocm_c.is_some() {
+        "rocm"
     } else if embedded_c_kernels.is_some() {
         "c11"
     } else {
@@ -364,6 +387,9 @@ fn emit_c_abi3_shim_all(
         }
         if let Some(cuda_c) = embedded_cuda_c {
             let _ = writeln!(&mut out, "{cuda_c}");
+        }
+        if let Some(rocm_c) = embedded_rocm_c {
+            let _ = writeln!(&mut out, "{rocm_c}");
         }
     } else {
         // Declare external `nytro-runtime` C-ABI symbols
@@ -980,6 +1006,12 @@ fn emit_c_abi3_shim_all(
         let _ = writeln!(
             &mut out,
             "    {{\"__nytro_metal_unpin_all__\", nytro_metal_unpin_all_fn, METH_NOARGS, \"Release all pinned Metal MTLBuffers and PEP 3118 locks\"}},"
+        );
+    }
+    if embedded_rocm_c.is_some() {
+        let _ = writeln!(
+            &mut out,
+            "    {{\"__nytro_rocm_info__\", nytro_rocm_info_fn, METH_NOARGS, \"Return dynamic libamdhip64/hiprtc ROCm runtime telemetry\"}},"
         );
     }
     if embedded_cuda_c.is_some() {

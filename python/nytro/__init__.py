@@ -62,6 +62,7 @@ STABILITY_TIERS: Dict[str, str] = {
     "conformance": "stable",
     "translation_validation": "experimental",
     "backend:cuda": "experimental",
+    "backend:rocm": "experimental",
     "backend:lean4": "experimental",
     "llm.speculative": "experimental",
     "metal_batch": "experimental",
@@ -1230,6 +1231,8 @@ def verified(
             be_norm = "metal"
         elif be in ("cuda", "ptx", "nvptx"):
             be_norm = "cuda"
+        elif be in ("rocm", "hip", "amd"):
+            be_norm = "rocm"
         else:
             be_norm = "c"
 
@@ -1478,6 +1481,25 @@ def read_pyvir(fn: Any) -> str:
 def read_smt2(fn: Any) -> str:
     """Return the exported Tier-1 SMT-LIB2 obligations for a `@verified` function."""
     return open(manifest(fn)["smt2_path"], "r", encoding="utf-8").read()
+
+
+def rocm_info(fn: Any) -> Dict[str, Any]:
+    """Return AMD ROCm / HIP runtime telemetry for a `@verified(backend='rocm')` function."""
+    m = manifest(fn)
+    mod = m.get("mod")
+    if mod is None or not hasattr(mod, "__nytro_rocm_info__"):
+        return {
+            "available": False,
+            "backend": "rocm",
+            "device": "none (not built with rocm backend)",
+            "last_error": "",
+            "hip_bytes": 0,
+            "hip_sha256": "",
+            "dispatches": 0,
+            "cpu_fallbacks": 0,
+            "gpu_kernels": [],
+        }
+    return mod.__nytro_rocm_info__()
 
 
 def metal_info(fn: Any) -> Dict[str, Any]:
