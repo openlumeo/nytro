@@ -38,12 +38,15 @@ use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Stmt, Ty, UnaryOp};
 mod general;
 #[path = "codegen_cuda_tensorcore.rs"]
 mod tensorcore;
+#[path = "codegen_cuda_flashattn.rs"]
+mod flashattn;
 
 #[derive(Clone, Debug)]
 enum CudaKernelKind {
     Kernel1D,
     GeneralStructured(general::GeneralCudaPlan),
     TensorCoreGemm(tensorcore::TensorCoreGemmPlan),
+    TensorCoreFlashAttn(flashattn::TensorCoreFlashAttnPlan),
     RmsNorm2D {
         x_buf: String,
         w_buf: String,
@@ -488,7 +491,8 @@ pub fn emit_cuda_bundle(
                 }
                 CudaKernelKind::Kernel1D
                 | CudaKernelKind::GeneralStructured(_)
-                | CudaKernelKind::TensorCoreGemm(_) => {}
+                | CudaKernelKind::TensorCoreGemm(_)
+                | CudaKernelKind::TensorCoreFlashAttn(_) => {}
             }
             gpu_kernel_names.push(func.name.clone());
             gpu_kinds.insert(func.name.clone(), kind);
@@ -496,6 +500,10 @@ pub fn emit_cuda_bundle(
             tensorcore::emit_ptx_tensorcore_gemm(&mut ptx, func, &plan, compute_ptx_reg_decls);
             gpu_kernel_names.push(func.name.clone());
             gpu_kinds.insert(func.name.clone(), CudaKernelKind::TensorCoreGemm(plan));
+        } else if let Some(plan) = flashattn::detect_cuda_tensorcore_flashattn(func, vt) {
+            flashattn::emit_ptx_tensorcore_flashattn(&mut ptx, func, &plan, compute_ptx_reg_decls);
+            gpu_kernel_names.push(func.name.clone());
+            gpu_kinds.insert(func.name.clone(), CudaKernelKind::TensorCoreFlashAttn(plan));
         } else if let Some((pre_lets, tid_var, body, elem_ty)) = detect_cuda_1d_kernel(func, vt) {
             emit_ptx_1d_kernel(&mut ptx, func, &pre_lets, tid_var, body, elem_ty, vt);
             gpu_kernel_names.push(func.name.clone());
@@ -8871,6 +8879,16 @@ fn emit_cuda_c_runtime(
                     is_void_ret,
                 );
             }
+            Some(CudaKernelKind::TensorCoreFlashAttn(plan)) => {
+                flashattn::emit_c_dispatch_tensorcore_flashattn(
+                    &mut out,
+                    func,
+                    plan,
+                    &fn_cache,
+                    ret,
+                    is_void_ret,
+                );
+            }
             Some(CudaKernelKind::GeneralStructured(plan)) => {
                 general::emit_c_dispatch_general_kernel(
                     &mut out,
@@ -11041,5 +11059,337 @@ mod tests {
         assert!(bundle.ptx_src.contains("Phase2 LinearLayout A: SMEM_SWIZZLE"));
         assert!(bundle.ptx_src.contains("ldmatrix_bc=1"));
         assert!(bundle.ptx_src.contains(".visible .entry tc_gemm_bf16_nt_tc_fb("));
+        assert!(bundle.ptx_src.contains(".visible .entry tc_gemm_bf16_nt_bk64("));
+        assert!(bundle.ptx_src.contains("Phase3.5 TensorCore BK=64"));
+    }
+
+    #[test]
+    fn emit_cuda_bundle_tensorcore_epilogue_and_flashattn_emits_ptx80_and_rejects_perturbed() {
+        let sp = || crate::pyvir::Span::new(1, 1);
+        // 1. Test fused SiLU epilogue on BK=64 NT Tensor Core GEMM
+        let mk_silu_gemm = |name: &str, bad_sign: bool| Function {
+            name: name.to_string(),
+            params: vec![
+                crate::pyvir::Param { name: "a".into(), ty: Ty::Slice2D(ElemTy::BF16), is_secret: false, span: sp() },
+                crate::pyvir::Param { name: "b".into(), ty: Ty::Slice2D(ElemTy::BF16), is_secret: false, span: sp() },
+                crate::pyvir::Param { name: "out".into(), ty: Ty::MutSlice2D(ElemTy::BF16), is_secret: false, span: sp() },
+            ],
+            struct_params: vec![],
+            ret_ty: Ty::I64,
+            ret_struct: None,
+            ret_tuple: vec![],
+            requires: vec![],
+            ensures: vec![],
+            body: vec![
+                Stmt::ForRange {
+                    var: "r".into(),
+                    start: Expr::Int(0, sp()),
+                    end: Expr::Rows("a".into(), sp()),
+                    step: None,
+                    parallel: true,
+                    body: vec![Stmt::ForRange {
+                        var: "c".into(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Cols("out".into(), sp()),
+                        step: None,
+                        parallel: false,
+                        body: vec![
+                            Stmt::Let { name: "acc".into(), ty: Some(Ty::F32), value: Expr::Float(0.0, sp()), span: sp() },
+                            Stmt::ForRange {
+                                var: "k".into(),
+                                start: Expr::Int(0, sp()),
+                                end: Expr::Cols("a".into(), sp()),
+                                step: None,
+                                parallel: false,
+                                body: vec![Stmt::AugAssign {
+                                    name: "acc".into(),
+                                    op: BinOp::Add,
+                                    value: Expr::BinOp {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(Expr::Call {
+                                            name: "f32".into(),
+                                            args: vec![Expr::Index2D {
+                                                buf: "a".into(),
+                                                row: Box::new(Expr::Var("r".into(), sp())),
+                                                col: Box::new(Expr::Var("k".into(), sp())),
+                                                span: sp(),
+                                            }],
+                                            span: sp(),
+                                        }),
+                                        rhs: Box::new(Expr::Call {
+                                            name: "f32".into(),
+                                            args: vec![Expr::Index2D {
+                                                buf: "b".into(),
+                                                row: Box::new(Expr::Var("c".into(), sp())),
+                                                col: Box::new(Expr::Var("k".into(), sp())),
+                                                span: sp(),
+                                            }],
+                                            span: sp(),
+                                        }),
+                                        span: sp(),
+                                    },
+                                    span: sp(),
+                                }],
+                                span: sp(),
+                            },
+                            Stmt::Index2DAssign {
+                                buf: "out".into(),
+                                row: Expr::Var("r".into(), sp()),
+                                col: Expr::Var("c".into(), sp()),
+                                value: Expr::Call {
+                                    name: "bf16".into(),
+                                    args: vec![Expr::BinOp {
+                                        op: BinOp::Div,
+                                        lhs: Box::new(Expr::Var("acc".into(), sp())),
+                                        rhs: Box::new(Expr::BinOp {
+                                            op: BinOp::Add,
+                                            lhs: Box::new(Expr::Float(1.0, sp())),
+                                            rhs: Box::new(Expr::Call {
+                                                name: "exp".into(),
+                                                args: vec![if bad_sign {
+                                                    Expr::Var("acc".into(), sp())
+                                                } else {
+                                                    Expr::UnaryOp {
+                                                        op: UnaryOp::Neg,
+                                                        expr: Box::new(Expr::Var("acc".into(), sp())),
+                                                        span: sp(),
+                                                    }
+                                                }],
+                                                span: sp(),
+                                            }),
+                                            span: sp(),
+                                        }),
+                                        span: sp(),
+                                    }],
+                                    span: sp(),
+                                },
+                                span: sp(),
+                            },
+                        ],
+                        span: sp(),
+                    }],
+                    span: sp(),
+                },
+                Stmt::Return(Some(Expr::Rows("a".into(), sp())), sp()),
+            ],
+            span: sp(),
+        };
+
+        let f_silu = mk_silu_gemm("tc_gemm_silu", false);
+        let f_silu_bad = mk_silu_gemm("tc_gemm_silu_bad", true);
+        let vt = HashMap::new();
+        let p_silu = tensorcore::detect_cuda_tensorcore_gemm(&f_silu, &vt).expect("valid SiLU GEMM");
+        assert_eq!(p_silu.ep_act, tensorcore::EpAct::Silu);
+        assert!(
+            tensorcore::detect_cuda_tensorcore_gemm(&f_silu_bad, &vt).is_none(),
+            "exp(+acc) must NOT match SiLU epilogue!"
+        );
+
+        // 2. Test verified 3D Tensor Core FlashAttention-2 (Style A, BF16 causal + perturbed rejection)
+        let mk_fa = |name: &str, causal: bool, bad_exp: bool| {
+            let end_j = || {
+                if causal {
+                    Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::Var("i".into(), sp())),
+                        rhs: Box::new(Expr::Int(1, sp())),
+                        span: sp(),
+                    }
+                } else {
+                    Expr::Dim1("k".into(), sp())
+                }
+            };
+            let qk_dot = |s_name: &str, j_name: &str| {
+                vec![
+                    Stmt::Let { name: s_name.into(), ty: Some(Ty::F32), value: Expr::Float(0.0, sp()), span: sp() },
+                    Stmt::ForRange {
+                        var: "d".into(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Dim2("q".into(), sp()),
+                        step: None,
+                        parallel: false,
+                        body: vec![Stmt::AugAssign {
+                            name: s_name.into(),
+                            op: BinOp::Add,
+                            value: Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Call {
+                                    name: "f32".into(),
+                                    args: vec![Expr::Index3D {
+                                        buf: "q".into(),
+                                        i0: Box::new(Expr::Var("h".into(), sp())),
+                                        i1: Box::new(Expr::Var("i".into(), sp())),
+                                        i2: Box::new(Expr::Var("d".into(), sp())),
+                                        span: sp(),
+                                    }],
+                                    span: sp(),
+                                }),
+                                rhs: Box::new(Expr::Call {
+                                    name: "f32".into(),
+                                    args: vec![Expr::Index3D {
+                                        buf: "k".into(),
+                                        i0: Box::new(Expr::Var("h".into(), sp())),
+                                        i1: Box::new(Expr::Var(j_name.into(), sp())),
+                                        i2: Box::new(Expr::Var("d".into(), sp())),
+                                        span: sp(),
+                                    }],
+                                    span: sp(),
+                                }),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    },
+                ]
+            };
+            let scaled_s = |sn: &str| Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Var(sn.into(), sp())),
+                rhs: Box::new(Expr::Var("scale".into(), sp())),
+                span: sp(),
+            };
+            let exp_arg = |sn: &str| Expr::BinOp {
+                op: if bad_exp { BinOp::Add } else { BinOp::Sub },
+                lhs: Box::new(scaled_s(sn)),
+                rhs: Box::new(Expr::Var("m_i".into(), sp())),
+                span: sp(),
+            };
+            let mut j1_b = qk_dot("s1", "j");
+            j1_b.push(Stmt::Let {
+                name: "m_i".into(),
+                ty: None,
+                value: Expr::Call {
+                    name: "max".into(),
+                    args: vec![Expr::Var("m_i".into(), sp()), scaled_s("s1")],
+                    span: sp(),
+                },
+                span: sp(),
+            });
+            let mut j2_b = qk_dot("s2", "j");
+            j2_b.push(Stmt::AugAssign {
+                name: "l_i".into(),
+                op: BinOp::Add,
+                value: Expr::Call { name: "exp".into(), args: vec![exp_arg("s2")], span: sp() },
+                span: sp(),
+            });
+            let mut j3_b = qk_dot("s3", "j");
+            j3_b.push(Stmt::AugAssign {
+                name: "acc".into(),
+                op: BinOp::Add,
+                value: Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Call { name: "exp".into(), args: vec![exp_arg("s3")], span: sp() }),
+                    rhs: Box::new(Expr::Call {
+                        name: "f32".into(),
+                        args: vec![Expr::Index3D {
+                            buf: "v".into(),
+                            i0: Box::new(Expr::Var("h".into(), sp())),
+                            i1: Box::new(Expr::Var("j".into(), sp())),
+                            i2: Box::new(Expr::Var("t".into(), sp())),
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    }),
+                    span: sp(),
+                },
+                span: sp(),
+            });
+            Function {
+                name: name.to_string(),
+                params: vec![
+                    crate::pyvir::Param { name: "q".into(), ty: Ty::Slice3D(ElemTy::BF16), is_secret: false, span: sp() },
+                    crate::pyvir::Param { name: "k".into(), ty: Ty::Slice3D(ElemTy::BF16), is_secret: false, span: sp() },
+                    crate::pyvir::Param { name: "v".into(), ty: Ty::Slice3D(ElemTy::BF16), is_secret: false, span: sp() },
+                    crate::pyvir::Param { name: "out".into(), ty: Ty::MutSlice3D(ElemTy::BF16), is_secret: false, span: sp() },
+                    crate::pyvir::Param { name: "scale".into(), ty: Ty::F32, is_secret: false, span: sp() },
+                ],
+                struct_params: vec![],
+                ret_ty: Ty::I64,
+                ret_struct: None,
+                ret_tuple: vec![],
+                requires: vec![],
+                ensures: vec![],
+                body: vec![
+                    Stmt::ForRange {
+                        var: "h".into(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Dim0("q".into(), sp()),
+                        step: None,
+                        parallel: true,
+                        body: vec![Stmt::ForRange {
+                            var: "i".into(),
+                            start: Expr::Int(0, sp()),
+                            end: Expr::Dim1("q".into(), sp()),
+                            step: None,
+                            parallel: false,
+                            body: vec![
+                                Stmt::Let { name: "m_i".into(), ty: Some(Ty::F32), value: Expr::Float(-1e30, sp()), span: sp() },
+                                Stmt::ForRange { var: "j".into(), start: Expr::Int(0, sp()), end: end_j(), step: None, parallel: false, body: j1_b, span: sp() },
+                                Stmt::Let { name: "l_i".into(), ty: Some(Ty::F32), value: Expr::Float(0.0, sp()), span: sp() },
+                                Stmt::ForRange { var: "j".into(), start: Expr::Int(0, sp()), end: end_j(), step: None, parallel: false, body: j2_b, span: sp() },
+                                Stmt::ForRange {
+                                    var: "t".into(),
+                                    start: Expr::Int(0, sp()),
+                                    end: Expr::Dim2("q".into(), sp()),
+                                    step: None,
+                                    parallel: false,
+                                    body: vec![
+                                        Stmt::Let { name: "acc".into(), ty: Some(Ty::F32), value: Expr::Float(0.0, sp()), span: sp() },
+                                        Stmt::ForRange { var: "j".into(), start: Expr::Int(0, sp()), end: end_j(), step: None, parallel: false, body: j3_b, span: sp() },
+                                        Stmt::Index3DAssign {
+                                            buf: "out".into(),
+                                            i0: Expr::Var("h".into(), sp()),
+                                            i1: Expr::Var("i".into(), sp()),
+                                            i2: Expr::Var("t".into(), sp()),
+                                            value: Expr::Call {
+                                                name: "bf16".into(),
+                                                args: vec![Expr::BinOp {
+                                                    op: BinOp::Div,
+                                                    lhs: Box::new(Expr::Var("acc".into(), sp())),
+                                                    rhs: Box::new(Expr::Var("l_i".into(), sp())),
+                                                    span: sp(),
+                                                }],
+                                                span: sp(),
+                                            },
+                                            span: sp(),
+                                        },
+                                    ],
+                                    span: sp(),
+                                },
+                            ],
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    },
+                    Stmt::Return(Some(Expr::Dim0("q".into(), sp())), sp()),
+                ],
+                span: sp(),
+            }
+        };
+
+        let f_fa_causal = mk_fa("fa2_bf16_causal", true, false);
+        let f_fa_bad = mk_fa("fa2_bf16_bad", true, true);
+        let p_fa = flashattn::detect_cuda_tensorcore_flashattn(&f_fa_causal, &vt).expect("valid FA2");
+        assert!(p_fa.causal);
+        assert!(
+            flashattn::detect_cuda_tensorcore_flashattn(&f_fa_bad, &vt).is_none(),
+            "perturbed exp(s + m_i) must NOT match FlashAttention-2!"
+        );
+
+        let module = Module {
+            name: "p35_suite".into(),
+            structs: vec![],
+            functions: vec![f_silu, f_fa_causal],
+        };
+        let bundle = emit_cuda_bundle(&module, &HashMap::new(), "deadbeef");
+        assert!(bundle.ptx_src.is_ascii());
+        assert!(bundle.ptx_src.contains("ex2.approx.f32"));
+        assert!(bundle.ptx_src.contains(".visible .entry fa2_bf16_causal_fa64("));
+        assert!(bundle.ptx_src.contains(".visible .entry fa2_bf16_causal_fa128("));
+        assert!(bundle.ptx_src.contains(".visible .entry fa2_bf16_causal_fa_fb("));
+        assert!(bundle.ptx_src.contains(".shared .align 256 .b8 fa_smem[24576];"));
+        assert!(bundle.ptx_src.contains(".shared .align 256 .b8 fa_smem[49152];"));
+        assert!(bundle.ptx_src.contains("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"));
     }
 }

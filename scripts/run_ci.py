@@ -198,7 +198,8 @@ def main() -> None:
         ("86/88 v86 Unsloth P1 CPU Wins (6-Format GGUF Enc/Dec, Whisper DTW, CCE Opts)", "benchmarks/test_v86_unsloth_gguf_dtw_cce.py"),
         ("87/88 v87 GPU Phase 1 GeneralStructuredPTX, Split-K LSE & Decoupled Lookback", "benchmarks/test_v87_gpu_phase1_general_ptx.py"),
         ("88/89 v88 GPU Phase 2 Triton Passes (AxisInfo 128-bit, GF(2), Membar)", "benchmarks/test_v88_gpu_phase2_triton_passes.py"),
-        ("89/89 v89 GPU Phase 3 Verified Tensor Core (`mma.sync.m16n8k16` + 3-stage `cp.async`)", "benchmarks/test_v89_gpu_phase3_tensorcore.py"),
+        ("89/90 v89 GPU Phase 3 Verified Tensor Core (`mma.sync.m16n8k16` + 3-stage `cp.async`)", "benchmarks/test_v89_gpu_phase3_tensorcore.py"),
+        ("90/90 v90 GPU Phase 3.5 `BK=64` NT GEMM, Fused ReLU/SiLU Epilogues & Verified Tensor Core FlashAttention-2", "benchmarks/test_v90_gpu_phase35_bk64_flashattn.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
