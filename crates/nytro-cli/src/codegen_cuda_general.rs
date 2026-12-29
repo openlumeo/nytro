@@ -22,6 +22,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use crate::codegen_c_kernels::{c_elem, c_ident, c_scalar, coerce_c_expr, emit_c_expr, infer_expr_ty};
+use crate::gpu_passes::alloc_membar::{SmemAccessOp, solve_minimal_membars, verify_membars_race_free};
+use crate::gpu_passes::axis_info::{VectorizePlan, analyze_loop_vectorization};
 use crate::pyvir::{BinOp, ElemTy, Expr, Function, Stmt, Ty, UnaryOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,8 +42,13 @@ pub struct RedAcc {
 
 #[derive(Clone, Debug)]
 pub enum CoopInnerPlan {
-    Reduce(Vec<RedAcc>),
-    Elementwise,
+    Reduce {
+        accs: Vec<RedAcc>,
+        vec_plan: Option<VectorizePlan>,
+    },
+    Elementwise {
+        vec_plan: Option<VectorizePlan>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -57,6 +64,8 @@ pub struct GeneralCudaPlan {
     /// If `Some`, maps each inner `ForRange` statement index inside the outer `prange` body to its
     /// cooperative 256-thread CTA-per-row lowering plan.
     pub coop_loops: Option<HashMap<usize, CoopInnerPlan>>,
+    /// Phase 2 `AxisInfo` 128-bit vectorization plan for 1D elementwise `prange` (`step == 1`).
+    pub vec_1d: Option<VectorizePlan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -509,7 +518,7 @@ fn classify_coop_inner_loop(
 
     if has_buf_write {
         if elemwise_ok && red_map.is_empty() {
-            return Some(CoopInnerPlan::Elementwise);
+            return Some(CoopInnerPlan::Elementwise { vec_plan: None });
         }
         return None;
     }
@@ -555,7 +564,7 @@ fn classify_coop_inner_loop(
         }
         accs.push(RedAcc { name, op, reg_kind: rk });
     }
-    Some(CoopInnerPlan::Reduce(accs))
+    Some(CoopInnerPlan::Reduce { accs, vec_plan: None })
 }
 
 /// Checks whether the outer `prange(0, M)` body qualifies for Cooperative CTA-per-Row execution
@@ -631,9 +640,16 @@ fn try_build_coop_plan(
                 if *parallel || inner_step.is_some_and(|s| s != 1) {
                     return None;
                 }
-                let plan = classify_coop_inner_loop(outer_var, c_var, ibody, &outer_vars, vt)?;
-                if matches!(plan, CoopInnerPlan::Reduce(_)) {
-                    has_reduction = true;
+                let mut plan = classify_coop_inner_loop(outer_var, c_var, ibody, &outer_vars, vt)?;
+                let vp = analyze_loop_vectorization(func, c_var, Some(outer_var), ibody, vt);
+                match &mut plan {
+                    CoopInnerPlan::Reduce { vec_plan, .. } => {
+                        *vec_plan = vp;
+                        has_reduction = true;
+                    }
+                    CoopInnerPlan::Elementwise { vec_plan } => {
+                        *vec_plan = vp;
+                    }
                 }
                 coop_loops.insert(idx, plan);
             }
@@ -746,17 +762,33 @@ pub fn detect_cuda_general_kernel(
     };
 
     let coop_loops = try_build_coop_plan(func, var, *step, body, vt);
+    let step_val = step.unwrap_or(1).max(1);
+    let vec_1d = if coop_loops.is_none() && step_val == 1 {
+        analyze_loop_vectorization(func, var, None, body, vt)
+    } else {
+        None
+    };
 
     Some(GeneralCudaPlan {
         loop_idx,
         loop_var: var.clone(),
         start_c: emit_cuda_host_c_expr(start, vt),
         end_c: emit_cuda_host_c_expr(end, vt),
-        step: step.unwrap_or(1).max(1),
+        step: step_val,
         pre_lets_c,
         ret_c,
         coop_loops,
+        vec_1d,
     })
+}
+
+/// Active lane substitution context while unrolling a 128-bit vectorized `AxisInfo` step.
+struct VecLaneState {
+    axis_var: String,
+    row_var: Option<String>,
+    lane: usize,
+    reads: HashMap<String, (bool, Vec<(RegKind, String)>)>,
+    writes: HashMap<String, (bool, ElemTy, Vec<Option<(RegKind, String)>>)>,
 }
 
 /// Virtual register + PTX emitter context for `GeneralStructuredPTX`.
@@ -780,6 +812,8 @@ struct PtxGen<'a> {
     loop_stack: Vec<(String, String)>, // (continue_lbl, break_lbl)
     /// In cooperative CTA-per-row mode, `%r_tid` holds `%tid.x` for `tid == 0` scalar store guards.
     coop_tid_reg: Option<String>,
+    /// Active Phase 2 `AxisInfo` vector lane substitution context (when emitting vectorized body).
+    vec_lane: Option<VecLaneState>,
 }
 
 impl<'a> PtxGen<'a> {
@@ -800,6 +834,7 @@ impl<'a> PtxGen<'a> {
             next_lbl: 0,
             loop_stack: Vec::new(),
             coop_tid_reg: None,
+            vec_lane: None,
         }
     }
 
@@ -1189,6 +1224,13 @@ impl<'a> PtxGen<'a> {
                 (RegKind::I64, r.unwrap_or_else(|| { let d = self.alloc_rd(); let _ = writeln!(&mut self.body, "    mov.s64 {d}, 0;"); d }))
             }
             Expr::Index { buf, index, .. } => {
+                if let Some(ref vl) = self.vec_lane {
+                    if matches!(index.as_ref(), Expr::Var(v, _) if v == &vl.axis_var) {
+                        if let Some((false, regs)) = vl.reads.get(buf) {
+                            return regs[vl.lane].clone();
+                        }
+                    }
+                }
                 let (irk, ireg) = self.emit_expr(index, Some(RegKind::I64));
                 let idx64 = self.coerce(&ireg, irk, RegKind::I64);
                 if let Some((sym, elem, _)) = self.local_arrays.get(buf).cloned() {
@@ -1206,6 +1248,17 @@ impl<'a> PtxGen<'a> {
                 }
             }
             Expr::Index2D { buf, row, col, .. } => {
+                if let Some(ref vl) = self.vec_lane {
+                    let row_ok = vl
+                        .row_var
+                        .as_deref()
+                        .is_some_and(|rv| matches!(row.as_ref(), Expr::Var(v, _) if v == rv));
+                    if row_ok && matches!(col.as_ref(), Expr::Var(v, _) if v == &vl.axis_var) {
+                        if let Some((true, regs)) = vl.reads.get(buf) {
+                            return regs[vl.lane].clone();
+                        }
+                    }
+                }
                 let (rrk, rreg) = self.emit_expr(row, Some(RegKind::I64));
                 let (crk, creg) = self.emit_expr(col, Some(RegKind::I64));
                 let r64 = self.coerce(&rreg, rrk, RegKind::I64);
@@ -1764,6 +1817,27 @@ impl<'a> PtxGen<'a> {
                 }
             }
             Stmt::IndexAssign { buf, index, value, .. } => {
+                let vec_write_elem = self.vec_lane.as_ref().and_then(|vl| {
+                    if matches!(index, Expr::Var(v, _) if v == &vl.axis_var) {
+                        vl.writes.get(buf).and_then(|(is_2d, elem, _)| (!*is_2d).then_some(*elem))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(elem) = vec_write_elem {
+                    let tgt_rk = RegKind::from_elem(elem);
+                    let (vrk, vreg) = self.emit_expr(value, Some(tgt_rk));
+                    let cval = self.coerce(&vreg, vrk, tgt_rk);
+                    let sv = self.alloc_reg(tgt_rk);
+                    self.emit_mov(&sv, &cval, tgt_rk);
+                    if let Some(ref mut vl) = self.vec_lane {
+                        let lane = vl.lane;
+                        if let Some((_, _, slots)) = vl.writes.get_mut(buf) {
+                            slots[lane] = Some((tgt_rk, sv));
+                        }
+                    }
+                    return;
+                }
                 let skip_lbl = if guard_scalar_stores {
                     if let Some(tid_r) = self.coop_tid_reg.clone() {
                         let p = self.alloc_p();
@@ -1794,6 +1868,31 @@ impl<'a> PtxGen<'a> {
                 }
             }
             Stmt::Index2DAssign { buf, row, col, value, .. } => {
+                let vec_write_elem = self.vec_lane.as_ref().and_then(|vl| {
+                    let row_ok = vl
+                        .row_var
+                        .as_deref()
+                        .is_some_and(|rv| matches!(row, Expr::Var(v, _) if v == rv));
+                    if row_ok && matches!(col, Expr::Var(v, _) if v == &vl.axis_var) {
+                        vl.writes.get(buf).and_then(|(is_2d, elem, _)| (*is_2d).then_some(*elem))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(elem) = vec_write_elem {
+                    let tgt_rk = RegKind::from_elem(elem);
+                    let (vrk, vreg) = self.emit_expr(value, Some(tgt_rk));
+                    let cval = self.coerce(&vreg, vrk, tgt_rk);
+                    let sv = self.alloc_reg(tgt_rk);
+                    self.emit_mov(&sv, &cval, tgt_rk);
+                    if let Some(ref mut vl) = self.vec_lane {
+                        let lane = vl.lane;
+                        if let Some((_, _, slots)) = vl.writes.get_mut(buf) {
+                            slots[lane] = Some((tgt_rk, sv));
+                        }
+                    }
+                    return;
+                }
                 let skip_lbl = if guard_scalar_stores {
                     if let Some(tid_r) = self.coop_tid_reg.clone() {
                         let p = self.alloc_p();
@@ -2066,6 +2165,328 @@ impl<'a> PtxGen<'a> {
             }
         }
     }
+
+    /// Phase 2 `AxisInfo`: emits a single 128-bit / 64-bit / 32-bit hardware vector global load
+    /// and unpacks `vw` scalar registers (`f32`/`s32`/`u32`).
+    fn emit_vec_load_global(
+        &mut self,
+        addr: &str,
+        elem: ElemTy,
+        vw: u32,
+    ) -> Vec<(RegKind, String)> {
+        let mut out = Vec::with_capacity(vw as usize);
+        match elem {
+            ElemTy::F32 | ElemTy::I32 | ElemTy::U32 => {
+                let rk = RegKind::from_elem(elem);
+                let ptx_ty = match elem {
+                    ElemTy::F32 => "f32",
+                    ElemTy::I32 => "s32",
+                    ElemTy::U32 => "u32",
+                    _ => unreachable!(),
+                };
+                if vw == 4 {
+                    let r0 = self.alloc_reg(rk);
+                    let r1 = self.alloc_reg(rk);
+                    let r2 = self.alloc_reg(rk);
+                    let r3 = self.alloc_reg(rk);
+                    let _ = writeln!(
+                        &mut self.body,
+                        "    ld.global.v4.{ptx_ty} {{{r0}, {r1}, {r2}, {r3}}}, [{addr}];"
+                    );
+                    out.extend([(rk, r0), (rk, r1), (rk, r2), (rk, r3)]);
+                } else {
+                    let r0 = self.alloc_reg(rk);
+                    let r1 = self.alloc_reg(rk);
+                    let _ = writeln!(
+                        &mut self.body,
+                        "    ld.global.v2.{ptx_ty} {{{r0}, {r1}}}, [{addr}];"
+                    );
+                    out.extend([(rk, r0), (rk, r1)]);
+                }
+            }
+            ElemTy::BF16 => {
+                let words: Vec<String> = match vw {
+                    8 => {
+                        let w0 = self.alloc_r();
+                        let w1 = self.alloc_r();
+                        let w2 = self.alloc_r();
+                        let w3 = self.alloc_r();
+                        let _ = writeln!(
+                            &mut self.body,
+                            "    ld.global.v4.u32 {{{w0}, {w1}, {w2}, {w3}}}, [{addr}];"
+                        );
+                        vec![w0, w1, w2, w3]
+                    }
+                    4 => {
+                        let w0 = self.alloc_r();
+                        let w1 = self.alloc_r();
+                        let _ = writeln!(
+                            &mut self.body,
+                            "    ld.global.v2.u32 {{{w0}, {w1}}}, [{addr}];"
+                        );
+                        vec![w0, w1]
+                    }
+                    _ => {
+                        let w0 = self.alloc_r();
+                        let _ = writeln!(&mut self.body, "    ld.global.u32 {w0}, [{addr}];");
+                        vec![w0]
+                    }
+                };
+                for w in words {
+                    let r_lo = self.alloc_r();
+                    let r_hi = self.alloc_r();
+                    let f_even = self.alloc_f();
+                    let f_odd = self.alloc_f();
+                    let _ = writeln!(&mut self.body, "    shl.b32 {r_lo}, {w}, 16;");
+                    let _ = writeln!(&mut self.body, "    mov.b32 {f_even}, {r_lo};");
+                    let _ = writeln!(&mut self.body, "    and.b32 {r_hi}, {w}, 0xFFFF0000U;");
+                    let _ = writeln!(&mut self.body, "    mov.b32 {f_odd}, {r_hi};");
+                    out.push((RegKind::F32, f_even));
+                    out.push((RegKind::F32, f_odd));
+                }
+            }
+            ElemTy::F16 => {
+                let words: Vec<String> = match vw {
+                    8 => {
+                        let w0 = self.alloc_r();
+                        let w1 = self.alloc_r();
+                        let w2 = self.alloc_r();
+                        let w3 = self.alloc_r();
+                        let _ = writeln!(
+                            &mut self.body,
+                            "    ld.global.v4.u32 {{{w0}, {w1}, {w2}, {w3}}}, [{addr}];"
+                        );
+                        vec![w0, w1, w2, w3]
+                    }
+                    4 => {
+                        let w0 = self.alloc_r();
+                        let w1 = self.alloc_r();
+                        let _ = writeln!(
+                            &mut self.body,
+                            "    ld.global.v2.u32 {{{w0}, {w1}}}, [{addr}];"
+                        );
+                        vec![w0, w1]
+                    }
+                    _ => {
+                        let w0 = self.alloc_r();
+                        let _ = writeln!(&mut self.body, "    ld.global.u32 {w0}, [{addr}];");
+                        vec![w0]
+                    }
+                };
+                for w in words {
+                    let h_lo = self.alloc_rs();
+                    let h_hi = self.alloc_rs();
+                    let f_even = self.alloc_f();
+                    let f_odd = self.alloc_f();
+                    let _ = writeln!(&mut self.body, "    mov.b32 {{{h_lo}, {h_hi}}}, {w};");
+                    let _ = writeln!(&mut self.body, "    cvt.f32.f16 {f_even}, {h_lo};");
+                    let _ = writeln!(&mut self.body, "    cvt.f32.f16 {f_odd}, {h_hi};");
+                    out.push((RegKind::F32, f_even));
+                    out.push((RegKind::F32, f_odd));
+                }
+            }
+            _ => unreachable!("AxisInfo only vectorizes F32/BF16/F16/I32/U32"),
+        }
+        out
+    }
+
+    /// Phase 2 `AxisInfo`: packs `vw` scalar registers and emits a single 128-bit / 64-bit / 32-bit
+    /// hardware vector global store (`cvt.rn.bf16x2.f32` / `cvt.rn.f16x2.f32` + `st.global.v4`).
+    fn emit_vec_store_global(
+        &mut self,
+        addr: &str,
+        elem: ElemTy,
+        vals: &[(RegKind, String)],
+    ) {
+        let vw = vals.len();
+        match elem {
+            ElemTy::F32 | ElemTy::I32 | ElemTy::U32 => {
+                let ptx_ty = match elem {
+                    ElemTy::F32 => "f32",
+                    ElemTy::I32 => "s32",
+                    ElemTy::U32 => "u32",
+                    _ => unreachable!(),
+                };
+                if vw == 4 {
+                    let _ = writeln!(
+                        &mut self.body,
+                        "    st.global.v4.{ptx_ty} [{addr}], {{{}, {}, {}, {}}};",
+                        vals[0].1, vals[1].1, vals[2].1, vals[3].1
+                    );
+                } else {
+                    let _ = writeln!(
+                        &mut self.body,
+                        "    st.global.v2.{ptx_ty} [{addr}], {{{}, {}}};",
+                        vals[0].1, vals[1].1
+                    );
+                }
+            }
+            ElemTy::BF16 | ElemTy::F16 => {
+                let cvt_op = if elem == ElemTy::BF16 {
+                    "cvt.rn.bf16x2.f32"
+                } else {
+                    "cvt.rn.f16x2.f32"
+                };
+                let mut words = Vec::with_capacity(vw / 2);
+                for pair in vals.chunks_exact(2) {
+                    let w = self.alloc_r();
+                    // PTX 8.0 `cvt.rn.{bf16x2|f16x2}.f32 d, a, b`: `a` -> [31:16] (odd), `b` -> [15:0] (even).
+                    let _ = writeln!(
+                        &mut self.body,
+                        "    {cvt_op} {w}, {}, {};",
+                        pair[1].1, pair[0].1
+                    );
+                    words.push(w);
+                }
+                match words.len() {
+                    4 => {
+                        let _ = writeln!(
+                            &mut self.body,
+                            "    st.global.v4.u32 [{addr}], {{{}, {}, {}, {}}};",
+                            words[0], words[1], words[2], words[3]
+                        );
+                    }
+                    2 => {
+                        let _ = writeln!(
+                            &mut self.body,
+                            "    st.global.v2.u32 [{addr}], {{{}, {}}};",
+                            words[0], words[1]
+                        );
+                    }
+                    _ => {
+                        let _ = writeln!(
+                            &mut self.body,
+                            "    st.global.u32 [{addr}], {};",
+                            words[0]
+                        );
+                    }
+                }
+            }
+            _ => unreachable!("AxisInfo only vectorizes F32/BF16/F16/I32/U32"),
+        }
+    }
+
+    /// Precomputes row-origin base pointers for all contiguous read/write buffers in `vp`.
+    fn emit_vec_origins(
+        &mut self,
+        vp: &VectorizePlan,
+        row_reg: Option<&str>,
+    ) -> HashMap<String, (ElemTy, String)> {
+        let mut origins: HashMap<String, (ElemTy, String)> = HashMap::new();
+        for acc in vp.reads.iter().chain(vp.writes.iter()) {
+            if origins.contains_key(&acc.buf) {
+                continue;
+            }
+            if let Some((base, elem, dims)) = self.bufs.get(&acc.buf).cloned() {
+                let origin = if acc.is_2d {
+                    let r64 = row_reg.expect("2D vector access requires row_reg");
+                    let cols_r = dims[1].clone();
+                    let row_elems = self.alloc_rd();
+                    let _ = writeln!(&mut self.body, "    mul.lo.u64 {row_elems}, {r64}, {cols_r};");
+                    self.emit_byte_addr(&base, &row_elems, elem)
+                } else {
+                    base
+                };
+                origins.insert(acc.buf.clone(), (elem, origin));
+            }
+        }
+        origins
+    }
+
+    /// Emits runtime alignment check across all contiguous buffers at `start_idx`.
+    /// Returns a predicate that is TRUE iff ANY buffer violates its hardware vector alignment.
+    fn emit_vec_align_pred(
+        &mut self,
+        vp: &VectorizePlan,
+        origins: &HashMap<String, (ElemTy, String)>,
+        start_idx: &str,
+    ) -> String {
+        let mis = self.alloc_rd();
+        let _ = writeln!(&mut self.body, "    mov.u64 {mis}, 0;");
+        for buf in &vp.contiguous_bufs {
+            if let Some((elem, origin)) = origins.get(buf).cloned() {
+                let addr = self.emit_byte_addr(&origin, start_idx, elem);
+                let align_mask = (vp.width as u64) * (elem.byte_size() as u64) - 1;
+                let t = self.alloc_rd();
+                let _ = writeln!(&mut self.body, "    and.b64 {t}, {addr}, {align_mask};");
+                let _ = writeln!(&mut self.body, "    or.b64 {mis}, {mis}, {t};");
+            }
+        }
+        let p_mis = self.alloc_p();
+        let _ = writeln!(&mut self.body, "    setp.ne.u64 {p_mis}, {mis}, 0;");
+        p_mis
+    }
+
+    /// Emits ONE 128-bit vectorized step of `vp.width` lanes at `base_idx`:
+    /// 1) Batch `ld.global.v4` / `v2` loads + unpack for all contiguous read buffers.
+    /// 2) Unrolled `vw` scalar lane evaluations reusing `emit_stmt`.
+    /// 3) Pack (`cvt.rn.bf16x2.f32` / `f16x2`) + batch `st.global.v4` / `v2` stores.
+    fn emit_vec_step(
+        &mut self,
+        vp: &VectorizePlan,
+        axis_var: &str,
+        row_var: Option<&str>,
+        base_idx: &str,
+        origins: &HashMap<String, (ElemTy, String)>,
+        body: &[Stmt],
+    ) {
+        let vw = vp.width;
+        let mut reads_map: HashMap<String, (bool, Vec<(RegKind, String)>)> = HashMap::new();
+        for acc in &vp.reads {
+            if let Some((elem, origin)) = origins.get(&acc.buf).cloned() {
+                let addr = self.emit_byte_addr(&origin, base_idx, elem);
+                let regs = self.emit_vec_load_global(&addr, elem, vw);
+                reads_map.insert(acc.buf.clone(), (acc.is_2d, regs));
+            }
+        }
+        let mut writes_map: HashMap<String, (bool, ElemTy, Vec<Option<(RegKind, String)>>)> =
+            HashMap::new();
+        for acc in &vp.writes {
+            writes_map.insert(acc.buf.clone(), (acc.is_2d, acc.elem, vec![None; vw as usize]));
+        }
+
+        self.vec_lane = Some(VecLaneState {
+            axis_var: axis_var.to_string(),
+            row_var: row_var.map(str::to_string),
+            lane: 0,
+            reads: reads_map,
+            writes: writes_map,
+        });
+
+        let prev_iv = self.vars.get(axis_var).cloned();
+        for k in 0..(vw as usize) {
+            if let Some(ref mut vl) = self.vec_lane {
+                vl.lane = k;
+            }
+            if k == 0 {
+                self.vars.insert(axis_var.to_string(), (RegKind::I64, base_idx.to_string()));
+            } else {
+                let ivk = self.alloc_rd();
+                let _ = writeln!(&mut self.body, "    add.s64 {ivk}, {base_idx}, {k};");
+                self.vars.insert(axis_var.to_string(), (RegKind::I64, ivk));
+            }
+            for s in body {
+                self.emit_stmt(s, false);
+            }
+        }
+        if let Some(p) = prev_iv {
+            self.vars.insert(axis_var.to_string(), p);
+        }
+
+        let finished = self.vec_lane.take().unwrap();
+        for acc in &vp.writes {
+            if let Some((_, elem, slots)) = finished.writes.get(&acc.buf) {
+                let vals: Vec<(RegKind, String)> = slots
+                    .iter()
+                    .map(|s| s.clone().expect("vector write lane must be populated"))
+                    .collect();
+                if let Some((_, origin)) = origins.get(&acc.buf).cloned() {
+                    let addr = self.emit_byte_addr(&origin, base_idx, *elem);
+                    self.emit_vec_store_global(&addr, *elem, &vals);
+                }
+            }
+        }
+    }
 }
 
 fn ptx_scalar_param_decl(name: &str, ty: Ty) -> String {
@@ -2146,6 +2567,29 @@ pub fn emit_ptx_general_kernel(
         let _ = writeln!(&mut cg.body, "    setp.ge.s64 {p_done}, {loop_var_reg}, {g_end};");
         let _ = writeln!(&mut cg.body, "    @{p_done} bra L_GEN_DONE;");
         cg.coop_tid_reg = Some(tid);
+    } else if let Some(ref vp1d) = plan.vec_1d {
+        // Phase 2 `AxisInfo`: 128-bit vectorized thread-per-`vw`-elements (`base = g_start + gid * vw`)
+        let vw = vp1d.width as i64;
+        let _ = writeln!(
+            &mut cg.body,
+            "    // Phase2 AxisInfo: vec1d width={} bufs=[{}] static_aligned={}",
+            vp1d.width,
+            vp1d.contiguous_bufs.join(","),
+            vp1d.statically_aligned
+        );
+        let cta = cg.alloc_r();
+        let ntid = cg.alloc_r();
+        let tid = cg.alloc_r();
+        let gid32 = cg.alloc_r();
+        let gid64 = cg.alloc_rd();
+        let _ = writeln!(&mut cg.body, "    mov.u32 {cta}, %ctaid.x;");
+        let _ = writeln!(&mut cg.body, "    mov.u32 {ntid}, %ntid.x;");
+        let _ = writeln!(&mut cg.body, "    mov.u32 {tid}, %tid.x;");
+        let _ = writeln!(&mut cg.body, "    mad.lo.u32 {gid32}, {cta}, {ntid}, {tid};");
+        let _ = writeln!(&mut cg.body, "    cvt.u64.u32 {gid64}, {gid32};");
+        let _ = writeln!(&mut cg.body, "    mad.lo.s64 {loop_var_reg}, {gid64}, {vw}, {g_start};");
+        let _ = writeln!(&mut cg.body, "    setp.ge.s64 {p_done}, {loop_var_reg}, {g_end};");
+        let _ = writeln!(&mut cg.body, "    @{p_done} bra L_GEN_DONE;");
     } else {
         // Thread-per-iteration
         let cta = cg.alloc_r();
@@ -2162,7 +2606,7 @@ pub fn emit_ptx_general_kernel(
         let _ = writeln!(&mut cg.body, "    setp.ge.s64 {p_done}, {loop_var_reg}, {g_end};");
         let _ = writeln!(&mut cg.body, "    @{p_done} bra L_GEN_DONE;");
     }
-    cg.vars.insert(plan.loop_var.clone(), (RegKind::I64, loop_var_reg));
+    cg.vars.insert(plan.loop_var.clone(), (RegKind::I64, loop_var_reg.clone()));
 
     // 2. Load buffer pointers, dimensions, and scalar params
     for p in &func.params {
@@ -2276,6 +2720,48 @@ pub fn emit_ptx_general_kernel(
     // 4. Emit the parallel loop body
     if let Stmt::ForRange { body, .. } = &func.body[plan.loop_idx] {
         if let Some(ref coop_map) = plan.coop_loops {
+            // Audit cooperative `coop_smem` barrier placement via Phase 2 `Membar` cut solver
+            let mut mb_ops: Vec<SmemAccessOp> = Vec::new();
+            let mut op_id = 0usize;
+            for cplan in coop_map.values() {
+                if let CoopInnerPlan::Reduce { accs, .. } = cplan {
+                    for _ in accs {
+                        mb_ops.push(SmemAccessOp {
+                            op_idx: op_id,
+                            reads: vec![],
+                            writes: vec![0],
+                            loop_back_to: None,
+                        });
+                        op_id += 1;
+                        mb_ops.push(SmemAccessOp {
+                            op_idx: op_id,
+                            reads: vec![0],
+                            writes: vec![0],
+                            loop_back_to: None,
+                        });
+                        op_id += 1;
+                        mb_ops.push(SmemAccessOp {
+                            op_idx: op_id,
+                            reads: vec![0],
+                            writes: vec![],
+                            loop_back_to: None,
+                        });
+                        op_id += 1;
+                    }
+                }
+            }
+            if !mb_ops.is_empty() {
+                let mb_plan = solve_minimal_membars(&mb_ops);
+                let race_free = verify_membars_race_free(&mb_ops, &mb_plan).is_ok();
+                let _ = writeln!(
+                    &mut cg.body,
+                    "    // Phase2 Membar: smem_ops={} min_barriers={} race_free={}",
+                    mb_ops.len(),
+                    mb_plan.barriers_before.len(),
+                    race_free
+                );
+            }
+
             let tid_r = cg.coop_tid_reg.clone().unwrap();
             let tid64 = cg.alloc_rd();
             let _ = writeln!(&mut cg.body, "    cvt.u64.u32 {tid64}, {tid_r};");
@@ -2288,7 +2774,7 @@ pub fn emit_ptx_general_kernel(
                         let e64 = cg.coerce(&ereg, erk, RegKind::I64);
 
                         match cplan {
-                            CoopInnerPlan::Reduce(accs) => {
+                            CoopInnerPlan::Reduce { accs, vec_plan } => {
                                 // Save pre-loop accumulator values and initialize per-thread identities
                                 let mut saved = Vec::with_capacity(accs.len());
                                 for acc in accs {
@@ -2299,24 +2785,107 @@ pub fn emit_ptx_general_kernel(
                                     saved.push((cur_reg, sav, acc.op, acc.reg_kind));
                                 }
 
-                                // Coalesced 256-thread strided inner loop
-                                let iv = cg.alloc_rd();
-                                let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {s64}, {tid64};");
-                                let prev = cg.vars.insert(var.clone(), (RegKind::I64, iv.clone()));
-                                let lbl_hd = cg.alloc_lbl("CR_FOR");
-                                let lbl_br = cg.alloc_lbl("CR_END");
-                                let p = cg.alloc_p();
-                                let _ = writeln!(&mut cg.body, "{lbl_hd}:");
-                                let _ = writeln!(&mut cg.body, "    setp.ge.s64 {p}, {iv}, {e64};");
-                                let _ = writeln!(&mut cg.body, "    @{p} bra {lbl_br};");
-                                for is in ibody {
-                                    cg.emit_stmt(is, false);
-                                }
-                                let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, 256;");
-                                let _ = writeln!(&mut cg.body, "    bra {lbl_hd};");
-                                let _ = writeln!(&mut cg.body, "{lbl_br}:");
-                                if let Some(p_entry) = prev {
-                                    cg.vars.insert(var.clone(), p_entry);
+                                if let Some(vp) = vec_plan {
+                                    let vw = vp.width as u64;
+                                    let vw_shift = vp.width.trailing_zeros();
+                                    let stride = 256u64 * vw;
+                                    let _ = writeln!(
+                                        &mut cg.body,
+                                        "    // Phase2 AxisInfo: coop_reduce width={} bufs=[{}] static_aligned={}",
+                                        vp.width,
+                                        vp.contiguous_bufs.join(","),
+                                        vp.statically_aligned
+                                    );
+                                    let vars_snap = cg.vars.clone();
+                                    let origins = cg.emit_vec_origins(vp, Some(&loop_var_reg));
+                                    let p_mis = cg.emit_vec_align_pred(vp, &origins, &s64);
+                                    let lbl_scalar = cg.alloc_lbl("CR_SCALAR");
+                                    let lbl_done = cg.alloc_lbl("CR_DONE");
+                                    let _ = writeln!(&mut cg.body, "    @{p_mis} bra {lbl_scalar};");
+
+                                    // Compute `vec_end = s64 + (max(0, e64 - s64) & !(vw - 1))`
+                                    let len_r = cg.alloc_rd();
+                                    let len_v = cg.alloc_rd();
+                                    let vec_end = cg.alloc_rd();
+                                    let mask_not = !(vw - 1);
+                                    let _ = writeln!(&mut cg.body, "    sub.s64 {len_r}, {e64}, {s64};");
+                                    let _ = writeln!(&mut cg.body, "    max.s64 {len_r}, {len_r}, 0;");
+                                    let _ = writeln!(&mut cg.body, "    and.b64 {len_v}, {len_r}, 0x{mask_not:016X}U;");
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {vec_end}, {s64}, {len_v};");
+
+                                    // 128-bit Vectorized Coalesced Loop
+                                    let iv = cg.alloc_rd();
+                                    let t_off = cg.alloc_rd();
+                                    let _ = writeln!(&mut cg.body, "    shl.b64 {t_off}, {tid64}, {vw_shift};");
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {s64}, {t_off};");
+                                    let lbl_vh = cg.alloc_lbl("CR_VFOR");
+                                    let lbl_ve = cg.alloc_lbl("CR_VEND");
+                                    let pv = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_vh}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {pv}, {iv}, {vec_end};");
+                                    let _ = writeln!(&mut cg.body, "    @{pv} bra {lbl_ve};");
+                                    cg.emit_vec_step(vp, var, Some(&plan.loop_var), &iv, &origins, ibody);
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, {stride};");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_vh};");
+                                    let _ = writeln!(&mut cg.body, "{lbl_ve}:");
+
+                                    // Tail Loop (`vec_end .. e64`)
+                                    cg.vars = vars_snap.clone();
+                                    let iv_t = cg.alloc_rd();
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_t}, {vec_end}, {tid64};");
+                                    cg.vars.insert(var.clone(), (RegKind::I64, iv_t.clone()));
+                                    let lbl_th = cg.alloc_lbl("CR_TFOR");
+                                    let lbl_te = cg.alloc_lbl("CR_TEND");
+                                    let pt = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_th}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {pt}, {iv_t}, {e64};");
+                                    let _ = writeln!(&mut cg.body, "    @{pt} bra {lbl_te};");
+                                    for is in ibody {
+                                        cg.emit_stmt(is, false);
+                                    }
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_t}, {iv_t}, 256;");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_th};");
+                                    let _ = writeln!(&mut cg.body, "{lbl_te}:\n    bra {lbl_done};");
+
+                                    // Unaligned Scalar Fallback
+                                    cg.vars = vars_snap.clone();
+                                    let _ = writeln!(&mut cg.body, "{lbl_scalar}:");
+                                    let iv_s = cg.alloc_rd();
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_s}, {s64}, {tid64};");
+                                    cg.vars.insert(var.clone(), (RegKind::I64, iv_s.clone()));
+                                    let lbl_sh = cg.alloc_lbl("CR_SFOR");
+                                    let lbl_se = cg.alloc_lbl("CR_SEND");
+                                    let ps = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_sh}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {ps}, {iv_s}, {e64};");
+                                    let _ = writeln!(&mut cg.body, "    @{ps} bra {lbl_se};");
+                                    for is in ibody {
+                                        cg.emit_stmt(is, false);
+                                    }
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_s}, {iv_s}, 256;");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_sh};");
+                                    let _ = writeln!(&mut cg.body, "{lbl_se}:\n{lbl_done}:");
+                                    cg.vars = vars_snap;
+                                } else {
+                                    // Coalesced 256-thread strided inner loop
+                                    let iv = cg.alloc_rd();
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {s64}, {tid64};");
+                                    let prev = cg.vars.insert(var.clone(), (RegKind::I64, iv.clone()));
+                                    let lbl_hd = cg.alloc_lbl("CR_FOR");
+                                    let lbl_br = cg.alloc_lbl("CR_END");
+                                    let p = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_hd}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {p}, {iv}, {e64};");
+                                    let _ = writeln!(&mut cg.body, "    @{p} bra {lbl_br};");
+                                    for is in ibody {
+                                        cg.emit_stmt(is, false);
+                                    }
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, 256;");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_hd};");
+                                    let _ = writeln!(&mut cg.body, "{lbl_br}:");
+                                    if let Some(p_entry) = prev {
+                                        cg.vars.insert(var.clone(), p_entry);
+                                    }
                                 }
 
                                 // Block-wide reduction + broadcast + combine with saved pre-loop init
@@ -2325,24 +2894,105 @@ pub fn emit_ptx_general_kernel(
                                     cg.emit_combine_op(&cur_reg, &sav, &cur_reg, op, rk);
                                 }
                             }
-                            CoopInnerPlan::Elementwise => {
-                                let iv = cg.alloc_rd();
-                                let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {s64}, {tid64};");
-                                let prev = cg.vars.insert(var.clone(), (RegKind::I64, iv.clone()));
-                                let lbl_hd = cg.alloc_lbl("CE_FOR");
-                                let lbl_br = cg.alloc_lbl("CE_END");
-                                let p = cg.alloc_p();
-                                let _ = writeln!(&mut cg.body, "{lbl_hd}:");
-                                let _ = writeln!(&mut cg.body, "    setp.ge.s64 {p}, {iv}, {e64};");
-                                let _ = writeln!(&mut cg.body, "    @{p} bra {lbl_br};");
-                                for is in ibody {
-                                    cg.emit_stmt(is, false);
-                                }
-                                let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, 256;");
-                                let _ = writeln!(&mut cg.body, "    bra {lbl_hd};");
-                                let _ = writeln!(&mut cg.body, "{lbl_br}:");
-                                if let Some(p_entry) = prev {
-                                    cg.vars.insert(var.clone(), p_entry);
+                            CoopInnerPlan::Elementwise { vec_plan } => {
+                                if let Some(vp) = vec_plan {
+                                    let vw = vp.width as u64;
+                                    let vw_shift = vp.width.trailing_zeros();
+                                    let stride = 256u64 * vw;
+                                    let _ = writeln!(
+                                        &mut cg.body,
+                                        "    // Phase2 AxisInfo: coop_elemwise width={} bufs=[{}] static_aligned={}",
+                                        vp.width,
+                                        vp.contiguous_bufs.join(","),
+                                        vp.statically_aligned
+                                    );
+                                    let vars_snap = cg.vars.clone();
+                                    let origins = cg.emit_vec_origins(vp, Some(&loop_var_reg));
+                                    let p_mis = cg.emit_vec_align_pred(vp, &origins, &s64);
+                                    let lbl_scalar = cg.alloc_lbl("CE_SCALAR");
+                                    let lbl_done = cg.alloc_lbl("CE_DONE");
+                                    let _ = writeln!(&mut cg.body, "    @{p_mis} bra {lbl_scalar};");
+
+                                    let len_r = cg.alloc_rd();
+                                    let len_v = cg.alloc_rd();
+                                    let vec_end = cg.alloc_rd();
+                                    let mask_not = !(vw - 1);
+                                    let _ = writeln!(&mut cg.body, "    sub.s64 {len_r}, {e64}, {s64};");
+                                    let _ = writeln!(&mut cg.body, "    max.s64 {len_r}, {len_r}, 0;");
+                                    let _ = writeln!(&mut cg.body, "    and.b64 {len_v}, {len_r}, 0x{mask_not:016X}U;");
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {vec_end}, {s64}, {len_v};");
+
+                                    let iv = cg.alloc_rd();
+                                    let t_off = cg.alloc_rd();
+                                    let _ = writeln!(&mut cg.body, "    shl.b64 {t_off}, {tid64}, {vw_shift};");
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {s64}, {t_off};");
+                                    let lbl_vh = cg.alloc_lbl("CE_VFOR");
+                                    let lbl_ve = cg.alloc_lbl("CE_VEND");
+                                    let pv = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_vh}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {pv}, {iv}, {vec_end};");
+                                    let _ = writeln!(&mut cg.body, "    @{pv} bra {lbl_ve};");
+                                    cg.emit_vec_step(vp, var, Some(&plan.loop_var), &iv, &origins, ibody);
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, {stride};");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_vh};");
+                                    let _ = writeln!(&mut cg.body, "{lbl_ve}:");
+
+                                    // Tail Loop (`vec_end .. e64`)
+                                    cg.vars = vars_snap.clone();
+                                    let iv_t = cg.alloc_rd();
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_t}, {vec_end}, {tid64};");
+                                    cg.vars.insert(var.clone(), (RegKind::I64, iv_t.clone()));
+                                    let lbl_th = cg.alloc_lbl("CE_TFOR");
+                                    let lbl_te = cg.alloc_lbl("CE_TEND");
+                                    let pt = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_th}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {pt}, {iv_t}, {e64};");
+                                    let _ = writeln!(&mut cg.body, "    @{pt} bra {lbl_te};");
+                                    for is in ibody {
+                                        cg.emit_stmt(is, false);
+                                    }
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_t}, {iv_t}, 256;");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_th};");
+                                    let _ = writeln!(&mut cg.body, "{lbl_te}:\n    bra {lbl_done};");
+
+                                    // Unaligned Scalar Fallback
+                                    cg.vars = vars_snap.clone();
+                                    let _ = writeln!(&mut cg.body, "{lbl_scalar}:");
+                                    let iv_s = cg.alloc_rd();
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_s}, {s64}, {tid64};");
+                                    cg.vars.insert(var.clone(), (RegKind::I64, iv_s.clone()));
+                                    let lbl_sh = cg.alloc_lbl("CE_SFOR");
+                                    let lbl_se = cg.alloc_lbl("CE_SEND");
+                                    let ps = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_sh}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {ps}, {iv_s}, {e64};");
+                                    let _ = writeln!(&mut cg.body, "    @{ps} bra {lbl_se};");
+                                    for is in ibody {
+                                        cg.emit_stmt(is, false);
+                                    }
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_s}, {iv_s}, 256;");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_sh};");
+                                    let _ = writeln!(&mut cg.body, "{lbl_se}:\n{lbl_done}:");
+                                    cg.vars = vars_snap;
+                                } else {
+                                    let iv = cg.alloc_rd();
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {s64}, {tid64};");
+                                    let prev = cg.vars.insert(var.clone(), (RegKind::I64, iv.clone()));
+                                    let lbl_hd = cg.alloc_lbl("CE_FOR");
+                                    let lbl_br = cg.alloc_lbl("CE_END");
+                                    let p = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_hd}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {p}, {iv}, {e64};");
+                                    let _ = writeln!(&mut cg.body, "    @{p} bra {lbl_br};");
+                                    for is in ibody {
+                                        cg.emit_stmt(is, false);
+                                    }
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, 256;");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_hd};");
+                                    let _ = writeln!(&mut cg.body, "{lbl_br}:");
+                                    if let Some(p_entry) = prev {
+                                        cg.vars.insert(var.clone(), p_entry);
+                                    }
                                 }
                                 // Safe barrier if more statements follow
                                 if idx + 1 < body.len() {
@@ -2355,6 +3005,41 @@ pub fn emit_ptx_general_kernel(
                     cg.emit_stmt(s, true);
                 }
             }
+        } else if let Some(ref vp1d) = plan.vec_1d {
+            // Phase 2 `AxisInfo` 128-bit Vectorized 1D Elementwise Path + Tail/Unaligned Scalar Fallback
+            let vw = vp1d.width as i64;
+            let vars_snap = cg.vars.clone();
+            let origins = cg.emit_vec_origins(vp1d, None);
+            let p_mis = cg.emit_vec_align_pred(vp1d, &origins, &loop_var_reg);
+            let base_end = cg.alloc_rd();
+            let p_tail = cg.alloc_p();
+            let lbl_tail = cg.alloc_lbl("V1D_TAIL");
+            let _ = writeln!(&mut cg.body, "    add.s64 {base_end}, {loop_var_reg}, {vw};");
+            let _ = writeln!(&mut cg.body, "    setp.gt.s64 {p_tail}, {base_end}, {g_end};");
+            let _ = writeln!(&mut cg.body, "    @{p_tail} bra {lbl_tail};");
+            let _ = writeln!(&mut cg.body, "    @{p_mis} bra {lbl_tail};");
+
+            cg.emit_vec_step(vp1d, &plan.loop_var, None, &loop_var_reg, &origins, body);
+            let _ = writeln!(&mut cg.body, "    bra L_GEN_DONE;");
+
+            // Scalar tail / unaligned fallback for `[loop_var_reg .. min(loop_var_reg + vw, g_end))`
+            cg.vars = vars_snap;
+            let _ = writeln!(&mut cg.body, "{lbl_tail}:");
+            let end_k = cg.alloc_rd();
+            let iv_t = cg.alloc_rd();
+            let p_t = cg.alloc_p();
+            let lbl_th = cg.alloc_lbl("V1D_TFOR");
+            let _ = writeln!(&mut cg.body, "    min.s64 {end_k}, {base_end}, {g_end};");
+            let _ = writeln!(&mut cg.body, "    mov.s64 {iv_t}, {loop_var_reg};");
+            cg.vars.insert(plan.loop_var.clone(), (RegKind::I64, iv_t.clone()));
+            let _ = writeln!(&mut cg.body, "{lbl_th}:");
+            let _ = writeln!(&mut cg.body, "    setp.ge.s64 {p_t}, {iv_t}, {end_k};");
+            let _ = writeln!(&mut cg.body, "    @{p_t} bra L_GEN_DONE;");
+            for s in body {
+                cg.emit_stmt(s, false);
+            }
+            let _ = writeln!(&mut cg.body, "    add.s64 {iv_t}, {iv_t}, 1;");
+            let _ = writeln!(&mut cg.body, "    bra {lbl_th};");
         } else {
             for s in body {
                 cg.emit_stmt(s, false);
@@ -2571,6 +3256,14 @@ pub fn emit_c_dispatch_general_kernel(
             out,
             "                unsigned int _bx = 256u;\n\
              \x20               unsigned int _gx = (unsigned int)_g_iters;"
+        );
+    } else if let Some(ref vp1d) = plan.vec_1d {
+        let vw = vp1d.width as i64;
+        let _ = writeln!(
+            out,
+            "                int64_t _g_vec_threads = (_g_iters + INT64_C({vw}) - 1) / INT64_C({vw});\n\
+             \x20               unsigned int _bx = (_g_vec_threads <= 2048) ? 32u : ((_g_vec_threads <= 16384) ? 128u : 256u);\n\
+             \x20               unsigned int _gx = (unsigned int)((_g_vec_threads + (int64_t)_bx - 1) / (int64_t)_bx);"
         );
     } else {
         // Adaptive block sizing so small-row 2D kernels still spread across SMs

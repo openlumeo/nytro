@@ -10879,5 +10879,14 @@ mod tests {
         assert!(bundle.ptx_src.contains("cvt.rn.f16.f32"));
         assert!(bundle.ptx_src.contains("tanh.approx.f32"));
         assert!(bundle.ptx_src.contains(".reg .b16 %rs<"));
+        // Phase 2 AxisInfo + Membar assertions:
+        assert!(bundle.ptx_src.contains("Phase2 AxisInfo: vec1d width=8"));
+        assert!(bundle.ptx_src.contains("Phase2 AxisInfo: coop_reduce width=4"));
+        assert!(bundle.ptx_src.contains("Phase2 Membar: smem_ops="));
+        assert!(bundle.ptx_src.contains("ld.global.v4.u32"));
+        assert!(bundle.ptx_src.contains("st.global.v4.u32"));
+        assert!(bundle.ptx_src.contains("cvt.rn.bf16x2.f32"));
+        assert!(bundle.ptx_src.contains("cvt.rn.f16x2.f32"));
+        assert!(bundle.ptx_src.contains("ld.global.v4.f32"));
     }
 }

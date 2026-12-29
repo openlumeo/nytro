@@ -10,6 +10,7 @@ pub mod codegen_lean4;
 pub mod codegen_metal;
 pub mod codegen_rust;
 pub mod frontend;
+pub mod gpu_passes;
 pub mod inline;
 pub mod lsp;
 pub mod narrow_simd;
