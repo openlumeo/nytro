@@ -1,12 +1,24 @@
-"""Pre-verified Statistics & Selection kernels (`nytro.stdlib.stats`).
+"""Pre-verified Statistics, Sorting, Sampling & GPU Scan/Scatter kernels (`nytro.stdlib.stats`).
 
-Zero-dependency verified replacements for common NumPy / PyTorch / pure-Python
-CPU statistics and selection paths:
+Zero-dependency verified replacements for common NumPy / PyTorch / vLLM / pure-Python
+statistics, sorting, nucleus filtering, speculative budget, and GPU scan/scatter paths:
   - `all_finite_f64` / `get_finite_count_f64` — single-pass IEEE-754 finite scan
   - `percentiles_f64` / `get_quantile_sorted_f64` — linear-interpolated quantiles
     over a sorted `f64` buffer (`q in [0, 1]`)
   - `top_k_f32` / `get_top_k_f32` — bounded `O(N * k)` top-`k` selection (`k <= 64`)
-    avoiding full-vocab sorting on CPU paths
+  - `sort_f32` / `get_sort_f32` — verified `O(N)` 4-pass 8-bit LSD radix sort over
+    IEEE-754 order-preserving `f32` keys (ascending & descending)
+  - `sort_f64` / `get_sort_f64` — verified `O(N log N)` stable iterative bottom-up
+    merge sort over `f64` (ascending & descending)
+  - `top_k_top_p_filter_f32` / `get_top_k_top_p_filter_f32` — verified `prange`
+    zero-allocation per-row `top_k` + `top_p` nucleus logit filter (`-inf` masking)
+  - `adaptive_spec_budget_f64` / `get_adaptive_spec_budget_f64` — single-call
+    row-wise survival `cumprod`, descending sort, expected-acceptance `cumsum`, and
+    optimal draft-token budget selection
+  - `prefix_scan_i32` / `get_prefix_scan_i32` — multi-backend verified inclusive
+    prefix scan (C11, Apple Metal `simd_prefix_inclusive_sum`, CUDA PTX 8.0 `shfl.sync.up.b32`)
+  - `scatter_min_i32` / `get_scatter_min_i32` — multi-backend verified atomic
+    scatter-min (C11, Apple Metal `atomic_fetch_min_explicit`, CUDA PTX 8.0 `atom.global.min.s32`)
 """
 
 from __future__ import annotations
@@ -22,18 +34,44 @@ except ImportError:
     np = None  # type: ignore[assignment]
 
 from nytro import (
+    LocalArray,
     MutSlice,
+    MutSlice2D,
     Slice,
+    Slice2D,
+    all_in,
+    cols,
     decreases,
     ensures,
+    exp,
     f32,
+    f32_to_u32,
     f64,
     finite,
+    i32,
     i64,
     invariant,
+    local_array,
+    prange,
     requires,
+    rows,
+    u32,
+    u32_to_f32,
     verified,
 )
+
+
+def _normalize_backend(backend: str) -> str:
+    be = (backend or "c").strip().lower()
+    if be in ("c", "c11", "cpu"):
+        return "c"
+    if be in ("metal", "gpu", "mps"):
+        return "metal"
+    if be in ("cuda", "ptx", "nvptx"):
+        return "cuda"
+    if be in ("rust", "rs"):
+        return "rust"
+    raise ValueError(f"Unsupported backend {backend!r}; expected 'c', 'metal', 'cuda', or 'rust'")
 
 
 @lru_cache(maxsize=1)
@@ -250,11 +288,1065 @@ def top_k_f32(scores: Any, k: int) -> PyTuple[Any, Any]:
     return list(out_vals_py), list(out_idx_py)
 
 
+# ---------------------------------------------------------------------------
+# v3.4 Verified Sorting (`sort_f32`, `sort_f64`), Fused `top_k_top_p_filter_f32`,
+# `adaptive_spec_budget_f64`, and Multi-Backend GPU Scan + Atomic Scatter-Min
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def get_sort_f32() -> Any:
+    @verified
+    def stdlib_sort_f32(
+        x: Slice[f32],
+        desc: i64,
+        out: MutSlice[f32],
+        scratch: MutSlice[f32],
+    ) -> i64:
+        requires(len(x) >= 1)
+        requires(len(x) <= 50000000)
+        requires(len(out) == len(x))
+        requires(len(scratch) == len(x))
+        requires(desc >= 0)
+        requires(desc <= 1)
+        requires(finite(x))
+        ensures(result >= 1)
+        n: i64 = len(x)
+        if n <= 32:
+            for i in range(0, n):
+                v: f32 = x[i]
+                u: i64 = i64(f32_to_u32(v))
+                k_v: i64 = u ^ 2147483648
+                if (u & 2147483648) != 0:
+                    k_v = u ^ 4294967295
+                if desc != 0:
+                    k_v = k_v ^ 4294967295
+                out[i] = v
+                j: i64 = i
+                while j > 0:
+                    invariant(j >= 0)
+                    invariant(j < n)
+                    decreases(j)
+                    prev: i64 = j - 1
+                    pv: f32 = out[prev]
+                    pu: i64 = i64(f32_to_u32(pv))
+                    k_p: i64 = pu ^ 2147483648
+                    if (pu & 2147483648) != 0:
+                        k_p = pu ^ 4294967295
+                    if desc != 0:
+                        k_p = k_p ^ 4294967295
+                    if k_v < k_p:
+                        out[j] = pv
+                        out[prev] = v
+                        j = prev
+                    else:
+                        j = 0
+            return n
+        # O(N) 4-pass 8-bit LSD radix sort using IEEE-754 order-preserving key flip
+        c0: LocalArray[i32, 256] = local_array(i32, 256)
+        c1: LocalArray[i32, 256] = local_array(i32, 256)
+        c2: LocalArray[i32, 256] = local_array(i32, 256)
+        c3: LocalArray[i32, 256] = local_array(i32, 256)
+        for b in range(0, 256):
+            c0[b] = i32(0)
+            c1[b] = i32(0)
+            c2[b] = i32(0)
+            c3[b] = i32(0)
+        for i in range(0, n):
+            uh: i64 = i64(f32_to_u32(x[i]))
+            kh: i64 = uh ^ 2147483648
+            if (uh & 2147483648) != 0:
+                kh = uh ^ 4294967295
+            if desc != 0:
+                kh = kh ^ 4294967295
+            b0: i64 = kh & 255
+            b1: i64 = (kh >> 8) & 255
+            b2: i64 = (kh >> 16) & 255
+            b3: i64 = (kh >> 24) & 255
+            c0[b0] = i32(i64(c0[b0]) + 1)
+            c1[b1] = i32(i64(c1[b1]) + 1)
+            c2[b2] = i32(i64(c2[b2]) + 1)
+            c3[b3] = i32(i64(c3[b3]) + 1)
+        s0: i64 = 0
+        s1: i64 = 0
+        s2: i64 = 0
+        s3: i64 = 0
+        for b in range(0, 256):
+            t0: i64 = i64(c0[b])
+            c0[b] = i32(s0)
+            if t0 >= 0 and t0 <= n and s0 <= n:
+                s0 = s0 + t0
+            t1: i64 = i64(c1[b])
+            c1[b] = i32(s1)
+            if t1 >= 0 and t1 <= n and s1 <= n:
+                s1 = s1 + t1
+            t2: i64 = i64(c2[b])
+            c2[b] = i32(s2)
+            if t2 >= 0 and t2 <= n and s2 <= n:
+                s2 = s2 + t2
+            t3: i64 = i64(c3[b])
+            c3[b] = i32(s3)
+            if t3 >= 0 and t3 <= n and s3 <= n:
+                s3 = s3 + t3
+        # Pass 0: byte 0 (x -> scratch)
+        for i in range(0, n):
+            v0: f32 = x[i]
+            u0: i64 = i64(f32_to_u32(v0))
+            k0: i64 = u0 ^ 2147483648
+            if (u0 & 2147483648) != 0:
+                k0 = u0 ^ 4294967295
+            if desc != 0:
+                k0 = k0 ^ 4294967295
+            d0: i64 = k0 & 255
+            p0: i64 = i64(c0[d0])
+            if p0 >= 0 and p0 < n:
+                scratch[p0] = v0
+                c0[d0] = i32(p0 + 1)
+        # Pass 1: byte 1 (scratch -> out)
+        for i in range(0, n):
+            v1: f32 = scratch[i]
+            u1: i64 = i64(f32_to_u32(v1))
+            k1: i64 = u1 ^ 2147483648
+            if (u1 & 2147483648) != 0:
+                k1 = u1 ^ 4294967295
+            if desc != 0:
+                k1 = k1 ^ 4294967295
+            d1: i64 = (k1 >> 8) & 255
+            p1: i64 = i64(c1[d1])
+            if p1 >= 0 and p1 < n:
+                out[p1] = v1
+                c1[d1] = i32(p1 + 1)
+        # Pass 2: byte 2 (out -> scratch)
+        for i in range(0, n):
+            v2: f32 = out[i]
+            u2: i64 = i64(f32_to_u32(v2))
+            k2: i64 = u2 ^ 2147483648
+            if (u2 & 2147483648) != 0:
+                k2 = u2 ^ 4294967295
+            if desc != 0:
+                k2 = k2 ^ 4294967295
+            d2: i64 = (k2 >> 16) & 255
+            p2: i64 = i64(c2[d2])
+            if p2 >= 0 and p2 < n:
+                scratch[p2] = v2
+                c2[d2] = i32(p2 + 1)
+        # Pass 3: byte 3 (scratch -> out)
+        for i in range(0, n):
+            v3: f32 = scratch[i]
+            u3: i64 = i64(f32_to_u32(v3))
+            k3: i64 = u3 ^ 2147483648
+            if (u3 & 2147483648) != 0:
+                k3 = u3 ^ 4294967295
+            if desc != 0:
+                k3 = k3 ^ 4294967295
+            d3: i64 = (k3 >> 24) & 255
+            p3: i64 = i64(c3[d3])
+            if p3 >= 0 and p3 < n:
+                out[p3] = v3
+                c3[d3] = i32(p3 + 1)
+        return n
+
+    return stdlib_sort_f32
+
+
+@lru_cache(maxsize=1)
+def get_sort_f64() -> Any:
+    @verified
+    def stdlib_sort_f64(
+        x: Slice[f64],
+        desc: i64,
+        out: MutSlice[f64],
+        scratch: MutSlice[f64],
+    ) -> i64:
+        requires(len(x) >= 1)
+        requires(len(x) <= 50000000)
+        requires(len(out) == len(x))
+        requires(len(scratch) == len(x))
+        requires(desc >= 0)
+        requires(desc <= 1)
+        requires(finite(x))
+        ensures(result >= 1)
+        n: i64 = len(x)
+        for i in range(0, n):
+            out[i] = x[i]
+        # Base pass: insertion sort runs of 16 elements in-place in `out`
+        n_runs: i64 = (n + 15) // 16
+        for run_idx in range(0, n_runs):
+            base: i64 = run_idx * 16
+            run_end: i64 = base + 16
+            if run_end > n:
+                run_end = n
+            for i in range(base + 1, run_end):
+                v: f64 = out[i]
+                j: i64 = i
+                while j > base:
+                    invariant(j >= base)
+                    invariant(j < run_end)
+                    decreases(j - base)
+                    prev: i64 = j - 1
+                    pv: f64 = out[prev]
+                    do_swap: i64 = 0
+                    if desc == 0:
+                        if v < pv:
+                            do_swap = 1
+                    else:
+                        if v > pv:
+                            do_swap = 1
+                    if do_swap == 1:
+                        out[j] = pv
+                        out[prev] = v
+                        j = prev
+                    else:
+                        j = base
+        # Iterative bottom-up merge passes ping-ponging `out` <-> `scratch` (16 * 2^23 > 50M)
+        src_is_out: i64 = 1
+        width: i64 = 16
+        for _lvl in range(0, 24):
+            if width < n:
+                step: i64 = width * 2
+                n_pairs: i64 = (n + step - 1) // step
+                for pair in range(0, n_pairs):
+                    left: i64 = pair * step
+                    mid: i64 = left + width
+                    if mid > n:
+                        mid = n
+                    right: i64 = mid + width
+                    if right > n:
+                        right = n
+                    i: i64 = left
+                    j = mid
+                    if src_is_out == 1:
+                        if desc == 0:
+                            for k in range(left, right):
+                                if i >= 0 and i < mid and j >= 0 and j < right:
+                                    vi: f64 = out[i]
+                                    vj: f64 = out[j]
+                                    take_l: i64 = 0
+                                    mv: f64 = vj
+                                    if vi <= vj:
+                                        take_l = 1
+                                        mv = vi
+                                    scratch[k] = mv
+                                    i = i + take_l
+                                    j = j + (1 - take_l)
+                                elif i >= 0 and i < mid:
+                                    scratch[k] = out[i]
+                                    i = i + 1
+                                elif j >= 0 and j < right:
+                                    scratch[k] = out[j]
+                                    j = j + 1
+                        else:
+                            for k in range(left, right):
+                                if i >= 0 and i < mid and j >= 0 and j < right:
+                                    vi_d: f64 = out[i]
+                                    vj_d: f64 = out[j]
+                                    take_ld: i64 = 0
+                                    mv_d: f64 = vj_d
+                                    if vi_d >= vj_d:
+                                        take_ld = 1
+                                        mv_d = vi_d
+                                    scratch[k] = mv_d
+                                    i = i + take_ld
+                                    j = j + (1 - take_ld)
+                                elif i >= 0 and i < mid:
+                                    scratch[k] = out[i]
+                                    i = i + 1
+                                elif j >= 0 and j < right:
+                                    scratch[k] = out[j]
+                                    j = j + 1
+                    else:
+                        if desc == 0:
+                            for k in range(left, right):
+                                if i >= 0 and i < mid and j >= 0 and j < right:
+                                    vi2: f64 = scratch[i]
+                                    vj2: f64 = scratch[j]
+                                    take_l2: i64 = 0
+                                    mv2: f64 = vj2
+                                    if vi2 <= vj2:
+                                        take_l2 = 1
+                                        mv2 = vi2
+                                    out[k] = mv2
+                                    i = i + take_l2
+                                    j = j + (1 - take_l2)
+                                elif i >= 0 and i < mid:
+                                    out[k] = scratch[i]
+                                    i = i + 1
+                                elif j >= 0 and j < right:
+                                    out[k] = scratch[j]
+                                    j = j + 1
+                        else:
+                            for k in range(left, right):
+                                if i >= 0 and i < mid and j >= 0 and j < right:
+                                    vi2_d: f64 = scratch[i]
+                                    vj2_d: f64 = scratch[j]
+                                    take_l2d: i64 = 0
+                                    mv2_d: f64 = vj2_d
+                                    if vi2_d >= vj2_d:
+                                        take_l2d = 1
+                                        mv2_d = vi2_d
+                                    out[k] = mv2_d
+                                    i = i + take_l2d
+                                    j = j + (1 - take_l2d)
+                                elif i >= 0 and i < mid:
+                                    out[k] = scratch[i]
+                                    i = i + 1
+                                elif j >= 0 and j < right:
+                                    out[k] = scratch[j]
+                                    j = j + 1
+                src_is_out = 1 - src_is_out
+                width = width * 2
+        if src_is_out == 0:
+            for i in range(0, n):
+                out[i] = scratch[i]
+        return n
+
+    return stdlib_sort_f64
+
+
+@lru_cache(maxsize=1)
+def get_top_k_top_p_filter_f32() -> Any:
+    @verified
+    def stdlib_top_k_top_p_filter_f32(
+        logits: MutSlice2D[f32],
+        top_k: i64,
+        top_p: f32,
+        min_keep: i64,
+        work_heap: MutSlice2D[f32],
+        work_cnt: MutSlice2D[i32],
+        work_exp: MutSlice2D[f64],
+        work_key: MutSlice2D[i64],
+    ) -> i64:
+        requires(rows(logits) >= 1)
+        requires(cols(logits) >= 1)
+        requires(rows(logits) <= 65536)
+        requires(cols(logits) <= 2000000)
+        requires(rows(work_heap) == rows(logits))
+        requires(cols(work_heap) == 256)
+        requires(rows(work_cnt) == rows(logits))
+        requires(cols(work_cnt) == 256)
+        requires(rows(work_exp) == rows(logits))
+        requires(cols(work_exp) == 256)
+        requires(rows(work_key) == rows(logits))
+        requires(cols(work_key) == 256)
+        requires(top_k >= 0)
+        requires(top_k <= 2000000)
+        requires(min_keep >= 1)
+        requires(min_keep <= 2000000)
+        requires(finite(logits))
+        requires(finite(top_p))
+        requires(top_p >= 0.0)
+        requires(top_p <= 1.0)
+        ensures(result >= 1)
+        n_rows: i64 = rows(logits)
+        vocab: i64 = cols(logits)
+        neg_inf: f32 = u32_to_f32(u32(4286578688))
+        mk: i64 = min_keep
+        if mk > vocab:
+            mk = vocab
+        k_eff: i64 = vocab
+        if top_k > 0 and top_k < vocab:
+            k_eff = top_k
+            if k_eff < mk:
+                k_eff = mk
+        do_topk: i64 = 0
+        if k_eff < vocab:
+            do_topk = 1
+        do_topp: i64 = 0
+        if top_p < f32(1.0):
+            do_topp = 1
+        for r in prange(0, n_rows):
+            if do_topk == 0 and do_topp == 0:
+                continue
+            # Regime A: Fast O(V) per-row min-heap path when 1 <= k_eff <= 256
+            if do_topk == 1 and k_eff >= 1 and k_eff <= 256:
+                for i in range(0, k_eff):
+                    work_heap[r, i] = logits[r, i]
+                # Bottom-up min-heap construction (heap size <= 256 -> max 128 internal nodes, depth <= 8)
+                half_k: i64 = k_eff // 2
+                for step_h in range(0, half_k):
+                    cur: i64 = half_k - 1 - step_h
+                    for _s1 in range(0, 9):
+                        lc: i64 = cur * 2 + 1
+                        if lc < k_eff and cur >= 0 and cur < k_eff:
+                            sm: i64 = lc
+                            rc: i64 = lc + 1
+                            if rc < k_eff:
+                                if work_heap[r, rc] < work_heap[r, lc]:
+                                    sm = rc
+                            if work_heap[r, sm] < work_heap[r, cur]:
+                                tmp_h: f32 = work_heap[r, cur]
+                                work_heap[r, cur] = work_heap[r, sm]
+                                work_heap[r, sm] = tmp_h
+                                cur = sm
+                            else:
+                                break
+                        else:
+                            break
+                # Single linear scan over remaining vocab
+                for c in range(k_eff, vocab):
+                    lv: f32 = logits[r, c]
+                    if lv > work_heap[r, 0]:
+                        work_heap[r, 0] = lv
+                        cur2: i64 = 0
+                        for _s2 in range(0, 9):
+                            lc2: i64 = cur2 * 2 + 1
+                            if lc2 < k_eff and cur2 >= 0 and cur2 < k_eff:
+                                sm2: i64 = lc2
+                                rc2: i64 = lc2 + 1
+                                if rc2 < k_eff:
+                                    if work_heap[r, rc2] < work_heap[r, lc2]:
+                                        sm2 = rc2
+                                if work_heap[r, sm2] < work_heap[r, cur2]:
+                                    tmp_h2: f32 = work_heap[r, cur2]
+                                    work_heap[r, cur2] = work_heap[r, sm2]
+                                    work_heap[r, sm2] = tmp_h2
+                                    cur2 = sm2
+                                else:
+                                    break
+                            else:
+                                break
+                # Insertion sort the <= 256 top-k values descending
+                for i in range(1, k_eff):
+                    hv: f32 = work_heap[r, i]
+                    j: i64 = i
+                    while j > 0:
+                        invariant(j >= 0)
+                        invariant(j < k_eff)
+                        decreases(j)
+                        pv_i: i64 = j - 1
+                        if hv > work_heap[r, pv_i]:
+                            work_heap[r, j] = work_heap[r, pv_i]
+                            work_heap[r, pv_i] = hv
+                            j = pv_i
+                        else:
+                            j = 0
+                keep_cnt: i64 = k_eff
+                if do_topp == 1:
+                    rmax: f32 = work_heap[r, 0]
+                    sum_e: f64 = 0.0
+                    for i in range(0, k_eff):
+                        sum_e = sum_e + exp(f64(work_heap[r, i] - rmax))
+                    tgt_e: f64 = f64(top_p) * sum_e
+                    cum_e: f64 = 0.0
+                    found_k: i64 = 0
+                    for i in range(0, k_eff):
+                        cum_e = cum_e + exp(f64(work_heap[r, i] - rmax))
+                        if found_k == 0 and (i + 1) >= mk and cum_e >= tgt_e:
+                            keep_cnt = i + 1
+                            found_k = 1
+                cut_idx: i64 = keep_cnt - 1
+                if cut_idx < 0:
+                    cut_idx = 0
+                cutoff: f32 = work_heap[r, cut_idx]
+                tied_keep: i64 = 0
+                for i in range(0, keep_cnt):
+                    if work_heap[r, i] == cutoff:
+                        tied_keep = tied_keep + 1
+                for c in range(0, vocab):
+                    xv: f32 = logits[r, c]
+                    if xv < cutoff:
+                        logits[r, c] = neg_inf
+                    elif xv == cutoff:
+                        if tied_keep > 0:
+                            tied_keep = tied_keep - 1
+                        else:
+                            logits[r, c] = neg_inf
+            else:
+                # Regime B: O(V) zero-allocation 4-byte MSB radix threshold selection
+                # Step B1: If top_k > 256 (and < vocab), mask outside top-k first
+                if do_topk == 1:
+                    k_prefix: i64 = 0
+                    k_acc: i64 = 0
+                    k_done: i64 = 0
+                    k_cut: i64 = 0
+                    k_tied: i64 = 0
+                    for pass_idx in range(0, 4):
+                        if k_done == 0:
+                            shift: i64 = (3 - pass_idx) * 8
+                            hi_shift: i64 = shift + 8
+                            for b in range(0, 256):
+                                work_cnt[r, b] = i32(0)
+                                work_key[r, b] = 0
+                            for c in range(0, vocab):
+                                u_k: i64 = i64(f32_to_u32(logits[r, c]))
+                                key_k: i64 = u_k ^ 2147483648
+                                if (u_k & 2147483648) != 0:
+                                    key_k = u_k ^ 4294967295
+                                match_k: i64 = 1
+                                if pass_idx > 0:
+                                    if (key_k >> hi_shift) != k_prefix:
+                                        match_k = 0
+                                if match_k == 1:
+                                    bk: i64 = (key_k >> shift) & 255
+                                    work_cnt[r, bk] = i32(i64(work_cnt[r, bk]) + 1)
+                                    work_key[r, bk] = key_k
+                            chosen_b: i64 = 0
+                            found_b: i64 = 0
+                            for step_b in range(0, 256):
+                                bi: i64 = 255 - step_b
+                                if found_b == 0:
+                                    cnt_b: i64 = i64(work_cnt[r, bi])
+                                    if cnt_b > 0 and cnt_b <= vocab and k_acc >= 0 and k_acc <= vocab:
+                                        if k_acc + cnt_b >= k_eff:
+                                            chosen_b = bi
+                                            found_b = 1
+                                        else:
+                                            k_acc = k_acc + cnt_b
+                            k_prefix = (k_prefix << 8) | chosen_b
+                            rem_b: i64 = i64(work_cnt[r, chosen_b])
+                            if rem_b <= 1:
+                                k_cut = work_key[r, chosen_b]
+                                if k_acc >= 0 and k_acc <= k_eff:
+                                    k_tied = k_eff - k_acc
+                                else:
+                                    k_tied = 0
+                                k_done = 1
+                            elif pass_idx == 3:
+                                k_cut = k_prefix
+                                if k_acc >= 0 and k_acc <= k_eff:
+                                    k_tied = k_eff - k_acc
+                                else:
+                                    k_tied = 0
+                                k_done = 1
+                    for c in range(0, vocab):
+                        u_m: i64 = i64(f32_to_u32(logits[r, c]))
+                        key_m: i64 = u_m ^ 2147483648
+                        if (u_m & 2147483648) != 0:
+                            key_m = u_m ^ 4294967295
+                        if key_m < k_cut:
+                            logits[r, c] = neg_inf
+                        elif key_m == k_cut:
+                            if k_tied > 0:
+                                k_tied = k_tied - 1
+                            else:
+                                logits[r, c] = neg_inf
+                # Step B2: Top-p nucleus filtering over surviving (non-`-inf`) tokens
+                if do_topp == 1:
+                    rmax_b: f32 = f32(0.0)
+                    has_max: i64 = 0
+                    for c in range(0, vocab):
+                        v_r: f32 = logits[r, c]
+                        u_r: i64 = i64(f32_to_u32(v_r))
+                        if u_r != 4286578688:
+                            if has_max == 0 or v_r > rmax_b:
+                                rmax_b = v_r
+                                has_max = 1
+                    if has_max == 1:
+                        p_prefix: i64 = 0
+                        p_acc_cnt: i64 = 0
+                        p_acc_exp: f64 = 0.0
+                        p_tgt_exp: f64 = 0.0
+                        p_done: i64 = 0
+                        p_cut: i64 = 0
+                        p_tied: i64 = 0
+                        p_has_cut: i64 = 0
+                        for pass_idx in range(0, 4):
+                            if p_done == 0:
+                                shift2: i64 = (3 - pass_idx) * 8
+                                hi_shift2: i64 = shift2 + 8
+                                for b in range(0, 256):
+                                    work_cnt[r, b] = i32(0)
+                                    work_exp[r, b] = 0.0
+                                    work_key[r, b] = 0
+                                pass_sum: f64 = 0.0
+                                for c in range(0, vocab):
+                                    v_p: f32 = logits[r, c]
+                                    u_p: i64 = i64(f32_to_u32(v_p))
+                                    if u_p != 4286578688:
+                                        key_p: i64 = u_p ^ 2147483648
+                                        if (u_p & 2147483648) != 0:
+                                            key_p = u_p ^ 4294967295
+                                        match_p: i64 = 1
+                                        if pass_idx > 0:
+                                            if (key_p >> hi_shift2) != p_prefix:
+                                                match_p = 0
+                                        if match_p == 1:
+                                            diff_p: f64 = f64(v_p - rmax_b)
+                                            ev: f64 = 0.0
+                                            if diff_p > -40.0:
+                                                ev = exp(diff_p)
+                                            bp: i64 = (key_p >> shift2) & 255
+                                            work_cnt[r, bp] = i32(i64(work_cnt[r, bp]) + 1)
+                                            work_exp[r, bp] = work_exp[r, bp] + ev
+                                            work_key[r, bp] = key_p
+                                            pass_sum = pass_sum + ev
+                                if pass_idx == 0:
+                                    p_tgt_exp = f64(top_p) * pass_sum
+                                chosen_p: i64 = 0
+                                found_p: i64 = 0
+                                for step_p in range(0, 256):
+                                    bi2: i64 = 255 - step_p
+                                    if found_p == 0:
+                                        cnt_p: i64 = i64(work_cnt[r, bi2])
+                                        exp_p: f64 = work_exp[r, bi2]
+                                        if cnt_p > 0 and cnt_p <= vocab and p_acc_cnt >= 0 and p_acc_cnt <= vocab:
+                                            if (p_acc_cnt + cnt_p) >= mk and (p_acc_exp + exp_p) >= p_tgt_exp:
+                                                chosen_p = bi2
+                                                found_p = 1
+                                            else:
+                                                p_acc_cnt = p_acc_cnt + cnt_p
+                                                p_acc_exp = p_acc_exp + exp_p
+                                if found_p == 0:
+                                    p_done = 1
+                                    p_has_cut = 0
+                                else:
+                                    p_prefix = (p_prefix << 8) | chosen_p
+                                    rem_p: i64 = i64(work_cnt[r, chosen_p])
+                                    if rem_p <= 1:
+                                        p_cut = work_key[r, chosen_p]
+                                        p_tied = 1
+                                        p_has_cut = 1
+                                        p_done = 1
+                                    elif pass_idx == 3:
+                                        p_cut = p_prefix
+                                        if rem_p > 0 and rem_p <= vocab:
+                                            per_elem_e: f64 = work_exp[r, chosen_p] / f64(rem_p)
+                                            need_m: i64 = 1
+                                            if p_acc_cnt >= 0 and p_acc_cnt < mk:
+                                                need_m = mk - p_acc_cnt
+                                            if need_m < 1:
+                                                need_m = 1
+                                            if need_m > rem_p:
+                                                need_m = rem_p
+                                            cur_e_acc: f64 = p_acc_exp + f64(need_m) * per_elem_e
+                                            while need_m < rem_p and cur_e_acc < p_tgt_exp:
+                                                invariant(need_m >= 1)
+                                                invariant(need_m <= rem_p)
+                                                decreases(rem_p - need_m)
+                                                need_m = need_m + 1
+                                                cur_e_acc = cur_e_acc + per_elem_e
+                                            p_tied = need_m
+                                        else:
+                                            p_tied = 1
+                                        p_has_cut = 1
+                                        p_done = 1
+                        if p_has_cut == 1:
+                            for c in range(0, vocab):
+                                u_f: i64 = i64(f32_to_u32(logits[r, c]))
+                                if u_f != 4286578688:
+                                    key_f: i64 = u_f ^ 2147483648
+                                    if (u_f & 2147483648) != 0:
+                                        key_f = u_f ^ 4294967295
+                                    if key_f < p_cut:
+                                        logits[r, c] = neg_inf
+                                    elif key_f == p_cut:
+                                        if p_tied > 0:
+                                            p_tied = p_tied - 1
+                                        else:
+                                            logits[r, c] = neg_inf
+        return n_rows
+
+    return stdlib_top_k_top_p_filter_f32
+
+
+@lru_cache(maxsize=1)
+def get_adaptive_spec_budget_f64() -> Any:
+    @verified
+    def stdlib_adaptive_spec_budget_f64(
+        draft_probs: Slice2D[f64],
+        max_budget: i64,
+        alpha: f64,
+        out_sorted: MutSlice[f64],
+        out_cumsum: MutSlice[f64],
+        scratch: MutSlice[f64],
+    ) -> i64:
+        requires(rows(draft_probs) >= 1)
+        requires(cols(draft_probs) >= 1)
+        requires(rows(draft_probs) <= 65536)
+        requires(cols(draft_probs) <= 1024)
+        requires(len(out_sorted) >= 1)
+        requires(len(out_sorted) <= 67108864)
+        requires(len(out_cumsum) == len(out_sorted))
+        requires(len(scratch) == len(out_sorted))
+        requires(max_budget >= 0)
+        requires(max_budget <= 67108864)
+        requires(finite(draft_probs))
+        requires(finite(alpha))
+        requires(alpha > 0.0)
+        requires(alpha <= 1.0)
+        ensures(result >= 0)
+        b: i64 = rows(draft_probs)
+        k: i64 = cols(draft_probs)
+        n_buf: i64 = len(out_sorted)
+        n: i64 = b * k
+        if n > n_buf:
+            n = n_buf
+        # 1. Row-wise cumulative survival product `cumprod(draft_probs[r, c])`
+        for r in range(0, b):
+            prod: f64 = 1.0
+            row_base: i64 = r * k
+            for c in range(0, k):
+                p_v: f64 = draft_probs[r, c]
+                if p_v < 0.0:
+                    p_v = 0.0
+                if p_v > 1.0:
+                    p_v = 1.0
+                prod = prod * p_v
+                dst: i64 = row_base + c
+                if dst >= 0 and dst < n:
+                    out_sorted[dst] = prod
+        # 2. Sort all `n` survival scores descending (run-16 insertion + bottom-up merge sort)
+        n_runs: i64 = (n + 15) // 16
+        for run_idx in range(0, n_runs):
+            base: i64 = run_idx * 16
+            run_end: i64 = base + 16
+            if run_end > n:
+                run_end = n
+            for i in range(base + 1, run_end):
+                sv: f64 = out_sorted[i]
+                j: i64 = i
+                while j > base:
+                    invariant(j >= base)
+                    invariant(j < run_end)
+                    decreases(j - base)
+                    prev: i64 = j - 1
+                    pv: f64 = out_sorted[prev]
+                    if sv > pv:
+                        out_sorted[j] = pv
+                        out_sorted[prev] = sv
+                        j = prev
+                    else:
+                        j = base
+        src_is_out: i64 = 1
+        width: i64 = 16
+        for _lvl in range(0, 24):
+            if width < n:
+                step: i64 = width * 2
+                n_pairs: i64 = (n + step - 1) // step
+                for pair in range(0, n_pairs):
+                    left: i64 = pair * step
+                    mid: i64 = left + width
+                    if mid > n:
+                        mid = n
+                    right: i64 = mid + width
+                    if right > n:
+                        right = n
+                    i: i64 = left
+                    j = mid
+                    if src_is_out == 1:
+                        for kk in range(left, right):
+                            if i >= 0 and i < mid and j >= 0 and j < right:
+                                vi: f64 = out_sorted[i]
+                                vj: f64 = out_sorted[j]
+                                tk_l: i64 = 0
+                                mv_s: f64 = vj
+                                if vi >= vj:
+                                    tk_l = 1
+                                    mv_s = vi
+                                scratch[kk] = mv_s
+                                i = i + tk_l
+                                j = j + (1 - tk_l)
+                            elif i >= 0 and i < mid:
+                                scratch[kk] = out_sorted[i]
+                                i = i + 1
+                            elif j >= 0 and j < right:
+                                scratch[kk] = out_sorted[j]
+                                j = j + 1
+                    else:
+                        for kk in range(left, right):
+                            if i >= 0 and i < mid and j >= 0 and j < right:
+                                vi2: f64 = scratch[i]
+                                vj2: f64 = scratch[j]
+                                tk_l2: i64 = 0
+                                mv_s2: f64 = vj2
+                                if vi2 >= vj2:
+                                    tk_l2 = 1
+                                    mv_s2 = vi2
+                                out_sorted[kk] = mv_s2
+                                i = i + tk_l2
+                                j = j + (1 - tk_l2)
+                            elif i >= 0 and i < mid:
+                                out_sorted[kk] = scratch[i]
+                                i = i + 1
+                            elif j >= 0 and j < right:
+                                out_sorted[kk] = scratch[j]
+                                j = j + 1
+                src_is_out = 1 - src_is_out
+                width = width * 2
+        if src_is_out == 0:
+            for i in range(0, n):
+                out_sorted[i] = scratch[i]
+        # 3. Cumulative expected accepted tokens `cumsum`
+        acc: f64 = 0.0
+        for i in range(0, n):
+            acc = acc + out_sorted[i]
+            out_cumsum[i] = acc
+        # 4. Optimal admitted draft token budget for capture ratio `alpha` within `max_budget`
+        cap: i64 = max_budget
+        if cap > n:
+            cap = n
+        if cap <= 0:
+            return 0
+        total_exp: f64 = out_cumsum[cap - 1]
+        if total_exp <= 0.0:
+            return 0
+        target: f64 = alpha * total_exp
+        opt: i64 = cap
+        found: i64 = 0
+        for i in range(0, cap):
+            if found == 0 and out_cumsum[i] >= target:
+                opt = i + 1
+                found = 1
+        return opt
+
+    return stdlib_adaptive_spec_budget_f64
+
+
+@lru_cache(maxsize=8)
+def get_prefix_scan_i32(backend: str = "c") -> Any:
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def prefix_scan_i32(
+        x: Slice[i32],
+        out: MutSlice[i32],
+    ) -> i64:
+        requires(len(x) >= 1)
+        requires(len(x) <= 50000000)
+        requires(len(out) == len(x))
+        ensures(result >= 1)
+        n: i64 = len(x)
+        acc: i64 = 0
+        for i in range(0, n):
+            acc += i64(x[i])
+            out[i] = i32(acc)
+        return n
+
+    return prefix_scan_i32
+
+
+@lru_cache(maxsize=8)
+def get_scatter_min_i32(backend: str = "c") -> Any:
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def scatter_min_i32(
+        indices: Slice[i32],
+        values: Slice[i32],
+        out_min: MutSlice[i32],
+    ) -> i64:
+        requires(len(indices) >= 1)
+        requires(len(indices) <= 50000000)
+        requires(len(values) == len(indices))
+        requires(len(out_min) >= 1)
+        requires(len(out_min) <= 50000000)
+        requires(all_in(indices, 0, 49999999))
+        ensures(result >= 1)
+        n: i64 = len(indices)
+        m: i64 = len(out_min)
+        for i in range(0, n):
+            idx: i64 = i64(indices[i])
+            if idx >= 0 and idx < m:
+                v: i32 = values[i]
+                if v < out_min[idx]:
+                    out_min[idx] = v
+        return n
+
+    return scatter_min_i32
+
+
+def sort_f32(x: Any, descending: bool = False) -> Any:
+    """Verified O(N) 4-pass LSD radix sort over finite `f32` values."""
+    desc_flag = 1 if descending else 0
+    if np is not None:
+        if isinstance(x, np.ndarray) and x.dtype == np.float32 and x.ndim == 1 and x.flags.c_contiguous:
+            xa = x
+        else:
+            xa = np.ascontiguousarray(x, dtype=np.float32).ravel()
+        if xa.size == 0:
+            return np.empty(0, dtype=np.float32)
+        out = np.empty_like(xa)
+        scratch = np.empty_like(xa)
+        get_sort_f32()(xa, desc_flag, out, scratch)
+        return out
+
+    xa_py = array("f", (float(v) for v in x))
+    n = len(xa_py)
+    if n == 0:
+        return []
+    out_py = array("f", [0.0]) * n
+    scratch_py = array("f", [0.0]) * n
+    get_sort_f32()(xa_py, desc_flag, out_py, scratch_py)
+    return list(out_py)
+
+
+def sort_f64(x: Any, descending: bool = False) -> Any:
+    """Verified O(N log N) stable iterative bottom-up merge sort over finite `f64` values."""
+    desc_flag = 1 if descending else 0
+    if np is not None:
+        if isinstance(x, np.ndarray) and x.dtype == np.float64 and x.ndim == 1 and x.flags.c_contiguous:
+            xa = x
+        else:
+            xa = np.ascontiguousarray(x, dtype=np.float64).ravel()
+        if xa.size == 0:
+            return np.empty(0, dtype=np.float64)
+        out = np.empty_like(xa)
+        scratch = np.empty_like(xa)
+        get_sort_f64()(xa, desc_flag, out, scratch)
+        return out
+
+    xa_py = array("d", (float(v) for v in x))
+    n = len(xa_py)
+    if n == 0:
+        return []
+    out_py = array("d", [0.0]) * n
+    scratch_py = array("d", [0.0]) * n
+    get_sort_f64()(xa_py, desc_flag, out_py, scratch_py)
+    return list(out_py)
+
+
+def top_k_top_p_filter_f32(
+    logits_2d: Any,
+    top_k: int = 0,
+    top_p: float = 1.0,
+    min_tokens_to_keep: int = 1,
+) -> Any:
+    """In-place verified `prange` top-k + top-p nucleus logit filter (masks filtered tokens to `-inf`)."""
+    tk = int(top_k)
+    tp = float(top_p)
+    mk = int(min_tokens_to_keep)
+    if tk < 0:
+        raise ValueError(f"top_k must be >= 0, got {tk}")
+    if not math.isfinite(tp) or tp < 0.0 or tp > 1.0:
+        raise ValueError(f"top_p must be finite in [0.0, 1.0], got {top_p!r}")
+    if mk < 1:
+        raise ValueError(f"min_tokens_to_keep must be >= 1, got {mk}")
+    if np is not None:
+        if (
+            isinstance(logits_2d, np.ndarray)
+            and logits_2d.dtype == np.float32
+            and logits_2d.ndim == 2
+            and logits_2d.flags.c_contiguous
+        ):
+            la = logits_2d
+        else:
+            la = np.ascontiguousarray(logits_2d, dtype=np.float32)
+        if la.ndim != 2 or la.shape[0] == 0 or la.shape[1] == 0:
+            raise ValueError(f"top_k_top_p_filter_f32 expects a non-empty 2D array, got shape {la.shape}")
+        b_rows = int(la.shape[0])
+        work_heap = np.empty((b_rows, 256), dtype=np.float32)
+        work_cnt = np.empty((b_rows, 256), dtype=np.int32)
+        work_exp = np.empty((b_rows, 256), dtype=np.float64)
+        work_key = np.empty((b_rows, 256), dtype=np.int64)
+        get_top_k_top_p_filter_f32()(la, tk, tp, mk, work_heap, work_cnt, work_exp, work_key)
+        return la
+    raise ImportError("top_k_top_p_filter_f32 requires NumPy for 2D MutSlice2D buffers")
+
+
+def adaptive_spec_budget_f64(
+    draft_probs_2d: Any,
+    max_budget: int,
+    alpha: float = 1.0,
+) -> PyTuple[int, float, Any]:
+    """Compute `(opt_budget, expected_accepted, cum_expected)` in one verified zero-alloc call."""
+    mb = int(max_budget)
+    al = float(alpha)
+    if mb < 0:
+        raise ValueError(f"max_budget must be >= 0, got {mb}")
+    if not math.isfinite(al) or al <= 0.0 or al > 1.0:
+        raise ValueError(f"alpha must be finite in (0.0, 1.0], got {alpha!r}")
+    if np is not None:
+        if (
+            isinstance(draft_probs_2d, np.ndarray)
+            and draft_probs_2d.dtype == np.float64
+            and draft_probs_2d.ndim == 2
+            and draft_probs_2d.flags.c_contiguous
+        ):
+            pa = draft_probs_2d
+        else:
+            pa = np.ascontiguousarray(draft_probs_2d, dtype=np.float64)
+        if pa.ndim != 2 or pa.shape[0] == 0 or pa.shape[1] == 0:
+            raise ValueError(f"adaptive_spec_budget_f64 expects a non-empty 2D array, got shape {pa.shape}")
+        n = int(pa.shape[0] * pa.shape[1])
+        out_sorted = np.empty(n, dtype=np.float64)
+        out_cumsum = np.empty(n, dtype=np.float64)
+        scratch = np.empty(n, dtype=np.float64)
+        opt = int(get_adaptive_spec_budget_f64()(pa, mb, al, out_sorted, out_cumsum, scratch))
+        exp_acc = float(out_cumsum[opt - 1]) if opt > 0 else 0.0
+        return opt, exp_acc, out_cumsum
+    raise ImportError("adaptive_spec_budget_f64 requires NumPy for 2D Slice2D buffers")
+
+
+def prefix_scan_i32(x: Any, *, backend: str = "c") -> Any:
+    """Compute inclusive prefix scan `out[i] = sum_{j<=i} x[j]` on `c`, `metal`, or `cuda`."""
+    fn = get_prefix_scan_i32(backend)
+    if np is not None:
+        if isinstance(x, np.ndarray) and x.dtype == np.int32 and x.ndim == 1 and x.flags.c_contiguous:
+            xa = x
+        else:
+            xa = np.ascontiguousarray(x, dtype=np.int32).ravel()
+        if xa.size == 0:
+            return np.empty(0, dtype=np.int32)
+        out = np.empty_like(xa)
+        fn(xa, out)
+        return out
+
+    xa_py = array("i", (int(v) for v in x))
+    n = len(xa_py)
+    if n == 0:
+        return []
+    out_py = array("i", [0]) * n
+    fn(xa_py, out_py)
+    return list(out_py)
+
+
+def scatter_min_i32(
+    indices: Any,
+    values: Any,
+    out_min: Any,
+    *,
+    backend: str = "c",
+) -> Any:
+    """In-place scatter-min `out_min[indices[i]] = min(out_min[indices[i]], values[i])` on `c`, `metal`, or `cuda`."""
+    fn = get_scatter_min_i32(backend)
+    if np is not None:
+        ia = indices if (isinstance(indices, np.ndarray) and indices.dtype == np.int32 and indices.ndim == 1 and indices.flags.c_contiguous) else np.ascontiguousarray(indices, dtype=np.int32).ravel()
+        va = values if (isinstance(values, np.ndarray) and values.dtype == np.int32 and values.ndim == 1 and values.flags.c_contiguous) else np.ascontiguousarray(values, dtype=np.int32).ravel()
+        oa = out_min if (isinstance(out_min, np.ndarray) and out_min.dtype == np.int32 and out_min.ndim == 1 and out_min.flags.c_contiguous) else np.ascontiguousarray(out_min, dtype=np.int32).ravel()
+        if ia.size != va.size:
+            raise ValueError(f"scatter_min_i32 expects len(indices) == len(values), got {ia.size} != {va.size}")
+        if ia.size == 0:
+            return oa
+        if oa.size == 0:
+            raise ValueError("scatter_min_i32 requires non-empty out_min")
+        if int(np.min(ia)) < 0 or int(np.max(ia)) >= oa.size:
+            raise ValueError(f"scatter_min_i32 indices out of bounds for len(out_min)={oa.size}")
+        fn(ia, va, oa)
+        return oa
+
+    ia_py = array("i", (int(v) for v in indices))
+    va_py = array("i", (int(v) for v in values))
+    oa_py = out_min if isinstance(out_min, array) and out_min.typecode == "i" else array("i", (int(v) for v in out_min))
+    if len(ia_py) != len(va_py):
+        raise ValueError(f"scatter_min_i32 expects len(indices) == len(values), got {len(ia_py)} != {len(va_py)}")
+    if len(ia_py) == 0:
+        return list(oa_py)
+    if len(oa_py) == 0:
+        raise ValueError("scatter_min_i32 requires non-empty out_min")
+    for idx_v in ia_py:
+        if idx_v < 0 or idx_v >= len(oa_py):
+            raise ValueError(f"scatter_min_i32 index {idx_v} out of bounds for len(out_min)={len(oa_py)}")
+    fn(ia_py, va_py, oa_py)
+    return list(oa_py)
+
+
 __all__ = [
     "get_finite_count_f64",
     "get_quantile_sorted_f64",
     "get_top_k_f32",
+    "get_sort_f32",
+    "get_sort_f64",
+    "get_top_k_top_p_filter_f32",
+    "get_adaptive_spec_budget_f64",
+    "get_prefix_scan_i32",
+    "get_scatter_min_i32",
     "all_finite_f64",
     "percentiles_f64",
     "top_k_f32",
+    "sort_f32",
+    "sort_f64",
+    "top_k_top_p_filter_f32",
+    "adaptive_spec_budget_f64",
+    "prefix_scan_i32",
+    "scatter_min_i32",
 ]

@@ -84,6 +84,15 @@ enum MetalKernelKind {
         rf_var: String,
         out_buf: String,
     },
+    PrefixScanI32 {
+        x_buf: String,
+        out_buf: String,
+    },
+    ScatterMinI32 {
+        idx_buf: String,
+        val_buf: String,
+        out_buf: String,
+    },
     General1D {
         loop_idx: usize,
         var: String,
@@ -1760,6 +1769,15 @@ pub fn emit_metal_bundle(
                     pso_names.push(format!("pyr_mtl_{}_p2", func.name));
                     pso_names.push(format!("pyr_mtl_{}", func.name));
                     emit_msl_cfg_combine_rescale_f32(&mut msl, func);
+                }
+                MetalKernelKind::PrefixScanI32 { .. } => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    pso_names.push(format!("pyr_mtl_{}_add", func.name));
+                    emit_msl_prefix_scan_i32(&mut msl, func);
+                }
+                MetalKernelKind::ScatterMinI32 { .. } => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    emit_msl_scatter_min_i32(&mut msl, func);
                 }
                 MetalKernelKind::General1D { loop_idx, var, .. } => {
                     pso_names.push(format!("pyr_mtl_{}", func.name));
@@ -4908,6 +4926,19 @@ fn emit_objc_metal_runtime_and_dispatch(
                     pso_idx_map[k3.as_str()]
                 )
             }
+            MetalKernelKind::PrefixScanI32 { .. } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                let k2 = format!("pyr_mtl_{}_add", func.name);
+                format!(
+                    "pyr_mtl_available && pyr_mtl_reduce_buf && pyr_mtl_pso[{}] && pyr_mtl_pso[{}]",
+                    pso_idx_map[k1.as_str()],
+                    pso_idx_map[k2.as_str()]
+                )
+            }
+            MetalKernelKind::ScatterMinI32 { .. } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                format!("pyr_mtl_available && pyr_mtl_pso[{}]", pso_idx_map[k1.as_str()])
+            }
             _ => {
                 let k1 = format!("pyr_mtl_{}", func.name);
                 format!("pyr_mtl_available && pyr_mtl_pso[{}]", pso_idx_map[k1.as_str()])
@@ -5073,6 +5104,27 @@ fn emit_objc_metal_runtime_and_dispatch(
                     pso_idx_map[k1.as_str()],
                     pso_idx_map[k2.as_str()],
                     pso_idx_map[k3.as_str()],
+                );
+            }
+            MetalKernelKind::PrefixScanI32 { x_buf, out_buf } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                let k2 = format!("pyr_mtl_{}_add", func.name);
+                emit_objc_dispatch_prefix_scan_i32(
+                    &mut out,
+                    x_buf,
+                    out_buf,
+                    pso_idx_map[k1.as_str()],
+                    pso_idx_map[k2.as_str()],
+                );
+            }
+            MetalKernelKind::ScatterMinI32 { idx_buf, val_buf, out_buf } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                emit_objc_dispatch_scatter_min_i32(
+                    &mut out,
+                    idx_buf,
+                    val_buf,
+                    out_buf,
+                    pso_idx_map[k1.as_str()],
                 );
             }
             MetalKernelKind::General1D { start_c, end_c, step, .. } => {
@@ -7033,6 +7085,73 @@ impl MetalBodySig {
     }
 }
 
+fn mtl_has_sequential_prefix_scan_loop(stmts: &[Stmt], out_buf: &str) -> bool {
+    fn loop_has_add_and_write(body: &[Stmt], out_buf: &str) -> (bool, bool) {
+        let mut has_add = false;
+        let mut has_write = false;
+        for s in body {
+            match s {
+                Stmt::AugAssign { op: BinOp::Add, .. } => has_add = true,
+                Stmt::Let { value: Expr::BinOp { op: BinOp::Add, .. }, .. } => has_add = true,
+                Stmt::IndexAssign { buf, .. } if buf == out_buf => has_write = true,
+                Stmt::If { then_body, else_body, .. } => {
+                    let (a1, w1) = loop_has_add_and_write(then_body, out_buf);
+                    let (a2, w2) = loop_has_add_and_write(else_body, out_buf);
+                    has_add |= a1 || a2;
+                    has_write |= w1 || w2;
+                }
+                _ => {}
+            }
+        }
+        (has_add, has_write)
+    }
+    for s in stmts {
+        if let Stmt::ForRange { parallel: false, body, .. } = s {
+            let (has_add, has_write) = loop_has_add_and_write(body, out_buf);
+            if has_add && has_write {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn mtl_has_scatter_min_loop(stmts: &[Stmt], out_buf: &str) -> bool {
+    fn expr_has_lt(e: &Expr) -> bool {
+        match e {
+            Expr::BinOp { op: BinOp::Lt, .. } => true,
+            Expr::BinOp { lhs, rhs, .. } => expr_has_lt(lhs) || expr_has_lt(rhs),
+            Expr::UnaryOp { expr, .. } => expr_has_lt(expr),
+            _ => false,
+        }
+    }
+    fn has_lt_guard_write(body: &[Stmt], out_buf: &str, under_lt: bool) -> bool {
+        for s in body {
+            match s {
+                Stmt::IndexAssign { buf, .. } if under_lt && buf == out_buf => return true,
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    let cond_has_lt = expr_has_lt(cond);
+                    if has_lt_guard_write(then_body, out_buf, under_lt || cond_has_lt)
+                        || has_lt_guard_write(else_body, out_buf, under_lt)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    for s in stmts {
+        if let Stmt::ForRange { body, .. } = s {
+            if has_lt_guard_write(body, out_buf, false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn detect_metal_reduction_kernel(func: &Function) -> Option<(usize, MetalKernelKind)> {
     let sig = MetalBodySig::from_stmts(&func.body);
     let p = &func.params;
@@ -7151,6 +7270,51 @@ fn detect_metal_reduction_kernel(func: &Function) -> Option<(usize, MetalKernelK
                 gs_var: p[2].name.clone(),
                 rf_var: p[3].name.clone(),
                 out_buf: p[4].name.clone(),
+            },
+        ));
+    }
+
+    if p.len() == 2
+        && p[0].ty == Ty::Slice(ElemTy::I32)
+        && p[1].ty == Ty::MutSlice(ElemTy::I32)
+        && func.name.contains("prefix_scan")
+        && !func.has_parallel_loop()
+        && sig.reads_buf.contains(&p[0].name)
+        && sig.writes_buf.contains(&p[1].name)
+        && sig.writes_buf.len() == 1
+        && sig.binops.contains("+")
+        && !["-", "*", "/", "//", "%"].iter().any(|op| sig.binops.contains(op))
+        && mtl_has_sequential_prefix_scan_loop(&func.body, &p[1].name)
+    {
+        return Some((
+            first_loop_idx,
+            MetalKernelKind::PrefixScanI32 {
+                x_buf: p[0].name.clone(),
+                out_buf: p[1].name.clone(),
+            },
+        ));
+    }
+
+    if p.len() == 3
+        && p[0].ty == Ty::Slice(ElemTy::I32)
+        && p[1].ty == Ty::Slice(ElemTy::I32)
+        && p[2].ty == Ty::MutSlice(ElemTy::I32)
+        && func.name.contains("scatter_min")
+        && sig.reads_buf.contains(&p[0].name)
+        && sig.reads_buf.contains(&p[1].name)
+        && sig.reads_buf.contains(&p[2].name)
+        && sig.writes_buf.contains(&p[2].name)
+        && sig.writes_buf.len() == 1
+        && sig.binops.contains("<")
+        && !sig.binops.contains(">")
+        && mtl_has_scatter_min_loop(&func.body, &p[2].name)
+    {
+        return Some((
+            first_loop_idx,
+            MetalKernelKind::ScatterMinI32 {
+                idx_buf: p[0].name.clone(),
+                val_buf: p[1].name.clone(),
+                out_buf: p[2].name.clone(),
             },
         ));
     }
@@ -7875,6 +8039,230 @@ fn emit_objc_dispatch_cfg_combine_rescale_f32(
     );
 }
 
+fn emit_msl_prefix_scan_i32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrScanParams_{fname} {{ ulong N; uint has_block_sums; uint _pad; }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const int *in_buf [[buffer(0)]],\n\
+         \x20   device int *out_buf [[buffer(1)]],\n\
+         \x20   device int *block_sums [[buffer(2)]],\n\
+         \x20   constant PyrScanParams_{fname} &_p [[buffer(3)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong gid = (ulong)_tg * 256ul + (ulong)_lid;\n\
+         \x20   int val = (gid < _p.N) ? in_buf[gid] : 0;\n\
+         \x20   val = simd_prefix_inclusive_sum(val);\n\
+         \x20   threadgroup int sg_sums[8];\n\
+         \x20   if (_lane == 31u) {{ sg_sums[_sg] = val; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0u) {{\n\
+         \x20       int ws = (_lane < 8u) ? sg_sums[_lane] : 0;\n\
+         \x20       ws = simd_prefix_inclusive_sum(ws);\n\
+         \x20       if (_lane < 8u) {{ sg_sums[_lane] = ws; }}\n\
+         \x20   }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg > 0u) {{ val += sg_sums[_sg - 1u]; }}\n\
+         \x20   if (gid < _p.N) {{ out_buf[gid] = val; }}\n\
+         \x20   if (_p.has_block_sums != 0u && _lid == 255u) {{ block_sums[_tg] = val; }}\n\
+         }}\n\
+         kernel void pyr_mtl_{fname}_add(\n\
+         \x20   device int *out_buf [[buffer(0)]],\n\
+         \x20   device const int *block_offsets [[buffer(1)]],\n\
+         \x20   constant PyrScanParams_{fname} &_p [[buffer(2)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]]\n\
+         ) {{\n\
+         \x20   if (_tg == 0u) return;\n\
+         \x20   const ulong gid = (ulong)_tg * 256ul + (ulong)_lid;\n\
+         \x20   if (gid < _p.N) {{\n\
+         \x20       out_buf[gid] += block_offsets[_tg - 1u];\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+fn emit_msl_scatter_min_i32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrScatterMinParams_{fname} {{ ulong N; ulong M; }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const int *indices [[buffer(0)]],\n\
+         \x20   device const int *values [[buffer(1)]],\n\
+         \x20   device atomic_int *out_min [[buffer(2)]],\n\
+         \x20   constant PyrScatterMinParams_{fname} &_p [[buffer(3)]],\n\
+         \x20   uint _gid [[thread_position_in_grid]],\n\
+         \x20   uint _gsz [[threads_per_grid]]\n\
+         ) {{\n\
+         \x20   for (ulong i = (ulong)_gid; i < _p.N; i += (ulong)_gsz) {{\n\
+         \x20       int idx = indices[i];\n\
+         \x20       if (idx >= 0 && (ulong)idx < _p.M) {{\n\
+         \x20           int v = values[i];\n\
+         \x20           atomic_fetch_min_explicit(&out_min[idx], v, memory_order_relaxed);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+fn emit_objc_dispatch_prefix_scan_i32(
+    out: &mut String,
+    x_buf: &str,
+    out_buf: &str,
+    pso_scan: usize,
+    pso_add: usize,
+) {
+    let x = c_ident(x_buf);
+    let o = c_ident(out_buf);
+    let _ = writeln!(
+        out,
+        "        uint64_t _sn = (uint64_t)_pyr_len_{x};\n\
+         \x20       PyrMtlBufSpec _bs[2] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{x}, _pyr_len_{x} * sizeof(int32_t), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{o}, _pyr_len_{o} * sizeof(int32_t), 1, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[2];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 2, &_need_mu, &_batched);\n\
+         \x20           if (!_batched && !_need_mu) {{ pthread_mutex_lock(&pyr_mtl_scratch_mu); _need_mu = 1; }}\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           uint64_t _nb1 = (_sn + 255ul) / 256ul;\n\
+         \x20           if (_nb1 <= 1ul) {{\n\
+         \x20               struct {{ uint64_t N; uint32_t has_bs; uint32_t _pad; }} _sp = {{ _sn, 0u, 0u }};\n\
+         \x20               [_enc setComputePipelineState:pyr_mtl_pso[{pso_scan}]];\n\
+         \x20               [_enc setBuffer:_mb[0] offset:0 atIndex:0];\n\
+         \x20               [_enc setBuffer:_mb[1] offset:0 atIndex:1];\n\
+         \x20               [_enc setBuffer:_mb[1] offset:0 atIndex:2];\n\
+         \x20               [_enc setBytes:&_sp length:sizeof(_sp) atIndex:3];\n\
+         \x20               [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           }} else {{\n\
+         \x20               uint64_t _nb2 = (_nb1 + 255ul) / 256ul;\n\
+         \x20               uint64_t _nb3 = (_nb2 + 255ul) / 256ul;\n\
+         \x20               id<MTLBuffer> _b1 = (!_batched && _nb1 * sizeof(int32_t) <= 16384ul)\n\
+         \x20                   ? pyr_mtl_reduce_buf\n\
+         \x20                   : [pyr_mtl_dev newBufferWithLength:(NSUInteger)(_nb1 * sizeof(int32_t)) options:MTLResourceStorageModePrivate];\n\
+         \x20               struct {{ uint64_t N; uint32_t has_bs; uint32_t _pad; }} _sp1 = {{ _sn, 1u, 0u }};\n\
+         \x20               [_enc setComputePipelineState:pyr_mtl_pso[{pso_scan}]];\n\
+         \x20               [_enc setBuffer:_mb[0] offset:0 atIndex:0];\n\
+         \x20               [_enc setBuffer:_mb[1] offset:0 atIndex:1];\n\
+         \x20               [_enc setBuffer:_b1 offset:0 atIndex:2];\n\
+         \x20               [_enc setBytes:&_sp1 length:sizeof(_sp1) atIndex:3];\n\
+         \x20               [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_nb1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20               if (_nb2 <= 1ul) {{\n\
+         \x20                   struct {{ uint64_t N; uint32_t has_bs; uint32_t _pad; }} _sp2 = {{ _nb1, 0u, 0u }};\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:2];\n\
+         \x20                   [_enc setBytes:&_sp2 length:sizeof(_sp2) atIndex:3];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20               }} else if (_nb3 <= 1ul) {{\n\
+         \x20                   id<MTLBuffer> _b2 = [pyr_mtl_dev newBufferWithLength:(NSUInteger)(_nb2 * sizeof(int32_t)) options:MTLResourceStorageModePrivate];\n\
+         \x20                   struct {{ uint64_t N; uint32_t has_bs; uint32_t _pad; }} _sp2 = {{ _nb1, 1u, 0u }};\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:2];\n\
+         \x20                   [_enc setBytes:&_sp2 length:sizeof(_sp2) atIndex:3];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_nb2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20                   struct {{ uint64_t N; uint32_t has_bs; uint32_t _pad; }} _sp3 = {{ _nb2, 0u, 0u }};\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:2];\n\
+         \x20                   [_enc setBytes:&_sp3 length:sizeof(_sp3) atIndex:3];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20                   [_enc setComputePipelineState:pyr_mtl_pso[{pso_add}]];\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBytes:&_sp2 length:sizeof(_sp2) atIndex:2];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_nb2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20               }} else {{\n\
+         \x20                   id<MTLBuffer> _b2 = [pyr_mtl_dev newBufferWithLength:(NSUInteger)(_nb2 * sizeof(int32_t)) options:MTLResourceStorageModePrivate];\n\
+         \x20                   id<MTLBuffer> _b3 = [pyr_mtl_dev newBufferWithLength:(NSUInteger)(_nb3 * sizeof(int32_t)) options:MTLResourceStorageModePrivate];\n\
+         \x20                   struct {{ uint64_t N; uint32_t has_bs; uint32_t _pad; }} _sp2 = {{ _nb1, 1u, 0u }};\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:2];\n\
+         \x20                   [_enc setBytes:&_sp2 length:sizeof(_sp2) atIndex:3];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_nb2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20                   struct {{ uint64_t N; uint32_t has_bs; uint32_t _pad; }} _sp3 = {{ _nb2, 1u, 0u }};\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBuffer:_b3 offset:0 atIndex:2];\n\
+         \x20                   [_enc setBytes:&_sp3 length:sizeof(_sp3) atIndex:3];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_nb3, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20                   struct {{ uint64_t N; uint32_t has_bs; uint32_t _pad; }} _sp4 = {{ _nb3, 0u, 0u }};\n\
+         \x20                   [_enc setBuffer:_b3 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b3 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBuffer:_b3 offset:0 atIndex:2];\n\
+         \x20                   [_enc setBytes:&_sp4 length:sizeof(_sp4) atIndex:3];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20                   [_enc setComputePipelineState:pyr_mtl_pso[{pso_add}]];\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b3 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBytes:&_sp3 length:sizeof(_sp3) atIndex:2];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_nb3, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20                   [_enc setBuffer:_b1 offset:0 atIndex:0];\n\
+         \x20                   [_enc setBuffer:_b2 offset:0 atIndex:1];\n\
+         \x20                   [_enc setBytes:&_sp2 length:sizeof(_sp2) atIndex:2];\n\
+         \x20                   [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_nb2, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20               }}\n\
+         \x20               [_enc setComputePipelineState:pyr_mtl_pso[{pso_add}]];\n\
+         \x20               [_enc setBuffer:_mb[1] offset:0 atIndex:0];\n\
+         \x20               [_enc setBuffer:_b1 offset:0 atIndex:1];\n\
+         \x20               [_enc setBytes:&_sp1 length:sizeof(_sp1) atIndex:2];\n\
+         \x20               [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_nb1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           }}\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 2, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
+fn emit_objc_dispatch_scatter_min_i32(
+    out: &mut String,
+    idx_buf: &str,
+    val_buf: &str,
+    out_buf: &str,
+    pso1: usize,
+) {
+    let ib = c_ident(idx_buf);
+    let vb = c_ident(val_buf);
+    let ob = c_ident(out_buf);
+    let _ = writeln!(
+        out,
+        "        uint64_t _sn = (uint64_t)_pyr_len_{ib};\n\
+         \x20       uint64_t _sm = (uint64_t)_pyr_len_{ob};\n\
+         \x20       uint32_t _ntg = (uint32_t)((_sn + 255ul) / 256ul);\n\
+         \x20       if (_ntg < 1u) _ntg = 1u;\n\
+         \x20       if (_ntg > 65535u) _ntg = 65535u;\n\
+         \x20       struct {{ uint64_t N; uint64_t M; }} _sp = {{ _sn, _sm }};\n\
+         \x20       PyrMtlBufSpec _bs[3] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{ib}, _pyr_len_{ib} * sizeof(int32_t), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{vb}, _pyr_len_{vb} * sizeof(int32_t), 1, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{ob}, _pyr_len_{ob} * sizeof(int32_t), 2, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[3];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 3, &_need_mu, &_batched);\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso1}]];\n\
+         \x20           [_enc setBuffer:_mb[0] offset:0 atIndex:0];\n\
+         \x20           [_enc setBuffer:_mb[1] offset:0 atIndex:1];\n\
+         \x20           [_enc setBuffer:_mb[2] offset:0 atIndex:2];\n\
+         \x20           [_enc setBytes:&_sp length:sizeof(_sp) atIndex:3];\n\
+         \x20           [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 3, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8117,5 +8505,195 @@ mod tests {
         assert!(bundle.metal_msl.contains("pyr_mtl_cfg_combine_rescale_f32_p1"));
         assert!(bundle.metal_msl.contains("pyr_mtl_cfg_combine_rescale_f32_p2"));
         assert!(bundle.objc_runtime_and_dispatch.contains("pyr_mtl_reduce_buf"));
+    }
+
+    #[test]
+    fn emit_metal_bundle_emits_prefix_scan_and_scatter_min_and_rejects_tampered() {
+        let mk_fn = |name: &str, params: Vec<Param>, body: Vec<Stmt>| Function {
+            name: name.to_string(),
+            params,
+            ret_ty: Ty::I64,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body,
+            span: sp(),
+        };
+
+        let f_scan = mk_fn(
+            "prefix_scan_i32",
+            vec![
+                param("x", Ty::Slice(ElemTy::I32)),
+                param("out", Ty::MutSlice(ElemTy::I32)),
+            ],
+            vec![
+                Stmt::Let {
+                    name: "acc".to_string(),
+                    ty: Some(Ty::I64),
+                    value: Expr::Int(0, sp()),
+                    span: sp(),
+                },
+                Stmt::ForRange {
+                    var: "i".to_string(),
+                    start: Expr::Int(0, sp()),
+                    end: Expr::Len("x".to_string(), sp()),
+                    step: None,
+                    parallel: false,
+                    body: vec![
+                        Stmt::AugAssign {
+                            name: "acc".to_string(),
+                            op: BinOp::Add,
+                            value: Expr::Index {
+                                buf: "x".to_string(),
+                                index: Box::new(Expr::Var("i".to_string(), sp())),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                        Stmt::IndexAssign {
+                            buf: "out".to_string(),
+                            index: Expr::Var("i".to_string(), sp()),
+                            value: Expr::Call {
+                                name: "i32".to_string(),
+                                args: vec![Expr::Var("acc".to_string(), sp())],
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                    ],
+                    span: sp(),
+                },
+            ],
+        );
+
+        let f_scatter = mk_fn(
+            "scatter_min_i32",
+            vec![
+                param("indices", Ty::Slice(ElemTy::I32)),
+                param("values", Ty::Slice(ElemTy::I32)),
+                param("out_min", Ty::MutSlice(ElemTy::I32)),
+            ],
+            vec![Stmt::ForRange {
+                var: "i".to_string(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Len("indices".to_string(), sp()),
+                step: None,
+                parallel: false,
+                body: vec![Stmt::If {
+                    cond: Expr::BinOp {
+                        op: BinOp::Lt,
+                        lhs: Box::new(Expr::Index {
+                            buf: "values".to_string(),
+                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Index {
+                            buf: "out_min".to_string(),
+                            index: Box::new(Expr::Index {
+                                buf: "indices".to_string(),
+                                index: Box::new(Expr::Var("i".to_string(), sp())),
+                                span: sp(),
+                            }),
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    },
+                    then_body: vec![Stmt::IndexAssign {
+                        buf: "out_min".to_string(),
+                        index: Expr::Index {
+                            buf: "indices".to_string(),
+                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                            span: sp(),
+                        },
+                        value: Expr::Index {
+                            buf: "values".to_string(),
+                            index: Box::new(Expr::Var("i".to_string(), sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    }],
+                    else_body: vec![],
+                    span: sp(),
+                }],
+                span: sp(),
+            }],
+        );
+
+        let module = Module {
+            name: "metal_scan_scatter_suite".to_string(),
+            structs: vec![],
+            functions: vec![f_scan.clone(), f_scatter.clone()],
+        };
+        let bundle = emit_metal_bundle(&module, &HashMap::new(), "cafebabe");
+        assert_eq!(bundle.gpu_kernel_names.len(), 2);
+        assert!(bundle.metal_msl.contains("simd_prefix_inclusive_sum"));
+        assert!(bundle.metal_msl.contains("threadgroup int sg_sums[8]"));
+        assert!(bundle.metal_msl.contains("pyr_mtl_prefix_scan_i32_add"));
+        assert!(bundle.metal_msl.contains("device atomic_int *out_min"));
+        assert!(bundle.metal_msl.contains("atomic_fetch_min_explicit"));
+
+        // Tampered prefix_scan without addition must be rejected
+        let mut bad_scan = f_scan;
+        bad_scan.body = vec![Stmt::ForRange {
+            var: "i".to_string(),
+            start: Expr::Int(0, sp()),
+            end: Expr::Len("x".to_string(), sp()),
+            step: None,
+            parallel: false,
+            body: vec![Stmt::IndexAssign {
+                buf: "out".to_string(),
+                index: Expr::Var("i".to_string(), sp()),
+                value: Expr::Index {
+                    buf: "x".to_string(),
+                    index: Box::new(Expr::Var("i".to_string(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            }],
+            span: sp(),
+        }];
+        assert!(detect_metal_reduction_kernel(&bad_scan).is_none());
+
+        // Tampered scatter_min with `>` instead of `<` must be rejected
+        let mut bad_scatter = f_scatter;
+        bad_scatter.body = vec![Stmt::ForRange {
+            var: "i".to_string(),
+            start: Expr::Int(0, sp()),
+            end: Expr::Len("indices".to_string(), sp()),
+            step: None,
+            parallel: false,
+            body: vec![Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::Gt,
+                    lhs: Box::new(Expr::Index {
+                        buf: "values".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    }),
+                    rhs: Box::new(Expr::Index {
+                        buf: "out_min".to_string(),
+                        index: Box::new(Expr::Int(0, sp())),
+                        span: sp(),
+                    }),
+                    span: sp(),
+                },
+                then_body: vec![Stmt::IndexAssign {
+                    buf: "out_min".to_string(),
+                    index: Expr::Int(0, sp()),
+                    value: Expr::Index {
+                        buf: "values".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                }],
+                else_body: vec![],
+                span: sp(),
+            }],
+            span: sp(),
+        }];
+        assert!(detect_metal_reduction_kernel(&bad_scatter).is_none());
     }
 }
