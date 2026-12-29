@@ -15,7 +15,7 @@
 
 On one Linux x86-64 WSL 2 machine, a fresh CPU-local verifier and statically linked kernel passed **all nine 1,000-launch batches with the benchmark parent pinned to CPU 6**. With an unrestricted parent only **six of nine** passed. A batch passes when its launch-to-READY P95 is strictly below 1 ms. The pooled P95 alone hides the failures.
 
-These are measurements of the original research prototypes based on `326d2f2`, before the [repository port](../../../experiments/verified_startup/native/). The port makes paths configurable and removes timing from the pinned descriptor. Its binary can differ. The data describes a single two-function receipt scanner on an AMD Ryzen 5 5600H, Ubuntu WSL 2, Linux 6.18.33.1, CPython 3.14.4 for the control and Rust 1.99.0. No application-wide or portable latency guarantee follows.
+These are measurements of the original research prototypes based on `326d2f2`, before the [repository port](https://github.com/openlumeo/nytro/tree/cd8a4b247e81cfd169a1b33e03e4e6890fb3d275/experiments/verified_startup/native/). The port makes paths configurable and removes timing from the pinned descriptor. Its binary can differ. The data describes a single two-function receipt scanner on an AMD Ryzen 5 5600H, Ubuntu WSL 2, Linux 6.18.33.1, CPython 3.14.4 for the control and Rust 1.99.0. No application-wide or portable latency guarantee follows.
 
 ### Prototype scheduling experiment
 
@@ -62,6 +62,6 @@ The Python control took 19.1 times as long as the static control at pooled P95. 
 
 The C parent times from before pipe setup and posix_spawn to receiving the complete READY line, using CLOCK_MONOTONIC_RAW. Each launch creates a new process. File pages may remain cached. The parent only accepts a row after the exact DONE 14 message and successful exit. The 14 parity cases are outside the READY interval. They include byte boundaries and supplementary characters at either end of a long input. The application scan itself is outside this benchmark.
 
-Raw `ns` and `total_ns` are nanoseconds. Summary times are microseconds. P95 uses linear interpolation at 0.95 × (n−1). PIDs identify samples within a run and can recur in different files. Run the [summarizer](../../../experiments/verified_startup/native/bench/summarize.py) on the individual files to reproduce batch quantiles.
+Raw `ns` and `total_ns` are nanoseconds. Summary times are microseconds. P95 uses linear interpolation at 0.95 × (n−1). PIDs identify samples within a run and can recur in different files. Run the [summarizer](https://github.com/openlumeo/nytro/blob/cd8a4b247e81cfd169a1b33e03e4e6890fb3d275/experiments/verified_startup/native/bench/summarize.py) on the individual files to reproduce batch quantiles.
 
 The original compiler artifacts passed 1,080 valid calls and 16 boundary checks. The local release tests rejected changed embedded PyVIR, certificate and descriptor bytes before READY, and a changed archive before link. Separate controls exercised a slow checker, changed shared object and incomplete messages. The two rebuilds matched exactly on this host. No external solver ran in the timed loop. Before wider use, repeat on additional compiler outputs and native Linux under sustained load, and independently review the deployment trust model.
