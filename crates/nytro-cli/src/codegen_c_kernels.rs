@@ -190,6 +190,50 @@ pub fn emit_c_kernels_module_with_prefix(
              _y = _mm256_blendv_ps(_y, _qnan, _mm256_or_ps(_is_neg, _is_nan));\n\
              return _y;\n\
          }}\n\
+         static inline __m256 pyr_avx2_logf_normal_pos(__m256 x) {{\n\
+             /* Precondition: every lane of x is positive, non-NaN, and >= FLT_MIN (1.1754943508e-38f), or +inf. */\n\
+             const __m256 _pos_inf = _mm256_set1_ps(INFINITY);\n\
+             const __m256 _sqrt2 = _mm256_set1_ps(1.4142135623730950488f);\n\
+             const __m256 _half = _mm256_set1_ps(0.5f);\n\
+             const __m256 _one = _mm256_set1_ps(1.0f);\n\
+             const __m256 _ln2_hi = _mm256_set1_ps(0.693359375f);\n\
+             const __m256 _ln2_lo = _mm256_set1_ps(-2.12194440e-4f);\n\
+             const __m256 _is_pinf = _mm256_cmp_ps(x, _pos_inf, _CMP_EQ_OQ);\n\
+             const __m256i _xi = _mm256_castps_si256(x);\n\
+             const __m256i _ei = _mm256_sub_epi32(_mm256_srli_epi32(_xi, 23), _mm256_set1_epi32(127));\n\
+             __m256 _e = _mm256_cvtepi32_ps(_ei);\n\
+             __m256 _m = _mm256_castsi256_ps(_mm256_or_si256(_mm256_and_si256(_xi, _mm256_set1_epi32(0x007FFFFF)), _mm256_set1_epi32(0x3F800000)));\n\
+             const __m256 _gt = _mm256_cmp_ps(_m, _sqrt2, _CMP_GT_OQ);\n\
+             _m = _mm256_blendv_ps(_m, _mm256_mul_ps(_m, _half), _gt);\n\
+             _e = _mm256_add_ps(_e, _mm256_and_ps(_gt, _one));\n\
+             const __m256 _r = _mm256_sub_ps(_m, _one);\n\
+             const __m256 _r2 = _mm256_mul_ps(_r, _r);\n\
+             const __m256 _r3 = _mm256_mul_ps(_r2, _r);\n\
+             const __m256 _r4 = _mm256_mul_ps(_r2, _r2);\n\
+             const __m256 _c1 = _mm256_set1_ps(3.3333331174e-1f);\n\
+             const __m256 _c2 = _mm256_set1_ps(-2.4999993993e-1f);\n\
+             const __m256 _c3 = _mm256_set1_ps(2.0000714765e-1f);\n\
+             const __m256 _c4 = _mm256_set1_ps(-1.6668057665e-1f);\n\
+             const __m256 _c5 = _mm256_set1_ps(1.4249322787e-1f);\n\
+             const __m256 _c6 = _mm256_set1_ps(-1.2420140846e-1f);\n\
+             const __m256 _c7 = _mm256_set1_ps(1.1676998740e-1f);\n\
+             const __m256 _c8 = _mm256_set1_ps(-1.1514610310e-1f);\n\
+             const __m256 _c9 = _mm256_set1_ps(7.0376836292e-2f);\n\
+             const __m256 _p01 = _mm256_fmadd_ps(_c2, _r, _c1);\n\
+             const __m256 _p23 = _mm256_fmadd_ps(_c4, _r, _c3);\n\
+             const __m256 _p45 = _mm256_fmadd_ps(_c6, _r, _c5);\n\
+             const __m256 _p67 = _mm256_fmadd_ps(_c8, _r, _c7);\n\
+             const __m256 _p03 = _mm256_fmadd_ps(_p23, _r2, _p01);\n\
+             const __m256 _p47 = _mm256_fmadd_ps(_p67, _r2, _p45);\n\
+             const __m256 _p07 = _mm256_fmadd_ps(_p47, _r4, _p03);\n\
+             const __m256 _p = _mm256_fmadd_ps(_c9, _mm256_mul_ps(_r4, _r4), _p07);\n\
+             __m256 _y = _mm256_fmadd_ps(_p, _r3, _mm256_mul_ps(_e, _ln2_lo));\n\
+             _y = _mm256_fmadd_ps(_r2, _mm256_set1_ps(-0.5f), _y);\n\
+             _y = _mm256_add_ps(_y, _r);\n\
+             _y = _mm256_fmadd_ps(_e, _ln2_hi, _y);\n\
+             _y = _mm256_blendv_ps(_y, _pos_inf, _is_pinf);\n\
+             return _y;\n\
+         }}\n\
          static inline __m256 pyr_avx2_expf(__m256 x) {{\n\
              const __m256 _lo = _mm256_set1_ps(-103.97208f);\n\
              const __m256 _hi = _mm256_set1_ps(88.72283905f);\n\
@@ -284,6 +328,106 @@ pub fn emit_c_kernels_module_with_prefix(
              _res = _mm256_blendv_ps(_res, _mm256_set1_ps(1.0f), _mm256_cmp_ps(x, _hi, _CMP_GE_OQ));\n\
              _res = _mm256_blendv_ps(_res, _mm256_set1_ps(-1.0f), _mm256_cmp_ps(x, _lo, _CMP_LE_OQ));\n\
              _res = _mm256_blendv_ps(_res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));\n\
+             return _res;\n\
+         }}\n\
+         #endif\n\
+         #if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)\n\
+         #include <immintrin.h>\n\
+         static inline __m512 pyr_avx512_logf_normal_pos(__m512 x) {{\n\
+             /* Precondition: every lane of x is positive, non-NaN, and >= FLT_MIN (1.1754943508e-38f), or +inf. */\n\
+             const __m512 _pos_inf = _mm512_set1_ps(INFINITY);\n\
+             const __m512 _sqrt2 = _mm512_set1_ps(1.4142135623730950488f);\n\
+             const __m512 _half = _mm512_set1_ps(0.5f);\n\
+             const __m512 _one = _mm512_set1_ps(1.0f);\n\
+             const __m512 _ln2_hi = _mm512_set1_ps(0.693359375f);\n\
+             const __m512 _ln2_lo = _mm512_set1_ps(-2.12194440e-4f);\n\
+             const __mmask16 _is_pinf = _mm512_cmp_ps_mask(x, _pos_inf, _CMP_EQ_OQ);\n\
+             const __m512i _xi = _mm512_castps_si512(x);\n\
+             const __m512i _ei = _mm512_sub_epi32(_mm512_srli_epi32(_xi, 23), _mm512_set1_epi32(127));\n\
+             __m512 _e = _mm512_cvtepi32_ps(_ei);\n\
+             __m512 _m = _mm512_castsi512_ps(_mm512_or_si512(_mm512_and_si512(_xi, _mm512_set1_epi32(0x007FFFFF)), _mm512_set1_epi32(0x3F800000)));\n\
+             const __mmask16 _gt = _mm512_cmp_ps_mask(_m, _sqrt2, _CMP_GT_OQ);\n\
+             _m = _mm512_mask_mul_ps(_m, _gt, _m, _half);\n\
+             _e = _mm512_mask_add_ps(_e, _gt, _e, _one);\n\
+             const __m512 _r = _mm512_sub_ps(_m, _one);\n\
+             const __m512 _r2 = _mm512_mul_ps(_r, _r);\n\
+             const __m512 _r3 = _mm512_mul_ps(_r2, _r);\n\
+             const __m512 _r4 = _mm512_mul_ps(_r2, _r2);\n\
+             const __m512 _c1 = _mm512_set1_ps(3.3333331174e-1f);\n\
+             const __m512 _c2 = _mm512_set1_ps(-2.4999993993e-1f);\n\
+             const __m512 _c3 = _mm512_set1_ps(2.0000714765e-1f);\n\
+             const __m512 _c4 = _mm512_set1_ps(-1.6668057665e-1f);\n\
+             const __m512 _c5 = _mm512_set1_ps(1.4249322787e-1f);\n\
+             const __m512 _c6 = _mm512_set1_ps(-1.2420140846e-1f);\n\
+             const __m512 _c7 = _mm512_set1_ps(1.1676998740e-1f);\n\
+             const __m512 _c8 = _mm512_set1_ps(-1.1514610310e-1f);\n\
+             const __m512 _c9 = _mm512_set1_ps(7.0376836292e-2f);\n\
+             const __m512 _p01 = _mm512_fmadd_ps(_c2, _r, _c1);\n\
+             const __m512 _p23 = _mm512_fmadd_ps(_c4, _r, _c3);\n\
+             const __m512 _p45 = _mm512_fmadd_ps(_c6, _r, _c5);\n\
+             const __m512 _p67 = _mm512_fmadd_ps(_c8, _r, _c7);\n\
+             const __m512 _p03 = _mm512_fmadd_ps(_p23, _r2, _p01);\n\
+             const __m512 _p47 = _mm512_fmadd_ps(_p67, _r2, _p45);\n\
+             const __m512 _p07 = _mm512_fmadd_ps(_p47, _r4, _p03);\n\
+             const __m512 _p = _mm512_fmadd_ps(_c9, _mm512_mul_ps(_r4, _r4), _p07);\n\
+             __m512 _y = _mm512_fmadd_ps(_p, _r3, _mm512_mul_ps(_e, _ln2_lo));\n\
+             _y = _mm512_fmadd_ps(_r2, _mm512_set1_ps(-0.5f), _y);\n\
+             _y = _mm512_add_ps(_y, _r);\n\
+             _y = _mm512_fmadd_ps(_e, _ln2_hi, _y);\n\
+             _y = _mm512_mask_blend_ps(_is_pinf, _y, _pos_inf);\n\
+             return _y;\n\
+         }}\n\
+         static inline __m512 pyr_avx512_expf(__m512 x) {{\n\
+             const __m512 _lo = _mm512_set1_ps(-103.97208f);\n\
+             const __m512 _hi = _mm512_set1_ps(88.72283905f);\n\
+             const __mmask16 _under = _mm512_cmp_ps_mask(x, _lo, _CMP_LE_OQ);\n\
+             const __m512 _xc = _mm512_mask_blend_ps(_under, _mm512_max_ps(_lo, _mm512_min_ps(_hi, x)), _mm512_setzero_ps());\n\
+             const __m512 _k = _mm512_roundscale_ps(_mm512_mul_ps(_xc, _mm512_set1_ps(1.4426950408889634f)), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);\n\
+             __m512 _r = _mm512_fmadd_ps(_k, _mm512_set1_ps(-0.693359375f), _xc);\n\
+             _r = _mm512_fmadd_ps(_k, _mm512_set1_ps(2.12194440e-4f), _r);\n\
+             const __m512 _r2 = _mm512_mul_ps(_r, _r);\n\
+             const __m512 _r4 = _mm512_mul_ps(_r2, _r2);\n\
+             const __m512 _c0 = _mm512_set1_ps(1.0f);\n\
+             const __m512 _c2 = _mm512_set1_ps(5.0000001201e-1f);\n\
+             const __m512 _c3 = _mm512_set1_ps(1.6666665459e-1f);\n\
+             const __m512 _c4 = _mm512_set1_ps(4.1665795894e-2f);\n\
+             const __m512 _c5 = _mm512_set1_ps(8.3334519073e-3f);\n\
+             const __m512 _c6 = _mm512_set1_ps(1.3981999507e-3f);\n\
+             const __m512 _c7 = _mm512_set1_ps(1.9875691500e-4f);\n\
+             const __m512 _p01 = _mm512_fmadd_ps(_c0, _r, _c0);\n\
+             const __m512 _p23 = _mm512_fmadd_ps(_c3, _r, _c2);\n\
+             const __m512 _p45 = _mm512_fmadd_ps(_c5, _r, _c4);\n\
+             const __m512 _p67 = _mm512_fmadd_ps(_c7, _r, _c6);\n\
+             const __m512 _p03 = _mm512_fmadd_ps(_p23, _r2, _p01);\n\
+             const __m512 _p47 = _mm512_fmadd_ps(_p67, _r2, _p45);\n\
+             const __m512 _p = _mm512_fmadd_ps(_p47, _r4, _p03);\n\
+             __m512 _res = _mm512_scalef_ps(_p, _k);\n\
+             _res = _mm512_mask_blend_ps(_under, _res, _mm512_setzero_ps());\n\
+             _res = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, _hi, _CMP_GE_OQ), _res, _mm512_set1_ps(INFINITY));\n\
+             _res = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), _res, x);\n\
+             return _res;\n\
+         }}\n\
+         static inline __m512 pyr_avx512_tanhf(__m512 x) {{\n\
+             const __m512 _lo = _mm512_set1_ps(-9.0f);\n\
+             const __m512 _hi = _mm512_set1_ps(9.0f);\n\
+             const __m512 _xc = _mm512_max_ps(_lo, _mm512_min_ps(_hi, x));\n\
+             const __m512 _x2 = _mm512_mul_ps(_xc, _xc);\n\
+             __m512 _p = _mm512_set1_ps(-2.76076847742355e-16f);\n\
+             _p = _mm512_fmadd_ps(_x2, _p, _mm512_set1_ps(2.00018790482477e-13f));\n\
+             _p = _mm512_fmadd_ps(_x2, _p, _mm512_set1_ps(-8.60467152213735e-11f));\n\
+             _p = _mm512_fmadd_ps(_x2, _p, _mm512_set1_ps(5.12229709037114e-08f));\n\
+             _p = _mm512_fmadd_ps(_x2, _p, _mm512_set1_ps(1.48572235717979e-05f));\n\
+             _p = _mm512_fmadd_ps(_x2, _p, _mm512_set1_ps(6.37261928875436e-04f));\n\
+             _p = _mm512_fmadd_ps(_x2, _p, _mm512_set1_ps(4.89352455891786e-03f));\n\
+             _p = _mm512_mul_ps(_xc, _p);\n\
+             __m512 _q = _mm512_set1_ps(1.19825839466702e-06f);\n\
+             _q = _mm512_fmadd_ps(_x2, _q, _mm512_set1_ps(1.18534705686654e-04f));\n\
+             _q = _mm512_fmadd_ps(_x2, _q, _mm512_set1_ps(2.26843463243900e-03f));\n\
+             _q = _mm512_fmadd_ps(_x2, _q, _mm512_set1_ps(4.89352518554385e-03f));\n\
+             __m512 _res = _mm512_div_ps(_p, _q);\n\
+             _res = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, _hi, _CMP_GE_OQ), _res, _mm512_set1_ps(1.0f));\n\
+             _res = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, _lo, _CMP_LE_OQ), _res, _mm512_set1_ps(-1.0f));\n\
+             _res = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), _res, x);\n\
              return _res;\n\
          }}\n\
          #endif\n"
@@ -4059,6 +4203,15 @@ fn try_emit_avx2_row_softmax_2d_f32(
     let _ = writeln!(out, "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
     let _ = writeln!(out, "{pad}        {{");
     let _ = writeln!(out, "{pad}            int64_t _ci = 0;");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}            if (_ci + 16 <= _nc) {{");
+    let _ = writeln!(out, "{pad}                __m512 _vmx512 = _mm512_set1_ps(_mx);");
+    let _ = writeln!(out, "{pad}                for (; _ci + 16 <= _nc; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                    _vmx512 = _mm512_max_ps(_vmx512, _mm512_loadu_ps(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                _mx = _mm512_reduce_max_ps(_vmx512);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "#endif");
     let _ = writeln!(out, "{pad}            __m256 _vmx0 = _mm256_set1_ps(_mx);");
     let _ = writeln!(out, "{pad}            __m256 _vmx1 = _vmx0;");
     let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _nc; _ci += 16) {{");
@@ -4085,6 +4238,18 @@ fn try_emit_avx2_row_softmax_2d_f32(
     let _ = writeln!(out, "{pad}            __m256 _vsum0 = _mm256_setzero_ps();");
     let _ = writeln!(out, "{pad}            __m256 _vsum1 = _mm256_setzero_ps();");
     let _ = writeln!(out, "{pad}            _ci = 0;");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}            if (_ci + 16 <= _nc) {{");
+    let _ = writeln!(out, "{pad}                const __m512 _vshift512 = _mm512_set1_ps(_mx);");
+    let _ = writeln!(out, "{pad}                __m512 _vsum512 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}                for (; _ci + 16 <= _nc; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                    __m512 _vy512 = pyr_avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(_xr + (size_t)_ci), _vshift512));");
+    let _ = writeln!(out, "{pad}                    _mm512_storeu_ps(_or + (size_t)_ci, _vy512);");
+    let _ = writeln!(out, "{pad}                    _vsum512 = _mm512_add_ps(_vsum512, _vy512);");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                _se = _mm512_reduce_add_ps(_vsum512);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "#endif");
     let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _nc; _ci += 16) {{");
     let _ = writeln!(out, "{pad}                __m256 _vy0 = pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr + (size_t)_ci), _vshift));");
     let _ = writeln!(out, "{pad}                __m256 _vy1 = pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr + (size_t)(_ci + 8)), _vshift));");
@@ -4105,7 +4270,7 @@ fn try_emit_avx2_row_softmax_2d_f32(
     let _ = writeln!(out, "{pad}                __m128 _s4 = _mm_add_ps(_lo, _hi);");
     let _ = writeln!(out, "{pad}                __m128 _s2 = _mm_add_ps(_s4, _mm_shuffle_ps(_s4, _s4, _MM_SHUFFLE(1, 0, 3, 2)));");
     let _ = writeln!(out, "{pad}                __m128 _s1 = _mm_add_ps(_s2, _mm_shuffle_ps(_s2, _s2, _MM_SHUFFLE(0, 0, 0, 1)));");
-    let _ = writeln!(out, "{pad}                _se = _mm_cvtss_f32(_s1);");
+    let _ = writeln!(out, "{pad}                _se += _mm_cvtss_f32(_s1);");
     let _ = writeln!(out, "{pad}            }}");
     let _ = writeln!(out, "{pad}            for (; _ci < _nc; _ci += 1) {{");
     let _ = writeln!(out, "{pad}                float _e = expf(_xr[(size_t)_ci] - _mx);");
@@ -4115,6 +4280,15 @@ fn try_emit_avx2_row_softmax_2d_f32(
     let _ = writeln!(out, "{pad}            const float _inv = 1.0f / _se;");
     let _ = writeln!(out, "{pad}            const __m256 _vinv = _mm256_set1_ps(_inv);");
     let _ = writeln!(out, "{pad}            _ci = 0;");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}            if (_ci + 16 <= _nc) {{");
+    let _ = writeln!(out, "{pad}                const __m512 _vinv512 = _mm512_set1_ps(_inv);");
+    let _ = writeln!(out, "{pad}                for (; _ci + 16 <= _nc; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                    __m512 _v0 = _mm512_loadu_ps(_or + (size_t)_ci);");
+    let _ = writeln!(out, "{pad}                    _mm512_storeu_ps(_or + (size_t)_ci, _mm512_mul_ps(_v0, _vinv512));");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "#endif");
     let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _nc; _ci += 16) {{");
     let _ = writeln!(out, "{pad}                __m256 _v0 = _mm256_loadu_ps(_or + (size_t)_ci);");
     let _ = writeln!(out, "{pad}                __m256 _v1 = _mm256_loadu_ps(_or + (size_t)(_ci + 8));");
@@ -4423,6 +4597,73 @@ fn emit_avx2_f32_expr(
     }
 }
 
+fn emit_avx512_f32_expr(
+    expr: &Expr,
+    loop_var: &str,
+    var_types: &HashMap<String, Ty>,
+    vec_locals: &HashSet<String>,
+) -> Option<String> {
+    match expr {
+        Expr::Float(v, _) => Some(format!("_mm512_set1_ps({})", format_c_f32_lit(*v as f32))),
+        Expr::Int(v, _) => Some(format!("_mm512_set1_ps({})", format_c_f32_lit(*v as f32))),
+        Expr::Var(name, _) => {
+            if vec_locals.contains(name) {
+                Some(format!("_v512_{}", c_ident(name)))
+            } else if var_types.get(name).copied() == Some(Ty::F32) {
+                Some(format!("_mm512_set1_ps({})", c_ident(name)))
+            } else {
+                None
+            }
+        }
+        Expr::Index { buf, index, .. } if is_var_named(index, loop_var) => {
+            match var_types.get(buf).copied() {
+                Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32)) => {
+                    Some(format!("_mm512_loadu_ps(_pyr_ptr_{} + (size_t)_vi)", c_ident(buf)))
+                }
+                _ => None,
+            }
+        }
+        Expr::UnaryOp { op: UnaryOp::Neg, expr: inner, .. } => {
+            let v = emit_avx512_f32_expr(inner, loop_var, var_types, vec_locals)?;
+            Some(format!("_mm512_sub_ps(_mm512_setzero_ps(), {v})"))
+        }
+        Expr::BinOp { op, lhs, rhs, .. } => {
+            let a = emit_avx512_f32_expr(lhs, loop_var, var_types, vec_locals)?;
+            let b = emit_avx512_f32_expr(rhs, loop_var, var_types, vec_locals)?;
+            let instr = match op {
+                BinOp::Add => "_mm512_add_ps",
+                BinOp::Sub => "_mm512_sub_ps",
+                BinOp::Mul => "_mm512_mul_ps",
+                BinOp::Div => "_mm512_div_ps",
+                _ => return None,
+            };
+            Some(format!("{instr}({a}, {b})"))
+        }
+        Expr::Call { name, args, .. } if name == "f32" && args.len() == 1 => {
+            emit_avx512_f32_expr(&args[0], loop_var, var_types, vec_locals)
+        }
+        Expr::Call { name, args, .. } if args.len() == 1 => {
+            let a = emit_avx512_f32_expr(&args[0], loop_var, var_types, vec_locals)?;
+            match name.as_str() {
+                "tanh" => Some(format!("pyr_avx512_tanhf({a})")),
+                "exp" => Some(format!("pyr_avx512_expf({a})")),
+                "sqrt" => Some(format!("_mm512_sqrt_ps({a})")),
+                _ => None,
+            }
+        }
+        Expr::Call { name, args, .. } if args.len() == 2 => {
+            let a = emit_avx512_f32_expr(&args[0], loop_var, var_types, vec_locals)?;
+            let b = emit_avx512_f32_expr(&args[1], loop_var, var_types, vec_locals)?;
+            match name.as_str() {
+                "min" => Some(format!("_mm512_min_ps({a}, {b})")),
+                "max" => Some(format!("_mm512_max_ps({a}, {b})")),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 fn avx2_scalar_expr_eq(a: &Expr, b: &Expr) -> bool {
     match (a, b) {
         (Expr::Var(x, _), Expr::Var(y, _)) => x == y,
@@ -4621,11 +4862,33 @@ fn try_emit_avx2_log_clamp_f32_loop(
         Ty::F32,
     );
 
-    let _ = writeln!(out, "{pad}/* Branchless 8-wide AVX2+FMA positive-domain clamped log kernel with exact scalar tail */");
+    let _ = writeln!(out, "{pad}/* Branchless 16-wide AVX-512F / 8-wide AVX2+FMA positive-domain clamped log kernel with exact scalar tail */");
     let _ = writeln!(out, "{pad}{{");
     let _ = writeln!(out, "{pad}    const int64_t _vs = (int64_t)({start_s});");
     let _ = writeln!(out, "{pad}    const int64_t _ve = (int64_t)({end_s});");
     let _ = writeln!(out, "{pad}    int64_t _vi = _vs;");
+    let _ = writeln!(out, "{pad}    const float _min_s = (float)({min_c});");
+    let _ = writeln!(out, "{pad}    (void)_min_s;");
+    let v512_min_s = emit_avx512_f32_expr(min_expr, loop_var, var_types, &empty_vec_locals);
+    let v512_c_s = emit_avx512_f32_expr(c_expr, loop_var, var_types, &empty_vec_locals);
+    let v512_fb_s = emit_avx512_f32_expr(fallback_outer, loop_var, var_types, &empty_vec_locals);
+    if let (Some(v512_min), Some(v512_c), Some(v512_fb)) = (v512_min_s, v512_c_s, v512_fb_s) {
+        let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+        let _ = writeln!(out, "{pad}    if (_min_s >= 1.1754943508e-38f && _vi + 16 <= _ve) {{");
+        let _ = writeln!(out, "{pad}        const __m512 _zero512 = _mm512_setzero_ps();");
+        let _ = writeln!(out, "{pad}        const __m512 _v512_min = {v512_min};");
+        let _ = writeln!(out, "{pad}        const __m512 _v512_c = {v512_c};");
+        let _ = writeln!(out, "{pad}        const __m512 _v512_fallback = {v512_fb};");
+        let _ = writeln!(out, "{pad}        for (; _vi + 16 <= _ve; _vi += 16) {{");
+        let _ = writeln!(out, "{pad}            __m512 _v512 = _mm512_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+        let _ = writeln!(out, "{pad}            __mmask16 _m512_keep = _mm512_cmp_ps_mask(_v512, _zero512, _CMP_GT_OQ) & _mm512_cmp_ps_mask(_v512, _v512_min, _CMP_GT_OQ);");
+        let _ = writeln!(out, "{pad}            __m512 _safe512 = _mm512_max_ps(_v512, _v512_min);");
+        let _ = writeln!(out, "{pad}            __m512 _res512 = _mm512_mask_blend_ps(_m512_keep, _v512_fallback, _mm512_mul_ps(pyr_avx512_logf_normal_pos(_safe512), _v512_c));");
+        let _ = writeln!(out, "{pad}            _mm512_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _res512);");
+        let _ = writeln!(out, "{pad}        }}");
+        let _ = writeln!(out, "{pad}    }}");
+        let _ = writeln!(out, "#endif");
+    }
     let _ = writeln!(
         out,
         "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)"
@@ -4635,12 +4898,22 @@ fn try_emit_avx2_log_clamp_f32_loop(
     let _ = writeln!(out, "{pad}        const __m256 _v_min = {v_min_s};");
     let _ = writeln!(out, "{pad}        const __m256 _v_c = {v_c_s};");
     let _ = writeln!(out, "{pad}        const __m256 _v_fallback = {v_fb_s};");
-    let _ = writeln!(out, "{pad}        for (; _vi + 8 <= _ve; _vi += 8) {{");
-    let _ = writeln!(out, "{pad}            __m256 _v = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
-    let _ = writeln!(out, "{pad}            __m256 _m_keep = _mm256_and_ps(_mm256_cmp_ps(_v, _zero, _CMP_GT_OQ), _mm256_cmp_ps(_v, _v_min, _CMP_GT_OQ));");
-    let _ = writeln!(out, "{pad}            __m256 _safe = _mm256_max_ps(_v, _v_min);");
-    let _ = writeln!(out, "{pad}            __m256 _res = _mm256_blendv_ps(_v_fallback, _mm256_mul_ps(pyr_avx2_logf(_safe), _v_c), _m_keep);");
-    let _ = writeln!(out, "{pad}            _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _res);");
+    let _ = writeln!(out, "{pad}        if (_min_s >= 1.1754943508e-38f) {{");
+    let _ = writeln!(out, "{pad}            for (; _vi + 8 <= _ve; _vi += 8) {{");
+    let _ = writeln!(out, "{pad}                __m256 _v = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    let _ = writeln!(out, "{pad}                __m256 _m_keep = _mm256_and_ps(_mm256_cmp_ps(_v, _zero, _CMP_GT_OQ), _mm256_cmp_ps(_v, _v_min, _CMP_GT_OQ));");
+    let _ = writeln!(out, "{pad}                __m256 _safe = _mm256_max_ps(_v, _v_min);");
+    let _ = writeln!(out, "{pad}                __m256 _res = _mm256_blendv_ps(_v_fallback, _mm256_mul_ps(pyr_avx2_logf_normal_pos(_safe), _v_c), _m_keep);");
+    let _ = writeln!(out, "{pad}                _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _res);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }} else {{");
+    let _ = writeln!(out, "{pad}            for (; _vi + 8 <= _ve; _vi += 8) {{");
+    let _ = writeln!(out, "{pad}                __m256 _v = _mm256_loadu_ps(_pyr_ptr_{cin} + (size_t)_vi);");
+    let _ = writeln!(out, "{pad}                __m256 _m_keep = _mm256_and_ps(_mm256_cmp_ps(_v, _zero, _CMP_GT_OQ), _mm256_cmp_ps(_v, _v_min, _CMP_GT_OQ));");
+    let _ = writeln!(out, "{pad}                __m256 _safe = _mm256_max_ps(_v, _v_min);");
+    let _ = writeln!(out, "{pad}                __m256 _res = _mm256_blendv_ps(_v_fallback, _mm256_mul_ps(pyr_avx2_logf(_safe), _v_c), _m_keep);");
+    let _ = writeln!(out, "{pad}                _mm256_storeu_ps(_pyr_ptr_{cout} + (size_t)_vi, _res);");
+    let _ = writeln!(out, "{pad}            }}");
     let _ = writeln!(out, "{pad}        }}");
     let _ = writeln!(out, "{pad}    }}");
     let _ = writeln!(out, "#endif");
@@ -4728,6 +5001,38 @@ fn try_emit_avx2_f32_elemwise_loop(
         return false;
     }
 
+    let mut vec512_locals: HashSet<String> = HashSet::new();
+    let mut vec512_stmts: Vec<String> = Vec::with_capacity(body.len());
+    let mut avx512_ok = true;
+    for stmt in body {
+        match stmt {
+            Stmt::Let { name, value, .. } => {
+                if let Some(rhs) = emit_avx512_f32_expr(value, loop_var, var_types, &vec512_locals) {
+                    vec512_stmts.push(format!("__m512 _v512_{} = {rhs};", c_ident(name)));
+                    vec512_locals.insert(name.clone());
+                } else {
+                    avx512_ok = false;
+                    break;
+                }
+            }
+            Stmt::IndexAssign { buf, value, .. } => {
+                if let Some(rhs) = emit_avx512_f32_expr(value, loop_var, var_types, &vec512_locals) {
+                    vec512_stmts.push(format!(
+                        "_mm512_storeu_ps(_pyr_ptr_{} + (size_t)_vi, {rhs});",
+                        c_ident(buf)
+                    ));
+                } else {
+                    avx512_ok = false;
+                    break;
+                }
+            }
+            _ => {
+                avx512_ok = false;
+                break;
+            }
+        }
+    }
+
     let pad = " ".repeat(indent);
     let cvar = c_ident(loop_var);
     let _ = writeln!(out, "{pad}/* Fused 8-wide AVX2+FMA elementwise f32 transcendental kernel with exact scalar tail */");
@@ -4735,6 +5040,17 @@ fn try_emit_avx2_f32_elemwise_loop(
     let _ = writeln!(out, "{pad}    const int64_t _vs = (int64_t)({start_s});");
     let _ = writeln!(out, "{pad}    const int64_t _ve = (int64_t)({end_s});");
     let _ = writeln!(out, "{pad}    int64_t _vi = _vs;");
+    if avx512_ok {
+        let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+        let _ = writeln!(out, "{pad}    {{");
+        let _ = writeln!(out, "{pad}        for (; _vi + 16 <= _ve; _vi += 16) {{");
+        for vs in &vec512_stmts {
+            let _ = writeln!(out, "{pad}            {vs}");
+        }
+        let _ = writeln!(out, "{pad}        }}");
+        let _ = writeln!(out, "{pad}    }}");
+        let _ = writeln!(out, "#endif");
+    }
     let _ = writeln!(
         out,
         "#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)"
@@ -6059,6 +6375,11 @@ mod tests {
         assert!(c.contains("pyr_avx2_tanhf(_v_v)"));
         assert!(c.contains("_mm256_min_ps(_mm256_max_ps("));
         assert!(c.contains("pyr_avx2_expf(_v_d_pol)"));
+        assert!(c.contains("static inline __m512 pyr_avx512_tanhf(__m512 x)"));
+        assert!(c.contains("static inline __m512 pyr_avx512_expf(__m512 x)"));
+        assert!(c.contains("pyr_avx512_tanhf(_v512_v)"));
+        assert!(c.contains("pyr_avx512_expf(_v512_d_pol)"));
+        assert!(c.contains("#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)"));
         assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
     }
 
@@ -6266,6 +6587,11 @@ mod tests {
         assert!(c.contains("_mm256_max_ps(_vmx0, _mm256_loadu_ps(_xr"));
         assert!(c.contains("pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr"));
         assert!(c.contains("_mm256_mul_ps(_v0, _vinv)"));
+        assert!(c.contains("_mm512_max_ps(_vmx512, _mm512_loadu_ps(_xr"));
+        assert!(c.contains("pyr_avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(_xr"));
+        assert!(c.contains("_mm512_reduce_max_ps(_vmx512)"));
+        assert!(c.contains("_mm512_reduce_add_ps(_vsum512)"));
+        assert!(c.contains("_mm512_mul_ps(_v0, _vinv512)"));
         assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
         assert!(c.contains("nytro_parallel_for(_ps, _pe, 1, 1,"));
     }
@@ -6413,10 +6739,16 @@ mod tests {
         let mut types = HashMap::new();
         types.insert("stdlib_log10_clamp_f32".to_string(), f.clone());
         let c = emit_c_kernels_module(&module, &types, &HashSet::new());
+        assert!(c.contains("static inline __m256 pyr_avx2_logf_normal_pos(__m256 x)"));
+        assert!(c.contains("static inline __m512 pyr_avx512_logf_normal_pos(__m512 x)"));
+        assert!(c.contains("if (_min_s >= 1.1754943508e-38f)"));
+        assert!(c.contains("pyr_avx2_logf_normal_pos(_safe)"));
+        assert!(c.contains("pyr_avx512_logf_normal_pos(_safe512)"));
         assert!(c.contains("pyr_avx2_logf(_safe)"), "expected pyr_avx2_logf(_safe) in:\n{c}");
         assert!(c.contains("_mm256_blendv_ps(_v_fallback, _mm256_mul_ps(pyr_avx2_logf(_safe), _v_c), _m_keep)"));
         assert!(c.contains("_CMP_GT_OQ"));
         assert!(c.contains("_mm256_max_ps(_v, _v_min)"));
+        assert!(c.contains("_mm512_max_ps(_v512, _v512_min)"));
         assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
 
         let mut out_bad = String::new();
