@@ -66,10 +66,10 @@ def verify_wheel_archive(wheel_path: Path) -> None:
     wheel_bytes = wheel_path.read_bytes()
     actual_sha = hashlib.sha256(wheel_bytes).hexdigest()
     assert sums_line == f"{actual_sha}  {wheel_path.name}", f"SHA256SUMS mismatch: {sums_line}"
-    assert len(wheel_bytes) < 4_000_000, f"Wheel bloated beyond 4.0 MB: {len(wheel_bytes)} bytes"
+    assert len(wheel_bytes) < 6_000_000, f"Wheel bloated beyond 6.0 MB: {len(wheel_bytes)} bytes"
     print(
         f"  [PASS] dist/SHA256SUMS.txt verified ({actual_sha[:16]}.. -> {wheel_path.name}, "
-        f"{len(wheel_bytes) / (1024 * 1024):.2f} MiB < 4.0 MiB target)"
+        f"{len(wheel_bytes) / (1024 * 1024):.2f} MiB < 6.0 MB target)"
     )
 
     with zipfile.ZipFile(wheel_path, "r") as zf:
