@@ -292,14 +292,19 @@ pub fn synthesize_smem_swizzle(
     };
 
     // Empirically verify bank conflict counts across all warp access patterns:
-    // 1. Row-major coalesced vector write (`cp.async` / 16B store across `min(32, col_vecs)` chunks)
-    let n_row_lanes = col_vecs.min(32);
+    // 1. Row-major coalesced vector write (`cp.async` / 16B store across one 128B wavefront = 32 banks)
+    let n_row_lanes = (128 / vec_bytes).max(1).min(col_vecs);
     let mut row_bc = 1usize;
     for r in 0..rows.min(16) {
-        let addrs: Vec<usize> = (0..n_row_lanes)
-            .map(|cv| plan.physical_byte_offset(r, cv * vec_elems))
-            .collect();
-        row_bc = row_bc.max(max_bank_conflicts(&addrs));
+        let mut wave_start = 0usize;
+        while wave_start < col_vecs {
+            let wave_end = (wave_start + n_row_lanes).min(col_vecs);
+            let addrs: Vec<usize> = (wave_start..wave_end)
+                .map(|cv| plan.physical_byte_offset(r, cv * vec_elems))
+                .collect();
+            row_bc = row_bc.max(max_bank_conflicts(&addrs));
+            wave_start = wave_end;
+        }
     }
     plan.row_load_max_conflicts = row_bc;
 
