@@ -35,7 +35,7 @@ import threading
 import time
 from typing import Any, Dict, Generic, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
-__version__ = "3.9.0"
+__version__ = "4.0.0"
 
 # Explicit API stability tiers (`stable` | `experimental` | `internal`)
 STABILITY_TIERS: Dict[str, str] = {

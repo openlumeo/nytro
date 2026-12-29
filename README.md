@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  <strong>Nytro (<code>v3.9.0</code>) compiles Python to C++ and Tensor Core GPU speed, mathematically proven safe before it runs.</strong><br>
+  <strong>Nytro (<code>v4.0.0</code>) compiles Python to C++ and Tensor Core GPU speed, mathematically proven safe before it runs.</strong><br>
   Zero external Rust crates · Zero CUDA SDK · Zero runtime Python dependencies · 98+ prebuilt AOT stdlib kernels · Independent 384 KiB auditor
 </p>
 
@@ -121,7 +121,7 @@ flowchart LR
 
 ## Flagship Numbers by Persona
 
-Every figure below was live-measured on physical hardware (Apple M3 Pro CPU/Metal, NVIDIA L4 `sm_89`, and NVIDIA A100-SXM4 40GB/80GB; `v3.9.0` Tensor Core GEMM, FlashAttention-2, and Triton-pass PTX 8.0 kernels live-verified on NVIDIA L4 with `ptxas -v` 0 B spills and `0` CPU fallbacks). Click any persona to open its interactive cookbook with copy-paste AI agent prompts.
+Every figure below was live-measured on physical hardware (Apple M3 Pro CPU/Metal, NVIDIA L4 `sm_89`, and NVIDIA A100-SXM4 40GB/80GB; `v4.0.0` Tensor Core FlashAttention-2 Forward+Backward+Autograd, Split-K GEMM, and Triton-pass PTX 8.0 kernels live-verified on NVIDIA L4 with `ptxas -v -arch=sm_89` and `ptxas -v -arch=sm_90a` 0-error assembly and `0` CPU fallbacks). Click any persona to open its interactive cookbook with copy-paste AI agent prompts.
 
 | Persona | Headline Live Benchmarks | Key Formal Guarantees | Interactive Cookbook |
 |---|---|---|---|
@@ -144,16 +144,18 @@ Backed by SHA-256-pinned hardware receipts in [`benchmarks/baselines/m3_pro_v270
 
 > Full methodology, A100 FP64/LLM tables, bit-exact hex tables, and 1-command reproduction scripts: [`docs/benchmarks.md`](docs/benchmarks.md).
 
-### Live Zero-SDK NVIDIA L4 (`sm_89`) Tensor Core & Triton-Pass Benchmarks (`v3.9.0`)
+### Live Zero-SDK NVIDIA L4 (`sm_89`) Tensor Core & Triton-Pass Benchmarks (`v4.0.0`)
 
-Measured live on NVIDIA L4 (`sm_89`, 23 GiB GDDR6, CUDA 13.0, PyTorch 2.14.1, Triton 3.8.0) with `ptxas -v` proving **0 B stack / 0 B register spills**, independent `nytro-check` TCB proof (`83/83` obligations), and **0 CPU fallbacks** ([`benchmarks/test_v88`](benchmarks/test_v88_gpu_phase2_triton_passes.py)–[`test_v90`](benchmarks/test_v90_gpu_phase35_bk64_flashattn.py)):
+Measured live on NVIDIA L4 (`sm_89`, 23 GiB GDDR6, CUDA 13.0, PyTorch 2.14.1, Triton 3.8.0) with independent `nytro-check` TCB proof and **0 CPU fallbacks** ([`benchmarks/test_v88`](benchmarks/test_v88_gpu_phase2_triton_passes.py)–[`test_v91`](benchmarks/test_v91_gpu_phase4_bwd_splitk_hopper_rocm.py)). Companion Hopper `sm_90a` WGMMA+`mbarrier`+`cp.async.bulk` PTX is assembled live via `ptxas -v -arch=sm_90a` (`58` regs, `0 B` spills, `32784 B` SMEM; runtime-gated on `cc_major >= 9`, awaiting live H100/H200 timing), and zero-SDK AMD ROCm/HIP (`--backend rocm`) emits verified CDNA2/CDNA3 MFMA + 64-lane wavefront `.hip` with transparent C11 fallback on non-AMD hosts:
 
 | Verified Kernel (Pure Python `@verified`) | Nytro PTX 8.0 | Baseline (SDPA / cuBLAS / Triton / PyTorch) | Relative Speed | Extra VRAM |
 |---|---:|---:|---:|---:|
-| **FlashAttention-2 BF16 Causal `[32, 2048, 128]`** | **`0.649 ms` (`52.9 TF`)** | `0.725 ms` PyTorch SDPA (`21.06 ms` Eager) | **`1.12×` SDPA · `32.45×` Eager** | **`+0.0 MB`** (`-1,284 MB`) |
-| **FlashAttention-2 BF16 Causal `[32, 1024, 64]`** | **`0.123 ms` (`35.0 TF`)** | `0.126 ms` PyTorch SDPA (`5.20 ms` Eager) | **`1.03×` SDPA · `42.47×` Eager** | **`+0.0 MB`** (`-321 MB`) |
-| **FlashAttention-2 BF16 Full `[32, 2048, 128]`** | **`1.234 ms` (`55.7 TF`)** | `1.247 ms` PyTorch SDPA (`16.54 ms` Eager) | **`1.01×` SDPA · `13.41×` Eager** | **`+0.0 MB`** (`-1,280 MB`) |
-| **Fused Tensor Core LoRA + SiLU (`4096×4096×64`)** | **`0.172 ms`** | `0.400 ms` PyTorch `F.silu(F.linear)` | **`2.32×` faster** | **`+0.0 MB`** |
+| **FlashAttention-2 Fwd+Bwd Causal `[32, 2048, 128]`** (`nytro.flash_attn`, 0 atomics) | **`2.581–3.178 ms` (`37.8 TF`)** | `2.924 ms` SDPA (`53.72 ms` Eager) | **`0.92×` SDPA · `20.81×` Eager** | **`+64.2 MB`** (`40.3×` less vs Eager) |
+| **FlashAttention-2 Fwd+Bwd Full `[32, 1024, 64]`** (`nytro.flash_attn`, 0 atomics) | **`0.711 ms` (`42.3 TF`)** | `0.693 ms` PyTorch SDPA | **`0.97×` SDPA** | **`+16.1 MB`** (O/dQ/dK/dV/LSE only) |
+| **FlashAttention-2 Fwd Causal `[32, 2048, 128]`** | **`0.621–0.649 ms` (`55.4 TF`)** | `0.706–0.725 ms` SDPA (`21.05 ms` Eager) | **`1.14×` SDPA · `33.92×` Eager** | **`+0.0 MB`** (`-1,284 MB`) |
+| **FlashAttention-2 Fwd Causal `[32, 1024, 64]`** | **`0.115 ms` (`37.4 TF`)** | `0.115 ms` PyTorch SDPA (`5.20 ms` Eager) | **`1.00×` SDPA · `45.31×` Eager** | **`+0.0 MB`** (`-321 MB`) |
+| **Split-K Tensor Core GEMM `[16×4096×11008]`** (decode MLP) | **`0.445 ms`** | `0.366 ms` cuBLAS | **`0.82×` cuBLAS** | **`+0.0 MB`** |
+| **Fused Tensor Core LoRA + SiLU (`4096×4096×64`)** | **`0.164 ms`** | `0.398 ms` PyTorch `F.silu(F.linear)` | **`2.43×` faster** | **`+0.0 MB`** |
 | **Tensor Core GEMM BF16 NN (`4096³`)** | **`2.396 ms` (`57.4 TF`)** | `2.331 ms` cuBLAS (`59.0 TF`) | **`97.3%` of cuBLAS** | **`+0.0 MB`** |
 | **SwiGLU BF16 (128-bit `AxisInfo` PTX)** | **`0.449 ms` (`224.2 GB/s`)** | `0.453 ms` Triton 3.8.0 | **`1.01×` vs Triton** | **`+0.0 MB`** |
 | **RMSNorm BF16 (128-bit `AxisInfo` PTX)** | **`0.293 ms` (`228.9 GB/s`)** | `3.243 ms` PyTorch (`0.287 ms` Triton) | **`11.06×` PyTorch · `0.98×` Triton** | **`+0.0 MB`** |
@@ -288,19 +290,19 @@ See [`docs/verification_model.md`](docs/verification_model.md) and [`SECURITY.md
 
 ---
 
-## Downloads & Standalone Artifacts (`v3.9.0`)
+## Downloads & Standalone Artifacts (`v4.0.0`)
 
-Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required), Homebrew CLI tarballs (`nytro` + `nytro-check` + `nytro-mcp`), the VS Code/Cursor `.vsix` extension, CycloneDX SBOM, and `SHA256SUMS.txt` are published on <a href="https://github.com/openlumeo/nytro/releases/tag/v3.9.0" target="_blank" rel="noopener noreferrer"><strong>GitHub Releases</strong></a> and <a href="https://pypi.org/project/nytro/" target="_blank" rel="noopener noreferrer"><strong>PyPI</strong></a> (OIDC Trusted Publishing + PEP 740 attestations):
+Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required), Homebrew CLI tarballs (`nytro` + `nytro-check` + `nytro-mcp`), the VS Code/Cursor `.vsix` extension, CycloneDX SBOM, and `SHA256SUMS.txt` are published on <a href="https://github.com/openlumeo/nytro/releases/tag/v4.0.0" target="_blank" rel="noopener noreferrer"><strong>GitHub Releases</strong></a> and <a href="https://pypi.org/project/nytro/" target="_blank" rel="noopener noreferrer"><strong>PyPI</strong></a> (OIDC Trusted Publishing + PEP 740 attestations):
 
 | Artifact | Platform | Link |
 |---|---|---|
-| Python Wheel (`.whl`) | macOS Apple Silicon (`arm64`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.9.0/nytro-3.9.0-py3-none-macosx_11_0_arm64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Python Wheel (`.whl`) | Linux `x86_64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.9.0/nytro-3.9.0-py3-none-manylinux_2_28_x86_64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Python Wheel (`.whl`) | Linux `ARM64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.9.0/nytro-3.9.0-py3-none-manylinux_2_28_aarch64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Homebrew CLI Tarballs (`.tar.gz`) | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v3.9.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
-| Standalone `nytro-check` | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v3.9.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
-| VS Code / Cursor Extension | `.vsix` (`nytro lsp`) | <a href="https://github.com/openlumeo/nytro/releases/download/v3.9.0/nytro-vscode-3.9.0.vsix" target="_blank" rel="noopener noreferrer">Download</a> |
-| Source Tarball &amp; Checksums | PEP 625 `.tar.gz` + `SHA256SUMS.txt` | <a href="https://github.com/openlumeo/nytro/releases/download/v3.9.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS</a> |
+| Python Wheel (`.whl`) | macOS Apple Silicon (`arm64`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.0.0/nytro-4.0.0-py3-none-macosx_11_0_arm64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Python Wheel (`.whl`) | Linux `x86_64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.0.0/nytro-4.0.0-py3-none-manylinux_2_28_x86_64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Python Wheel (`.whl`) | Linux `ARM64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.0.0/nytro-4.0.0-py3-none-manylinux_2_28_aarch64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Homebrew CLI Tarballs (`.tar.gz`) | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v4.0.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
+| Standalone `nytro-check` | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v4.0.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
+| VS Code / Cursor Extension | `.vsix` (`nytro lsp`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.0.0/nytro-vscode-4.0.0.vsix" target="_blank" rel="noopener noreferrer">Download</a> |
+| Source Tarball &amp; Checksums | PEP 625 `.tar.gz` + `SHA256SUMS.txt` | <a href="https://github.com/openlumeo/nytro/releases/download/v4.0.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS</a> |
 
 ---
 

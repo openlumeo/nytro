@@ -1,5 +1,22 @@
 # Changelog
 
+## `v4.0.0` (2026-12-30)
+- **GPU Phase 4A — Verified Tensor Core FlashAttention-2 Backward (`dQ, dK, dV`) + Forward LSE + 1-Line PyTorch Autograd (`crates/nytro-cli/src/codegen_cuda_flashattn_bwd.rs`, `codegen_cuda_flashattn.rs`, `python/nytro/flash_attn.py`, `benchmarks/test_v91_gpu_phase4_bwd_splitk_hopper_rocm.py`):**
+  - Added optional `lse: MutSlice2D[f32]` output (`m_i + log(max(l_i, eps))`) to verified Tensor Core FlashAttention-2 Forward (`_fa64`, `_fa128`, `_fa_fb`).
+  - Added 7 deterministic, zero-`atomicAdd`, zero-`NxN`-VRAM PTX 8.0 backward kernels (`_bwd_prep`, `_bwd_dq_{64,128}`, `_bwd_dkv_{64,128}`, `_bwd_dq_fb`, `_bwd_dkv_fb`, `24 KiB`/`48 KiB` static `.shared`, Phase 2 `LinearLayout`/`Alloc`/`Membar` proofs, strict proof-to-dispatch body matcher rejecting perturbed `dP + D_i`).
+  - Added 1-line PyTorch autograd drop-in `nytro.flash_attn.verified_flash_attention(q, k, v, is_causal=True, scale=None)`.
+  - **Live NVIDIA L4 (`sm_89`, CUDA 13.0, PyTorch 2.14.1, 10/10 aligned + non-multiple + arbitrary-`D=48` autograd parity shapes, 0 CPU fallbacks):**
+    - **FA2 Fwd+Bwd Full `[32, 1024, 64]`:** **`0.711 ms` (`42.3 TF`)** vs PyTorch SDPA `0.693 ms` (**`0.97×` SDPA**).
+    - **FA2 Fwd+Bwd Causal `[32, 2048, 128]`:** **`2.581–3.178 ms` (`37.8 TF`, `+64.2 MB` peak VRAM)** vs PyTorch SDPA `2.924 ms` (**`0.92×` SDPA**) and PyTorch Eager `53.718 ms` (`+2,592.0 MB`) -> **`20.81×` faster & `40.3×` less VRAM** with 100% deterministic zero-atomic gradients.
+- **GPU Phase 4B — Deterministic Split-K Tensor Core GEMM (`crates/nytro-cli/src/codegen_cuda_tensorcore.rs`, `codegen_cuda.rs`):**
+  - Added `{fname}_splitk` (`BM=128, BN=64, BK=64`, `ctaid.y` K-partition into reusable FP32 device workspace) + deterministic sequential `{fname}_splitk_red` with fused Bias + `ReLU`/`SiLU` epilogue and adaptive SM-occupancy dispatch (`127` regs, `0 B` spills).
+  - **Live NVIDIA L4:** `[16×4096×11008]` decode MLP **`0.445 ms` (`0.82×` cuBLAS)**; exact parity across aligned, tall-K, and non-multiple shapes (`0` CPU fallbacks).
+- **GPU Phase 4C — Verified Hopper `sm_90a` WGMMA + `mbarrier` + Bulk Async Copy PTX Generator (`crates/nytro-cli/src/codegen_cuda_hopper.rs`, `codegen_cuda.rs`, `lib.rs`):**
+  - Emits companion `<module>.sm90a.ptx` (`.version 8.0 / .target sm_90a`) using `wgmma.mma_async.sync.aligned.m64n64k16.f32.{bf16.bf16|f16.f16}`, `mbarrier.init/arrive.expect_tx/try_wait.parity`, and `cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes` with Phase 2 GF(2) 128B swizzle witnesses, runtime-gated on `cc_major >= 9` (`cuDeviceGetAttribute`).
+  - **Assembled live via `ptxas -v -arch=sm_90a` (CUDA 13.0):** 0 errors, `58` regs, `0 B` stack, `0 B` spills, `32784 B` SMEM (awaiting live H100/H200 runtime timing).
+- **GPU Phase 4D — Zero-SDK AMD ROCm / HIP Backend (`--backend rocm`) (`crates/nytro-cli/src/codegen_rocm.rs`, `codegen_c_abi3.rs`, `lib.rs`, `python/nytro/__init__.py`):**
+  - Added `--backend rocm` (`@verified(backend="rocm")`, `nytro.rocm_info(fn)`) emitting strictly 7-bit ASCII `<module>.hip` with CDNA2/CDNA3 MFMA Matrix Core GEMM (`__builtin_amdgcn_mfma_f32_16x16x16{bf16_1k|f16}`), 64-lane wavefront `__shfl_xor` RMSNorm/Softmax, and 1D `prange` kernels, dynamically loading `libamdhip64.so` + `libhiprtc.so` via `<dlfcn.h>` with transparent verified C11 CPU fallback on non-AMD hosts.
+
 ## `v3.9.0` (2026-12-30)
 - **GPU Phase 3.5 — Verified Tensor Core FlashAttention-2 Forward, `BK=64` NT GEMM & Fused Activation Epilogues (`crates/nytro-cli/src/codegen_cuda_flashattn.rs`, `codegen_cuda_tensorcore.rs`, `benchmarks/test_v90_gpu_phase35_bk64_flashattn.py`):**
   - Added formally verified 3D BF16/F16 **Tensor Core FlashAttention-2 Forward** (`mma.sync.aligned.m16n8k16` QK^T + warp-online softmax in registers + zero-SMEM in-register `S -> P -> A` pack + `ldmatrix.x4.trans` PV), supporting **Causal & Bidirectional/Full**, **MHA & GQA** (`RULE DIV_BOUND`), specialized `_fa64` (`24 KiB` SMEM, Q preloaded in warp registers) & `_fa128` (`48 KiB` SMEM), reverse-Q causal wave balancing, unmasked interior fast path, and `_fa_fb` arbitrary-`D` warp GPU fallback.
