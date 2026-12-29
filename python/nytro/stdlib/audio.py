@@ -4444,7 +4444,287 @@ def get_pcm16_le_u8_to_f32() -> Any:
     return stdlib_pcm16_le_u8_to_f32
 
 
+@lru_cache(maxsize=1)
+def get_pcm16_trim_preemphasis_rms_clamp_f32() -> Any:
+    """Single-pass fused verified Voice Ingress kernel (decode + trim + preemphasis + RMS + clamp).
+
+    Performs front+back early-exit silence trimming directly on signed little-endian
+    PCM16 byte pairs (`i16 / 32768.0`, strict `abs(x) > threshold`), then executes a
+    single fused pass over `[start, end)` applying first-order preemphasis
+    (`y[0] = x[start]`, `y[k] = x[start + k] - coeff * x[start + k - 1]`),
+    `f64`-accumulated sum-of-squares RMS over the preemphasized trimmed signal,
+    and gain scaling + hard clamp to `[-limit, limit]` into `out[0..span]`.
+
+    `out_stats` (length >= 3) receives `[rms_sumsq_f64, start, end]` where `end` is
+    exclusive (`span = end - start`), matching `silence_trim_bounds_f32`.
+    If all samples are silent, stores `0.0, 0.0, 0.0` in `out_stats` and returns `0`.
+    """
+
+    @verified
+    def stdlib_pcm16_trim_preemphasis_rms_clamp_f32(
+        pcm_bytes: Slice[u8],
+        threshold: f32,
+        coeff: f32,
+        gain: f32,
+        limit: f32,
+        out: MutSlice[f32],
+        out_stats: MutSlice[f64],
+    ) -> i64:
+        requires(len(pcm_bytes) >= 2)
+        requires(len(pcm_bytes) <= 100000000)
+        requires(len(out) >= 1)
+        requires(len(out) <= 50000000)
+        requires(len(out_stats) >= 3)
+        requires(finite(threshold))
+        requires(threshold >= 0.0)
+        requires(finite(coeff))
+        requires(finite(gain))
+        requires(finite(limit))
+        requires(limit >= 0.0)
+        ensures(result >= 0)
+        ensures(result <= len(out))
+        n_bytes: i64 = len(pcm_bytes)
+        n_samples: i64 = n_bytes // 2
+        out_len: i64 = len(out)
+        scale: f32 = f32(1.0 / 32768.0)
+
+        # Front early-exit silence scan on decoded LE PCM16 byte pairs
+        first: i64 = n_samples
+        for i in range(0, n_samples):
+            j: i64 = i * 2
+            if j + 1 < n_bytes:
+                lo: i64 = i64(pcm_bytes[j])
+                hi: i64 = i64(pcm_bytes[j + 1])
+                s: i64 = lo | (hi << 8)
+                if s >= 32768:
+                    s = s - 65536
+                v: f32 = f32(s) * scale
+                if v < 0.0:
+                    v = -v
+                if v > threshold:
+                    first = i
+                    break
+
+        if first >= n_samples:
+            out_stats[0] = 0.0
+            out_stats[1] = 0.0
+            out_stats[2] = 0.0
+            return 0
+
+        # Back early-exit silence scan on decoded LE PCM16 byte pairs
+        last: i64 = first + 1
+        for k in range(0, n_samples):
+            idx: i64 = n_samples - 1 - k
+            if idx <= first:
+                break
+            j: i64 = idx * 2
+            if j >= 0 and j + 1 < n_bytes:
+                lo: i64 = i64(pcm_bytes[j])
+                hi: i64 = i64(pcm_bytes[j + 1])
+                s: i64 = lo | (hi << 8)
+                if s >= 32768:
+                    s = s - 65536
+                v: f32 = f32(s) * scale
+                if v < 0.0:
+                    v = -v
+                if v > threshold:
+                    last = idx + 1
+                    break
+
+        span: i64 = last - first
+        if span <= 0:
+            out_stats[0] = 0.0
+            out_stats[1] = 0.0
+            out_stats[2] = 0.0
+            return 0
+        if span > out_len:
+            span = out_len
+
+        # Single-pass fused decode + preemphasis + f64 sumsq RMS + gain/clamp
+        neg_limit: f32 = -limit
+        acc: f64 = 0.0
+        prev: f32 = f32(0.0)
+        for k in range(0, span):
+            idx: i64 = first + k
+            j: i64 = idx * 2
+            if idx >= 0 and idx < n_samples and j >= 0 and j + 1 < n_bytes and k < out_len:
+                lo: i64 = i64(pcm_bytes[j])
+                hi: i64 = i64(pcm_bytes[j + 1])
+                s: i64 = lo | (hi << 8)
+                if s >= 32768:
+                    s = s - 65536
+                x: f32 = f32(s) * scale
+                y: f32 = x
+                if k > 0:
+                    y = x - coeff * prev
+                prev = x
+                yd: f64 = f64(y)
+                acc = acc + yd * yd
+                cv: f32 = y * gain
+                if cv < neg_limit:
+                    cv = neg_limit
+                if cv > limit:
+                    cv = limit
+                out[k] = cv
+
+        out_stats[0] = acc
+        out_stats[1] = f64(first)
+        out_stats[2] = f64(first + span)
+        return span
+
+    return stdlib_pcm16_trim_preemphasis_rms_clamp_f32
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_trim_preemphasis_f32() -> Any:
+    """Verified parallel helper: silence-trim LE PCM16 bytes + preemphasis into `out[0..span]`.
+
+    Performs front+back early-exit silence trimming directly on signed little-endian
+    PCM16 byte pairs (`i16 / 32768.0`, strict `abs(x) > threshold`), then runs a
+    race-free `prange(0, span)` loop writing only `out[k] = x[first + k] - coeff * x[first + k - 1]`
+    (`out[0] = x[first]`) with direct neighbor byte-pair decoding (no loop-carried dependency).
+
+    `out_bounds` (length >= 2) receives `[start, end]` with exclusive `end`.
+    """
+
+    @verified
+    def stdlib_pcm16_trim_preemphasis_f32(
+        pcm_bytes: Slice[u8],
+        threshold: f32,
+        coeff: f32,
+        out: MutSlice[f32],
+        out_bounds: MutSlice[i64],
+    ) -> i64:
+        requires(len(pcm_bytes) >= 2)
+        requires(len(pcm_bytes) <= 100000000)
+        requires(len(out) >= 1)
+        requires(len(out) <= 50000000)
+        requires(len(out_bounds) >= 2)
+        requires(finite(threshold))
+        requires(threshold >= 0.0)
+        requires(finite(coeff))
+        ensures(result >= 0)
+        ensures(result <= len(out))
+        n_bytes: i64 = len(pcm_bytes)
+        n_samples: i64 = n_bytes // 2
+        out_len: i64 = len(out)
+        scale: f32 = f32(1.0 / 32768.0)
+
+        # Front early-exit silence scan on decoded LE PCM16 byte pairs
+        first: i64 = n_samples
+        for i in range(0, n_samples):
+            j: i64 = i * 2
+            if j + 1 < n_bytes:
+                lo: i64 = i64(pcm_bytes[j])
+                hi: i64 = i64(pcm_bytes[j + 1])
+                s: i64 = lo | (hi << 8)
+                if s >= 32768:
+                    s = s - 65536
+                v: f32 = f32(s) * scale
+                if v < f32(0.0):
+                    v = f32(0.0) - v
+                if v > threshold:
+                    first = i
+                    break
+
+        if first >= n_samples:
+            out_bounds[0] = 0
+            out_bounds[1] = 0
+            return 0
+
+        # Back early-exit silence scan on decoded LE PCM16 byte pairs
+        last: i64 = first + 1
+        for k in range(0, n_samples):
+            idx: i64 = n_samples - 1 - k
+            if idx <= first:
+                break
+            j: i64 = idx * 2
+            if j >= 0 and j + 1 < n_bytes:
+                lo: i64 = i64(pcm_bytes[j])
+                hi: i64 = i64(pcm_bytes[j + 1])
+                s: i64 = lo | (hi << 8)
+                if s >= 32768:
+                    s = s - 65536
+                v: f32 = f32(s) * scale
+                if v < f32(0.0):
+                    v = f32(0.0) - v
+                if v > threshold:
+                    last = idx + 1
+                    break
+
+        span: i64 = last - first
+        if span <= 0:
+            out_bounds[0] = 0
+            out_bounds[1] = 0
+            return 0
+        if span > out_len:
+            span = out_len
+
+        # Parallel race-free decode + preemphasis (direct neighbor read, injective out[k])
+        for k in prange(0, span):
+            p_idx: i64 = first + k
+            p_j: i64 = p_idx * 2
+            if p_idx >= 0 and p_idx < n_samples and p_j >= 0 and p_j + 1 < n_bytes and k < out_len:
+                p_lo: i64 = i64(pcm_bytes[p_j])
+                p_hi: i64 = i64(pcm_bytes[p_j + 1])
+                p_s: i64 = p_lo | (p_hi << 8)
+                if p_s >= 32768:
+                    p_s = p_s - 65536
+                xk: f32 = f32(p_s) * scale
+                y: f32 = xk
+                if k > 0:
+                    jp: i64 = p_j - 2
+                    if jp >= 0 and jp + 1 < n_bytes:
+                        lop: i64 = i64(pcm_bytes[jp])
+                        hip: i64 = i64(pcm_bytes[jp + 1])
+                        sp: i64 = lop | (hip << 8)
+                        if sp >= 32768:
+                            sp = sp - 65536
+                        xp: f32 = f32(sp) * scale
+                        y = xk - coeff * xp
+                out[k] = y
+
+        out_bounds[0] = first
+        out_bounds[1] = first + span
+        return span
+
+    return stdlib_pcm16_trim_preemphasis_f32
+
+
+@lru_cache(maxsize=1)
+def get_pcm_clamp_inplace_f32() -> Any:
+    """Verified alias-free in-place `prange` gain scale + hard limiter into `[-limit, limit]`."""
+
+    @verified
+    def stdlib_pcm_clamp_inplace_f32(
+        buf: MutSlice[f32],
+        gain: f32,
+        limit: f32,
+    ) -> i64:
+        requires(len(buf) >= 1)
+        requires(len(buf) <= 50000000)
+        requires(finite(gain))
+        requires(finite(limit))
+        requires(limit >= 0.0)
+        ensures(result >= 0)
+        n: i64 = len(buf)
+        neg_limit: f32 = f32(0.0) - limit
+        for i in prange(0, n):
+            v: f32 = buf[i] * gain
+            if v < neg_limit:
+                v = neg_limit
+            if v > limit:
+                v = limit
+            buf[i] = v
+        return n
+
+    return stdlib_pcm_clamp_inplace_f32
+
+
 _PCM16_TO_F32_FN: Any = None
+_PCM16_TRIM_PREEMPH_FN: Any = None
+_RMS_SUMSQ_FN: Any = None
+_PCM_CLAMP_INPLACE_FN: Any = None
 _KALDI_FBANK_FN: Any = None
 _LFR_CMVN_FN: Any = None
 
@@ -5050,6 +5330,148 @@ def pcm16_bytes_to_f32(pcm_bytes: Any) -> Any:
     return list(out_py)
 
 
+def pcm16_trim_preemphasis_rms_clamp_f32(
+    pcm_bytes: Any,
+    threshold: float = 0.01,
+    coeff: float = 0.97,
+    gain: float = 1.0,
+    limit: float = 1.0,
+    out: Any = None,
+) -> PyTuple[Any, float, int, int]:
+    """Single-pass fused Voice Ingress: PCM16 decode + silence trim + preemphasis + RMS + clamp.
+
+    Returns `(trimmed_audio, rms_energy, start, end)` where:
+      - `trimmed_audio` is a zero-copy view `out[:span]` when `out` is provided
+        (or a newly allocated `f32` array/list slice of length `span`),
+      - `rms_energy` is `sqrt(sum(y[k]^2) / span)` over the preemphasized trimmed signal
+        using an `f64` accumulator (`0.0` if all silent),
+      - `(start, end)` are sample indices with exclusive `end` (`span = end - start`),
+        matching `silence_trim_bounds_f32` (`(0, 0)` if empty or all silent).
+    """
+    global _PCM16_TRIM_PREEMPH_FN, _RMS_SUMSQ_FN, _PCM_CLAMP_INPLACE_FN
+    thr = _check_finite_f32(threshold, "threshold", nonneg=True)
+    c = _check_finite_f32(coeff, "coeff")
+    g = _check_finite_f32(gain, "gain")
+    lim = _check_finite_f32(limit, "limit", nonneg=True)
+
+    if np is not None:
+        if out is not None:
+            if not (
+                isinstance(out, np.ndarray)
+                and out.dtype == np.float32
+                and out.ndim == 1
+                and out.flags.c_contiguous
+                and out.flags.writeable
+            ):
+                raise ValueError("out must be a writable contiguous 1D float32 numpy.ndarray")
+        if isinstance(pcm_bytes, (bytes, bytearray)):
+            n_bytes = len(pcm_bytes)
+            if n_bytes == 0:
+                empty = out[:0] if out is not None else np.empty(0, dtype=np.float32)
+                return empty, 0.0, 0, 0
+            if (n_bytes & 1) != 0:
+                raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+            buf: Any = pcm_bytes
+        elif isinstance(pcm_bytes, memoryview):
+            mv = pcm_bytes.cast("B") if pcm_bytes.c_contiguous else memoryview(pcm_bytes.tobytes())
+            n_bytes = len(mv)
+            if n_bytes == 0:
+                empty = out[:0] if out is not None else np.empty(0, dtype=np.float32)
+                return empty, 0.0, 0, 0
+            if (n_bytes & 1) != 0:
+                raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+            buf = mv
+        else:
+            buf = _as_contig_1d_u8(pcm_bytes)
+            n_bytes = int(buf.size)
+            if n_bytes == 0:
+                empty = out[:0] if out is not None else np.empty(0, dtype=np.float32)
+                return empty, 0.0, 0, 0
+            if (n_bytes & 1) != 0:
+                raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+
+        n_samples = n_bytes >> 1
+        if out is None:
+            out_arr = np.empty(n_samples, dtype=np.float32)
+        else:
+            if int(out.size) < n_samples:
+                raise ValueError(f"out length must be >= {n_samples}, got {out.size}")
+            out_arr = out
+
+        out_bounds = np.empty(2, dtype=np.int64)
+        tp_fn = _PCM16_TRIM_PREEMPH_FN
+        if tp_fn is None:
+            tp_fn = get_pcm16_trim_preemphasis_f32()
+            _PCM16_TRIM_PREEMPH_FN = tp_fn
+        span = int(tp_fn(buf, thr, c, out_arr, out_bounds))
+        if span <= 0:
+            return out_arr[:0], 0.0, 0, 0
+        start = int(out_bounds[0])
+        end = int(out_bounds[1])
+        trimmed = out_arr[:span]
+
+        rms_fn = _RMS_SUMSQ_FN
+        if rms_fn is None:
+            rms_fn = get_rms_sumsq_f32()
+            _RMS_SUMSQ_FN = rms_fn
+        sumsq = float(rms_fn(trimmed))
+        rms = math.sqrt(sumsq / float(span))
+
+        if g != 1.0 or lim < (1.0 + abs(c)):
+            clamp_fn = _PCM_CLAMP_INPLACE_FN
+            if clamp_fn is None:
+                clamp_fn = get_pcm_clamp_inplace_f32()
+                _PCM_CLAMP_INPLACE_FN = clamp_fn
+            clamp_fn(trimmed, g, lim)
+        return trimmed, rms, start, end
+
+    if isinstance(pcm_bytes, (bytes, bytearray)):
+        raw_u8: Any = pcm_bytes
+        n_bytes = len(pcm_bytes)
+    elif isinstance(pcm_bytes, memoryview):
+        raw_u8 = pcm_bytes.cast("B") if pcm_bytes.c_contiguous else memoryview(pcm_bytes.tobytes())
+        n_bytes = len(raw_u8)
+    else:
+        raw_u8 = array("B", (int(b) for b in pcm_bytes))
+        n_bytes = len(raw_u8)
+    if n_bytes == 0:
+        return [], 0.0, 0, 0
+    if (n_bytes & 1) != 0:
+        raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+    n_samples = n_bytes >> 1
+    out_py = array("f", [0.0]) * n_samples if out is None else out
+    if len(out_py) < n_samples:
+        raise ValueError(f"out length must be >= {n_samples}, got {len(out_py)}")
+    out_bounds_py = array("q", [0, 0])
+    tp_fn = _PCM16_TRIM_PREEMPH_FN
+    if tp_fn is None:
+        tp_fn = get_pcm16_trim_preemphasis_f32()
+        _PCM16_TRIM_PREEMPH_FN = tp_fn
+    span = int(tp_fn(raw_u8, thr, c, out_py, out_bounds_py))
+    if span <= 0:
+        return out_py[:0] if out is not None else [], 0.0, 0, 0
+    start = int(out_bounds_py[0])
+    end = int(out_bounds_py[1])
+    trimmed_py = out_py[:span]
+
+    rms_fn = _RMS_SUMSQ_FN
+    if rms_fn is None:
+        rms_fn = get_rms_sumsq_f32()
+        _RMS_SUMSQ_FN = rms_fn
+    sumsq = float(rms_fn(trimmed_py))
+    rms = math.sqrt(sumsq / float(span))
+
+    if g != 1.0 or lim < (1.0 + abs(c)):
+        clamp_fn = _PCM_CLAMP_INPLACE_FN
+        if clamp_fn is None:
+            clamp_fn = get_pcm_clamp_inplace_f32()
+            _PCM_CLAMP_INPLACE_FN = clamp_fn
+        clamp_fn(trimmed_py, g, lim)
+        if out is not None:
+            out_py[:span] = trimmed_py
+    return (out_py[:span] if out is not None else list(trimmed_py)), rms, start, end
+
+
 def kaldi_fbank_f32(
     wav: Any,
     sample_rate: int = 16000,
@@ -5247,6 +5669,941 @@ def lfr_cmvn_f32(
     return out
 
 
+# ---------------------------------------------------------------------------
+# Audio DSP v3.5: Fused Whisper Mel Ingress & Fused Kaldi FBank + LFR + CMVN
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_decode_resample_f32() -> Any:
+    """Single-pass fused LE PCM16 byte decode (`i16 / 32768.0`) + linear resample into `out`.
+
+    Decodes signed little-endian 16-bit PCM bytes directly into the resampled `f32`
+    destination buffer (`out`) in ONE `prange` pass with zero intermediate PCM `f32` array.
+    When `len(out) == len(pcm_bytes) // 2` (`src_sr == dst_sr`), performs a direct decode copy.
+    """
+
+    @verified
+    def stdlib_pcm16_decode_resample_f32(
+        pcm_bytes: Slice[u8],
+        out: MutSlice[f32],
+    ) -> i64:
+        requires(len(pcm_bytes) >= 2)
+        requires(len(pcm_bytes) <= 100000000)
+        requires(len(out) >= 1)
+        requires(len(out) <= 50000000)
+        ensures(result >= 1)
+        n_bytes: i64 = len(pcm_bytes)
+        n_src: i64 = n_bytes // 2
+        n_out: i64 = len(out)
+        scale_pcm: f32 = f32(1.0 / 32768.0)
+        if n_src <= 1:
+            lo0: i64 = i64(pcm_bytes[0])
+            hi0: i64 = i64(pcm_bytes[1])
+            s0: i64 = lo0 | (hi0 << 8)
+            if s0 >= 32768:
+                s0 = s0 - 65536
+            v0: f32 = f32(s0) * scale_pcm
+            for i in prange(0, n_out):
+                out[i] = v0
+            return n_out
+        if n_out == n_src:
+            for i in prange(0, n_out):
+                j: i64 = i * 2
+                if j >= 0 and j + 1 < n_bytes:
+                    lo: i64 = i64(pcm_bytes[j])
+                    hi: i64 = i64(pcm_bytes[j + 1])
+                    s: i64 = lo | (hi << 8)
+                    if s >= 32768:
+                        s = s - 65536
+                    out[i] = f32(s) * scale_pcm
+                else:
+                    out[i] = f32(0.0)
+            return n_out
+        if n_out <= 1:
+            lo1: i64 = i64(pcm_bytes[0])
+            hi1: i64 = i64(pcm_bytes[1])
+            s1: i64 = lo1 | (hi1 << 8)
+            if s1 >= 32768:
+                s1 = s1 - 65536
+            out[0] = f32(s1) * scale_pcm
+            return n_out
+        last: i64 = n_src - 1
+        denom: i64 = n_out - 1
+        step: f64 = f64(last) / f64(denom)
+        for i in prange(0, n_out):
+            pos: f64 = f64(i) * step
+            lo_idx: i64 = i64(pos)
+            if lo_idx < 0:
+                lo_idx = 0
+            if lo_idx >= last:
+                lo_idx = last - 1
+            hi_idx: i64 = lo_idx + 1
+            frac: f64 = pos - f64(lo_idx)
+            if frac < 0.0:
+                frac = 0.0
+            if frac > 1.0:
+                frac = 1.0
+            j_lo: i64 = lo_idx * 2
+            j_hi: i64 = hi_idx * 2
+            a: f64 = 0.0
+            b: f64 = 0.0
+            if j_lo >= 0 and j_lo + 1 < n_bytes:
+                la: i64 = i64(pcm_bytes[j_lo])
+                ha: i64 = i64(pcm_bytes[j_lo + 1])
+                sa: i64 = la | (ha << 8)
+                if sa >= 32768:
+                    sa = sa - 65536
+                a = f64(f32(sa) * scale_pcm)
+            if j_hi >= 0 and j_hi + 1 < n_bytes:
+                lb: i64 = i64(pcm_bytes[j_hi])
+                hb: i64 = i64(pcm_bytes[j_hi + 1])
+                sb: i64 = lb | (hb << 8)
+                if sb >= 32768:
+                    sb = sb - 65536
+                b = f64(f32(sb) * scale_pcm)
+            out[i] = f32(a + frac * (b - a))
+        return n_out
+
+    return stdlib_pcm16_decode_resample_f32
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_resample_whisper_mel_pad_f32() -> Any:
+    """Fused sparse Mel projection + `log10` floor + Whisper dynamic-range clamp + norm + pad.
+
+    Exact Whisper / Qwen2-Audio / Qwen3-Omni formula over `f in [0, valid_frames)`:
+      1. `mel[m, f] = sum_{b=b_lo[m]}^{b_hi[m]-1} power[f, b] * mel_fb_t[m, b]`
+      2. `x[m, f] = log(max(mel[m, f], log_floor)) * log_scale` (`log_scale = log10(e)`)
+      3. `max_x = max_{m, f < valid_frames} x[m, f]`
+      4. `out_mel[m, f] = (max(x[m, f], max_x - 8.0) + 4.0) / 4.0`
+      5. `out_mel[m, f] = 0.0` for `f in [valid_frames, cols(out_mel))`
+
+    Writes transposed `[n_mels, n_frames_pad]` directly into `out_mel` and returns `valid_frames`.
+    """
+
+    @verified
+    def stdlib_pcm16_resample_whisper_mel_pad_f32(
+        power: Slice2D[f32],
+        mel_fb_t: Slice2D[f32],
+        log_floor: f32,
+        log_scale: f32,
+        valid_frames: i64,
+        out_mel: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(power) >= 1)
+        requires(rows(power) <= 1000000)
+        requires(cols(power) >= 1)
+        requires(cols(power) <= 4096)
+        requires(rows(mel_fb_t) >= 1)
+        requires(rows(mel_fb_t) <= 2048)
+        requires(cols(mel_fb_t) == cols(power))
+        requires(rows(out_mel) == rows(mel_fb_t))
+        requires(cols(out_mel) >= 1)
+        requires(cols(out_mel) <= 1000000)
+        requires(valid_frames >= 1)
+        requires(valid_frames <= rows(power))
+        requires(valid_frames <= cols(out_mel))
+        requires(finite(power))
+        requires(finite(mel_fb_t))
+        requires(finite(log_floor))
+        requires(log_floor > 0.0)
+        requires(finite(log_scale))
+        ensures(result >= 1)
+        n_bins: i64 = cols(power)
+        n_mels: i64 = rows(mel_fb_t)
+        n_pad: i64 = cols(out_mel)
+        log_floor_val: f32 = log(log_floor) * log_scale
+        zero_f: f32 = f32(0.0)
+        clamp_span: f32 = f32(8.0)
+        bias: f32 = f32(4.0)
+        inv_scale: f32 = f32(0.25)
+
+        # Precompute exact nonzero [b_lo[m], b_hi[m]) support per mel filter once
+        b_lo: LocalArray[i32, 2048] = local_array(i32, 2048)
+        b_hi: LocalArray[i32, 2048] = local_array(i32, 2048)
+        for m in range(0, n_mels):
+            lo: i64 = n_bins
+            hi: i64 = 0
+            for b in range(0, n_bins):
+                if mel_fb_t[m, b] != zero_f:
+                    if b < lo:
+                        lo = b
+                    hi = b + 1
+            if lo >= hi:
+                lo = 0
+                hi = 0
+            b_lo[m] = i32(lo)
+            b_hi[m] = i32(hi)
+
+        # Pass 1: sparse Mel projection + log10 floor, transposed into [n_mels, n_pad]
+        for m in prange(0, n_mels):
+            lo_m: i64 = i64(b_lo[m])
+            hi_m: i64 = i64(b_hi[m])
+            for f in range(0, valid_frames):
+                acc: f32 = zero_f
+                if lo_m >= 0 and hi_m <= n_bins and lo_m < hi_m:
+                    for b in range(lo_m, hi_m):
+                        acc = acc + power[f, b] * mel_fb_t[m, b]
+                if acc > 0.0:
+                    if acc > log_floor:
+                        out_mel[m, f] = log(acc) * log_scale
+                    else:
+                        out_mel[m, f] = log_floor_val
+                else:
+                    out_mel[m, f] = log_floor_val
+
+        # Pass 2: global max over valid [n_mels, valid_frames) region
+        max_x: f32 = log_floor_val
+        for m in range(0, n_mels):
+            for f in range(0, valid_frames):
+                v: f32 = out_mel[m, f]
+                if v > max_x:
+                    max_x = v
+
+        # Pass 3: inline Whisper dynamic-range clamp + norm + trailing zero pad (avoids 2nd prange wakeup)
+        min_x: f32 = max_x - clamp_span
+        for m in range(0, n_mels):
+            for f in range(0, valid_frames):
+                vx: f32 = out_mel[m, f]
+                if vx < min_x:
+                    vx = min_x
+                out_mel[m, f] = (vx + bias) * inv_scale
+            for f in range(valid_frames, n_pad):
+                out_mel[m, f] = zero_f
+        return valid_frames
+
+    return stdlib_pcm16_resample_whisper_mel_pad_f32
+
+
+@lru_cache(maxsize=1)
+def get_kaldi_fbank_lfr_cmvn_f32() -> Any:
+    """Single-pass fused Kaldi FBank + LFR frame stacking + affine CMVN (`[T_lfr, lfr_m * n_mels]`).
+
+    Zero `(T_frames, n_mels)` intermediate allocation: for each output LFR row `i`,
+    computes only the `lfr_m` strided frames needed directly from `samples`, applies
+    Kaldi framing + DC removal + preemphasis + window + Radix-2 FFT + power + sparse
+    HTK Mel projection + `ln(max(mel, energy_floor))`, and writes the CMVN-normalized
+    result directly to `out[i, k * n_mels + m]`:
+      - `cmvn_mode == 1`: `(x - cmvn_shift) * cmvn_istd` (standard Kaldi / FireRedASR2)
+      - `cmvn_mode == 2`: `(x + cmvn_shift) * cmvn_istd` (FunASR `am.mvn` convention)
+      - `cmvn_mode == 0`: no CMVN (`x`)
+    """
+
+    @verified
+    def stdlib_kaldi_fbank_lfr_cmvn_f32(
+        samples: Slice[f32],
+        window: Slice[f64],
+        cos_tw: Slice[f64],
+        sin_tw: Slice[f64],
+        mel_fb_t: Slice2D[f64],
+        cmvn_shift: Slice[f32],
+        cmvn_istd: Slice[f32],
+        frame_shift: i64,
+        total_frames: i64,
+        lfr_offset: i64,
+        lfr_m: i64,
+        lfr_n: i64,
+        cmvn_mode: i64,
+        log2_h: i64,
+        preemph: f64,
+        remove_dc: i64,
+        snip_edges: i64,
+        energy_floor: f64,
+        work_re: MutSlice2D[f64],
+        work_im: MutSlice2D[f64],
+        out: MutSlice2D[f32],
+    ) -> i64:
+        requires(len(samples) >= 1)
+        requires(len(samples) <= 50000000)
+        requires(len(window) >= 1)
+        requires(len(window) <= 4096)
+        requires(len(cos_tw) >= 16)
+        requires(len(cos_tw) <= 4096)
+        requires(len(sin_tw) == len(cos_tw))
+        requires(len(window) <= len(cos_tw))
+        requires(rows(mel_fb_t) >= 1)
+        requires(rows(mel_fb_t) <= 2048)
+        requires(cols(mel_fb_t) >= 9)
+        requires(cols(mel_fb_t) <= 2049)
+        requires(len(cmvn_shift) >= 1)
+        requires(len(cmvn_shift) <= 262144)
+        requires(len(cmvn_istd) >= 1)
+        requires(len(cmvn_istd) <= 262144)
+        requires(frame_shift >= 1)
+        requires(frame_shift <= 65536)
+        requires(total_frames >= 1)
+        requires(total_frames <= 10000000)
+        requires(lfr_offset >= 0)
+        requires(lfr_offset <= 10000000)
+        requires(lfr_m >= 1)
+        requires(lfr_m <= 64)
+        requires(lfr_n >= 1)
+        requires(lfr_n <= 64)
+        requires(log2_h >= 3)
+        requires(log2_h <= 11)
+        requires(energy_floor > 0.0)
+        requires(rows(work_re) >= 1)
+        requires(rows(work_re) <= 1000000)
+        requires(cols(work_re) == cols(mel_fb_t))
+        requires(rows(work_im) == rows(work_re))
+        requires(cols(work_im) == cols(mel_fb_t) - 1)
+        requires(rows(out) == rows(work_re))
+        requires(cols(out) >= 1)
+        requires(cols(out) <= 262144)
+        requires(finite(samples))
+        requires(finite(window))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        requires(finite(mel_fb_t))
+        requires(finite(cmvn_shift))
+        requires(finite(cmvn_istd))
+        requires(finite(preemph))
+        requires(finite(energy_floor))
+        ensures(result >= 1)
+        n_sig: i64 = len(samples)
+        frame_len: i64 = len(window)
+        padded_n: i64 = len(cos_tw)
+        n_bins: i64 = cols(mel_fb_t)
+        h: i64 = n_bins - 1
+        n_mels: i64 = rows(mel_fb_t)
+        t_chunk: i64 = rows(work_re)
+        out_dim: i64 = cols(out)
+        n_shift: i64 = len(cmvn_shift)
+        n_istd: i64 = len(cmvn_istd)
+        left_pad: i64 = (lfr_m - 1) // 2
+        log_floor_val: f32 = f32(log(energy_floor))
+        zero_d: f64 = 0.0
+        half_d: f64 = 0.5
+        brev: LocalArray[i32, 2048] = local_array(i32, 2048)
+        shift: i64 = 11 - log2_h
+        for k in range(0, h):
+            r: i64 = bitrev(k, 11) >> shift
+            if r < 0:
+                r = 0
+            if r >= h:
+                r = h - 1
+            brev[k] = i32(r)
+        b_lo: LocalArray[i32, 2048] = local_array(i32, 2048)
+        b_hi: LocalArray[i32, 2048] = local_array(i32, 2048)
+        for m in range(0, n_mels):
+            lo: i64 = n_bins
+            hi: i64 = 0
+            for b in range(0, n_bins):
+                if mel_fb_t[m, b] != zero_d:
+                    if b < lo:
+                        lo = b
+                    hi = b + 1
+            if lo >= hi:
+                lo = 0
+                hi = 0
+            b_lo[m] = i32(lo)
+            b_hi[m] = i32(hi)
+        n_quads: i64 = h >> 2
+        half_h: i64 = h >> 1
+        frame_pairs: i64 = frame_len >> 1
+        half_shift: i64 = frame_shift >> 1
+        half_flen: i64 = frame_len >> 1
+        per_sig: i64 = 2 * n_sig
+        for i in prange(0, t_chunk):
+            base_t: i64 = (lfr_offset + i) * lfr_n - left_pad
+            prev_f_idx: i64 = -1
+            for slot in range(0, lfr_m):
+                f_idx: i64 = base_t + slot
+                if f_idx < 0:
+                    f_idx = 0
+                if f_idx >= total_frames:
+                    f_idx = total_frames - 1
+                need_compute: i64 = 1
+                if slot > 0 and f_idx == prev_f_idx:
+                    need_compute = 0
+                prev_f_idx = f_idx
+                if need_compute != 0:
+                    f_start: i64 = f_idx * frame_shift
+                    if snip_edges == 0:
+                        f_start = f_start + half_shift - half_flen
+                    done_load: i64 = 0
+                    if f_start >= 0:
+                        if f_start + frame_len <= n_sig:
+                            mean_d: f64 = zero_d
+                            if remove_dc != 0:
+                                sum_dc: f64 = 0.0
+                                for k in range(0, frame_len):
+                                    sum_dc = sum_dc + f64(samples[f_start + k])
+                                mean_d = sum_dc / f64(frame_len)
+                            prev_x: f64 = f64(samples[f_start]) - mean_d
+                            for k in range(0, frame_pairs):
+                                rev: i64 = i64(brev[k])
+                                j_e: i64 = k * 2
+                                j_o: i64 = j_e + 1
+                                if rev >= 0 and rev < h and j_o < frame_len:
+                                    xe: f64 = f64(samples[f_start + j_e]) - mean_d
+                                    xo: f64 = f64(samples[f_start + j_o]) - mean_d
+                                    work_re[i, rev] = (xe - preemph * prev_x) * window[j_e]
+                                    work_im[i, rev] = (xo - preemph * xe) * window[j_o]
+                                    prev_x = xo
+                            k_zero: i64 = frame_pairs
+                            if frame_pairs * 2 < frame_len:
+                                if frame_pairs < h:
+                                    rev_odd: i64 = i64(brev[frame_pairs])
+                                    j_last: i64 = frame_pairs * 2
+                                    if rev_odd >= 0 and rev_odd < h and j_last < frame_len:
+                                        xl: f64 = f64(samples[f_start + j_last]) - mean_d
+                                        work_re[i, rev_odd] = (xl - preemph * prev_x) * window[j_last]
+                                        work_im[i, rev_odd] = zero_d
+                                k_zero = frame_pairs + 1
+                            for k in range(k_zero, h):
+                                rev_z: i64 = i64(brev[k])
+                                if rev_z >= 0 and rev_z < h:
+                                    work_re[i, rev_z] = zero_d
+                                    work_im[i, rev_z] = zero_d
+                            done_load = 1
+                    if done_load == 0:
+                        mean_b: f64 = zero_d
+                        if remove_dc != 0:
+                            sum_dcb: f64 = 0.0
+                            for k in range(0, frame_len):
+                                sb: i64 = f_start + k
+                                if sb < 0 or sb >= n_sig:
+                                    rmb: i64 = sb % per_sig
+                                    if rmb < 0:
+                                        rmb = rmb + per_sig
+                                    if rmb >= n_sig:
+                                        rmb = per_sig - 1 - rmb
+                                    sb = rmb
+                                if sb < 0:
+                                    sb = 0
+                                if sb >= n_sig:
+                                    sb = n_sig - 1
+                                sum_dcb = sum_dcb + f64(samples[sb])
+                            mean_b = sum_dcb / f64(frame_len)
+                        s0: i64 = f_start
+                        if s0 < 0 or s0 >= n_sig:
+                            rm0: i64 = s0 % per_sig
+                            if rm0 < 0:
+                                rm0 = rm0 + per_sig
+                            if rm0 >= n_sig:
+                                rm0 = per_sig - 1 - rm0
+                            s0 = rm0
+                        if s0 < 0:
+                            s0 = 0
+                        if s0 >= n_sig:
+                            s0 = n_sig - 1
+                        prev_b: f64 = f64(samples[s0]) - mean_b
+                        for k in range(0, h):
+                            rev_b: i64 = i64(brev[k])
+                            if rev_b >= 0 and rev_b < h:
+                                j_eb: i64 = k * 2
+                                j_ob: i64 = j_eb + 1
+                                if j_ob < frame_len:
+                                    se: i64 = f_start + j_eb
+                                    if se < 0 or se >= n_sig:
+                                        rme: i64 = se % per_sig
+                                        if rme < 0:
+                                            rme = rme + per_sig
+                                        if rme >= n_sig:
+                                            rme = per_sig - 1 - rme
+                                        se = rme
+                                    if se < 0:
+                                        se = 0
+                                    if se >= n_sig:
+                                        se = n_sig - 1
+                                    so: i64 = f_start + j_ob
+                                    if so < 0 or so >= n_sig:
+                                        rmo: i64 = so % per_sig
+                                        if rmo < 0:
+                                            rmo = rmo + per_sig
+                                        if rmo >= n_sig:
+                                            rmo = per_sig - 1 - rmo
+                                        so = rmo
+                                    if so < 0:
+                                        so = 0
+                                    if so >= n_sig:
+                                        so = n_sig - 1
+                                    xeb: f64 = f64(samples[se]) - mean_b
+                                    xob: f64 = f64(samples[so]) - mean_b
+                                    work_re[i, rev_b] = (xeb - preemph * prev_b) * window[j_eb]
+                                    work_im[i, rev_b] = (xob - preemph * xeb) * window[j_ob]
+                                    prev_b = xob
+                                elif j_eb < frame_len:
+                                    se2: i64 = f_start + j_eb
+                                    if se2 < 0 or se2 >= n_sig:
+                                        rme2: i64 = se2 % per_sig
+                                        if rme2 < 0:
+                                            rme2 = rme2 + per_sig
+                                        if rme2 >= n_sig:
+                                            rme2 = per_sig - 1 - rme2
+                                        se2 = rme2
+                                    if se2 < 0:
+                                        se2 = 0
+                                    if se2 >= n_sig:
+                                        se2 = n_sig - 1
+                                    xeb2: f64 = f64(samples[se2]) - mean_b
+                                    work_re[i, rev_b] = (xeb2 - preemph * prev_b) * window[j_eb]
+                                    work_im[i, rev_b] = zero_d
+                                    prev_b = xeb2
+                                else:
+                                    work_re[i, rev_b] = zero_d
+                                    work_im[i, rev_b] = zero_d
+                    # Radix-4 Stage 0 & Stage 1 (zero multiplies)
+                    for q in range(0, n_quads):
+                        base0: i64 = q * 4
+                        if base0 + 3 < h:
+                            w0r: f64 = work_re[i, base0]
+                            w0i: f64 = work_im[i, base0]
+                            w1r: f64 = work_re[i, base0 + 1]
+                            w1i: f64 = work_im[i, base0 + 1]
+                            w2r: f64 = work_re[i, base0 + 2]
+                            w2i: f64 = work_im[i, base0 + 2]
+                            w3r: f64 = work_re[i, base0 + 3]
+                            w3i: f64 = work_im[i, base0 + 3]
+                            t0r: f64 = w0r + w1r
+                            t0i: f64 = w0i + w1i
+                            t1r: f64 = w0r - w1r
+                            t1i: f64 = w0i - w1i
+                            t2r: f64 = w2r + w3r
+                            t2i: f64 = w2i + w3i
+                            t3r: f64 = w2r - w3r
+                            t3i: f64 = w2i - w3i
+                            work_re[i, base0] = t0r + t2r
+                            work_im[i, base0] = t0i + t2i
+                            work_re[i, base0 + 2] = t0r - t2r
+                            work_im[i, base0 + 2] = t0i - t2i
+                            work_re[i, base0 + 1] = t1r + t3i
+                            work_im[i, base0 + 1] = t1i - t3r
+                            work_re[i, base0 + 3] = t1r - t3i
+                            work_im[i, base0 + 3] = t1i + t3r
+                    # Unit-stride Cooley-Tukey stages s = 2 .. log2_h - 1
+                    for s in range(2, log2_h):
+                        half: i64 = 1 << s
+                        step: i64 = half * 2
+                        n_blocks: i64 = h >> (s + 1)
+                        if half + half <= h and half + half <= padded_n:
+                            for blk in range(0, n_blocks):
+                                base: i64 = blk * step
+                                base_hi: i64 = base + half
+                                if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
+                                    for j in range(0, half):
+                                        c: f64 = cos_tw[half + j]
+                                        sn: f64 = sin_tw[half + j]
+                                        br: f64 = work_re[i, base_hi + j]
+                                        bi: f64 = work_im[i, base_hi + j]
+                                        vr: f64 = br * c + bi * sn
+                                        vi: f64 = bi * c - br * sn
+                                        ar: f64 = work_re[i, base + j]
+                                        ai: f64 = work_im[i, base + j]
+                                        work_re[i, base + j] = ar + vr
+                                        work_im[i, base + j] = ai + vi
+                                        work_re[i, base_hi + j] = ar - vr
+                                        work_im[i, base_hi + j] = ai - vi
+                    # Fused real-FFT unpack -> power spectrum in work_re[i, 0..h]
+                    z0r: f64 = work_re[i, 0]
+                    z0i: f64 = work_im[i, 0]
+                    dc: f64 = z0r + z0i
+                    nyq: f64 = z0r - z0i
+                    work_re[i, 0] = dc * dc
+                    work_re[i, h] = nyq * nyq
+                    for k in range(1, half_h + 1):
+                        hk: i64 = h - k
+                        twk: i64 = h + k
+                        if k < h and hk >= 1 and hk < h and twk < padded_n:
+                            zkr: f64 = work_re[i, k]
+                            zki: f64 = work_im[i, k]
+                            zhr: f64 = work_re[i, hk]
+                            zhi: f64 = work_im[i, hk]
+                            er: f64 = half_d * (zkr + zhr)
+                            ei: f64 = half_d * (zki - zhi)
+                            or_: f64 = half_d * (zki + zhi)
+                            oi: f64 = half_d * (zhr - zkr)
+                            ck: f64 = cos_tw[twk]
+                            sk: f64 = sin_tw[twk]
+                            tr: f64 = ck * or_ + sk * oi
+                            ti: f64 = ck * oi - sk * or_
+                            rk1: f64 = er + tr
+                            ik1: f64 = ei + ti
+                            rk2: f64 = er - tr
+                            ik2: f64 = ti - ei
+                            work_re[i, k] = rk1 * rk1 + ik1 * ik1
+                            work_re[i, hk] = rk2 * rk2 + ik2 * ik2
+                # Fused sparse HTK Mel projection + ln floor + affine CMVN directly into out
+                col_base: i64 = slot * n_mels
+                for m in range(0, n_mels):
+                    fb_val: f32 = log_floor_val
+                    if need_compute == 0 and m < h:
+                        fb_val = f32(work_im[i, m])
+                    else:
+                        lo_m: i64 = i64(b_lo[m])
+                        hi_m: i64 = i64(b_hi[m])
+                        acc: f64 = zero_d
+                        if lo_m >= 0 and hi_m <= n_bins and lo_m < hi_m:
+                            for b in range(lo_m, hi_m):
+                                acc = acc + work_re[i, b] * mel_fb_t[m, b]
+                        if acc > 0.0 and acc > energy_floor:
+                            fb_val = f32(log(acc))
+                        if m < h:
+                            work_im[i, m] = f64(fb_val)
+                    col: i64 = col_base + m
+                    if col >= 0 and col < out_dim:
+                        if cmvn_mode == 0:
+                            out[i, col] = fb_val
+                        elif cmvn_mode == 1:
+                            if col < n_shift and col < n_istd:
+                                out[i, col] = (fb_val - cmvn_shift[col]) * cmvn_istd[col]
+                            else:
+                                out[i, col] = fb_val
+                        else:
+                            if col < n_shift and col < n_istd:
+                                out[i, col] = (fb_val + cmvn_shift[col]) * cmvn_istd[col]
+                            else:
+                                out[i, col] = fb_val
+        return t_chunk
+
+    return stdlib_kaldi_fbank_lfr_cmvn_f32
+
+
+_PCM16_DECODE_RESAMPLE_FN: Any = None
+_WHISPER_MEL_PAD_FN: Any = None
+_KALDI_FBANK_LFR_CMVN_FN: Any = None
+
+
+def pcm16_resample_whisper_mel_pad_f32(
+    pcm_bytes: Any,
+    src_sr: int,
+    mel_filters: Any,
+    n_fft: int = 400,
+    hop_length: int = 160,
+    dst_sr: int = 16000,
+    target_frames: int = 3000,
+    out: Any = None,
+) -> PyTuple[Any, int]:
+    """Single-pass fused Whisper / Qwen2-Audio / Qwen3-Omni PCM16 audio ingress.
+
+    Pipeline (zero Python audio intermediates):
+      1. LE PCM16 byte decode (`i16 / 32768.0`) + linear resample from `src_sr` to `dst_sr`
+         directly into a single `work_16k` buffer via `get_pcm16_decode_resample_f32`.
+      2. Fused reflect-pad + periodic Hann-windowed STFT power via `stft_power_f32`
+         (reusing Nytro's verified Radix-2 or Bluestein kernel, e.g. `n_fft=400`).
+      3. Fused sparse Mel filterbank projection + `log10(max(x, 1e-10))` + global `max_x`
+         reduction + Whisper dynamic-range clamp `max(x, max_x - 8.0)` + `(x + 4.0) / 4.0`
+         normalization + trailing zero-pad fill to `target_frames` in `out_mel`
+         shaped `[n_mels, target_frames]` via `get_pcm16_resample_whisper_mel_pad_f32`.
+
+    Returns `(out_mel, valid_frames)` where `out_mel` has shape `(n_mels, target_frames)`
+    (`out` itself when supplied) and `valid_frames = min(n_stft_frames, target_frames)`.
+
+    Contract note: preserves all STFT frames (`1 + n_dst // hop_length`, unlike OpenAI Whisper's
+    `stft[..., :-1]` drop-last slice) and pads trailing columns `[valid_frames, target_frames)`
+    with `0.0` in post-normalized log-mel space (rather than pre-STFT waveform zero-padding),
+    so downstream encoders should mask columns `>= valid_frames` using the returned count.
+    """
+    global _PCM16_DECODE_RESAMPLE_FN, _WHISPER_MEL_PAD_FN
+    if np is None:
+        raise ImportError("pcm16_resample_whisper_mel_pad_f32 requires numpy")
+    sr_in = int(src_sr)
+    sr_out = int(dst_sr)
+    if sr_in < 1:
+        raise ValueError(f"src_sr must be >= 1, got {sr_in}")
+    if sr_out < 1:
+        raise ValueError(f"dst_sr must be >= 1, got {sr_out}")
+    nf = int(n_fft)
+    hop = int(hop_length)
+    t_pad = int(target_frames)
+    if nf < 16 or nf > 4096:
+        raise ValueError(f"pcm16_resample_whisper_mel_pad_f32 requires 16 <= n_fft <= 4096, got {nf}")
+    if hop < 1 or hop > 65536:
+        raise ValueError(f"pcm16_resample_whisper_mel_pad_f32 requires 1 <= hop_length <= 65536, got {hop}")
+    if t_pad < 1 or t_pad > 1000000:
+        raise ValueError(f"target_frames must be in [1, 1000000], got {t_pad}")
+
+    n_bins = nf // 2 + 1
+    mf = np.ascontiguousarray(mel_filters, dtype=np.float32)
+    if mf.ndim != 2:
+        raise ValueError(f"mel_filters must be 2D [n_mels, {n_bins}], got shape {mf.shape}")
+    if mf.shape[1] == n_bins:
+        mel_fb_t = mf
+    elif mf.shape[0] == n_bins:
+        mel_fb_t = np.ascontiguousarray(mf.T, dtype=np.float32)
+    else:
+        raise ValueError(
+            f"mel_filters must have shape (n_mels, {n_bins}) or ({n_bins}, n_mels), got {mf.shape}"
+        )
+    n_mels = int(mel_fb_t.shape[0])
+    if n_mels < 1 or n_mels > 2048:
+        raise ValueError(f"n_mels must be in [1, 2048], got {n_mels}")
+
+    if out is None:
+        out_mel = np.empty((n_mels, t_pad), dtype=np.float32)
+    else:
+        if not (
+            isinstance(out, np.ndarray)
+            and out.dtype == np.float32
+            and out.ndim == 2
+            and out.flags.c_contiguous
+            and out.flags.writeable
+        ):
+            raise ValueError("out must be a writable contiguous 2D float32 numpy.ndarray")
+        if out.shape != (n_mels, t_pad):
+            raise ValueError(f"out must have shape ({n_mels}, {t_pad}), got {out.shape}")
+        out_mel = out
+
+    if isinstance(pcm_bytes, (bytes, bytearray)):
+        n_bytes = len(pcm_bytes)
+        if n_bytes == 0:
+            out_mel.fill(0.0)
+            return out_mel, 0
+        if (n_bytes & 1) != 0:
+            raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+        buf: Any = pcm_bytes
+    elif isinstance(pcm_bytes, memoryview):
+        mv = pcm_bytes.cast("B") if pcm_bytes.c_contiguous else memoryview(pcm_bytes.tobytes())
+        n_bytes = len(mv)
+        if n_bytes == 0:
+            out_mel.fill(0.0)
+            return out_mel, 0
+        if (n_bytes & 1) != 0:
+            raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+        buf = mv
+    else:
+        buf = _as_contig_1d_u8(pcm_bytes)
+        n_bytes = int(buf.size)
+        if n_bytes == 0:
+            out_mel.fill(0.0)
+            return out_mel, 0
+        if (n_bytes & 1) != 0:
+            raise ValueError(f"pcm_bytes length must be even, got {n_bytes}")
+
+    n_src = n_bytes >> 1
+    if sr_in == sr_out:
+        n_dst = n_src
+    else:
+        n_dst = max(1, int(round(float(n_src) * float(sr_out) / float(sr_in))))
+
+    # Single caller-sized resampled waveform buffer (no separate decoded f32 intermediate)
+    work_16k = np.empty(n_dst, dtype=np.float32)
+    dec_fn = _PCM16_DECODE_RESAMPLE_FN
+    if dec_fn is None:
+        dec_fn = get_pcm16_decode_resample_f32()
+        _PCM16_DECODE_RESAMPLE_FN = dec_fn
+    dec_fn(buf, work_16k)
+
+    # Reuse Nytro's verified reflect-pad + periodic Hann + STFT power kernel
+    power = stft_power_f32(work_16k, n_fft=nf, hop_length=hop, window=None, center=True)
+    if power.shape[0] == 0:
+        out_mel.fill(0.0)
+        return out_mel, 0
+
+    valid_frames = min(int(power.shape[0]), t_pad)
+    log_floor = float(struct.unpack("f", struct.pack("f", 1e-10))[0])
+    log_scale = float(struct.unpack("f", struct.pack("f", 0.4342944819032518))[0])
+    mel_fn = _WHISPER_MEL_PAD_FN
+    if mel_fn is None:
+        mel_fn = get_pcm16_resample_whisper_mel_pad_f32()
+        _WHISPER_MEL_PAD_FN = mel_fn
+    mel_fn(power, mel_fb_t, log_floor, log_scale, valid_frames, out_mel)
+    return out_mel, valid_frames
+
+
+def kaldi_fbank_lfr_cmvn_f32(
+    samples: Any,
+    mel_filters: Any,
+    cmvn_shift: Any,
+    cmvn_istd: Any,
+    sample_rate: int = 16000,
+    n_mels: int = 80,
+    lfr_m: int = 7,
+    lfr_n: int = 6,
+    out: Any = None,
+    *,
+    add_shift: bool = False,
+    frame_length_ms: float = 25.0,
+    frame_shift_ms: float = 10.0,
+    preemphasis_coeff: float = 0.97,
+    window_type: str = "povey",
+    remove_dc_offset: bool = True,
+    snip_edges: bool = True,
+    energy_floor: float = 1.1920928955078125e-07,
+) -> Any:
+    """Single-pass fused FunASR / Paraformer / SenseVoice / Kaldi speech ingress.
+
+    Computes **only** the strided LFR frame groups (`lfr_m`, `lfr_n`) directly from
+    `samples` with **zero `(T_frames, n_mels)` intermediate allocation**, applies
+    Kaldi FBank (`remove_dc_offset` + preemphasis + window + Radix-2 FFT + power +
+    sparse Mel projection + `ln(max(mel, energy_floor))`), and writes affine CMVN
+    directly into `out` shaped `[T_lfr, n_mels * lfr_m]`:
+      - `add_shift=False` (default, matching `lfr_cmvn_f32` / Kaldi / FireRedASR2): `(x - cmvn_shift) * cmvn_istd`
+      - `add_shift=True` (FunASR `am.mvn` convention): `(x + cmvn_shift) * cmvn_istd`
+
+    If `mel_filters` is `None`, constructs and caches the standard Kaldi HTK Mel
+    filterbank via `_kaldi_window_and_mel_f64`.
+    """
+    global _KALDI_FBANK_LFR_CMVN_FN
+    if np is None:
+        raise ImportError("kaldi_fbank_lfr_cmvn_f32 requires numpy")
+    sr = int(sample_rate)
+    if sr < 1:
+        raise ValueError(f"sample_rate must be >= 1, got {sr}")
+    nm = int(n_mels)
+    if nm < 1 or nm > 2048:
+        raise ValueError(f"n_mels must be in [1, 2048], got {nm}")
+    m = int(lfr_m)
+    n = int(lfr_n)
+    if m < 1 or m > 64:
+        raise ValueError(f"lfr_m must be in [1, 64], got {m}")
+    if n < 1 or n > 64:
+        raise ValueError(f"lfr_n must be in [1, 64], got {n}")
+    fl_ms = float(frame_length_ms)
+    fs_ms = float(frame_shift_ms)
+    if not math.isfinite(fl_ms) or fl_ms <= 0.0:
+        raise ValueError(f"frame_length_ms must be finite and > 0, got {frame_length_ms!r}")
+    if not math.isfinite(fs_ms) or fs_ms <= 0.0:
+        raise ValueError(f"frame_shift_ms must be finite and > 0, got {frame_shift_ms!r}")
+    frame_len = int(round(sr * fl_ms / 1000.0))
+    frame_shift = int(round(sr * fs_ms / 1000.0))
+    if frame_len < 1 or frame_len > 4096:
+        raise ValueError(f"computed frame_len={frame_len} must be in [1, 4096]")
+    if frame_shift < 1 or frame_shift > 65536:
+        raise ValueError(f"computed frame_shift={frame_shift} must be in [1, 65536]")
+    padded_n = max(16, _next_pow2(frame_len))
+    if padded_n > 4096:
+        raise ValueError(f"padded_window_size={padded_n} exceeds supported max 4096")
+    _check_finite_f32(preemphasis_coeff, "preemphasis_coeff")
+    pre_d = float(preemphasis_coeff)
+    floor_f = _check_finite_f32(energy_floor, "energy_floor", nonneg=True)
+    if floor_f <= 0.0:
+        raise ValueError(f"energy_floor must be strictly positive in float32, got {energy_floor!r}")
+    floor_d = float(floor_f)
+
+    wtype = str(window_type).strip().lower()
+    win, default_mel_fb_t = _kaldi_window_and_mel_f64(sr, nm, frame_len, padded_n, wtype, 20.0, 0.0)
+    h = padded_n // 2
+    n_bins = h + 1
+    if mel_filters is None:
+        mel_fb_t = default_mel_fb_t
+    else:
+        mf = np.ascontiguousarray(mel_filters, dtype=np.float64)
+        if mf.ndim != 2:
+            raise ValueError(f"mel_filters must be 2D ({nm}, {n_bins}), got shape {mf.shape}")
+        if mf.shape == (nm, n_bins):
+            mel_fb_t = mf
+        elif mf.shape == (n_bins, nm):
+            mel_fb_t = np.ascontiguousarray(mf.T, dtype=np.float64)
+        else:
+            raise ValueError(
+                f"mel_filters must have shape ({nm}, {n_bins}) or ({n_bins}, {nm}), got {mf.shape}"
+            )
+
+    out_dim = m * nm
+
+    def _resolve_cmvn_vec(vec: Any, name: str, default_fill: float) -> Any:
+        if vec is None:
+            return np.full(out_dim, default_fill, dtype=np.float32)
+        arr = np.ascontiguousarray(vec, dtype=np.float32)
+        if arr.ndim == 2 and arr.shape[0] == 1:
+            arr = arr.ravel()
+        elif arr.ndim != 1:
+            raise ValueError(f"{name} must be 1D (or shape (1, K)), got shape {arr.shape}")
+        if arr.size == out_dim:
+            return arr
+        if arr.size == nm and m > 1:
+            return np.ascontiguousarray(np.tile(arr, m), dtype=np.float32)
+        raise ValueError(
+            f"{name} length must be {out_dim} (lfr_m * n_mels) or {nm} (n_mels), got {arr.size}"
+        )
+
+    if cmvn_shift is None and cmvn_istd is None:
+        shift_arr = _dummy_f32_1()
+        istd_arr = _dummy_f32_1()
+        cmvn_mode = 0
+    else:
+        shift_arr = _resolve_cmvn_vec(cmvn_shift, "cmvn_shift", 0.0)
+        istd_arr = _resolve_cmvn_vec(cmvn_istd, "cmvn_istd", 1.0)
+        cmvn_mode = 2 if add_shift else 1
+
+    if out is not None:
+        if not (
+            isinstance(out, np.ndarray)
+            and out.dtype == np.float32
+            and out.ndim == 2
+            and out.flags.c_contiguous
+            and out.flags.writeable
+        ):
+            raise ValueError("out must be a writable contiguous 2D float32 numpy.ndarray")
+        if out.shape[1] != out_dim:
+            raise ValueError(f"out must have shape (>=T_lfr, {out_dim}), got {out.shape}")
+
+    sa = _as_contig_1d_f32(samples)
+    n_sig = int(sa.size)
+    if n_sig == 0:
+        if out is not None:
+            return out[:0]
+        return np.empty((0, out_dim), dtype=np.float32)
+    if snip_edges:
+        if n_sig < frame_len:
+            if not bool(np.all(np.isfinite(sa))):
+                raise ValueError("samples must contain only finite float32 values")
+            if out is not None:
+                return out[:0]
+            return np.empty((0, out_dim), dtype=np.float32)
+        total_frames = 1 + (n_sig - frame_len) // frame_shift
+    else:
+        total_frames = (n_sig + frame_shift // 2) // frame_shift
+        if total_frames == 0:
+            if not bool(np.all(np.isfinite(sa))):
+                raise ValueError("samples must contain only finite float32 values")
+            if out is not None:
+                return out[:0]
+            return np.empty((0, out_dim), dtype=np.float32)
+
+    t_lfr = (total_frames + n - 1) // n
+    if out is None:
+        out_arr = np.empty((t_lfr, out_dim), dtype=np.float32)
+    else:
+        if out.shape[0] < t_lfr:
+            raise ValueError(
+                f"out must have shape (>={t_lfr}, {out_dim}), got {out.shape}"
+            )
+        out_arr = out[:t_lfr]
+
+    log2_h = h.bit_length() - 1
+    cos_tw, sin_tw = _fft_stage_twiddles_f64(padded_n)
+    chunk = min(t_lfr, 4096)
+    work_re = np.empty((chunk, n_bins), dtype=np.float64)
+    work_im = np.empty((chunk, h), dtype=np.float64)
+    kfn = _KALDI_FBANK_LFR_CMVN_FN
+    if kfn is None:
+        kfn = get_kaldi_fbank_lfr_cmvn_f32()
+        _KALDI_FBANK_LFR_CMVN_FN = kfn
+    dc_flag = 1 if remove_dc_offset else 0
+    snip_flag = 1 if snip_edges else 0
+    for start in range(0, t_lfr, chunk):
+        end = min(start + chunk, t_lfr)
+        c = end - start
+        kfn(
+            sa,
+            win,
+            cos_tw,
+            sin_tw,
+            mel_fb_t,
+            shift_arr,
+            istd_arr,
+            frame_shift,
+            total_frames,
+            start,
+            m,
+            n,
+            cmvn_mode,
+            log2_h,
+            pre_d,
+            dc_flag,
+            snip_flag,
+            floor_d,
+            work_re[:c],
+            work_im[:c],
+            out_arr[start:end],
+        )
+    return out_arr
+
+
 __all__ = [
     "get_pcm_clamp_f32",
     "get_preemphasis_f32",
@@ -5256,6 +6613,11 @@ __all__ = [
     "get_resample_linear_f32",
     "get_f32_to_pcm16_le_u8",
     "get_pcm16_le_u8_to_f32",
+    "get_pcm16_trim_preemphasis_rms_clamp_f32",
+    "get_pcm16_trim_preemphasis_f32",
+    "get_pcm_clamp_inplace_f32",
+    "get_pcm16_decode_resample_f32",
+    "get_pcm16_resample_whisper_mel_pad_f32",
     "get_g711_ulaw_encode",
     "get_g711_ulaw_decode",
     "get_wsola_best_offset_f32",
@@ -5276,6 +6638,7 @@ __all__ = [
     "get_mel_log_project_f32",
     "get_kaldi_fbank_f32",
     "get_lfr_cmvn_f32",
+    "get_kaldi_fbank_lfr_cmvn_f32",
     "pcm_clamp_f32",
     "preemphasis_f32",
     "rms_energy_f32",
@@ -5284,6 +6647,8 @@ __all__ = [
     "resample_linear_f32",
     "float32_to_pcm16_bytes",
     "pcm16_bytes_to_f32",
+    "pcm16_trim_preemphasis_rms_clamp_f32",
+    "pcm16_resample_whisper_mel_pad_f32",
     "g711_ulaw_encode",
     "g711_ulaw_decode",
     "wsola_best_offset_f32",
@@ -5300,4 +6665,5 @@ __all__ = [
     "log_mel_spectrogram_f32",
     "kaldi_fbank_f32",
     "lfr_cmvn_f32",
+    "kaldi_fbank_lfr_cmvn_f32",
 ]

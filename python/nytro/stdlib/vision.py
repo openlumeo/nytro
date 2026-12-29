@@ -1136,6 +1136,1703 @@ def encode_png_uncompressed_u8(image_hwc: Any) -> bytes:
     return out.tobytes()
 
 
+def _validate_vision_out_f32(
+    out: Any, expected_shape: PyTuple[int, ...], fn_name: str
+) -> Any:
+    if not isinstance(out, np.ndarray):
+        raise ValueError(
+            f"{fn_name} expects out to be a numpy.ndarray, got {type(out).__name__}"
+        )
+    if out.dtype != np.float32:
+        raise ValueError(f"{fn_name} expects out dtype float32, got {out.dtype}")
+    if not out.flags.c_contiguous:
+        raise ValueError(f"{fn_name} expects out to be C-contiguous")
+    if not out.flags.writeable:
+        raise ValueError(f"{fn_name} expects out to be writeable")
+    if out.shape != expected_shape:
+        raise ValueError(
+            f"{fn_name} expects out shape {expected_shape}, got {out.shape}"
+        )
+    return out
+
+
+@lru_cache(maxsize=1)
+def get_rgba_composite_bilinear_patchify_norm_u8() -> Any:
+    """Single-pass fused RGBA alpha-composite -> Q12 bilinear resize -> patchify+norm `f32`.
+
+    Zero intermediate RGB or resized buffers. Mathematically bit-exact with
+    `ml.rgba_composite_rgb_u8 -> ml.bilinear_resize_rgb_u8 -> vision.patchify_norm_u8`.
+    """
+
+    @verified
+    def stdlib_rgba_composite_bilinear_patchify_norm_u8(
+        src: Slice3D[u8],
+        out: MutSlice2D[f32],
+        out_h: i64,
+        out_w: i64,
+        grid_h: i64,
+        grid_w: i64,
+        patch_size: i64,
+        bg0: i64,
+        bg1: i64,
+        bg2: i64,
+        inv_s0: f32,
+        inv_s1: f32,
+        inv_s2: f32,
+        b0: f32,
+        b1: f32,
+        b2: f32,
+    ) -> i64:
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) == 4)
+        requires(dim0(src) <= 16384)
+        requires(dim1(src) <= 16384)
+        requires(out_h >= 1)
+        requires(out_w >= 1)
+        requires(out_h <= 4096)
+        requires(out_w <= 4096)
+        requires(grid_h >= 1)
+        requires(grid_w >= 1)
+        requires(grid_h <= 4096)
+        requires(grid_w <= 4096)
+        requires(patch_size >= 1)
+        requires(patch_size <= 256)
+        requires(out_h == grid_h * patch_size)
+        requires(out_w == grid_w * patch_size)
+        requires(rows(out) == grid_h * grid_w)
+        requires(cols(out) >= 3)
+        requires(cols(out) <= 262144)
+        requires(bg0 >= 0)
+        requires(bg0 <= 255)
+        requires(bg1 >= 0)
+        requires(bg1 <= 255)
+        requires(bg2 >= 0)
+        requires(bg2 <= 255)
+        requires(finite(inv_s0))
+        requires(finite(inv_s1))
+        requires(finite(inv_s2))
+        requires(finite(b0))
+        requires(finite(b1))
+        requires(finite(b2))
+        ensures(result >= 1)
+        ih: i64 = dim0(src)
+        iw: i64 = dim1(src)
+        n_patches: i64 = rows(out)
+        out_cols: i64 = cols(out)
+        max_fy: i64 = (ih - 1) * 4096
+        max_fx: i64 = (iw - 1) * 4096
+        x0_lut: LocalArray[i32, 4096] = local_array(i32, 4096)
+        wx_lut: LocalArray[i32, 4096] = local_array(i32, 4096)
+        for ox_i in range(0, out_w):
+            fx: i64 = ((2 * ox_i + 1) * iw * 2048) // out_w - 2048
+            if fx < 0:
+                fx = 0
+            if fx > max_fx:
+                fx = max_fx
+            lx0: i64 = fx // 4096
+            if lx0 < 0:
+                lx0 = 0
+            if lx0 >= iw:
+                lx0 = iw - 1
+            lwx: i64 = fx - lx0 * 4096
+            if ox_i < 4096:
+                x0_lut[ox_i] = i32(lx0)
+                wx_lut[ox_i] = i32(lwx)
+        for p in prange(0, n_patches):
+            pr: i64 = p // grid_w
+            pc: i64 = p - pr * grid_w
+            if pr < 0:
+                pr = 0
+            if pr >= grid_h:
+                pr = grid_h - 1
+            if pc < 0:
+                pc = 0
+            if pc >= grid_w:
+                pc = grid_w - 1
+            oy_base: i64 = pr * patch_size
+            ox_base: i64 = pc * patch_size
+            for dy in range(0, patch_size):
+                oy: i64 = oy_base + dy
+                if oy < 0:
+                    oy = 0
+                if oy >= out_h:
+                    oy = out_h - 1
+                fy: i64 = ((2 * oy + 1) * ih * 2048) // out_h - 2048
+                if fy < 0:
+                    fy = 0
+                if fy > max_fy:
+                    fy = max_fy
+                y0: i64 = fy // 4096
+                if y0 < 0:
+                    y0 = 0
+                if y0 >= ih:
+                    y0 = ih - 1
+                y1: i64 = y0 + 1
+                if y1 >= ih:
+                    y1 = ih - 1
+                wy: i64 = fy - y0 * 4096
+                iwy: i64 = 4096 - wy
+                row_off: i64 = dy * patch_size
+                for dx in range(0, patch_size):
+                    ox: i64 = ox_base + dx
+                    if ox < 0:
+                        ox = 0
+                    if ox >= 4096:
+                        ox = 4095
+                    x0: i64 = i64(x0_lut[ox])
+                    if x0 < 0:
+                        x0 = 0
+                    if x0 >= iw:
+                        x0 = iw - 1
+                    x1: i64 = x0 + 1
+                    if x1 >= iw:
+                        x1 = iw - 1
+                    wx: i64 = i64(wx_lut[ox])
+                    if wx < 0:
+                        wx = 0
+                    if wx > 4096:
+                        wx = 4096
+                    iwx: i64 = 4096 - wx
+                    a00: i64 = i64(src[y0, x0, 3])
+                    a01: i64 = i64(src[y0, x1, 3])
+                    a10: i64 = i64(src[y1, x0, 3])
+                    a11: i64 = i64(src[y1, x1, 3])
+                    ia00: i64 = 255 - a00
+                    ia01: i64 = 255 - a01
+                    ia10: i64 = 255 - a10
+                    ia11: i64 = 255 - a11
+                    p00_0: i64 = (i64(src[y0, x0, 0]) * a00 + bg0 * ia00 + 127) // 255
+                    p01_0: i64 = (i64(src[y0, x1, 0]) * a01 + bg0 * ia01 + 127) // 255
+                    p10_0: i64 = (i64(src[y1, x0, 0]) * a10 + bg0 * ia10 + 127) // 255
+                    p11_0: i64 = (i64(src[y1, x1, 0]) * a11 + bg0 * ia11 + 127) // 255
+                    top0: i64 = p00_0 * iwx + p01_0 * wx
+                    bot0: i64 = p10_0 * iwx + p11_0 * wx
+                    v0: i64 = (top0 * iwy + bot0 * wy + 8388608) >> 24
+                    if v0 < 0:
+                        v0 = 0
+                    if v0 > 255:
+                        v0 = 255
+                    p00_1: i64 = (i64(src[y0, x0, 1]) * a00 + bg1 * ia00 + 127) // 255
+                    p01_1: i64 = (i64(src[y0, x1, 1]) * a01 + bg1 * ia01 + 127) // 255
+                    p10_1: i64 = (i64(src[y1, x0, 1]) * a10 + bg1 * ia10 + 127) // 255
+                    p11_1: i64 = (i64(src[y1, x1, 1]) * a11 + bg1 * ia11 + 127) // 255
+                    top1: i64 = p00_1 * iwx + p01_1 * wx
+                    bot1: i64 = p10_1 * iwx + p11_1 * wx
+                    v1: i64 = (top1 * iwy + bot1 * wy + 8388608) >> 24
+                    if v1 < 0:
+                        v1 = 0
+                    if v1 > 255:
+                        v1 = 255
+                    p00_2: i64 = (i64(src[y0, x0, 2]) * a00 + bg2 * ia00 + 127) // 255
+                    p01_2: i64 = (i64(src[y0, x1, 2]) * a01 + bg2 * ia01 + 127) // 255
+                    p10_2: i64 = (i64(src[y1, x0, 2]) * a10 + bg2 * ia10 + 127) // 255
+                    p11_2: i64 = (i64(src[y1, x1, 2]) * a11 + bg2 * ia11 + 127) // 255
+                    top2: i64 = p00_2 * iwx + p01_2 * wx
+                    bot2: i64 = p10_2 * iwx + p11_2 * wx
+                    v2: i64 = (top2 * iwy + bot2 * wy + 8388608) >> 24
+                    if v2 < 0:
+                        v2 = 0
+                    if v2 > 255:
+                        v2 = 255
+                    c0: i64 = (row_off + dx) * 3
+                    if c0 >= 0 and c0 + 2 < out_cols:
+                        out[p, c0] = f32(v0) * inv_s0 + b0
+                        out[p, c0 + 1] = f32(v1) * inv_s1 + b1
+                        out[p, c0 + 2] = f32(v2) * inv_s2 + b2
+        return n_patches
+
+    return stdlib_rgba_composite_bilinear_patchify_norm_u8
+
+
+def rgba_composite_bilinear_patchify_norm_u8(
+    image_hwca: Any,
+    out_h: int,
+    out_w: int,
+    patch_size: int,
+    bg: PyTuple[int, int, int] = (255, 255, 255),
+    mean: PyTuple[float, float, float] = (0.485, 0.456, 0.406),
+    std: PyTuple[float, float, float] = (0.229, 0.224, 0.225),
+    out: Optional[Any] = None,
+) -> Any:
+    """Single-pass fused RGBA composite + Q12 bilinear resize + patchify/normalize (0 intermediate buffers)."""
+    if np is None:
+        raise ImportError("rgba_composite_bilinear_patchify_norm_u8 requires numpy")
+    oh = int(out_h)
+    ow = int(out_w)
+    ps = int(patch_size)
+    if oh < 1 or ow < 1 or oh > 4096 or ow > 4096:
+        raise ValueError(f"out_h={oh}, out_w={ow} must be in [1, 4096]")
+    if ps < 1 or ps > 256:
+        raise ValueError(f"patch_size must be in [1, 256], got {ps}")
+    if oh % ps != 0 or ow % ps != 0:
+        raise ValueError(f"output shape ({oh}, {ow}) must be divisible by patch_size={ps}")
+    br, bg_g, bb = int(bg[0]), int(bg[1]), int(bg[2])
+    if not (0 <= br <= 255 and 0 <= bg_g <= 255 and 0 <= bb <= 255):
+        raise ValueError(f"bg channels must be in [0, 255], got {bg!r}")
+    src = np.ascontiguousarray(image_hwca, dtype=np.uint8)
+    if src.ndim != 3 or src.shape[2] != 4:
+        raise ValueError(f"rgba_composite_bilinear_patchify_norm_u8 expects shape (H, W, 4), got {src.shape}")
+    if src.shape[0] < 1 or src.shape[1] < 1 or src.shape[0] > 16384 or src.shape[1] > 16384:
+        raise ValueError(f"source spatial dimensions must be in [1, 16384], got {src.shape[:2]}")
+    m0, m1, m2 = float(mean[0]), float(mean[1]), float(mean[2])
+    s0, s1, s2 = float(std[0]), float(std[1]), float(std[2])
+    if any(not math.isfinite(v) or v == 0.0 for v in (s0, s1, s2)):
+        raise ValueError(f"std entries must be finite and non-zero, got {std!r}")
+    if any(not math.isfinite(v) for v in (m0, m1, m2)):
+        raise ValueError(f"mean entries must be finite, got {mean!r}")
+    inv_s0 = float(np.float32(1.0 / (255.0 * s0)))
+    inv_s1 = float(np.float32(1.0 / (255.0 * s1)))
+    inv_s2 = float(np.float32(1.0 / (255.0 * s2)))
+    b0 = float(np.float32(-m0 / s0))
+    b1 = float(np.float32(-m1 / s1))
+    b2 = float(np.float32(-m2 / s2))
+    grid_h = oh // ps
+    grid_w = ow // ps
+    out_shape = (grid_h * grid_w, ps * ps * 3)
+    if out is None:
+        out_arr = np.empty(out_shape, dtype=np.float32)
+    else:
+        out_arr = _validate_vision_out_f32(out, out_shape, "rgba_composite_bilinear_patchify_norm_u8")
+    get_rgba_composite_bilinear_patchify_norm_u8()(
+        src, out_arr, oh, ow, grid_h, grid_w, ps, br, bg_g, bb, inv_s0, inv_s1, inv_s2, b0, b1, b2
+    )
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_qwen_vl_bicubic_merge_patchify_norm_u8() -> Any:
+    """Single-pass fused Catmull-Rom bicubic (a = -0.5) resize + norm + 2x2 merge + temporal pack.
+
+    Output layout (standard Qwen2-VL / Qwen2.5-VL `pixel_values` flatten order):
+      - Shape: `[grid_h * grid_w, 3 * temporal_patch_size * patch_size * patch_size]`
+      - Row order: `(mgr, mgc, br, bc)` where `mgr in [0, grid_h // merge_size)`,
+        `mgc in [0, grid_w // merge_size)`, `br, bc in [0, merge_size)`.
+      - Column order: `(ch, t, dy, dx)` where `ch in [0, 3)`,
+        `t in [0, temporal_patch_size)` (single frame duplicated across `t`),
+        `dy, dx in [0, patch_size)`.
+    Zero intermediate resized RGB or float arrays.
+    """
+
+    @verified
+    def stdlib_qwen_vl_bicubic_merge_patchify_norm_u8(
+        src: Slice3D[u8],
+        out: MutSlice2D[f32],
+        out_h: i64,
+        out_w: i64,
+        grid_h: i64,
+        grid_w: i64,
+        patch_size: i64,
+        merge_size: i64,
+        temporal_patch_size: i64,
+        inv_s0: f32,
+        inv_s1: f32,
+        inv_s2: f32,
+        b0: f32,
+        b1: f32,
+        b2: f32,
+    ) -> i64:
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) == 3)
+        requires(dim0(src) <= 16384)
+        requires(dim1(src) <= 16384)
+        requires(out_h >= 1)
+        requires(out_w >= 1)
+        requires(out_h <= 4096)
+        requires(out_w <= 4096)
+        requires(grid_h >= 1)
+        requires(grid_w >= 1)
+        requires(grid_h <= 4096)
+        requires(grid_w <= 4096)
+        requires(patch_size >= 1)
+        requires(patch_size <= 256)
+        requires(merge_size >= 1)
+        requires(merge_size <= 16)
+        requires(temporal_patch_size >= 1)
+        requires(temporal_patch_size <= 16)
+        requires(out_h == grid_h * patch_size)
+        requires(out_w == grid_w * patch_size)
+        requires(rows(out) == grid_h * grid_w)
+        requires(cols(out) >= 3)
+        requires(cols(out) <= 1048576)
+        requires(finite(inv_s0))
+        requires(finite(inv_s1))
+        requires(finite(inv_s2))
+        requires(finite(b0))
+        requires(finite(b1))
+        requires(finite(b2))
+        ensures(result >= 1)
+        ih: i64 = dim0(src)
+        iw: i64 = dim1(src)
+        n_patches: i64 = rows(out)
+        out_cols: i64 = cols(out)
+        merge_area: i64 = merge_size * merge_size
+        merge_grid_h: i64 = grid_h // merge_size
+        merge_grid_w: i64 = grid_w // merge_size
+        plane_stride: i64 = patch_size * patch_size
+        ch_stride: i64 = temporal_patch_size * plane_stride
+        scale_y: f64 = f64(ih) / f64(out_h)
+        scale_x: f64 = f64(iw) / f64(out_w)
+        zero_f: f64 = 0.0
+        max_f: f64 = 255.0
+
+        # Precompute horizontal Catmull-Rom base indices & fractional positions (32 KiB stack LUT)
+        x_base_lut: LocalArray[i32, 4096] = local_array(i32, 4096)
+        x_frac_lut: LocalArray[f32, 4096] = local_array(f32, 4096)
+        for ox_i in range(0, out_w):
+            cx_i: f64 = (f64(ox_i) + 0.5) * scale_x - 0.5
+            ix_i: i64 = i64(cx_i)
+            if ix_i < -16384:
+                ix_i = -16384
+            if ix_i > 16384:
+                ix_i = 16384
+            if cx_i < f64(ix_i):
+                ix_i = ix_i - 1
+            tx_i: f64 = cx_i - f64(ix_i)
+            if tx_i < 0.0:
+                tx_i = 0.0
+            if tx_i > 1.0:
+                tx_i = 1.0
+            if ox_i < 4096:
+                x_base_lut[ox_i] = i32(ix_i)
+                x_frac_lut[ox_i] = f32(tx_i)
+
+        for p in prange(0, n_patches):
+            mp: i64 = p // merge_area
+            if mp < 0:
+                mp = 0
+            if mp > n_patches:
+                mp = n_patches
+            inner: i64 = p - mp * merge_area
+            if inner < 0:
+                inner = 0
+            if inner >= merge_area:
+                inner = merge_area - 1
+            br: i64 = inner // merge_size
+            if br < 0:
+                br = 0
+            if br >= merge_size:
+                br = merge_size - 1
+            bc: i64 = inner - br * merge_size
+            mgr: i64 = 0
+            mgc: i64 = 0
+            if merge_grid_w >= 1:
+                mgr = mp // merge_grid_w
+                mgc = mp - mgr * merge_grid_w
+            if mgr < 0:
+                mgr = 0
+            if mgr >= merge_grid_h:
+                mgr = merge_grid_h - 1
+            if mgc < 0:
+                mgc = 0
+            if mgc >= merge_grid_w:
+                mgc = merge_grid_w - 1
+            pr: i64 = mgr * merge_size + br
+            pc: i64 = mgc * merge_size + bc
+            if pr < 0:
+                pr = 0
+            if pr >= grid_h:
+                pr = grid_h - 1
+            if pc < 0:
+                pc = 0
+            if pc >= grid_w:
+                pc = grid_w - 1
+            oy_base: i64 = pr * patch_size
+            ox_base: i64 = pc * patch_size
+            for dy in range(0, patch_size):
+                oy: i64 = oy_base + dy
+                if oy < 0:
+                    oy = 0
+                if oy >= out_h:
+                    oy = out_h - 1
+                cy: f64 = (f64(oy) + 0.5) * scale_y - 0.5
+                iy: i64 = i64(cy)
+                if iy < -16384:
+                    iy = -16384
+                if iy > 16384:
+                    iy = 16384
+                if cy < f64(iy):
+                    iy = iy - 1
+                ty: f64 = cy - f64(iy)
+                if ty < 0.0:
+                    ty = 0.0
+                if ty > 1.0:
+                    ty = 1.0
+                # Catmull-Rom (a = -0.5) vertical cubic weights
+                ty2: f64 = ty * ty
+                ty3: f64 = ty2 * ty
+                wy0: f64 = 0.5 * (2.0 * ty2 - ty3 - ty)
+                wy1: f64 = 0.5 * (2.0 - 5.0 * ty2 + 3.0 * ty3)
+                wy2: f64 = 0.5 * (ty + 4.0 * ty2 - 3.0 * ty3)
+                wy3: f64 = 0.5 * (ty3 - ty2)
+                sy0: i64 = iy - 1
+                sy1: i64 = iy
+                sy2: i64 = iy + 1
+                sy3: i64 = iy + 2
+                if sy0 < 0:
+                    sy0 = 0
+                if sy0 >= ih:
+                    sy0 = ih - 1
+                if sy1 < 0:
+                    sy1 = 0
+                if sy1 >= ih:
+                    sy1 = ih - 1
+                if sy2 < 0:
+                    sy2 = 0
+                if sy2 >= ih:
+                    sy2 = ih - 1
+                if sy3 < 0:
+                    sy3 = 0
+                if sy3 >= ih:
+                    sy3 = ih - 1
+                row_off: i64 = dy * patch_size
+                for dx in range(0, patch_size):
+                    ox: i64 = ox_base + dx
+                    if ox < 0:
+                        ox = 0
+                    if ox >= 4096:
+                        ox = 4095
+                    ix: i64 = i64(x_base_lut[ox])
+                    if ix < -16384:
+                        ix = -16384
+                    if ix > 16384:
+                        ix = 16384
+                    tx: f64 = f64(x_frac_lut[ox])
+                    # Catmull-Rom (a = -0.5) horizontal cubic weights
+                    tx2: f64 = tx * tx
+                    tx3: f64 = tx2 * tx
+                    wx0: f64 = 0.5 * (2.0 * tx2 - tx3 - tx)
+                    wx1: f64 = 0.5 * (2.0 - 5.0 * tx2 + 3.0 * tx3)
+                    wx2: f64 = 0.5 * (tx + 4.0 * tx2 - 3.0 * tx3)
+                    wx3: f64 = 0.5 * (tx3 - tx2)
+                    sx0: i64 = ix - 1
+                    sx1: i64 = ix
+                    sx2: i64 = ix + 1
+                    sx3: i64 = ix + 2
+                    if sx0 < 0:
+                        sx0 = 0
+                    if sx0 >= iw:
+                        sx0 = iw - 1
+                    if sx1 < 0:
+                        sx1 = 0
+                    if sx1 >= iw:
+                        sx1 = iw - 1
+                    if sx2 < 0:
+                        sx2 = 0
+                    if sx2 >= iw:
+                        sx2 = iw - 1
+                    if sx3 < 0:
+                        sx3 = 0
+                    if sx3 >= iw:
+                        sx3 = iw - 1
+                    # Separable 4x4 Catmull-Rom convolution directly from u8 RGB
+                    r0: f64 = (
+                        wx0 * f64(src[sy0, sx0, 0])
+                        + wx1 * f64(src[sy0, sx1, 0])
+                        + wx2 * f64(src[sy0, sx2, 0])
+                        + wx3 * f64(src[sy0, sx3, 0])
+                    )
+                    r1: f64 = (
+                        wx0 * f64(src[sy1, sx0, 0])
+                        + wx1 * f64(src[sy1, sx1, 0])
+                        + wx2 * f64(src[sy1, sx2, 0])
+                        + wx3 * f64(src[sy1, sx3, 0])
+                    )
+                    r2: f64 = (
+                        wx0 * f64(src[sy2, sx0, 0])
+                        + wx1 * f64(src[sy2, sx1, 0])
+                        + wx2 * f64(src[sy2, sx2, 0])
+                        + wx3 * f64(src[sy2, sx3, 0])
+                    )
+                    r3: f64 = (
+                        wx0 * f64(src[sy3, sx0, 0])
+                        + wx1 * f64(src[sy3, sx1, 0])
+                        + wx2 * f64(src[sy3, sx2, 0])
+                        + wx3 * f64(src[sy3, sx3, 0])
+                    )
+                    vr: f64 = wy0 * r0 + wy1 * r1 + wy2 * r2 + wy3 * r3
+                    if vr < zero_f:
+                        vr = zero_f
+                    if vr > max_f:
+                        vr = max_f
+
+                    g0: f64 = (
+                        wx0 * f64(src[sy0, sx0, 1])
+                        + wx1 * f64(src[sy0, sx1, 1])
+                        + wx2 * f64(src[sy0, sx2, 1])
+                        + wx3 * f64(src[sy0, sx3, 1])
+                    )
+                    g1: f64 = (
+                        wx0 * f64(src[sy1, sx0, 1])
+                        + wx1 * f64(src[sy1, sx1, 1])
+                        + wx2 * f64(src[sy1, sx2, 1])
+                        + wx3 * f64(src[sy1, sx3, 1])
+                    )
+                    g2: f64 = (
+                        wx0 * f64(src[sy2, sx0, 1])
+                        + wx1 * f64(src[sy2, sx1, 1])
+                        + wx2 * f64(src[sy2, sx2, 1])
+                        + wx3 * f64(src[sy2, sx3, 1])
+                    )
+                    g3: f64 = (
+                        wx0 * f64(src[sy3, sx0, 1])
+                        + wx1 * f64(src[sy3, sx1, 1])
+                        + wx2 * f64(src[sy3, sx2, 1])
+                        + wx3 * f64(src[sy3, sx3, 1])
+                    )
+                    vg: f64 = wy0 * g0 + wy1 * g1 + wy2 * g2 + wy3 * g3
+                    if vg < zero_f:
+                        vg = zero_f
+                    if vg > max_f:
+                        vg = max_f
+
+                    bl0: f64 = (
+                        wx0 * f64(src[sy0, sx0, 2])
+                        + wx1 * f64(src[sy0, sx1, 2])
+                        + wx2 * f64(src[sy0, sx2, 2])
+                        + wx3 * f64(src[sy0, sx3, 2])
+                    )
+                    bl1: f64 = (
+                        wx0 * f64(src[sy1, sx0, 2])
+                        + wx1 * f64(src[sy1, sx1, 2])
+                        + wx2 * f64(src[sy1, sx2, 2])
+                        + wx3 * f64(src[sy1, sx3, 2])
+                    )
+                    bl2: f64 = (
+                        wx0 * f64(src[sy2, sx0, 2])
+                        + wx1 * f64(src[sy2, sx1, 2])
+                        + wx2 * f64(src[sy2, sx2, 2])
+                        + wx3 * f64(src[sy2, sx3, 2])
+                    )
+                    bl3: f64 = (
+                        wx0 * f64(src[sy3, sx0, 2])
+                        + wx1 * f64(src[sy3, sx1, 2])
+                        + wx2 * f64(src[sy3, sx2, 2])
+                        + wx3 * f64(src[sy3, sx3, 2])
+                    )
+                    vb: f64 = wy0 * bl0 + wy1 * bl1 + wy2 * bl2 + wy3 * bl3
+                    if vb < zero_f:
+                        vb = zero_f
+                    if vb > max_f:
+                        vb = max_f
+
+                    nr: f32 = f32(vr) * inv_s0 + b0
+                    ng: f32 = f32(vg) * inv_s1 + b1
+                    nb: f32 = f32(vb) * inv_s2 + b2
+                    pix_off: i64 = row_off + dx
+                    for t in range(0, temporal_patch_size):
+                        c_r: i64 = t * plane_stride + pix_off
+                        c_g: i64 = ch_stride + c_r
+                        c_b: i64 = ch_stride + c_g
+                        if c_r >= 0 and c_r < out_cols and c_g >= 0 and c_g < out_cols and c_b >= 0 and c_b < out_cols:
+                            out[p, c_r] = nr
+                            out[p, c_g] = ng
+                            out[p, c_b] = nb
+        return n_patches
+
+    return stdlib_qwen_vl_bicubic_merge_patchify_norm_u8
+
+
+def qwen_vl_bicubic_merge_patchify_norm_u8(
+    image_hwc: Any,
+    out_h: int,
+    out_w: int,
+    patch_size: int = 14,
+    merge_size: int = 2,
+    temporal_patch_size: int = 2,
+    mean: PyTuple[float, float, float] = (0.48145466, 0.4578275, 0.40821073),
+    std: PyTuple[float, float, float] = (0.26862954, 0.26130258, 0.27577711),
+    out: Optional[Any] = None,
+) -> Any:
+    """Single-pass fused Catmull-Rom bicubic resize + norm + 2x2 merge + temporal pack (0 intermediates).
+
+    Output shape is `[grid_h * grid_w, 3 * temporal_patch_size * patch_size * patch_size]`
+    matching `Qwen2VLImageProcessor` / `Qwen2_5_VLImageProcessor` flatten layout:
+      - rows ordered by `(mgr, mgc, br, bc)` (`merge_size x merge_size` spatial merge blocks)
+      - cols ordered by `(ch, t, dy, dx)` (CHW with single frame duplicated across `t`).
+
+    Contract note: uses fixed 4x4 non-antialiased Catmull-Rom (`a = -0.5`) with edge clamping
+    (not Pillow's wider antialiased downscale filter). For workloads requiring exact Pillow
+    downscale antialiasing (e.g., dense OCR), compose `vision.bicubic_resize_u8` instead.
+    """
+    if np is None:
+        raise ImportError("qwen_vl_bicubic_merge_patchify_norm_u8 requires numpy")
+    oh = int(out_h)
+    ow = int(out_w)
+    ps = int(patch_size)
+    ms = int(merge_size)
+    tp = int(temporal_patch_size)
+    if oh < 1 or ow < 1 or oh > 4096 or ow > 4096:
+        raise ValueError(f"out_h={oh}, out_w={ow} must be in [1, 4096]")
+    if ps < 1 or ps > 256:
+        raise ValueError(f"patch_size must be in [1, 256], got {ps}")
+    if ms < 1 or ms > 16:
+        raise ValueError(f"merge_size must be in [1, 16], got {ms}")
+    if tp < 1 or tp > 16:
+        raise ValueError(f"temporal_patch_size must be in [1, 16], got {tp}")
+    if 3 * tp * ps * ps > 1048576:
+        raise ValueError(
+            f"patch feature width 3 * temporal_patch_size * patch_size^2 = {3 * tp * ps * ps} exceeds max 1048576"
+        )
+    if oh % ps != 0 or ow % ps != 0:
+        raise ValueError(f"output shape ({oh}, {ow}) must be divisible by patch_size={ps}")
+    grid_h = oh // ps
+    grid_w = ow // ps
+    if grid_h % ms != 0 or grid_w % ms != 0:
+        raise ValueError(
+            f"patch grid ({grid_h}, {grid_w}) must be divisible by merge_size={ms}"
+        )
+    src = np.ascontiguousarray(image_hwc, dtype=np.uint8)
+    if src.ndim != 3 or src.shape[2] != 3:
+        raise ValueError(
+            f"qwen_vl_bicubic_merge_patchify_norm_u8 expects shape (H, W, 3), got {src.shape}"
+        )
+    if src.shape[0] < 1 or src.shape[1] < 1 or src.shape[0] > 16384 or src.shape[1] > 16384:
+        raise ValueError(f"source spatial dimensions must be in [1, 16384], got {src.shape[:2]}")
+    m0, m1, m2 = float(mean[0]), float(mean[1]), float(mean[2])
+    s0, s1, s2 = float(std[0]), float(std[1]), float(std[2])
+    if any(not math.isfinite(v) or v == 0.0 for v in (s0, s1, s2)):
+        raise ValueError(f"std entries must be finite and non-zero, got {std!r}")
+    if any(not math.isfinite(v) for v in (m0, m1, m2)):
+        raise ValueError(f"mean entries must be finite, got {mean!r}")
+    inv_s0 = float(np.float32(1.0 / (255.0 * s0)))
+    inv_s1 = float(np.float32(1.0 / (255.0 * s1)))
+    inv_s2 = float(np.float32(1.0 / (255.0 * s2)))
+    b0 = float(np.float32(-m0 / s0))
+    b1 = float(np.float32(-m1 / s1))
+    b2 = float(np.float32(-m2 / s2))
+    out_shape = (grid_h * grid_w, 3 * tp * ps * ps)
+    if out is None:
+        out_arr = np.empty(out_shape, dtype=np.float32)
+    else:
+        out_arr = _validate_vision_out_f32(out, out_shape, "qwen_vl_bicubic_merge_patchify_norm_u8")
+    get_qwen_vl_bicubic_merge_patchify_norm_u8()(
+        src, out_arr, oh, ow, grid_h, grid_w, ps, ms, tp, inv_s0, inv_s1, inv_s2, b0, b1, b2
+    )
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_nv12_bilinear_patchify_norm_u8() -> Any:
+    """Single-pass fused semi-planar NV12 -> BT.709/BT.601 RGB -> Q12 bilinear -> patchify+norm `f32`.
+
+    Reads directly from `y_plane: Slice2D[u8] [ih, iw]` and interleaved
+    `uv_plane: Slice2D[u8] [ih // 2, iw]` with zero intermediate RGB buffer.
+    `color_space`: `0` for BT.709 (limited range), `1` for BT.601 (limited range).
+    """
+
+    @verified
+    def stdlib_nv12_bilinear_patchify_norm_u8(
+        y_plane: Slice2D[u8],
+        uv_plane: Slice2D[u8],
+        out: MutSlice2D[f32],
+        out_h: i64,
+        out_w: i64,
+        grid_h: i64,
+        grid_w: i64,
+        patch_size: i64,
+        color_space: i64,
+        inv_s0: f32,
+        inv_s1: f32,
+        inv_s2: f32,
+        b0: f32,
+        b1: f32,
+        b2: f32,
+    ) -> i64:
+        requires(rows(y_plane) >= 2)
+        requires(cols(y_plane) >= 2)
+        requires(rows(y_plane) <= 16384)
+        requires(cols(y_plane) <= 16384)
+        requires(rows(uv_plane) >= 1)
+        requires(cols(uv_plane) >= 2)
+        requires(rows(uv_plane) <= 8192)
+        requires(cols(uv_plane) <= 16384)
+        requires(out_h >= 1)
+        requires(out_w >= 1)
+        requires(out_h <= 4096)
+        requires(out_w <= 4096)
+        requires(grid_h >= 1)
+        requires(grid_w >= 1)
+        requires(grid_h <= 4096)
+        requires(grid_w <= 4096)
+        requires(patch_size >= 1)
+        requires(patch_size <= 256)
+        requires(color_space >= 0)
+        requires(color_space <= 1)
+        requires(out_h == grid_h * patch_size)
+        requires(out_w == grid_w * patch_size)
+        requires(rows(out) == grid_h * grid_w)
+        requires(cols(out) >= 3)
+        requires(cols(out) <= 262144)
+        requires(finite(inv_s0))
+        requires(finite(inv_s1))
+        requires(finite(inv_s2))
+        requires(finite(b0))
+        requires(finite(b1))
+        requires(finite(b2))
+        ensures(result >= 1)
+        ih: i64 = rows(y_plane)
+        iw: i64 = cols(y_plane)
+        uv_h: i64 = rows(uv_plane)
+        uv_w: i64 = cols(uv_plane)
+        n_patches: i64 = rows(out)
+        out_cols: i64 = cols(out)
+        # Integer Q8 limited-range YUV -> RGB coefficients
+        # BT.709 (default): R = (298*c + 459*e + 128)>>8, G = (298*c - 55*d - 136*e + 128)>>8, B = (298*c + 541*d + 128)>>8
+        # BT.601 (code 1):  R = (298*c + 409*e + 128)>>8, G = (298*c - 100*d - 208*e + 128)>>8, B = (298*c + 516*d + 128)>>8
+        c_rv: i64 = 459
+        c_gu: i64 = 55
+        c_gv: i64 = 136
+        c_bu: i64 = 541
+        if color_space == 1:
+            c_rv = 409
+            c_gu = 100
+            c_gv = 208
+            c_bu = 516
+
+        max_fy: i64 = (ih - 1) * 4096
+        max_fx: i64 = (iw - 1) * 4096
+        x0_lut: LocalArray[i32, 4096] = local_array(i32, 4096)
+        wx_lut: LocalArray[i32, 4096] = local_array(i32, 4096)
+        for ox_i in range(0, out_w):
+            fx: i64 = ((2 * ox_i + 1) * iw * 2048) // out_w - 2048
+            if fx < 0:
+                fx = 0
+            if fx > max_fx:
+                fx = max_fx
+            lx0: i64 = fx // 4096
+            if lx0 < 0:
+                lx0 = 0
+            if lx0 >= iw:
+                lx0 = iw - 1
+            lwx: i64 = fx - lx0 * 4096
+            if ox_i < 4096:
+                x0_lut[ox_i] = i32(lx0)
+                wx_lut[ox_i] = i32(lwx)
+
+        for p in prange(0, n_patches):
+            pr: i64 = p // grid_w
+            pc: i64 = p - pr * grid_w
+            if pr < 0:
+                pr = 0
+            if pr >= grid_h:
+                pr = grid_h - 1
+            if pc < 0:
+                pc = 0
+            if pc >= grid_w:
+                pc = grid_w - 1
+            oy_base: i64 = pr * patch_size
+            ox_base: i64 = pc * patch_size
+            for dy in range(0, patch_size):
+                oy: i64 = oy_base + dy
+                if oy < 0:
+                    oy = 0
+                if oy >= out_h:
+                    oy = out_h - 1
+                fy: i64 = ((2 * oy + 1) * ih * 2048) // out_h - 2048
+                if fy < 0:
+                    fy = 0
+                if fy > max_fy:
+                    fy = max_fy
+                y0: i64 = fy // 4096
+                if y0 < 0:
+                    y0 = 0
+                if y0 >= ih:
+                    y0 = ih - 1
+                y1: i64 = y0 + 1
+                if y1 >= ih:
+                    y1 = ih - 1
+                wy: i64 = fy - y0 * 4096
+                iwy: i64 = 4096 - wy
+                uvy0: i64 = y0 // 2
+                if uvy0 < 0:
+                    uvy0 = 0
+                if uvy0 >= uv_h:
+                    uvy0 = uv_h - 1
+                uvy1: i64 = y1 // 2
+                if uvy1 < 0:
+                    uvy1 = 0
+                if uvy1 >= uv_h:
+                    uvy1 = uv_h - 1
+                row_off: i64 = dy * patch_size
+                for dx in range(0, patch_size):
+                    ox: i64 = ox_base + dx
+                    if ox < 0:
+                        ox = 0
+                    if ox >= 4096:
+                        ox = 4095
+                    x0: i64 = i64(x0_lut[ox])
+                    if x0 < 0:
+                        x0 = 0
+                    if x0 >= iw:
+                        x0 = iw - 1
+                    x1: i64 = x0 + 1
+                    if x1 >= iw:
+                        x1 = iw - 1
+                    wx: i64 = i64(wx_lut[ox])
+                    if wx < 0:
+                        wx = 0
+                    if wx > 4096:
+                        wx = 4096
+                    iwx: i64 = 4096 - wx
+                    uvx0: i64 = (x0 // 2) * 2
+                    if uvx0 < 0:
+                        uvx0 = 0
+                    if uvx0 > uv_w - 2:
+                        uvx0 = uv_w - 2
+                    uvx1: i64 = (x1 // 2) * 2
+                    if uvx1 < 0:
+                        uvx1 = 0
+                    if uvx1 > uv_w - 2:
+                        uvx1 = uv_w - 2
+
+                    # Sample and convert (y0, x0)
+                    cy00: i64 = i64(y_plane[y0, x0]) - 16
+                    du00: i64 = i64(uv_plane[uvy0, uvx0]) - 128
+                    dv00: i64 = i64(uv_plane[uvy0, uvx0 + 1]) - 128
+                    yb00: i64 = 298 * cy00 + 128
+                    r00: i64 = (yb00 + c_rv * dv00) >> 8
+                    g00: i64 = (yb00 - c_gu * du00 - c_gv * dv00) >> 8
+                    b00: i64 = (yb00 + c_bu * du00) >> 8
+                    if r00 < 0:
+                        r00 = 0
+                    if r00 > 255:
+                        r00 = 255
+                    if g00 < 0:
+                        g00 = 0
+                    if g00 > 255:
+                        g00 = 255
+                    if b00 < 0:
+                        b00 = 0
+                    if b00 > 255:
+                        b00 = 255
+
+                    # Sample and convert (y0, x1)
+                    cy01: i64 = i64(y_plane[y0, x1]) - 16
+                    du01: i64 = i64(uv_plane[uvy0, uvx1]) - 128
+                    dv01: i64 = i64(uv_plane[uvy0, uvx1 + 1]) - 128
+                    yb01: i64 = 298 * cy01 + 128
+                    r01: i64 = (yb01 + c_rv * dv01) >> 8
+                    g01: i64 = (yb01 - c_gu * du01 - c_gv * dv01) >> 8
+                    b01: i64 = (yb01 + c_bu * du01) >> 8
+                    if r01 < 0:
+                        r01 = 0
+                    if r01 > 255:
+                        r01 = 255
+                    if g01 < 0:
+                        g01 = 0
+                    if g01 > 255:
+                        g01 = 255
+                    if b01 < 0:
+                        b01 = 0
+                    if b01 > 255:
+                        b01 = 255
+
+                    # Sample and convert (y1, x0)
+                    cy10: i64 = i64(y_plane[y1, x0]) - 16
+                    du10: i64 = i64(uv_plane[uvy1, uvx0]) - 128
+                    dv10: i64 = i64(uv_plane[uvy1, uvx0 + 1]) - 128
+                    yb10: i64 = 298 * cy10 + 128
+                    r10: i64 = (yb10 + c_rv * dv10) >> 8
+                    g10: i64 = (yb10 - c_gu * du10 - c_gv * dv10) >> 8
+                    b10: i64 = (yb10 + c_bu * du10) >> 8
+                    if r10 < 0:
+                        r10 = 0
+                    if r10 > 255:
+                        r10 = 255
+                    if g10 < 0:
+                        g10 = 0
+                    if g10 > 255:
+                        g10 = 255
+                    if b10 < 0:
+                        b10 = 0
+                    if b10 > 255:
+                        b10 = 255
+
+                    # Sample and convert (y1, x1)
+                    cy11: i64 = i64(y_plane[y1, x1]) - 16
+                    du11: i64 = i64(uv_plane[uvy1, uvx1]) - 128
+                    dv11: i64 = i64(uv_plane[uvy1, uvx1 + 1]) - 128
+                    yb11: i64 = 298 * cy11 + 128
+                    r11: i64 = (yb11 + c_rv * dv11) >> 8
+                    g11: i64 = (yb11 - c_gu * du11 - c_gv * dv11) >> 8
+                    b11: i64 = (yb11 + c_bu * du11) >> 8
+                    if r11 < 0:
+                        r11 = 0
+                    if r11 > 255:
+                        r11 = 255
+                    if g11 < 0:
+                        g11 = 0
+                    if g11 > 255:
+                        g11 = 255
+                    if b11 < 0:
+                        b11 = 0
+                    if b11 > 255:
+                        b11 = 255
+
+                    # Q12 bilinear interpolation
+                    top_r: i64 = r00 * iwx + r01 * wx
+                    bot_r: i64 = r10 * iwx + r11 * wx
+                    vr: i64 = (top_r * iwy + bot_r * wy + 8388608) >> 24
+                    if vr < 0:
+                        vr = 0
+                    if vr > 255:
+                        vr = 255
+
+                    top_g: i64 = g00 * iwx + g01 * wx
+                    bot_g: i64 = g10 * iwx + g11 * wx
+                    vg: i64 = (top_g * iwy + bot_g * wy + 8388608) >> 24
+                    if vg < 0:
+                        vg = 0
+                    if vg > 255:
+                        vg = 255
+
+                    top_b: i64 = b00 * iwx + b01 * wx
+                    bot_b: i64 = b10 * iwx + b11 * wx
+                    vb: i64 = (top_b * iwy + bot_b * wy + 8388608) >> 24
+                    if vb < 0:
+                        vb = 0
+                    if vb > 255:
+                        vb = 255
+
+                    c0: i64 = (row_off + dx) * 3
+                    if c0 >= 0 and c0 + 2 < out_cols:
+                        out[p, c0] = f32(vr) * inv_s0 + b0
+                        out[p, c0 + 1] = f32(vg) * inv_s1 + b1
+                        out[p, c0 + 2] = f32(vb) * inv_s2 + b2
+        return n_patches
+
+    return stdlib_nv12_bilinear_patchify_norm_u8
+
+
+def nv12_bilinear_patchify_norm_u8(
+    y_plane: Any,
+    uv_plane: Any,
+    out_h: int,
+    out_w: int,
+    patch_size: int = 16,
+    color_space: str = "bt709",
+    mean: PyTuple[float, float, float] = (0.485, 0.456, 0.406),
+    std: PyTuple[float, float, float] = (0.229, 0.224, 0.225),
+    out: Optional[Any] = None,
+) -> Any:
+    """Single-pass fused NV12 -> BT.709/BT.601 RGB -> Q12 bilinear -> patchify/normalize (0 intermediates)."""
+    if np is None:
+        raise ImportError("nv12_bilinear_patchify_norm_u8 requires numpy")
+    oh = int(out_h)
+    ow = int(out_w)
+    ps = int(patch_size)
+    if oh < 1 or ow < 1 or oh > 4096 or ow > 4096:
+        raise ValueError(f"out_h={oh}, out_w={ow} must be in [1, 4096]")
+    if ps < 1 or ps > 256:
+        raise ValueError(f"patch_size must be in [1, 256], got {ps}")
+    if oh % ps != 0 or ow % ps != 0:
+        raise ValueError(f"output shape ({oh}, {ow}) must be divisible by patch_size={ps}")
+    cs_norm = str(color_space).lower()
+    if cs_norm == "bt709":
+        cs_code = 0
+    elif cs_norm == "bt601":
+        cs_code = 1
+    else:
+        raise ValueError(f"color_space must be 'bt709' or 'bt601', got {color_space!r}")
+    yp = np.ascontiguousarray(y_plane, dtype=np.uint8)
+    uvp = np.ascontiguousarray(uv_plane, dtype=np.uint8)
+    if yp.ndim != 2 or yp.shape[0] < 2 or yp.shape[1] < 2 or yp.shape[0] > 16384 or yp.shape[1] > 16384:
+        raise ValueError(f"y_plane must have 2D shape (2<=H<=16384, 2<=W<=16384), got {yp.shape}")
+    if yp.shape[0] % 2 != 0 or yp.shape[1] % 2 != 0:
+        raise ValueError(f"NV12 y_plane dimensions must be even, got {yp.shape}")
+    if uvp.ndim != 2 or uvp.shape[0] != yp.shape[0] // 2 or uvp.shape[1] != yp.shape[1]:
+        raise ValueError(
+            f"uv_plane must have shape ({yp.shape[0] // 2}, {yp.shape[1]}), got {uvp.shape}"
+        )
+    m0, m1, m2 = float(mean[0]), float(mean[1]), float(mean[2])
+    s0, s1, s2 = float(std[0]), float(std[1]), float(std[2])
+    if any(not math.isfinite(v) or v == 0.0 for v in (s0, s1, s2)):
+        raise ValueError(f"std entries must be finite and non-zero, got {std!r}")
+    if any(not math.isfinite(v) for v in (m0, m1, m2)):
+        raise ValueError(f"mean entries must be finite, got {mean!r}")
+    inv_s0 = float(np.float32(1.0 / (255.0 * s0)))
+    inv_s1 = float(np.float32(1.0 / (255.0 * s1)))
+    inv_s2 = float(np.float32(1.0 / (255.0 * s2)))
+    b0 = float(np.float32(-m0 / s0))
+    b1 = float(np.float32(-m1 / s1))
+    b2 = float(np.float32(-m2 / s2))
+    grid_h = oh // ps
+    grid_w = ow // ps
+    out_shape = (grid_h * grid_w, ps * ps * 3)
+    if out is None:
+        out_arr = np.empty(out_shape, dtype=np.float32)
+    else:
+        out_arr = _validate_vision_out_f32(out, out_shape, "nv12_bilinear_patchify_norm_u8")
+    get_nv12_bilinear_patchify_norm_u8()(
+        yp, uvp, out_arr, oh, ow, grid_h, grid_w, ps, cs_code, inv_s0, inv_s1, inv_s2, b0, b1, b2
+    )
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_exif_lanczos_multicrop_norm_f32() -> Any:
+    """Two-pass separable `prange` multi-tile cropper fusing 8-way EXIF + Lanczos-3 + CHW norm.
+
+    Fuses EXIF orientation tags 1..8 directly into Pass 1 with contiguous stride-3 reads from
+    `src` for all 8 orientations (zero full-frame rotation copy, zero inner EXIF branches).
+    Uses a caller-allocated scratch buffer `tmp: MutSlice3D[f32]` shaped
+    `[n_tiles, tmp_h, tile_w * 3]` (orientations 1..4) or `[n_tiles, tmp_h, tile_h * 3]`
+    (orientations 5..8), keeping `for t in prange(0, n_tiles)` completely lock-free across cores.
+    Writes normalized CHW float32 tiles directly into `out: MutSlice3D[f32]` shaped
+    `[n_tiles, 3, tile_h * tile_w]` (zero-copy view as `[n_tiles, 3, tile_h, tile_w]`).
+    """
+
+    @verified
+    def stdlib_exif_lanczos_multicrop_norm_f32(
+        src: Slice3D[u8],
+        crop_boxes: Slice2D[i32],
+        tmp: MutSlice3D[f32],
+        out: MutSlice3D[f32],
+        tile_h: i64,
+        tile_w: i64,
+        exif_orientation: i64,
+        inv_s0: f32,
+        inv_s1: f32,
+        inv_s2: f32,
+        b0: f32,
+        b1: f32,
+        b2: f32,
+    ) -> i64:
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) == 3)
+        requires(dim0(src) <= 16384)
+        requires(dim1(src) <= 16384)
+        requires(rows(crop_boxes) >= 1)
+        requires(cols(crop_boxes) == 4)
+        requires(rows(crop_boxes) <= 4096)
+        requires(tile_h >= 1)
+        requires(tile_w >= 1)
+        requires(tile_h <= 4096)
+        requires(tile_w <= 4096)
+        requires(exif_orientation >= 1)
+        requires(exif_orientation <= 8)
+        requires(dim0(tmp) == rows(crop_boxes))
+        requires(dim1(tmp) >= 1)
+        requires(dim1(tmp) <= 16384)
+        requires(dim2(tmp) >= 3)
+        requires(dim2(tmp) <= 12288)
+        requires(dim0(out) == rows(crop_boxes))
+        requires(dim1(out) == 3)
+        requires(dim2(out) == tile_h * tile_w)
+        requires(finite(inv_s0))
+        requires(finite(inv_s1))
+        requires(finite(inv_s2))
+        requires(finite(b0))
+        requires(finite(b1))
+        requires(finite(b2))
+        ensures(result >= 1)
+        raw_h: i64 = dim0(src)
+        raw_w: i64 = dim1(src)
+        n_tiles: i64 = rows(crop_boxes)
+        tmp_h: i64 = dim1(tmp)
+        tmp_w3: i64 = dim2(tmp)
+        plane_sz: i64 = dim2(out)
+        ori_h: i64 = raw_h
+        ori_w: i64 = raw_w
+        if exif_orientation >= 5:
+            ori_h = raw_w
+            ori_w = raw_h
+
+        flip_x: i64 = 0
+        flip_y: i64 = 0
+        if exif_orientation <= 4:
+            if exif_orientation == 2 or exif_orientation == 3:
+                flip_x = 1
+            if exif_orientation == 3 or exif_orientation == 4:
+                flip_y = 1
+        else:
+            if exif_orientation == 6 or exif_orientation == 7:
+                flip_x = 1
+            if exif_orientation == 7 or exif_orientation == 8:
+                flip_y = 1
+
+        # Precompute 3073-entry Lanczos-3 LUT on [0.0, 3.0] (1024 samples/unit)
+        lut: LocalArray[f32, 3073] = local_array(f32, 3073)
+        lut[0] = f32(1.0)
+        pi: f64 = 3.141592653589793
+        for idx in range(1, 3072):
+            xv: f64 = f64(idx) / 1024.0
+            px: f64 = pi * xv
+            px3: f64 = px / 3.0
+            lut[idx] = f32((sin(px) / px) * (sin(px3) / px3))
+        lut[3072] = f32(0.0)
+
+        for t in prange(0, n_tiles):
+            by0: i64 = i64(crop_boxes[t, 0])
+            bx0: i64 = i64(crop_boxes[t, 1])
+            by1: i64 = i64(crop_boxes[t, 2])
+            bx1: i64 = i64(crop_boxes[t, 3])
+            if by0 < 0:
+                by0 = 0
+            if by0 >= ori_h:
+                by0 = ori_h - 1
+            if by1 <= by0:
+                by1 = by0 + 1
+            if by1 > ori_h:
+                by1 = ori_h
+            if bx0 < 0:
+                bx0 = 0
+            if bx0 >= ori_w:
+                bx0 = ori_w - 1
+            if bx1 <= bx0:
+                bx1 = bx0 + 1
+            if bx1 > ori_w:
+                bx1 = ori_w
+
+            scale_y: f64 = f64(by1 - by0) / f64(tile_h)
+            scale_x: f64 = f64(bx1 - bx0) / f64(tile_w)
+            fscale_y: f64 = 1.0
+            if scale_y > 1.0:
+                fscale_y = scale_y
+            fscale_x: f64 = 1.0
+            if scale_x > 1.0:
+                fscale_x = scale_x
+            inv_fs_y: f32 = f32(1.0 / fscale_y)
+            inv_fs_x: f32 = f32(1.0 / fscale_x)
+            support_y: f64 = 3.0 * fscale_y
+            support_x: f64 = 3.0 * fscale_x
+
+            # Thread-private 1D weight tables (~112 KiB total, musl/macOS stack-safe; fallback if > 16384)
+            p1_start: LocalArray[i32, 4096] = local_array(i32, 4096)
+            p1_cnt: LocalArray[i32, 4096] = local_array(i32, 4096)
+            p1_w: LocalArray[f32, 16384] = local_array(f32, 16384)
+            p2_w_row: LocalArray[f32, 4096] = local_array(f32, 4096)
+
+            # Unify Pass 1 axis across all 8 EXIF orientations so raw src reads are contiguous
+            # Strictly clamp Lanczos support to each crop box [p1_box0, p1_box1) x [outer_box0, outer_box1)
+            # matching PIL `img.crop(box).resize((tile_w, tile_h), LANCZOS)` (zero cross-crop pixel bleed).
+            p1_out: i64 = tile_w
+            p1_box0: i64 = bx0
+            p1_box1: i64 = bx1
+            p1_scale: f64 = scale_x
+            p1_inv_fs: f32 = inv_fs_x
+            p1_support: f64 = support_x
+            flip_p1: i64 = flip_x
+
+            outer_box0: i64 = by0
+            outer_box1: i64 = by1
+            flip_outer: i64 = flip_y
+
+            if exif_orientation >= 5:
+                p1_out = tile_h
+                p1_box0 = by0
+                p1_box1 = by1
+                p1_scale = scale_y
+                p1_inv_fs = inv_fs_y
+                p1_support = support_y
+                flip_p1 = flip_y
+
+                outer_box0 = bx0
+                outer_box1 = bx1
+                flip_outer = flip_x
+
+            outer_lo: i64 = outer_box0
+            outer_hi: i64 = outer_box1 - 1
+            if outer_lo < 0:
+                outer_lo = 0
+            if outer_lo >= raw_h:
+                outer_lo = raw_h - 1
+            if outer_hi < outer_lo:
+                outer_hi = outer_lo
+            if outer_hi >= raw_h:
+                outer_hi = raw_h - 1
+            outer_span: i64 = outer_hi - outer_lo + 1
+            if outer_span > tmp_h:
+                outer_span = tmp_h
+
+            p1_crop_len: i64 = p1_box1 - p1_box0
+            if p1_crop_len < 1:
+                p1_crop_len = 1
+            p1_stride: i64 = i64(2.0 * p1_support + 4.0)
+            if p1_stride < 1:
+                p1_stride = 1
+            if p1_stride > p1_crop_len:
+                p1_stride = p1_crop_len
+
+            if p1_out * p1_stride <= 16384 and p1_out <= 4096:
+                # Precompute normalized 1D Pass-1 Lanczos-3 weights once per tile (flip baked in)
+                for out_i in range(0, p1_out):
+                    c1: f64 = f64(p1_box0) + (f64(out_i) + 0.5) * p1_scale - 0.5
+                    c1_32: f32 = f32(c1)
+                    l1: i64 = i64(c1 - p1_support - 1.0)
+                    if l1 < p1_box0:
+                        l1 = p1_box0
+                    if l1 >= p1_box1:
+                        l1 = p1_box1 - 1
+                    r1: i64 = i64(c1 + p1_support + 1.0)
+                    if r1 < l1:
+                        r1 = l1
+                    if r1 >= p1_box1:
+                        r1 = p1_box1 - 1
+                    cnt1: i64 = r1 - l1 + 1
+                    if cnt1 > p1_stride:
+                        cnt1 = p1_stride
+                        r1 = l1 + cnt1 - 1
+                    w_base: i64 = out_i * p1_stride
+                    w_sum1: f32 = f32(0.0)
+                    for k in range(0, cnt1):
+                        kk: i64 = l1 + k
+                        dx1: f32 = (f32(kk) - c1_32) * p1_inv_fs
+                        if dx1 < f32(0.0):
+                            dx1 = f32(0.0) - dx1
+                        wt1: f32 = f32(0.0)
+                        if dx1 < f32(3.0):
+                            lpos1: f32 = dx1 * f32(1024.0)
+                            li1: i64 = i64(lpos1)
+                            if li1 < 0:
+                                li1 = 0
+                            if li1 > 3071:
+                                li1 = 3071
+                            lfrac1: f32 = lpos1 - f32(li1)
+                            lv1: f32 = lut[li1]
+                            wt1 = lv1 + lfrac1 * (lut[li1 + 1] - lv1)
+                        w_sum1 = w_sum1 + wt1
+                        dst_k: i64 = k
+                        if flip_p1 == 1:
+                            dst_k = cnt1 - 1 - k
+                        w_idx: i64 = w_base + dst_k
+                        if w_idx < 0:
+                            w_idx = 0
+                        if w_idx >= 16384:
+                            w_idx = 16383
+                        p1_w[w_idx] = wt1
+                    if w_sum1 > f32(1e-12):
+                        inv_w1: f32 = f32(1.0) / w_sum1
+                        for k in range(0, cnt1):
+                            w_idx2: i64 = w_base + k
+                            if w_idx2 < 0:
+                                w_idx2 = 0
+                            if w_idx2 >= 16384:
+                                w_idx2 = 16383
+                            p1_w[w_idx2] = p1_w[w_idx2] * inv_w1
+                        rx0_val: i64 = l1
+                        if flip_p1 == 1:
+                            rx0_val = raw_w - 1 - r1
+                        p1_start[out_i] = i32(rx0_val)
+                        p1_cnt[out_i] = i32(cnt1)
+                    else:
+                        frx_val: i64 = l1
+                        if flip_p1 == 1:
+                            frx_val = raw_w - 1 - l1
+                        if frx_val < 0:
+                            frx_val = 0
+                        if frx_val >= raw_w:
+                            frx_val = raw_w - 1
+                        p1_start[out_i] = i32(frx_val)
+                        p1_cnt[out_i] = i32(1)
+                        if w_base >= 0 and w_base < 16384:
+                            p1_w[w_base] = f32(1.0)
+
+                # Pass 1: pure dot-product loop, strictly forward-contiguous reads & writes
+                for row_idx in range(0, outer_span):
+                    outer_k: i64 = outer_lo + row_idx
+                    ry: i64 = outer_k
+                    if flip_outer == 1:
+                        ry = raw_h - 1 - outer_k
+                    if ry < 0:
+                        ry = 0
+                    if ry >= raw_h:
+                        ry = raw_h - 1
+                    for out_i in range(0, p1_out):
+                        rx0: i64 = i64(p1_start[out_i])
+                        cnt: i64 = i64(p1_cnt[out_i])
+                        w_base: i64 = out_i * p1_stride
+                        r_acc: f32 = f32(0.0)
+                        g_acc: f32 = f32(0.0)
+                        b_acc: f32 = f32(0.0)
+                        if (
+                            rx0 >= 0
+                            and cnt >= 1
+                            and rx0 + cnt <= raw_w
+                            and w_base >= 0
+                            and w_base + cnt <= 16384
+                        ):
+                            for k in range(0, cnt):
+                                w_idx3: i64 = w_base + k
+                                if w_idx3 < 0:
+                                    w_idx3 = 0
+                                if w_idx3 >= 16384:
+                                    w_idx3 = 16383
+                                w1: f32 = p1_w[w_idx3]
+                                rx: i64 = rx0 + k
+                                if rx < 0:
+                                    rx = 0
+                                if rx >= raw_w:
+                                    rx = raw_w - 1
+                                r_acc = r_acc + w1 * f32(src[ry, rx, 0])
+                                g_acc = g_acc + w1 * f32(src[ry, rx, 1])
+                                b_acc = b_acc + w1 * f32(src[ry, rx, 2])
+                        out_base: i64 = out_i * 3
+                        if out_base >= 0 and out_base + 2 < tmp_w3:
+                            tmp[t, row_idx, out_base] = r_acc
+                            tmp[t, row_idx, out_base + 1] = g_acc
+                            tmp[t, row_idx, out_base + 2] = b_acc
+            else:
+                # Fallback for large tiles / downscale ratios where p1_out * p1_stride > 16384
+                for row_idx in range(0, outer_span):
+                    outer_k: i64 = outer_lo + row_idx
+                    ry: i64 = outer_k
+                    if flip_outer == 1:
+                        ry = raw_h - 1 - outer_k
+                    if ry < 0:
+                        ry = 0
+                    if ry >= raw_h:
+                        ry = raw_h - 1
+                    for out_i in range(0, p1_out):
+                        c1f: f64 = f64(p1_box0) + (f64(out_i) + 0.5) * p1_scale - 0.5
+                        c1f_32: f32 = f32(c1f)
+                        l1f: i64 = i64(c1f - p1_support - 1.0)
+                        if l1f < p1_box0:
+                            l1f = p1_box0
+                        if l1f >= p1_box1:
+                            l1f = p1_box1 - 1
+                        r1f: i64 = i64(c1f + p1_support + 1.0)
+                        if r1f < l1f:
+                            r1f = l1f
+                        if r1f >= p1_box1:
+                            r1f = p1_box1 - 1
+                        w_sumf: f32 = f32(0.0)
+                        r_accf: f32 = f32(0.0)
+                        g_accf: f32 = f32(0.0)
+                        b_accf: f32 = f32(0.0)
+                        for k1 in range(l1f, r1f + 1):
+                            dxf: f32 = (f32(k1) - c1f_32) * p1_inv_fs
+                            if dxf < f32(0.0):
+                                dxf = f32(0.0) - dxf
+                            if dxf < f32(3.0):
+                                lposf: f32 = dxf * f32(1024.0)
+                                lif: i64 = i64(lposf)
+                                if lif < 0:
+                                    lif = 0
+                                if lif > 3071:
+                                    lif = 3071
+                                lfracf: f32 = lposf - f32(lif)
+                                lvf: f32 = lut[lif]
+                                wtf: f32 = lvf + lfracf * (lut[lif + 1] - lvf)
+                                rxf: i64 = k1
+                                if flip_p1 == 1:
+                                    rxf = raw_w - 1 - k1
+                                if rxf < 0:
+                                    rxf = 0
+                                if rxf >= raw_w:
+                                    rxf = raw_w - 1
+                                w_sumf = w_sumf + wtf
+                                r_accf = r_accf + wtf * f32(src[ry, rxf, 0])
+                                g_accf = g_accf + wtf * f32(src[ry, rxf, 1])
+                                b_accf = b_accf + wtf * f32(src[ry, rxf, 2])
+                        out_basef: i64 = out_i * 3
+                        if out_basef >= 0 and out_basef + 2 < tmp_w3:
+                            if w_sumf > f32(1e-12):
+                                inv_wf: f32 = f32(1.0) / w_sumf
+                                tmp[t, row_idx, out_basef] = r_accf * inv_wf
+                                tmp[t, row_idx, out_basef + 1] = g_accf * inv_wf
+                                tmp[t, row_idx, out_basef + 2] = b_accf * inv_wf
+                            else:
+                                frxf: i64 = l1f
+                                if flip_p1 == 1:
+                                    frxf = raw_w - 1 - l1f
+                                if frxf < 0:
+                                    frxf = 0
+                                if frxf >= raw_w:
+                                    frxf = raw_w - 1
+                                tmp[t, row_idx, out_basef] = f32(src[ry, frxf, 0])
+                                tmp[t, row_idx, out_basef + 1] = f32(src[ry, frxf, 1])
+                                tmp[t, row_idx, out_basef + 2] = f32(src[ry, frxf, 2])
+
+            if exif_orientation <= 4:
+                # Pass 2 (vertical): ty -> k -> tx, sequential row-by-row reads from tmp & writes to out
+                for ty in range(0, tile_h):
+                    cy: f64 = f64(by0) + (f64(ty) + 0.5) * scale_y - 0.5
+                    cy32: f32 = f32(cy)
+                    ly: i64 = i64(cy - support_y - 1.0)
+                    if ly < outer_lo:
+                        ly = outer_lo
+                    if ly > outer_hi:
+                        ly = outer_hi
+                    ry_hi: i64 = i64(cy + support_y + 1.0)
+                    if ry_hi < ly:
+                        ry_hi = ly
+                    if ry_hi > outer_hi:
+                        ry_hi = outer_hi
+                    ycnt: i64 = ry_hi - ly + 1
+                    if ycnt > 4096:
+                        cy_mid: i64 = i64(cy)
+                        if cy_mid < outer_lo:
+                            cy_mid = outer_lo
+                        if cy_mid > outer_hi:
+                            cy_mid = outer_hi
+                        ly = cy_mid - 2048
+                        if ly < outer_lo:
+                            ly = outer_lo
+                        if ly + 4095 > outer_hi:
+                            ly = outer_hi - 4095
+                        if ly < outer_lo:
+                            ly = outer_lo
+                        ycnt = 4096
+                    row_off: i64 = ty * tile_w
+
+                    w_sum2: f32 = f32(0.0)
+                    for k in range(0, ycnt):
+                        ky: i64 = ly + k
+                        dy: f32 = (f32(ky) - cy32) * inv_fs_y
+                        if dy < f32(0.0):
+                            dy = f32(0.0) - dy
+                        wy: f32 = f32(0.0)
+                        if dy < f32(3.0):
+                            lpos2: f32 = dy * f32(1024.0)
+                            li2: i64 = i64(lpos2)
+                            if li2 < 0:
+                                li2 = 0
+                            if li2 > 3071:
+                                li2 = 3071
+                            lfrac2: f32 = lpos2 - f32(li2)
+                            lv2: f32 = lut[li2]
+                            wy = lv2 + lfrac2 * (lut[li2 + 1] - lv2)
+                        w_sum2 = w_sum2 + wy
+                        p2_w_row[k] = wy
+
+                    if w_sum2 > f32(1e-12):
+                        inv_w2: f32 = f32(1.0) / w_sum2
+                        for k in range(0, ycnt):
+                            p2_w_row[k] = p2_w_row[k] * inv_w2
+                    else:
+                        p2_w_row[0] = f32(1.0)
+                        ycnt = 1
+
+                    for tx in range(0, tile_w):
+                        pix_idx0: i64 = row_off + tx
+                        if pix_idx0 >= 0 and pix_idx0 < plane_sz:
+                            out[t, 0, pix_idx0] = f32(0.0)
+                            out[t, 1, pix_idx0] = f32(0.0)
+                            out[t, 2, pix_idx0] = f32(0.0)
+
+                    for k in range(0, ycnt):
+                        wy2: f32 = p2_w_row[k]
+                        if wy2 != f32(0.0):
+                            r_idx: i64 = (ly - outer_lo) + k
+                            if r_idx >= 0 and r_idx < tmp_h:
+                                for tx in range(0, tile_w):
+                                    tx_base: i64 = tx * 3
+                                    pix_idx: i64 = row_off + tx
+                                    if tx_base >= 0 and tx_base + 2 < tmp_w3 and pix_idx >= 0 and pix_idx < plane_sz:
+                                        out[t, 0, pix_idx] = out[t, 0, pix_idx] + wy2 * tmp[t, r_idx, tx_base]
+                                        out[t, 1, pix_idx] = out[t, 1, pix_idx] + wy2 * tmp[t, r_idx, tx_base + 1]
+                                        out[t, 2, pix_idx] = out[t, 2, pix_idx] + wy2 * tmp[t, r_idx, tx_base + 2]
+
+                    for tx in range(0, tile_w):
+                        pix_idx2: i64 = row_off + tx
+                        if pix_idx2 >= 0 and pix_idx2 < plane_sz:
+                            rf: f32 = out[t, 0, pix_idx2]
+                            gf: f32 = out[t, 1, pix_idx2]
+                            bf: f32 = out[t, 2, pix_idx2]
+                            if rf < f32(0.0):
+                                rf = f32(0.0)
+                            if rf > f32(255.0):
+                                rf = f32(255.0)
+                            if gf < f32(0.0):
+                                gf = f32(0.0)
+                            if gf > f32(255.0):
+                                gf = f32(255.0)
+                            if bf < f32(0.0):
+                                bf = f32(0.0)
+                            if bf > f32(255.0):
+                                bf = f32(255.0)
+                            out[t, 0, pix_idx2] = rf * inv_s0 + b0
+                            out[t, 1, pix_idx2] = gf * inv_s1 + b1
+                            out[t, 2, pix_idx2] = bf * inv_s2 + b2
+            else:
+                # Pass 2 (oriented horizontal): tx -> k -> ty, sequential row-by-row reads from tmp
+                for tx in range(0, tile_w):
+                    cx: f64 = f64(bx0) + (f64(tx) + 0.5) * scale_x - 0.5
+                    cx32: f32 = f32(cx)
+                    lx: i64 = i64(cx - support_x - 1.0)
+                    if lx < outer_lo:
+                        lx = outer_lo
+                    if lx > outer_hi:
+                        lx = outer_hi
+                    rx_hi: i64 = i64(cx + support_x + 1.0)
+                    if rx_hi < lx:
+                        rx_hi = lx
+                    if rx_hi > outer_hi:
+                        rx_hi = outer_hi
+                    xcnt: i64 = rx_hi - lx + 1
+                    if xcnt > 4096:
+                        cx_mid: i64 = i64(cx)
+                        if cx_mid < outer_lo:
+                            cx_mid = outer_lo
+                        if cx_mid > outer_hi:
+                            cx_mid = outer_hi
+                        lx = cx_mid - 2048
+                        if lx < outer_lo:
+                            lx = outer_lo
+                        if lx + 4095 > outer_hi:
+                            lx = outer_hi - 4095
+                        if lx < outer_lo:
+                            lx = outer_lo
+                        xcnt = 4096
+
+                    w_sum2: f32 = f32(0.0)
+                    for k in range(0, xcnt):
+                        kx: i64 = lx + k
+                        dx: f32 = (f32(kx) - cx32) * inv_fs_x
+                        if dx < f32(0.0):
+                            dx = f32(0.0) - dx
+                        wx: f32 = f32(0.0)
+                        if dx < f32(3.0):
+                            lpos2: f32 = dx * f32(1024.0)
+                            li2: i64 = i64(lpos2)
+                            if li2 < 0:
+                                li2 = 0
+                            if li2 > 3071:
+                                li2 = 3071
+                            lfrac2: f32 = lpos2 - f32(li2)
+                            lv2: f32 = lut[li2]
+                            wx = lv2 + lfrac2 * (lut[li2 + 1] - lv2)
+                        w_sum2 = w_sum2 + wx
+                        p2_w_row[k] = wx
+
+                    if w_sum2 > f32(1e-12):
+                        inv_w2: f32 = f32(1.0) / w_sum2
+                        for k in range(0, xcnt):
+                            p2_w_row[k] = p2_w_row[k] * inv_w2
+                    else:
+                        p2_w_row[0] = f32(1.0)
+                        xcnt = 1
+
+                    for ty in range(0, tile_h):
+                        pix_idx0: i64 = ty * tile_w + tx
+                        if pix_idx0 >= 0 and pix_idx0 < plane_sz:
+                            out[t, 0, pix_idx0] = f32(0.0)
+                            out[t, 1, pix_idx0] = f32(0.0)
+                            out[t, 2, pix_idx0] = f32(0.0)
+
+                    for k in range(0, xcnt):
+                        wx2: f32 = p2_w_row[k]
+                        if wx2 != f32(0.0):
+                            c_idx: i64 = (lx - outer_lo) + k
+                            if c_idx >= 0 and c_idx < tmp_h:
+                                for ty in range(0, tile_h):
+                                    ty_base: i64 = ty * 3
+                                    pix_idx: i64 = ty * tile_w + tx
+                                    if ty_base >= 0 and ty_base + 2 < tmp_w3 and pix_idx >= 0 and pix_idx < plane_sz:
+                                        out[t, 0, pix_idx] = out[t, 0, pix_idx] + wx2 * tmp[t, c_idx, ty_base]
+                                        out[t, 1, pix_idx] = out[t, 1, pix_idx] + wx2 * tmp[t, c_idx, ty_base + 1]
+                                        out[t, 2, pix_idx] = out[t, 2, pix_idx] + wx2 * tmp[t, c_idx, ty_base + 2]
+
+                    for ty in range(0, tile_h):
+                        pix_idx2: i64 = ty * tile_w + tx
+                        if pix_idx2 >= 0 and pix_idx2 < plane_sz:
+                            rf: f32 = out[t, 0, pix_idx2]
+                            gf: f32 = out[t, 1, pix_idx2]
+                            bf: f32 = out[t, 2, pix_idx2]
+                            if rf < f32(0.0):
+                                rf = f32(0.0)
+                            if rf > f32(255.0):
+                                rf = f32(255.0)
+                            if gf < f32(0.0):
+                                gf = f32(0.0)
+                            if gf > f32(255.0):
+                                gf = f32(255.0)
+                            if bf < f32(0.0):
+                                bf = f32(0.0)
+                            if bf > f32(255.0):
+                                bf = f32(255.0)
+                            out[t, 0, pix_idx2] = rf * inv_s0 + b0
+                            out[t, 1, pix_idx2] = gf * inv_s1 + b1
+                            out[t, 2, pix_idx2] = bf * inv_s2 + b2
+        return n_tiles
+
+    return stdlib_exif_lanczos_multicrop_norm_f32
+
+
+def exif_lanczos_multicrop_norm_f32(
+    image_hwc: Any,
+    crop_boxes: Any,
+    tile_h: int,
+    tile_w: int,
+    exif_orientation: int = 1,
+    mean: PyTuple[float, float, float] = (0.485, 0.456, 0.406),
+    std: PyTuple[float, float, float] = (0.229, 0.224, 0.225),
+    out: Optional[Any] = None,
+) -> Any:
+    """Two-pass separable `prange` multi-tile cropper fusing 8-way EXIF + Lanczos-3 + CHW norm.
+
+    Zero full-frame rotation copies and contiguous stride-3 source reads for all 8 EXIF tags.
+    `crop_boxes` has shape `(n_tiles, 4)` with `(y0, x0, y1, x1)` in **oriented** frame coords.
+    Returns `float32` array of shape `(n_tiles, 3, tile_h, tile_w)`.
+    """
+    if np is None:
+        raise ImportError("exif_lanczos_multicrop_norm_f32 requires numpy")
+    th = int(tile_h)
+    tw = int(tile_w)
+    ori = int(exif_orientation)
+    if th < 1 or tw < 1 or th > 4096 or tw > 4096:
+        raise ValueError(f"tile_h={th}, tile_w={tw} must be in [1, 4096]")
+    if ori < 1 or ori > 8:
+        raise ValueError(f"exif_orientation must be in [1, 8], got {ori}")
+    src = np.ascontiguousarray(image_hwc, dtype=np.uint8)
+    if src.ndim != 3 or src.shape[2] != 3:
+        raise ValueError(
+            f"exif_lanczos_multicrop_norm_f32 expects shape (H, W, 3), got {src.shape}"
+        )
+    if src.shape[0] < 1 or src.shape[1] < 1 or src.shape[0] > 16384 or src.shape[1] > 16384:
+        raise ValueError(f"source spatial dimensions must be in [1, 16384], got {src.shape[:2]}")
+    boxes = np.ascontiguousarray(crop_boxes, dtype=np.int32)
+    if boxes.ndim != 2 or boxes.shape[1] != 4:
+        raise ValueError(f"crop_boxes must have shape (n_tiles, 4), got {boxes.shape}")
+    n_tiles = int(boxes.shape[0])
+    if n_tiles < 1 or n_tiles > 4096:
+        raise ValueError(f"n_tiles must be in [1, 4096], got {n_tiles}")
+    m0, m1, m2 = float(mean[0]), float(mean[1]), float(mean[2])
+    s0, s1, s2 = float(std[0]), float(std[1]), float(std[2])
+    if any(not math.isfinite(v) or v == 0.0 for v in (s0, s1, s2)):
+        raise ValueError(f"std entries must be finite and non-zero, got {std!r}")
+    if any(not math.isfinite(v) for v in (m0, m1, m2)):
+        raise ValueError(f"mean entries must be finite, got {mean!r}")
+    inv_s0 = float(np.float32(1.0 / (255.0 * s0)))
+    inv_s1 = float(np.float32(1.0 / (255.0 * s1)))
+    inv_s2 = float(np.float32(1.0 / (255.0 * s2)))
+    b0 = float(np.float32(-m0 / s0))
+    b1 = float(np.float32(-m1 / s1))
+    b2 = float(np.float32(-m2 / s2))
+    raw_h = int(src.shape[0])
+    raw_w = int(src.shape[1])
+    if ori >= 5:
+        ori_h, ori_w = raw_w, raw_h
+    else:
+        ori_h, ori_w = raw_h, raw_w
+    by0 = np.clip(boxes[:, 0].astype(np.int64), 0, ori_h - 1)
+    by1 = np.clip(boxes[:, 2].astype(np.int64), by0 + 1, ori_h)
+    bx0 = np.clip(boxes[:, 1].astype(np.int64), 0, ori_w - 1)
+    bx1 = np.clip(boxes[:, 3].astype(np.int64), bx0 + 1, ori_w)
+    if ori <= 4:
+        max_span = max(1, int(np.max(by1 - by0)))
+        tmp = np.empty((n_tiles, max_span, tw * 3), dtype=np.float32)
+    else:
+        max_span = max(1, int(np.max(bx1 - bx0)))
+        tmp = np.empty((n_tiles, max_span, th * 3), dtype=np.float32)
+    out_shape_4d = (n_tiles, 3, th, tw)
+    out_shape_3d = (n_tiles, 3, th * tw)
+    if out is None:
+        out_3d = np.empty(out_shape_3d, dtype=np.float32)
+        out_4d = out_3d.reshape(out_shape_4d)
+    else:
+        out_4d = _validate_vision_out_f32(out, out_shape_4d, "exif_lanczos_multicrop_norm_f32")
+        out_3d = out_4d.reshape(out_shape_3d)
+    get_exif_lanczos_multicrop_norm_f32()(
+        src, boxes, tmp, out_3d, th, tw, ori, inv_s0, inv_s1, inv_s2, b0, b1, b2
+    )
+    return out_4d
+
+
 __all__ = [
     "get_video_f32_to_gbr_u8",
     "get_patchify_norm_u8",
@@ -1143,10 +2840,18 @@ __all__ = [
     "get_mrope_positions_3d_i32",
     "get_bicubic_resize_u8",
     "get_png_pack_stored_deflate_u8",
+    "get_rgba_composite_bilinear_patchify_norm_u8",
+    "get_qwen_vl_bicubic_merge_patchify_norm_u8",
+    "get_nv12_bilinear_patchify_norm_u8",
+    "get_exif_lanczos_multicrop_norm_f32",
     "video_f32_to_gbr_u8",
     "patchify_norm_u8",
     "lanczos3_resize_u8",
     "mrope_positions_3d_i32",
     "bicubic_resize_u8",
     "encode_png_uncompressed_u8",
+    "rgba_composite_bilinear_patchify_norm_u8",
+    "qwen_vl_bicubic_merge_patchify_norm_u8",
+    "nv12_bilinear_patchify_norm_u8",
+    "exif_lanczos_multicrop_norm_f32",
 ]

@@ -493,7 +493,9 @@ pub fn emit_c_kernels_module_with_prefix(
              _q = _mm512_fmadd_ps(_x2, _q, _mm512_set1_ps(1.18534705686654e-04f));\n\
              _q = _mm512_fmadd_ps(_x2, _q, _mm512_set1_ps(2.26843463243900e-03f));\n\
              _q = _mm512_fmadd_ps(_x2, _q, _mm512_set1_ps(4.89352518554385e-03f));\n\
-             __m512 _res = _mm512_div_ps(_p, _q);\n\
+             __m512 _inv_q = _mm512_rcp14_ps(_q);\n\
+             _inv_q = _mm512_mul_ps(_inv_q, _mm512_fnmadd_ps(_q, _inv_q, _mm512_set1_ps(2.0f)));\n\
+             __m512 _res = _mm512_mul_ps(_p, _inv_q);\n\
              _res = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, _hi, _CMP_GE_OQ), _res, _mm512_set1_ps(1.0f));\n\
              _res = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, _lo, _CMP_LE_OQ), _res, _mm512_set1_ps(-1.0f));\n\
              _res = _mm512_mask_blend_ps(_mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q), _res, x);\n\
@@ -7039,8 +7041,8 @@ fn try_emit_simd_f32_cfg_stats_loop(
     true
 }
 
-/// Emits a multi-core `nytro_parallel_for` wrapper (16 cache-line-padded chunks, deterministic
-/// chunk-order `double` fold when `re - rs >= 262144`) around a single-threaded SIMD f32 reduction.
+/// Emits a multi-core `nytro_parallel_for` wrapper (dynamic 16..128 cache-line-padded chunks,
+/// deterministic chunk-order `double` fold when `re - rs >= 262144`) around a SIMD f32 reduction.
 #[allow(clippy::too_many_arguments)]
 fn emit_par_simd_f32_reduction(
     out: &mut String,
@@ -7071,7 +7073,7 @@ fn emit_par_simd_f32_reduction(
     let _ = writeln!(hoisted, "    int64_t rs;");
     let _ = writeln!(hoisted, "    int64_t re;");
     let _ = writeln!(hoisted, "    int64_t n_chunks;");
-    let _ = writeln!(hoisted, "    double partials[16][8];");
+    let _ = writeln!(hoisted, "    double partials[128][8];");
     let _ = writeln!(hoisted, "}} _PyrRedCtx_{pid};");
     let _ = writeln!(
         hoisted,
@@ -7119,16 +7121,19 @@ fn emit_par_simd_f32_reduction(
         let cgs = c_ident(gs);
         let _ = writeln!(out, "{pad}        _rctx.gs = {cgs};");
     }
-    let _ = writeln!(out, "{pad}        _rctx.rs = _prs; _rctx.re = _pre; _rctx.n_chunks = 16;");
+    let _ = writeln!(out, "{pad}        int64_t _nc = (_pre - _prs) / INT64_C(2048);");
+    let _ = writeln!(out, "{pad}        if (_nc < INT64_C(16)) _nc = INT64_C(16);");
+    let _ = writeln!(out, "{pad}        if (_nc > INT64_C(128)) _nc = INT64_C(128);");
+    let _ = writeln!(out, "{pad}        _rctx.rs = _prs; _rctx.re = _pre; _rctx.n_chunks = _nc;");
     let _ = writeln!(
         out,
-        "{pad}        nytro_parallel_for(0, 16, 1, 1, _pyr_red_worker_{pid}, &_rctx);"
+        "{pad}        nytro_parallel_for(0, _nc, 1, 1, _pyr_red_worker_{pid}, &_rctx);"
     );
     for (idx, a) in accs.iter().enumerate() {
         let ca = c_ident(a);
         let _ = writeln!(out, "{pad}        double _pf{idx} = (double){ca};");
     }
-    let _ = writeln!(out, "{pad}        for (int _cid = 0; _cid < 16; _cid += 1) {{");
+    let _ = writeln!(out, "{pad}        for (int64_t _cid = 0; _cid < _nc; _cid += 1) {{");
     for idx in 0..accs.len() {
         let _ = writeln!(out, "{pad}            _pf{idx} += _rctx.partials[_cid][{idx}];");
     }

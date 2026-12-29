@@ -169,27 +169,46 @@ def get_check_interleaved_av_u8() -> Any:
         ensures(result >= 0)
         ensures(result <= 1)
         n: i64 = len(is_video)
-        # 5-state DFA: 0=none, 1=V, 2=A, 3=V->A, 4=A->V
-        state: i64 = 0
+        # Non-interleaving iff V or A is empty, max(V) < min(A), or max(A) < min(V).
+        # Replacing the branchy 5-state DFA with single-stream linear scans removes
+        # per-element state dependencies and lets C compilers lower tight loops.
+        v_min: i64 = n
         for i in range(0, n):
-            v: i64 = i64(is_video[i])
-            a: i64 = i64(is_audio[i])
-            if v != 0 and a != 0:
+            if i64(is_video[i]) != 0:
+                v_min = i
+                break
+        if v_min == n:
+            return 0
+        v_max: i64 = v_min
+        for k in range(0, n):
+            j: i64 = n - 1 - k
+            if j < 0:
+                break
+            if j <= v_min:
+                break
+            if i64(is_video[j]) != 0:
+                v_max = j
+                break
+        a_min: i64 = n
+        for i in range(0, n):
+            if i64(is_audio[i]) != 0:
+                a_min = i
+                break
+        if a_min == n:
+            return 0
+        if a_min > v_max:
+            return 0
+        if a_min >= v_min:
+            return 1
+        # Here 0 <= a_min < v_min <= v_max < n; interleaved iff any audio exists at j >= v_min.
+        for k in range(0, n):
+            j2: i64 = n - 1 - k
+            if j2 < 0:
+                return 0
+            if j2 < v_min:
+                return 0
+            if i64(is_audio[j2]) != 0:
                 return 1
-            if v != 0:
-                if state == 0:
-                    state = 1
-                elif state == 2:
-                    state = 4
-                elif state == 3:
-                    return 1
-            elif a != 0:
-                if state == 0:
-                    state = 2
-                elif state == 1:
-                    state = 3
-                elif state == 4:
-                    return 1
         return 0
 
     return stdlib_check_interleaved_av_u8
@@ -826,8 +845,28 @@ def lora_meta_prep_i32(
 def check_interleaved_av_u8(is_video: Any, is_audio: Any) -> bool:
     """O(N) zero-alloc run detector returning `True` iff video and audio token spans interleave."""
     if np is not None:
-        va = np.ascontiguousarray(is_video, dtype=np.uint8).ravel()
-        aa = np.ascontiguousarray(is_audio, dtype=np.uint8).ravel()
+        if isinstance(is_video, np.ndarray) and is_video.ndim == 1 and is_video.flags.c_contiguous:
+            if is_video.dtype == np.uint8:
+                va = is_video
+            elif is_video.dtype == np.bool_:
+                va = is_video.view(np.uint8)
+            else:
+                va = np.ascontiguousarray(is_video, dtype=np.uint8).ravel()
+        elif isinstance(is_video, (bytes, bytearray)):
+            va = np.frombuffer(is_video, dtype=np.uint8)
+        else:
+            va = np.ascontiguousarray(is_video, dtype=np.uint8).ravel()
+        if isinstance(is_audio, np.ndarray) and is_audio.ndim == 1 and is_audio.flags.c_contiguous:
+            if is_audio.dtype == np.uint8:
+                aa = is_audio
+            elif is_audio.dtype == np.bool_:
+                aa = is_audio.view(np.uint8)
+            else:
+                aa = np.ascontiguousarray(is_audio, dtype=np.uint8).ravel()
+        elif isinstance(is_audio, (bytes, bytearray)):
+            aa = np.frombuffer(is_audio, dtype=np.uint8)
+        else:
+            aa = np.ascontiguousarray(is_audio, dtype=np.uint8).ravel()
         if va.size != aa.size:
             raise ValueError(f"is_video ({va.size}) and is_audio ({aa.size}) length mismatch")
         if va.size == 0:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import math
-from typing import Any
+from typing import Any, Optional
 
 try:
     import numpy as np
@@ -284,7 +284,33 @@ def rmsnorm(x: np.ndarray, w: np.ndarray, eps: float = 1e-6) -> np.ndarray:
     return out
 
 
-def rmsnorm_f32(x: np.ndarray, w: np.ndarray, eps: float = 1e-6) -> np.ndarray:
+def _validate_out_f32(
+    out: np.ndarray, expected_shape: tuple[int, ...], fn_name: str
+) -> np.ndarray:
+    if not isinstance(out, np.ndarray):
+        raise ValueError(
+            f"{fn_name} expects out to be a numpy.ndarray, got {type(out).__name__}"
+        )
+    if out.dtype != np.float32:
+        raise ValueError(f"{fn_name} expects out dtype float32, got {out.dtype}")
+    if not out.flags.c_contiguous:
+        raise ValueError(f"{fn_name} expects out to be C-contiguous")
+    if not out.flags.writeable:
+        raise ValueError(f"{fn_name} expects out to be writeable")
+    if out.shape != expected_shape:
+        raise ValueError(
+            f"{fn_name} expects out shape {expected_shape}, got {out.shape}"
+        )
+    return out
+
+
+def rmsnorm_f32(
+    x: np.ndarray,
+    w: np.ndarray,
+    eps: float = 1e-6,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Verified `f32` RMSNorm. Optional `out` must be a non-aliasing writable C-contiguous `f32` array."""
     eps_f64 = float(eps)
     if not math.isfinite(eps_f64):
         raise ValueError(f"eps must be finite, got {eps!r}")
@@ -293,11 +319,29 @@ def rmsnorm_f32(x: np.ndarray, w: np.ndarray, eps: float = 1e-6) -> np.ndarray:
         raise ValueError(
             f"eps={eps!r} is not strictly positive and finite after narrowing to float32"
         )
-    xa = np.ascontiguousarray(x, dtype=np.float32)
-    wa = np.ascontiguousarray(w, dtype=np.float32)
-    out = np.empty_like(xa)
-    get_rmsnorm_f32()(xa, wa, out, float(eps_f32))
-    return out
+    xa = (
+        x
+        if isinstance(x, np.ndarray)
+        and x.dtype == np.float32
+        and x.ndim == 1
+        and x.flags.c_contiguous
+        else np.ascontiguousarray(x, dtype=np.float32)
+    )
+    wa = (
+        w
+        if isinstance(w, np.ndarray)
+        and w.dtype == np.float32
+        and w.ndim == 1
+        and w.flags.c_contiguous
+        else np.ascontiguousarray(w, dtype=np.float32)
+    )
+    res = (
+        np.empty_like(xa)
+        if out is None
+        else _validate_out_f32(out, xa.shape, "rmsnorm_f32")
+    )
+    get_rmsnorm_f32()(xa, wa, res, float(eps_f32))
+    return res
 
 
 def gelu(x: np.ndarray) -> np.ndarray:
@@ -307,11 +351,23 @@ def gelu(x: np.ndarray) -> np.ndarray:
     return out
 
 
-def gelu_f32(x: np.ndarray) -> np.ndarray:
-    xa = np.ascontiguousarray(x, dtype=np.float32)
-    out = np.empty_like(xa)
-    get_gelu_f32()(xa, out)
-    return out
+def gelu_f32(x: np.ndarray, out: Optional[np.ndarray] = None) -> np.ndarray:
+    """Verified `f32` tanh-GELU. Optional `out` must be a non-aliasing writable C-contiguous `f32` array."""
+    xa = (
+        x
+        if isinstance(x, np.ndarray)
+        and x.dtype == np.float32
+        and x.ndim == 1
+        and x.flags.c_contiguous
+        else np.ascontiguousarray(x, dtype=np.float32)
+    )
+    res = (
+        np.empty_like(xa)
+        if out is None
+        else _validate_out_f32(out, xa.shape, "gelu_f32")
+    )
+    get_gelu_f32()(xa, res)
+    return res
 
 
 def softmax(x: np.ndarray) -> np.ndarray:
@@ -321,11 +377,23 @@ def softmax(x: np.ndarray) -> np.ndarray:
     return out
 
 
-def softmax_f32(x: np.ndarray) -> np.ndarray:
-    xa = np.ascontiguousarray(x, dtype=np.float32)
-    out = np.empty_like(xa)
-    get_softmax_f32()(xa, out)
-    return out
+def softmax_f32(x: np.ndarray, out: Optional[np.ndarray] = None) -> np.ndarray:
+    """Verified `f32` softmax. Optional `out` must be a non-aliasing writable C-contiguous `f32` array."""
+    xa = (
+        x
+        if isinstance(x, np.ndarray)
+        and x.dtype == np.float32
+        and x.ndim == 1
+        and x.flags.c_contiguous
+        else np.ascontiguousarray(x, dtype=np.float32)
+    )
+    res = (
+        np.empty_like(xa)
+        if out is None
+        else _validate_out_f32(out, xa.shape, "softmax_f32")
+    )
+    get_softmax_f32()(xa, res)
+    return res
 
 
 def row_softmax_2d_f32(x: np.ndarray) -> np.ndarray:
@@ -656,7 +724,12 @@ def bilinear_resize_rgb_u8(img_hwc: np.ndarray, out_h: int, out_w: int) -> np.nd
     return out
 
 
-def log10_clamp_f32(x: np.ndarray, min_val: float = 1e-10) -> np.ndarray:
+def log10_clamp_f32(
+    x: np.ndarray,
+    min_val: float = 1e-10,
+    out: Optional[np.ndarray] = None,
+) -> np.ndarray:
+    """Verified `f32` `log10(max(x, min_val))`. Optional `out` must be a non-aliasing writable C-contiguous `f32` array."""
     min_f64 = float(min_val)
     if not math.isfinite(min_f64):
         raise ValueError(f"min_val must be finite, got {min_val!r}")
@@ -665,10 +738,24 @@ def log10_clamp_f32(x: np.ndarray, min_val: float = 1e-10) -> np.ndarray:
         raise ValueError(
             f"min_val={min_val!r} is not strictly positive and finite after narrowing to float32"
         )
-    xa = np.ascontiguousarray(x, dtype=np.float32)
-    out = np.empty_like(xa)
-    get_log10_clamp_f32()(xa.ravel(), out.ravel(), float(min_f32))
-    return out
+    if (
+        isinstance(x, np.ndarray)
+        and x.dtype == np.float32
+        and x.ndim == 1
+        and x.flags.c_contiguous
+    ):
+        xa = x
+        x_flat = x
+    else:
+        xa = np.ascontiguousarray(x, dtype=np.float32)
+        x_flat = xa if xa.ndim == 1 else xa.ravel()
+    if out is None:
+        res = np.empty_like(xa)
+    else:
+        res = _validate_out_f32(out, xa.shape, "log10_clamp_f32")
+    res_flat = res if res.ndim == 1 else res.ravel()
+    get_log10_clamp_f32()(x_flat, res_flat, float(min_f32))
+    return res
 
 
 def cosine_sim_f32(a: np.ndarray, b: np.ndarray) -> float:
