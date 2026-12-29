@@ -743,8 +743,8 @@ pub fn emit_ptx_fp8_sm80_fallback(
     );
     match plan.out_elem {
         ElemTy::F32 => { let _ = writeln!(&mut body, "    st.global.f32 [%rd12], %f0;"); }
-        ElemTy::BF16 => { let _ = writeln!(&mut body, "    cvt.rn.bf16.f32 %h0, %f0; st.global.u16 [%rd12], %h0;"); }
-        ElemTy::F16 => { let _ = writeln!(&mut body, "    cvt.rn.f16.f32 %h0, %f0; st.global.u16 [%rd12], %h0;"); }
+        ElemTy::BF16 => { let _ = writeln!(&mut body, "    cvt.rn.bf16.f32 %rs0, %f0; st.global.b16 [%rd12], %rs0;"); }
+        ElemTy::F16 => { let _ = writeln!(&mut body, "    cvt.rn.f16.f32 %rs0, %f0; st.global.b16 [%rd12], %rs0;"); }
         _ => unreachable!(),
     }
     let _ = writeln!(&mut body, "L_FB_RET:\n    ret;");
