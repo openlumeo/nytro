@@ -414,10 +414,16 @@ fn msl_elem(e: ElemTy) -> &'static str {
     match e {
         ElemTy::F64 | ElemTy::F32 => "float",
         ElemTy::F16 => "half",
+        ElemTy::BF16 => "ushort",
         ElemTy::I64 => "long",
         ElemTy::I32 => "int",
+        ElemTy::I16 => "short",
         ElemTy::I8 => "char",
+        ElemTy::U64 => "ulong",
+        ElemTy::U32 => "uint",
+        ElemTy::U16 => "ushort",
         ElemTy::U8 => "uchar",
+        ElemTy::Bool => "bool",
     }
 }
 
@@ -425,9 +431,14 @@ fn msl_scalar(t: Ty) -> &'static str {
     match t {
         Ty::F64 | Ty::F32 => "float",
         Ty::F16 => "half",
+        Ty::BF16 => "ushort",
         Ty::I64 => "long",
         Ty::I32 => "int",
+        Ty::I16 => "short",
         Ty::I8 => "char",
+        Ty::U64 => "ulong",
+        Ty::U32 => "uint",
+        Ty::U16 => "ushort",
         Ty::U8 => "uchar",
         Ty::Bool => "bool",
         _ => "float",

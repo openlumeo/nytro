@@ -5781,14 +5781,7 @@ fn c_escape_string_literal(s: &str) -> String {
 use crate::codegen_c_kernels::c_elem as c_elem_ty;
 
 fn c_ret_ty(ty: Ty) -> &'static str {
-    match ty {
-        Ty::F64 => "double",
-        Ty::F32 => "float",
-        Ty::I64 => "int64_t",
-        Ty::I32 => "int32_t",
-        Ty::Bool => "bool",
-        _ => "int64_t",
-    }
+    crate::codegen_c_kernels::c_scalar(ty)
 }
 
 fn c_param_sig_and_args(func: &Function) -> (String, String) {
@@ -5856,6 +5849,10 @@ fn c_param_sig_and_args(func: &Function) -> (String, String) {
                 sigs.push(format!("{} {}", c_elem_ty(ElemTy::F16), p.name));
                 args.push(p.name.clone());
             }
+            Ty::BF16 => {
+                sigs.push(format!("{} {}", c_elem_ty(ElemTy::BF16), p.name));
+                args.push(p.name.clone());
+            }
             Ty::I64 => {
                 sigs.push(format!("int64_t {}", p.name));
                 args.push(p.name.clone());
@@ -5864,8 +5861,24 @@ fn c_param_sig_and_args(func: &Function) -> (String, String) {
                 sigs.push(format!("int32_t {}", p.name));
                 args.push(p.name.clone());
             }
+            Ty::I16 => {
+                sigs.push(format!("int16_t {}", p.name));
+                args.push(p.name.clone());
+            }
             Ty::I8 => {
                 sigs.push(format!("int8_t {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::U64 => {
+                sigs.push(format!("uint64_t {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::U32 => {
+                sigs.push(format!("uint32_t {}", p.name));
+                args.push(p.name.clone());
+            }
+            Ty::U16 => {
+                sigs.push(format!("uint16_t {}", p.name));
                 args.push(p.name.clone());
             }
             Ty::U8 => {
@@ -5971,6 +5984,53 @@ fn emit_cuda_c_runtime(
          static PyrCUcontext g_cuda_ctx = NULL;\n\
          static PyrCUmodule g_cuda_mod = NULL;\n\
          static PyrCUstream g_cuda_stream = NULL;\n\
+         #if defined(_MSC_VER)\n\
+         #define PYR_CUDA_TLS __declspec(thread)\n\
+         #else\n\
+         #define PYR_CUDA_TLS __thread\n\
+         #endif\n\
+         static PYR_CUDA_TLS PyrCUstream g_cuda_active_stream = NULL;\n\
+         static PYR_CUDA_TLS int g_cuda_active_stream_set = 0;\n\
+         #define PYR_CUDA_LIVE_DEV_MAX 32\n\
+         static PYR_CUDA_TLS uintptr_t g_cuda_live_dev_ptrs[PYR_CUDA_LIVE_DEV_MAX];\n\
+         static PYR_CUDA_TLS int g_cuda_live_dev_count = 0;\n\
+         static PYR_CUDA_TLS int g_cuda_live_dev_all_device = 0;\n\
+         static PYR_CUDA_TLS int g_cuda_live_dev_failed = 0;\n\
+         static uint64_t g_cuda_zero_copy_dev_dispatches = 0;\n\
+         static inline void pyr_cuda_set_active_stream(uint64_t stream_ptr) {{\n\
+             g_cuda_active_stream = (PyrCUstream)(uintptr_t)stream_ptr;\n\
+             g_cuda_active_stream_set = 1;\n\
+         }}\n\
+         static inline PyrCUstream pyr_cuda_active_stream(void) {{\n\
+             if (g_cuda_active_stream_set) return g_cuda_active_stream;\n\
+             return g_cuda_stream;\n\
+         }}\n\
+         static inline void pyr_cuda_live_dev_reset(void) {{\n\
+             g_cuda_live_dev_count = 0;\n\
+             g_cuda_live_dev_all_device = 0;\n\
+             g_cuda_live_dev_failed = 0;\n\
+         }}\n\
+         static inline void pyr_cuda_live_dev_register(const void *ptr) {{\n\
+             if (ptr && g_cuda_live_dev_count < PYR_CUDA_LIVE_DEV_MAX) {{\n\
+                 g_cuda_live_dev_ptrs[g_cuda_live_dev_count++] = (uintptr_t)ptr;\n\
+             }}\n\
+         }}\n\
+         static inline void pyr_cuda_live_dev_set_all_device(int all_dev) {{\n\
+             g_cuda_live_dev_all_device = all_dev;\n\
+         }}\n\
+         static inline int pyr_cuda_live_dev_take_error(void) {{\n\
+             int e = g_cuda_live_dev_failed;\n\
+             g_cuda_live_dev_failed = 0;\n\
+             return e;\n\
+         }}\n\
+         static inline int pyr_cuda_is_live_dev_ptr(const void *ptr) {{\n\
+             if (g_cuda_live_dev_count == 0 || !ptr) return 0;\n\
+             uintptr_t p = (uintptr_t)ptr;\n\
+             for (int i = 0; i < g_cuda_live_dev_count; i++) {{\n\
+                 if (g_cuda_live_dev_ptrs[i] == p) return 1;\n\
+             }}\n\
+             return 0;\n\
+         }}\n\
          static pyr_cuStreamCreate_t p_cuStreamCreate = NULL;\n\
          static pyr_cuStreamSynchronize_t p_cuStreamSynchronize = NULL;\n\
          static pyr_cuStreamBeginCapture_t p_cuStreamBeginCapture = NULL;\n\
@@ -6048,6 +6108,11 @@ fn emit_cuda_c_runtime(
              return NULL;\n\
          }}\n\n\
          static PyrCUdeviceptr pyr_cuda_acquire_ro(const void *hptr, size_t bytes, int *was_pinned) {{\n\
+             if (pyr_cuda_is_live_dev_ptr(hptr)) {{\n\
+                 /* Zero-copy live CUDA device pointer from DLPack (ZERO cuMemAlloc, ZERO cuMemcpyHtoD) */\n\
+                 *was_pinned = 1;\n\
+                 return (PyrCUdeviceptr)(uintptr_t)hptr;\n\
+             }}\n\
              PyrCUdeviceptr dp = 0;\n\
              PyrCudaPinEntry *e = pyr_cuda_pin_find_range(hptr, bytes, &dp);\n\
              if (e) {{ *was_pinned = 1; return dp; }}\n\
@@ -6058,6 +6123,11 @@ fn emit_cuda_c_runtime(
              return d;\n\
          }}\n\n\
          static PyrCUdeviceptr pyr_cuda_acquire_wo(void *hptr, size_t bytes, int copy_in, int *pin_mode) {{\n\
+             if (pyr_cuda_is_live_dev_ptr(hptr)) {{\n\
+                 /* Zero-copy live CUDA device pointer from DLPack (ZERO cuMemAlloc, ZERO HtoD/DtoH, ZERO cuMemFree) */\n\
+                 *pin_mode = 2;\n\
+                 return (PyrCUdeviceptr)(uintptr_t)hptr;\n\
+             }}\n\
              PyrCUdeviceptr dp = 0;\n\
              PyrCudaPinEntry *e = pyr_cuda_pin_find_range(hptr, bytes, &dp);\n\
              if (e) {{\n\
@@ -6080,8 +6150,14 @@ fn emit_cuda_c_runtime(
          }}\n\n\
          static PyrCUresult pyr_cuda_maybe_sync(PyrCUresult lr) {{\n\
              if (lr != 0) return lr;\n\
+             if (g_cuda_live_dev_all_device) {{\n\
+                 /* All arguments are live CUDA device tensors: async stream launch, ZERO blocking cuStreamSynchronize (CUDA-Graph & multi-stream safe!) */\n\
+                 g_cuda_zero_copy_dev_dispatches++;\n\
+                 return 0;\n\
+             }}\n\
              if (g_cuda_batch_depth > 0 || g_cuda_capturing) return 0;\n\
-             if (g_cuda_stream && p_cuStreamSynchronize) return p_cuStreamSynchronize(g_cuda_stream);\n\
+             PyrCUstream _st = pyr_cuda_active_stream();\n\
+             if (_st && p_cuStreamSynchronize) return p_cuStreamSynchronize(_st);\n\
              return p_cuCtxSynchronize();\n\
          }}\n\n\
          static int pyr_cuda_is_strict(void) {{\n\
@@ -6274,7 +6350,7 @@ fn emit_cuda_c_runtime(
                      \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bx, 0, &_po);\n\
                      \x20           uint64_t _r64 = (uint64_t){x_buf}_rows, _c64 = (uint64_t){x_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dw, &_do, &{eps_var}, &_r64, &_c64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dw && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_r64, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_r64, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw);\n\
@@ -6299,7 +6375,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _r64 = (uint64_t){x_buf}_rows, _c64 = (uint64_t){x_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_db, &_do, &_r64, &_c64 }};\n\
                      \x20           unsigned int _gx = (unsigned int)((_c64 + 255) / 256);\n\
-                     \x20           PyrCUresult _lr = (_dx && _db && _do) ? p_cuLaunchKernel({fn_cache}, _gx, (unsigned int)_r64, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _db && _do) ? p_cuLaunchKernel({fn_cache}, _gx, (unsigned int)_r64, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_db, _pb);\n\
@@ -6326,7 +6402,7 @@ fn emit_cuda_c_runtime(
                      \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bx, 0, &_po);\n\
                      \x20           uint64_t _r64 = (uint64_t){x_buf}_rows, _c64 = (uint64_t){x_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_do, &_r64, &_c64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_r64, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_r64, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px);\n\
@@ -6354,7 +6430,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
                      \x20           uint64_t _wc64 = (uint64_t){w_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dw, &_ds, &_dx, &_do, &_m64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dw && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dw && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dx, _px);\n\
@@ -6382,7 +6458,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
                      \x20           uint64_t _wc64 = (uint64_t){w_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dw, &_ds, &_do, &_t64, &_m64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps);\n\
@@ -6412,7 +6488,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _m64 = (uint64_t){wg_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
                      \x20           uint64_t _wc64 = (uint64_t){wg_buf}_cols, _sc64 = (uint64_t){sg_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dwg, &_dsg, &_dwu, &_dsu, &_dx, &_do, &_m64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dwg && _dsg && _dwu && _dsu && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dwg && _dsg && _dwu && _dsu && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dwg, _pwg); pyr_cuda_release_ro(_dsg, _psg);\n\
@@ -6447,7 +6523,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _mq64 = (uint64_t){wq_buf}_rows, _mkv64 = (uint64_t){wk_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
                      \x20           uint64_t _wc64 = (uint64_t){wq_buf}_cols, _sc64 = (uint64_t){sq_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dwq, &_dsq, &_dwk, &_dsk, &_dwv, &_dsv, &_dx, &_dqo, &_dko, &_dvo, &_mq64, &_mkv64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dwq && _dsq && _dwk && _dsk && _dwv && _dsv && _dx && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dwq && _dsq && _dwk && _dsk && _dwv && _dsv && _dx && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({qo_buf}, _dqo, _bqo, _pqo, _sr == 0);\n\
                      \x20           pyr_cuda_release_wo({ko_buf}, _dko, _bko, _pko, _sr == 0);\n\
@@ -6477,7 +6553,7 @@ fn emit_cuda_c_runtime(
                      \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
                      \x20           uint64_t _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_len, _sc64 = (uint64_t){scales_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dw, &_ds, &_dx, &_do, &_m64, &_k64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dw && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dw && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dx, _px);\n\
@@ -6505,7 +6581,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _m64 = (uint64_t){wql_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
                      \x20           uint64_t _qlc = (uint64_t){wql_buf}_cols, _qhc = (uint64_t){wqh_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dql, &_dqh, &_ds, &_dx, &_do, &_m64, &_k64, &_qlc, &_qhc, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dql && _dqh && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dql && _dqh && _ds && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dql, _pql); pyr_cuda_release_ro(_dqh, _pqh);\n\
@@ -6531,7 +6607,7 @@ fn emit_cuda_c_runtime(
                      \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bq, 0, &_po);\n\
                      \x20           uint64_t _past64 = (uint64_t){past_var}, _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){cos_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dq, &_dc, &_ds, &_do, &_past64, &_h64, &_sq64, &_hd64 }};\n\
-                     \x20           PyrCUresult _lr = (_dq && _dc && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dq && _dc && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dc, _pc); pyr_cuda_release_ro(_ds, _ps);\n\
@@ -6555,7 +6631,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _past64 = (uint64_t){past_var}, _h64 = (uint64_t){src_buf}_d0, _sq64 = (uint64_t){src_buf}_d1;\n\
                      \x20           uint64_t _ms64 = (uint64_t){cache_buf}_d1, _hd64 = (uint64_t){src_buf}_d2;\n\
                      \x20           void *_cu_args[] = {{ &_ds, &_dc, &_past64, &_h64, &_sq64, &_ms64, &_hd64 }};\n\
-                     \x20           PyrCUresult _lr = (_ds && _dc) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_ds && _dc) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({cache_buf}, _dc, _bc, _pc, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_ds, _ps);\n\
@@ -6581,7 +6657,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){q_buf}_d2;\n\
                      \x20           uint64_t _kms64 = (uint64_t){k_buf}_d1, _kvg64 = (uint64_t){kv_groups_var}, _cl64 = (uint64_t){cache_len_var};\n\
                      \x20           void *_cu_args[] = {{ &_dq, &_dk, &_dv, &_do, &_h64, &_sq64, &_hd64, &_kms64, &_kvg64, &_cl64, &{scale_var} }};\n\
-                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dv, _pv);\n\
@@ -6607,7 +6683,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){q_buf}_d2;\n\
                      \x20           uint64_t _kms64 = (uint64_t){k_buf}_d1, _kvg64 = (uint64_t){kv_groups_var}, _pl64 = (uint64_t){past_len_var};\n\
                      \x20           void *_cu_args[] = {{ &_dq, &_dk, &_dv, &_do, &_h64, &_sq64, &_hd64, &_kms64, &_kvg64, &_pl64, &{scale_var} }};\n\
-                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dv, _pv);\n\
@@ -6629,7 +6705,7 @@ fn emit_cuda_c_runtime(
                      \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bx, 0, &_po);\n\
                      \x20           uint64_t _d0 = (uint64_t){x_buf}_d0, _d1 = (uint64_t){x_buf}_d1, _d2 = (uint64_t){x_buf}_d2;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_do, &_d0, &_d1, &_d2 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_d1, (unsigned int)_d0, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_d1, (unsigned int)_d0, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bx, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px);\n\
@@ -6657,7 +6733,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
                      \x20           uint64_t _wc64 = (uint64_t){w_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dw, &_ds, &_dm, &_dx, &_do, &_m64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dw && _ds && _dm && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dw && _ds && _dm && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dm, _pm); pyr_cuda_release_ro(_dx, _px);\n\
@@ -6686,7 +6762,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
                      \x20           uint64_t _wc64 = (uint64_t){w_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dw, &_ds, &_dm, &_do, &_t64, &_m64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _dm && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _dm && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps); pyr_cuda_release_ro(_dm, _pm);\n\
@@ -6717,7 +6793,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _m64 = (uint64_t){wg_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
                      \x20           uint64_t _wc64 = (uint64_t){wg_buf}_cols, _sc64 = (uint64_t){sg_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dwg, &_dsg, &_dmg, &_dwu, &_dsu, &_dmu, &_dx, &_do, &_m64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dwg && _dsg && _dmg && _dwu && _dsu && _dmu && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dwg && _dsg && _dmg && _dwu && _dsu && _dmu && _dx && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dwg, _pwg); pyr_cuda_release_ro(_dsg, _psg); pyr_cuda_release_ro(_dmg, _pmg);\n\
@@ -6750,7 +6826,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){wg_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
                      \x20           uint64_t _wc64 = (uint64_t){wg_buf}_cols, _sc64 = (uint64_t){sg_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dwg, &_dsg, &_dmg, &_dwu, &_dsu, &_dmu, &_do, &_t64, &_m64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dwg && _dsg && _dmg && _dwu && _dsu && _dmu && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dwg && _dsg && _dmg && _dwu && _dsu && _dmu && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dwg, _pwg); pyr_cuda_release_ro(_dsg, _psg); pyr_cuda_release_ro(_dmg, _pmg);\n\
@@ -6787,7 +6863,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _mq64 = (uint64_t){wq_buf}_rows, _mkv64 = (uint64_t){wk_buf}_rows, _k64 = (uint64_t){x_buf}_len;\n\
                      \x20           uint64_t _wc64 = (uint64_t){wq_buf}_cols, _sc64 = (uint64_t){sq_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dwq, &_dsq, &_dmq, &_dwk, &_dsk, &_dmk, &_dwv, &_dsv, &_dmv, &_dx, &_dqo, &_dko, &_dvo, &_mq64, &_mkv64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dwq && _dsq && _dmq && _dwk && _dsk && _dmk && _dwv && _dsv && _dmv && _dx && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, 1, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dwq && _dsq && _dmq && _dwk && _dsk && _dmk && _dwv && _dsv && _dmv && _dx && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({qo_buf}, _dqo, _bqo, _pqo, _sr == 0); pyr_cuda_release_wo({ko_buf}, _dko, _bko, _pko, _sr == 0); pyr_cuda_release_wo({vo_buf}, _dvo, _bko, _pvo, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dwq, _pwq); pyr_cuda_release_ro(_dsq, _psq); pyr_cuda_release_ro(_dmq, _pmq);\n\
@@ -6826,7 +6902,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _mq64 = (uint64_t){wq_buf}_rows, _mkv64 = (uint64_t){wk_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
                      \x20           uint64_t _wc64 = (uint64_t){wq_buf}_cols, _sc64 = (uint64_t){sq_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dwq, &_dsq, &_dmq, &_dwk, &_dsk, &_dmk, &_dwv, &_dsv, &_dmv, &_dqo, &_dko, &_dvo, &_t64, &_mq64, &_mkv64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dwq && _dsq && _dmq && _dwk && _dsk && _dmk && _dwv && _dsv && _dmv && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dwq && _dsq && _dmq && _dwk && _dsk && _dmk && _dwv && _dsv && _dmv && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({qo_buf}, _dqo, _bqo, _pqo, _sr == 0); pyr_cuda_release_wo({ko_buf}, _dko, _bko, _pko, _sr == 0); pyr_cuda_release_wo({vo_buf}, _dvo, _bko, _pvo, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dwq, _pwq); pyr_cuda_release_ro(_dsq, _psq); pyr_cuda_release_ro(_dmq, _pmq);\n\
@@ -6857,7 +6933,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){wql_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
                      \x20           uint64_t _qlc = (uint64_t){wql_buf}_cols, _qhc = (uint64_t){wqh_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dql, &_dqh, &_ds, &_do, &_t64, &_m64, &_k64, &_qlc, &_qhc, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dql && _dqh && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dql && _dqh && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dql, _pql); pyr_cuda_release_ro(_dqh, _pqh); pyr_cuda_release_ro(_ds, _ps);\n\
@@ -6884,7 +6960,7 @@ fn emit_cuda_c_runtime(
                      \x20           PyrCUdeviceptr _do = pyr_cuda_acquire_wo({out_buf}, _bo, 0, &_po);\n\
                      \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){w_buf}_rows, _k64 = (uint64_t){x_buf}_cols, _sc64 = (uint64_t){scales_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dw, &_ds, &_do, &_t64, &_m64, &_k64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dw && _ds && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_ds, _ps);\n\
@@ -6914,7 +6990,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _m64 = (uint64_t){wg_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
                      \x20           uint64_t _wc64 = (uint64_t){wg_buf}_cols, _sc64 = (uint64_t){sg_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dwg, &_dsg, &_dwu, &_dsu, &_do, &_t64, &_m64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dwg && _dsg && _dwu && _dsu && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dwg && _dsg && _dwu && _dsu && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_m64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bo, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dx, _px); pyr_cuda_release_ro(_dwg, _pwg); pyr_cuda_release_ro(_dsg, _psg);\n\
@@ -6949,7 +7025,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _t64 = (uint64_t){x_buf}_rows, _mq64 = (uint64_t){wq_buf}_rows, _mkv64 = (uint64_t){wk_buf}_rows, _k64 = (uint64_t){x_buf}_cols;\n\
                      \x20           uint64_t _wc64 = (uint64_t){wq_buf}_cols, _sc64 = (uint64_t){sq_buf}_cols;\n\
                      \x20           void *_cu_args[] = {{ &_dx, &_dwq, &_dsq, &_dwk, &_dsk, &_dwv, &_dsv, &_dqo, &_dko, &_dvo, &_t64, &_mq64, &_mkv64, &_k64, &_wc64, &_sc64 }};\n\
-                     \x20           PyrCUresult _lr = (_dx && _dwq && _dsq && _dwk && _dsk && _dwv && _dsv && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dx && _dwq && _dsq && _dwk && _dsk && _dwv && _dsv && _dqo && _dko && _dvo) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_mq64, (unsigned int)((_t64 + 3) / 4), 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({qo_buf}, _dqo, _bqo, _pqo, _sr == 0);\n\
                      \x20           pyr_cuda_release_wo({ko_buf}, _dko, _bko, _pko, _sr == 0);\n\
@@ -6991,7 +7067,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _hd64 = (uint64_t){hd_var}, _msl64 = (uint64_t){maxslots_var}, _mseq64 = (uint64_t){cos_buf}_rows;\n\
                      \x20           unsigned int _gy = (unsigned int)(_nh64 > _nkvh64 ? _nh64 : _nkvh64);\n\
                      \x20           void *_cu_args[] = {{ &_dq, &_dk, &_dv, &_dc, &_ds, &_dsi, &_dpo, &_dqr, &_dkp, &_dvp, &_b64, &_nh64, &_nkvh64, &_hd64, &_msl64, &_mseq64 }};\n\
-                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _dc && _ds && _dsi && _dpo && _dqr && _dkp && _dvp) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_b64, _gy, 1, 128, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _dc && _ds && _dsi && _dpo && _dqr && _dkp && _dvp) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_b64, _gy, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({qrot_buf}, _dqr, _bq, _pqr, _sr == 0);\n\
                      \x20           pyr_cuda_release_wo({kpool_buf}, _dkp, _bp, _pkp, _sr == 0);\n\
@@ -7027,7 +7103,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _kvg64 = (uint64_t){kvg_var}, _hd64 = (uint64_t){hd_var};\n\
                      \x20           uint64_t _msl64 = (uint64_t){maxslots_var}, _mseq64 = (uint64_t){kpool_buf}_d1;\n\
                      \x20           void *_cu_args[] = {{ &_dq, &_dkp, &_dvp, &_dsi, &_dpo, &_da, &_b64, &_nh64, &_nkvh64, &_kvg64, &_hd64, &_msl64, &_mseq64, &{scale_var} }};\n\
-                     \x20           PyrCUresult _lr = (_dq && _dkp && _dvp && _dsi && _dpo && _da) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_nh64, (unsigned int)_b64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dq && _dkp && _dvp && _dsi && _dpo && _da) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_nh64, (unsigned int)_b64, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({att_buf}, _da, _bq, _pa, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dkp, _pkp); pyr_cuda_release_ro(_dvp, _pvp);\n\
@@ -7058,7 +7134,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){q_buf}_d2;\n\
                      \x20           uint64_t _kms64 = (uint64_t){k_buf}_d1, _kvg64 = (uint64_t){kv_groups_var}, _pl64 = (uint64_t){past_len_var};\n\
                      \x20           void *_cu_args[] = {{ &_dq, &_dk, &_dv, &_dm, &_do, &_h64, &_sq64, &_hd64, &_kms64, &_kvg64, &_pl64, &{scale_var} }};\n\
-                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _dm && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dq && _dk && _dv && _dm && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dk, _pk); pyr_cuda_release_ro(_dv, _pv); pyr_cuda_release_ro(_dm, _pm);\n\
@@ -7084,7 +7160,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _past64 = (uint64_t){past_var}, _h64 = (uint64_t){src_buf}_d0, _tq64 = (uint64_t){src_buf}_d1;\n\
                      \x20           uint64_t _ms64 = (uint64_t){dst_q8_buf}_d1, _nb64 = (uint64_t){dst_s_buf}_d2;\n\
                      \x20           void *_cu_args[] = {{ &_ds, &_dq, &_dsc, &_past64, &_h64, &_tq64, &_ms64, &_nb64 }};\n\
-                     \x20           PyrCUresult _lr = (_ds && _dq && _dsc) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_tq64, (unsigned int)_nb64, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_ds && _dq && _dsc) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_tq64, (unsigned int)_nb64, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({dst_q8_buf}, _dq, _bq, _pq, _sr == 0);\n\
                      \x20           pyr_cuda_release_wo({dst_s_buf}, _dsc, _bsc, _psc, _sr == 0);\n\
@@ -7116,7 +7192,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _h64 = (uint64_t){q_buf}_d0, _sq64 = (uint64_t){q_buf}_d1, _hd64 = (uint64_t){q_buf}_d2;\n\
                      \x20           uint64_t _kms64 = (uint64_t){kq8_buf}_d1, _kvg64 = (uint64_t){kv_groups_var}, _cl64 = (uint64_t){cache_len_var};\n\
                      \x20           void *_cu_args[] = {{ &_dq, &_dkq, &_dks, &_dvq, &_dvs, &_do, &_h64, &_sq64, &_hd64, &_kms64, &_kvg64, &_cl64, &{scale_var} }};\n\
-                     \x20           PyrCUresult _lr = (_dq && _dkq && _dks && _dvq && _dvs && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dq && _dkq && _dks && _dvq && _dvs && _do) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_h64, (unsigned int)_sq64, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_buf}, _do, _bq, _po, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dq, _pq); pyr_cuda_release_ro(_dkq, _pkq); pyr_cuda_release_ro(_dks, _pks);\n\
@@ -7189,7 +7265,7 @@ fn emit_cuda_c_runtime(
                 let _ = writeln!(
                     &mut out,
                     "            unsigned int _gx = (unsigned int)((_grid_n + 255) / 256);\n\
-                     \x20           PyrCUresult _lr = p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL);\n\
+                     \x20           PyrCUresult _lr = p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);"
                 );
                 for (dvar, pvar, is_mut, pname, bsz) in &dev_ptrs {
@@ -7242,7 +7318,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _n64 = (uint64_t){spots_buf}_len;\n\
                      \x20           void *_cu_args[] = {{ &_ds, &_dk, &_dr, &_dt, &_dv, &_dop, &_dod, &_n64 }};\n\
                      \x20           unsigned int _gx = (unsigned int)((_n64 + 255) / 256);\n\
-                     \x20           PyrCUresult _lr = (_ds && _dk && _dr && _dt && _dv && _dop && _dod) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_ds && _dk && _dr && _dt && _dv && _dop && _dod) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_price_buf}, _dop, _bn, _pop, _sr == 0);\n\
                      \x20           pyr_cuda_release_wo({out_delta_buf}, _dod, _bn, _pod, _sr == 0);\n\
@@ -7273,7 +7349,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _n64 = (uint64_t){out_losses_buf}_len;\n\
                      \x20           void *_cu_args[] = {{ &_do, &{s0_var}, &{mu_var}, &{sigma_var}, &{horizon_var}, &{seed_var}, &_n64 }};\n\
                      \x20           unsigned int _gx = (unsigned int)((_n64 + 255) / 256);\n\
-                     \x20           PyrCUresult _lr = (_do) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_do) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({out_losses_buf}, _do, _bn, _po, _sr == 0);\n\
                      \x20           if (_sr == 0) {{ g_cuda_dispatches++; return ({ret})_n64; }}\n\
@@ -7309,7 +7385,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _d64 = (uint64_t){hidden_buf}_cols;\n\
                      \x20           uint64_t _v64 = (uint64_t){weight_buf}_rows;\n\
                      \x20           void *_cu_args[] = {{ &_dh, &_dw, &_dt, &_dlo, &_dls, &{ignore_var}, &_n64, &_d64, &_v64 }};\n\
-                     \x20           PyrCUresult _lr = (_dh && _dw && _dt && _dlo && _dls) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_n64, 1, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dh && _dw && _dt && _dlo && _dls) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_n64, 1, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({losses_buf}, _dlo, _bl, _plo, _sr == 0);\n\
                      \x20           pyr_cuda_release_wo({lse_buf}, _dls, _bl, _pls, _sr == 0);\n\
@@ -7349,7 +7425,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _d64 = (uint64_t){hidden_buf}_cols;\n\
                      \x20           uint64_t _v64 = (uint64_t){weight_buf}_rows;\n\
                      \x20           void *_cu_args[] = {{ &_dh, &_dw, &_dt, &_dls, &_ddl, &_ddh, &{ignore_var}, &_n64, &_d64, &_v64 }};\n\
-                     \x20           PyrCUresult _lr = (_dh && _dw && _dt && _dls && _ddl && _ddh) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_n64, 1, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dh && _dw && _dt && _dls && _ddl && _ddh) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_n64, 1, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({d_hidden_buf}, _ddh, _bh, _pdh, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dh, _ph); pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_dt, _pt);\n\
@@ -7389,7 +7465,7 @@ fn emit_cuda_c_runtime(
                      \x20           uint64_t _d64 = (uint64_t){hidden_buf}_cols;\n\
                      \x20           uint64_t _v64 = (uint64_t){weight_buf}_rows;\n\
                      \x20           void *_cu_args[] = {{ &_dh, &_dw, &_dt, &_dls, &_ddl, &_ddw, &{ignore_var}, &_n64, &_d64, &_v64 }};\n\
-                     \x20           PyrCUresult _lr = (_dh && _dw && _dt && _dls && _ddl && _ddw) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_v64, 1, 1, 32, 1, 1, 0, g_cuda_stream, _cu_args, NULL) : 1;\n\
+                     \x20           PyrCUresult _lr = (_dh && _dw && _dt && _dls && _ddl && _ddw) ? p_cuLaunchKernel({fn_cache}, (unsigned int)_v64, 1, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
                      \x20           pyr_cuda_release_wo({d_weight_buf}, _ddw, _bw, _pdw, _sr == 0);\n\
                      \x20           pyr_cuda_release_ro(_dh, _ph); pyr_cuda_release_ro(_dw, _pw); pyr_cuda_release_ro(_dt, _pt);\n\
@@ -7407,6 +7483,25 @@ fn emit_cuda_c_runtime(
                 &mut out,
                 "    if (pyr_cuda_is_strict()) pyr_cuda_strict_fail(\"{}\");",
                 func.name
+            );
+        }
+        // Never dereference live GPU device pointers on CPU fallback!
+        if is_void_ret {
+            let _ = writeln!(
+                &mut out,
+                "    if (g_cuda_live_dev_count > 0) {{ g_cuda_live_dev_failed = 1; return; }}"
+            );
+        } else {
+            let zero_ret = match func.ret_ty {
+                Ty::F64 => "0.0",
+                Ty::F32 => "0.0f",
+                Ty::F16 => "pyr_f32_to_f16(0.0f)",
+                Ty::Bool => "false",
+                _ => "0",
+            };
+            let _ = writeln!(
+                &mut out,
+                "    if (g_cuda_live_dev_count > 0) {{ g_cuda_live_dev_failed = 1; return ({ret}){zero_ret}; }}"
             );
         }
         let _ = writeln!(&mut out, "    g_cuda_cpu_fallbacks++;");
@@ -7614,6 +7709,18 @@ fn emit_cuda_c_runtime(
          \x20   (void)self;\n\
          \x20   pyr_cuda_graphs_clear_all();\n\
          \x20   Py_RETURN_NONE;\n\
+         }}\n\n\
+         static PyObject *nytro_cuda_set_stream_fn(PyObject *self, PyObject *stream_obj) {{\n\
+         \x20   (void)self;\n\
+         \x20   if (stream_obj == Py_None) {{\n\
+         \x20       g_cuda_active_stream = NULL;\n\
+         \x20       g_cuda_active_stream_set = 0;\n\
+         \x20       Py_RETURN_NONE;\n\
+         \x20   }}\n\
+         \x20   unsigned long long s_val = PyLong_AsUnsignedLongLong(stream_obj);\n\
+         \x20   if (s_val == (unsigned long long)-1 && PyErr_Occurred()) return NULL;\n\
+         \x20   pyr_cuda_set_active_stream((uint64_t)s_val);\n\
+         \x20   Py_RETURN_NONE;\n\
          }}\n"
     );
 
@@ -7638,6 +7745,8 @@ fn emit_cuda_c_runtime(
          \x20   PyObject *v_gs = PyBool_FromLong(g_cuda_graphs_supported);\n\
          \x20   PyObject *v_gc = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_graphs_captured);\n\
          \x20   PyObject *v_gr = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_graph_replays);\n\
+         \x20   PyObject *v_zc = PyLong_FromUnsignedLongLong((unsigned long long)g_cuda_zero_copy_dev_dispatches);\n\
+         \x20   PyObject *v_as = PyLong_FromUnsignedLongLong((unsigned long long)(uintptr_t)pyr_cuda_active_stream());\n\
          \x20   PyObject *v_ks = PyList_New({});",
         gpu_kernel_names.len()
     );
@@ -7662,6 +7771,8 @@ fn emit_cuda_c_runtime(
          \x20   PyDict_SetItemString(d, \"graphs_supported\", v_gs); Py_DECREF(v_gs);\n\
          \x20   PyDict_SetItemString(d, \"graphs_captured\", v_gc); Py_DECREF(v_gc);\n\
          \x20   PyDict_SetItemString(d, \"graph_replays\", v_gr); Py_DECREF(v_gr);\n\
+         \x20   PyDict_SetItemString(d, \"zero_copy_device_dispatches\", v_zc); Py_DECREF(v_zc);\n\
+         \x20   PyDict_SetItemString(d, \"active_stream\", v_as); Py_DECREF(v_as);\n\
          \x20   PyDict_SetItemString(d, \"gpu_kernels\", v_ks); Py_DECREF(v_ks);\n\
          \x20   return d;\n\
          }}\n\

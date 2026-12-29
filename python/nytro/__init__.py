@@ -23,6 +23,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -99,13 +100,25 @@ class LocalArray(Generic[T]):
 
 def local_array(elem_ty: Any, length: int) -> List[Any]:
     """Runtime fallback for compile-time-bounded zero-initialized stack arrays."""
-    zero: Any = 0.0 if elem_ty in (float, f64, f32, f16) else 0
+    zero: Any = 0.0 if elem_ty in (float, f64, f32, f16, bf16) else (False if elem_ty is bool else 0)
     return [zero] * int(length)
 
 
-def u32(x: int) -> int:
-    """Unsigned 32-bit mask (`x & 0xFFFFFFFF`)."""
-    return int(x) & 0xFFFFFFFF
+class u32(int):
+    """Unsigned 32-bit type & runtime mask (`Slice[u32]` and `u32(x) == x & 0xFFFFFFFF`)."""
+
+    def __new__(cls, x: int = 0) -> int:  # type: ignore[misc]
+        return int(x) & 0xFFFFFFFF
+
+
+def f32_to_u32(x: float) -> int:
+    """Exact IEEE-754 float32 -> uint32 bitcast."""
+    return int(struct.unpack("<I", struct.pack("<f", float(x)))[0])
+
+
+def u32_to_f32(u: int) -> float:
+    """Exact IEEE-754 uint32 -> float32 bitcast."""
+    return float(struct.unpack("<f", struct.pack("<I", int(u) & 0xFFFFFFFF))[0])
 
 
 def ushr(x: int, s: int) -> int:
@@ -147,9 +160,13 @@ def finite(x: Any) -> bool:
 f64 = float
 f32 = float
 f16 = float
+bf16 = float
 i64 = int
 i32 = int
+i16 = int
 i8 = int
+u64 = int
+u16 = int
 u8 = int
 
 # Builtin math & parallel loop aliases so editors & static type checkers resolve them cleanly
@@ -159,6 +176,9 @@ tanh = math.tanh
 sin = math.sin
 cos = math.cos
 sqrt = math.sqrt
+isfinite = math.isfinite
+isnan = math.isnan
+isinf = math.isinf
 prange = range
 
 
@@ -818,6 +838,8 @@ def verified(
             be_norm = "rust"
         elif be in ("metal", "gpu", "mps"):
             be_norm = "metal"
+        elif be in ("cuda", "ptx", "nvptx"):
+            be_norm = "cuda"
         else:
             be_norm = "c"
 
@@ -1184,6 +1206,15 @@ class cuda_batch:
             if fn is not None:
                 fn()
         return False
+
+
+def cuda_set_stream(target: Any, stream: Optional[int]) -> None:
+    """Bind the thread-local active CUDA `CUstream` pointer (e.g. `torch.cuda.current_stream().cuda_stream`)."""
+    if target in _REGISTRY:
+        target = _REGISTRY[target].get("mod")
+    fn = getattr(target, "__nytro_set_cuda_stream__", None)
+    if fn is not None:
+        fn(None if stream is None else int(stream))
 
 
 def cuda_graph_run(mod: Any, key: int, fn: Any) -> bool:

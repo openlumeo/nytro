@@ -62,6 +62,36 @@ pub fn emit_c_kernels_module_with_prefix(
          #if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__)\n\
          #include <immintrin.h>\n\
          #endif\n\
+         #ifndef PYR_BF16_HELPERS_DEFINED\n\
+         #define PYR_BF16_HELPERS_DEFINED 1\n\
+         typedef uint16_t pyr_bf16_t;\n\
+         static inline float pyr_bf16_to_f32(pyr_bf16_t b) {{\n\
+             uint32_t u = ((uint32_t)b) << 16;\n\
+             float f = 0.0f;\n\
+             memcpy(&f, &u, sizeof(f));\n\
+             return f;\n\
+         }}\n\
+         static inline pyr_bf16_t pyr_f32_to_bf16(float x) {{\n\
+             uint32_t u = 0U;\n\
+             memcpy(&u, &x, sizeof(u));\n\
+             if ((u & 0x7F800000U) == 0x7F800000U && (u & 0x007FFFFFU) != 0U) {{\n\
+                 return (uint16_t)((u >> 16) | 0x0040U);\n\
+             }}\n\
+             uint32_t lsb = (u >> 16) & 1U;\n\
+             uint32_t bias = 0x7FFFU + lsb;\n\
+             return (uint16_t)((u + bias) >> 16);\n\
+         }}\n\
+         static inline uint32_t pyr_f32_to_u32(float x) {{\n\
+             uint32_t u = 0U;\n\
+             memcpy(&u, &x, sizeof(u));\n\
+             return u;\n\
+         }}\n\
+         static inline float pyr_u32_to_f32(uint32_t u) {{\n\
+             float f = 0.0f;\n\
+             memcpy(&f, &u, sizeof(f));\n\
+             return f;\n\
+         }}\n\
+         #endif\n\
          static inline int64_t pyr_avx512_popcount_xor_i64(const int64_t *a, const int64_t *b, int64_t n) {{\n\
              int64_t total = 0;\n\
              int64_t i = 0;\n\
@@ -504,10 +534,15 @@ fn emit_c_function(
             }
             Ty::I64 => c_params.push(format!("int64_t {pname}")),
             Ty::I32 => c_params.push(format!("int32_t {pname}")),
+            Ty::I16 => c_params.push(format!("int16_t {pname}")),
             Ty::I8 => c_params.push(format!("int8_t {pname}")),
             Ty::F64 => c_params.push(format!("double {pname}")),
             Ty::F32 => c_params.push(format!("float {pname}")),
             Ty::F16 => c_params.push(format!("pyr_f16_t {pname}")),
+            Ty::BF16 => c_params.push(format!("pyr_bf16_t {pname}")),
+            Ty::U64 => c_params.push(format!("uint64_t {pname}")),
+            Ty::U32 => c_params.push(format!("uint32_t {pname}")),
+            Ty::U16 => c_params.push(format!("uint16_t {pname}")),
             Ty::U8 => c_params.push(format!("uint8_t {pname}")),
             Ty::Bool => c_params.push(format!("bool {pname}")),
             Ty::Void => {}
@@ -619,11 +654,17 @@ fn emit_c_stmts(
                 let ct = match elem {
                     ElemTy::F64 => "double",
                     ElemTy::F32 => "float",
-                    ElemTy::F16 => "uint16_t",
+                    ElemTy::F16 => "pyr_f16_t",
+                    ElemTy::BF16 => "pyr_bf16_t",
                     ElemTy::I64 => "int64_t",
                     ElemTy::I32 => "int32_t",
+                    ElemTy::I16 => "int16_t",
                     ElemTy::I8 => "int8_t",
+                    ElemTy::U64 => "uint64_t",
+                    ElemTy::U32 => "uint32_t",
+                    ElemTy::U16 => "uint16_t",
                     ElemTy::U8 => "uint8_t",
+                    ElemTy::Bool => "bool",
                 };
                 let _ = writeln!(out, "{pad}{ct} _pyr_arr_{cb}[{len}] = {{0}};");
                 let _ = writeln!(out, "{pad}{ct} *_pyr_ptr_{cb} = _pyr_arr_{cb};");
@@ -1151,6 +1192,30 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
                 };
                 return format!("(({lf}) {sym} ({rf}))");
             }
+            if lt == Ty::U64 || rt == Ty::U64 {
+                let lu = coerce_c_expr(&ls, lt, Ty::U64);
+                let ru = coerce_c_expr(&rs, rt, Ty::U64);
+                let sym = match op {
+                    BinOp::Add => "+",
+                    BinOp::Sub => "-",
+                    BinOp::Mul => "*",
+                    BinOp::Div | BinOp::FloorDiv => "/",
+                    BinOp::Mod => "%",
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                    BinOp::Shl => "<<",
+                    BinOp::Shr => ">>",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    _ => "+",
+                };
+                return format!("(({lu}) {sym} ({ru}))");
+            }
             let li = coerce_c_expr(&ls, lt, Ty::I64);
             let ri = coerce_c_expr(&rs, rt, Ty::I64);
             if *op == BinOp::Shl {
@@ -1181,7 +1246,7 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
             "exp" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 let inner = emit_c_expr(&args[0], var_types);
-                if matches!(at, Ty::F32 | Ty::F16) {
+                if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) {
                     format!("pyr_vec_expf({})", coerce_c_expr(&inner, at, Ty::F32))
                 } else {
                     format!("exp({})", coerce_c_expr(&inner, at, Ty::F64))
@@ -1190,7 +1255,7 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
             "sqrt" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 let inner = emit_c_expr(&args[0], var_types);
-                if matches!(at, Ty::F32 | Ty::F16) {
+                if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) {
                     format!("sqrtf({})", coerce_c_expr(&inner, at, Ty::F32))
                 } else {
                     format!("sqrt({})", coerce_c_expr(&inner, at, Ty::F64))
@@ -1199,7 +1264,7 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
             "log" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 let inner = emit_c_expr(&args[0], var_types);
-                if matches!(at, Ty::F32 | Ty::F16) {
+                if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) {
                     format!("logf({})", coerce_c_expr(&inner, at, Ty::F32))
                 } else {
                     format!("log({})", coerce_c_expr(&inner, at, Ty::F64))
@@ -1208,7 +1273,7 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
             "tanh" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 let inner = emit_c_expr(&args[0], var_types);
-                if matches!(at, Ty::F32 | Ty::F16) {
+                if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) {
                     format!("pyr_vec_tanhf({})", coerce_c_expr(&inner, at, Ty::F32))
                 } else {
                     format!("tanh({})", coerce_c_expr(&inner, at, Ty::F64))
@@ -1217,7 +1282,7 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
             "sin" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 let inner = emit_c_expr(&args[0], var_types);
-                if matches!(at, Ty::F32 | Ty::F16) {
+                if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) {
                     format!("sinf({})", coerce_c_expr(&inner, at, Ty::F32))
                 } else {
                     format!("sin({})", coerce_c_expr(&inner, at, Ty::F64))
@@ -1226,7 +1291,7 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
             "cos" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 let inner = emit_c_expr(&args[0], var_types);
-                if matches!(at, Ty::F32 | Ty::F16) {
+                if matches!(at, Ty::F32 | Ty::F16 | Ty::BF16) {
                     format!("cosf({})", coerce_c_expr(&inner, at, Ty::F32))
                 } else {
                     format!("cos({})", coerce_c_expr(&inner, at, Ty::F64))
@@ -1239,9 +1304,55 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
                     Ty::F64 => format!("fabs({inner})"),
                     Ty::F32 => format!("fabsf({inner})"),
                     Ty::F16 => format!("fabsf(pyr_f16_to_f32({inner}))"),
+                    Ty::BF16 => format!("fabsf(pyr_bf16_to_f32({inner}))"),
                     Ty::I32 => format!("pyr_abs_i32({inner})"),
                     _ => format!("pyr_abs_i64({})", coerce_c_expr(&inner, at, Ty::I64)),
                 }
+            }
+            "isfinite" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let inner = emit_c_expr(&args[0], var_types);
+                let f = match at {
+                    Ty::F64 => inner,
+                    Ty::F32 => inner,
+                    Ty::F16 => format!("pyr_f16_to_f32({inner})"),
+                    Ty::BF16 => format!("pyr_bf16_to_f32({inner})"),
+                    _ => coerce_c_expr(&inner, at, Ty::F64),
+                };
+                format!("(isfinite({f}) != 0)")
+            }
+            "isnan" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let inner = emit_c_expr(&args[0], var_types);
+                let f = match at {
+                    Ty::F64 => inner,
+                    Ty::F32 => inner,
+                    Ty::F16 => format!("pyr_f16_to_f32({inner})"),
+                    Ty::BF16 => format!("pyr_bf16_to_f32({inner})"),
+                    _ => coerce_c_expr(&inner, at, Ty::F64),
+                };
+                format!("(isnan({f}) != 0)")
+            }
+            "isinf" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let inner = emit_c_expr(&args[0], var_types);
+                let f = match at {
+                    Ty::F64 => inner,
+                    Ty::F32 => inner,
+                    Ty::F16 => format!("pyr_f16_to_f32({inner})"),
+                    Ty::BF16 => format!("pyr_bf16_to_f32({inner})"),
+                    _ => coerce_c_expr(&inner, at, Ty::F64),
+                };
+                format!("(isinf({f}) != 0)")
+            }
+            "f32_to_u32" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let f = coerce_c_expr(&emit_c_expr(&args[0], var_types), at, Ty::F32);
+                format!("pyr_f32_to_u32({f})")
+            }
+            "u32_to_f32" => {
+                let inner = emit_c_expr(&args[0], var_types);
+                format!("pyr_u32_to_f32((uint32_t)({inner}))")
             }
             "f64" | "float" => {
                 let at = infer_expr_ty(&args[0], var_types);
@@ -1255,9 +1366,16 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_c_expr(&emit_c_expr(&args[0], var_types), at, Ty::F16)
             }
+            "bf16" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                coerce_c_expr(&emit_c_expr(&args[0], var_types), at, Ty::BF16)
+            }
             "i64" | "int" => format!("((int64_t)({}))", emit_c_expr(&args[0], var_types)),
             "i32" => format!("((int32_t)({}))", emit_c_expr(&args[0], var_types)),
+            "i16" => format!("((int16_t)({}))", emit_c_expr(&args[0], var_types)),
             "i8" => format!("((int8_t)({}))", emit_c_expr(&args[0], var_types)),
+            "u64" => format!("((uint64_t)({}))", emit_c_expr(&args[0], var_types)),
+            "u16" => format!("((uint16_t)({}))", emit_c_expr(&args[0], var_types)),
             "u8" => format!("((uint8_t)({}))", emit_c_expr(&args[0], var_types)),
             "u32" => format!("((int64_t)((uint32_t)({})))", emit_c_expr(&args[0], var_types)),
             "ushr" => format!(
@@ -1322,6 +1440,8 @@ pub(crate) fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty 
                 let rt = infer_expr_ty(rhs, var_types);
                 if lt.is_float() || rt.is_float() {
                     crate::pyvir::float_binop_ty(lt, rt, lhs, rhs)
+                } else if lt == Ty::U64 || rt == Ty::U64 {
+                    Ty::U64
                 } else {
                     Ty::I64
                 }
@@ -1329,20 +1449,29 @@ pub(crate) fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty 
         }
         Expr::Call { name, args, .. } => match name.as_str() {
             "f64" | "float" => Ty::F64,
-            "f32" => Ty::F32,
+            "f32" | "u32_to_f32" => Ty::F32,
             "f16" => Ty::F16,
+            "bf16" => Ty::BF16,
             "i8" => Ty::I8,
             "u8" => Ty::U8,
+            "i16" => Ty::I16,
+            "u16" => Ty::U16,
             "i32" => Ty::I32,
+            "u64" => Ty::U64,
+            "f32_to_u32" => Ty::U32,
+            "isfinite" | "isnan" | "isinf" => Ty::Bool,
             "i64" | "int" => Ty::I64,
             "exp" | "sqrt" | "log" | "tanh" | "sin" | "cos" if !args.is_empty() => {
-                if matches!(infer_expr_ty(&args[0], var_types), Ty::F32 | Ty::F16) {
+                if matches!(infer_expr_ty(&args[0], var_types), Ty::F32 | Ty::F16 | Ty::BF16) {
                     Ty::F32
                 } else {
                     Ty::F64
                 }
             }
-            "abs" if !args.is_empty() => infer_expr_ty(&args[0], var_types),
+            "abs" if !args.is_empty() => {
+                let t = infer_expr_ty(&args[0], var_types);
+                if matches!(t, Ty::F16 | Ty::BF16) { Ty::F32 } else { t }
+            }
             "min" | "max" if args.len() >= 2 => {
                 let lt = infer_expr_ty(&args[0], var_types);
                 let rt = infer_expr_ty(&args[1], var_types);
@@ -1362,10 +1491,16 @@ fn elem_to_ty(e: ElemTy) -> Ty {
         ElemTy::F64 => Ty::F64,
         ElemTy::F32 => Ty::F32,
         ElemTy::F16 => Ty::F16,
+        ElemTy::BF16 => Ty::BF16,
         ElemTy::I64 => Ty::I64,
         ElemTy::I32 => Ty::I32,
+        ElemTy::I16 => Ty::I16,
         ElemTy::I8 => Ty::I8,
+        ElemTy::U64 => Ty::U64,
+        ElemTy::U32 => Ty::U32,
+        ElemTy::U16 => Ty::U16,
         ElemTy::U8 => Ty::U8,
+        ElemTy::Bool => Ty::Bool,
     }
 }
 
@@ -1373,13 +1508,34 @@ pub(crate) fn coerce_c_expr(expr_s: &str, from: Ty, to: Ty) -> String {
     if from == to {
         expr_s.to_string()
     } else if to == Ty::F16 {
-        let f = if from == Ty::F32 { expr_s.to_string() } else { format!("((float)({expr_s}))") };
+        let f = if from == Ty::F32 {
+            expr_s.to_string()
+        } else if from == Ty::BF16 {
+            format!("pyr_bf16_to_f32({expr_s})")
+        } else {
+            format!("((float)({expr_s}))")
+        };
         format!("pyr_f32_to_f16({f})")
+    } else if to == Ty::BF16 {
+        let f = if from == Ty::F32 {
+            expr_s.to_string()
+        } else if from == Ty::F16 {
+            format!("pyr_f16_to_f32({expr_s})")
+        } else {
+            format!("((float)({expr_s}))")
+        };
+        format!("pyr_f32_to_bf16({f})")
     } else if from == Ty::F16 {
         if to == Ty::F32 {
             format!("pyr_f16_to_f32({expr_s})")
         } else {
             format!("(({})(pyr_f16_to_f32({expr_s})))", c_scalar(to))
+        }
+    } else if from == Ty::BF16 {
+        if to == Ty::F32 {
+            format!("pyr_bf16_to_f32({expr_s})")
+        } else {
+            format!("(({})(pyr_bf16_to_f32({expr_s})))", c_scalar(to))
         }
     } else {
         format!("(({})({expr_s}))", c_scalar(to))
@@ -1391,10 +1547,16 @@ pub(crate) fn c_elem(e: ElemTy) -> &'static str {
         ElemTy::F64 => "double",
         ElemTy::F32 => "float",
         ElemTy::F16 => "pyr_f16_t",
+        ElemTy::BF16 => "pyr_bf16_t",
         ElemTy::I64 => "int64_t",
         ElemTy::I32 => "int32_t",
+        ElemTy::I16 => "int16_t",
         ElemTy::I8 => "int8_t",
+        ElemTy::U64 => "uint64_t",
+        ElemTy::U32 => "uint32_t",
+        ElemTy::U16 => "uint16_t",
         ElemTy::U8 => "uint8_t",
+        ElemTy::Bool => "bool",
     }
 }
 
@@ -1402,10 +1564,15 @@ pub(crate) fn c_scalar(t: Ty) -> &'static str {
     match t {
         Ty::I64 => "int64_t",
         Ty::I32 => "int32_t",
+        Ty::I16 => "int16_t",
         Ty::I8 => "int8_t",
         Ty::F64 => "double",
         Ty::F32 => "float",
         Ty::F16 => "pyr_f16_t",
+        Ty::BF16 => "pyr_bf16_t",
+        Ty::U64 => "uint64_t",
+        Ty::U32 => "uint32_t",
+        Ty::U16 => "uint16_t",
         Ty::U8 => "uint8_t",
         Ty::Bool => "bool",
         _ => "int64_t",

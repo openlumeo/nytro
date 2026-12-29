@@ -540,11 +540,13 @@ fn exec_stmt(
             let val = match elem {
                 ElemTy::F64 => VmVal::SliceF64(vec![0.0; *len]),
                 ElemTy::F32 => VmVal::SliceF32(vec![0.0; *len]),
-                ElemTy::F16 => VmVal::SliceF16(vec![0; *len]),
-                ElemTy::I64 => VmVal::SliceI64(vec![0; *len]),
+                ElemTy::F16 | ElemTy::BF16 => VmVal::SliceF16(vec![0; *len]),
+                ElemTy::I64 | ElemTy::I16 | ElemTy::U16 | ElemTy::U32 | ElemTy::U64 => {
+                    VmVal::SliceI64(vec![0; *len])
+                }
                 ElemTy::I32 => VmVal::SliceI32(vec![0; *len]),
                 ElemTy::I8 => VmVal::SliceI8(vec![0; *len]),
-                ElemTy::U8 => VmVal::SliceU8(vec![0; *len]),
+                ElemTy::U8 | ElemTy::Bool => VmVal::SliceU8(vec![0; *len]),
             };
             env.insert(name.clone(), val);
             Ok(Flow::Next)
@@ -879,12 +881,31 @@ fn eval_expr(expr: &Expr, env: &HashMap<String, VmVal>) -> Result<VmVal, String>
                 VmVal::U8(x) => Ok(VmVal::I64(x as i64)),
                 _ => Err("VM: bad abs".into()),
             },
+            "isfinite" => Ok(VmVal::Bool(eval_expr(&args[0], env)?.as_f64()?.is_finite())),
+            "isnan" => Ok(VmVal::Bool(eval_expr(&args[0], env)?.as_f64()?.is_nan())),
+            "isinf" => Ok(VmVal::Bool(eval_expr(&args[0], env)?.as_f64()?.is_infinite())),
+            "f32_to_u32" => Ok(VmVal::I64(eval_expr(&args[0], env)?.as_f32()?.to_bits() as i64)),
+            "u32_to_f32" => Ok(VmVal::F32(f32::from_bits(eval_expr(&args[0], env)?.as_i64()? as u32))),
             "f64" | "float" => Ok(VmVal::F64(eval_expr(&args[0], env)?.as_f64()?)),
             "f32" => Ok(VmVal::F32(eval_expr(&args[0], env)?.as_f32()?)),
             "f16" => Ok(VmVal::F16(f32_to_f16_bits(eval_expr(&args[0], env)?.as_f32()?))),
+            "bf16" => {
+                let x = eval_expr(&args[0], env)?.as_f32()?;
+                let u = x.to_bits();
+                let b = if (u & 0x7F80_0000) == 0x7F80_0000 && (u & 0x007F_FFFF) != 0 {
+                    ((u >> 16) | 0x0040) as u16
+                } else {
+                    let lsb = (u >> 16) & 1;
+                    (u.wrapping_add(0x7FFF + lsb) >> 16) as u16
+                };
+                Ok(VmVal::F32(f32::from_bits((b as u32) << 16)))
+            }
             "i64" | "int" => Ok(VmVal::I64(eval_expr(&args[0], env)?.as_i64()?)),
             "i32" => Ok(VmVal::I32(eval_expr(&args[0], env)?.as_i64()? as i32)),
+            "i16" => Ok(VmVal::I64((eval_expr(&args[0], env)?.as_i64()? as i16) as i64)),
             "i8" => Ok(VmVal::I8(eval_expr(&args[0], env)?.as_i64()? as i8)),
+            "u64" => Ok(VmVal::I64(eval_expr(&args[0], env)?.as_i64()?)),
+            "u16" => Ok(VmVal::I64((eval_expr(&args[0], env)?.as_i64()? as u16) as i64)),
             "u8" => Ok(VmVal::U8(eval_expr(&args[0], env)?.as_i64()? as u8)),
             "u32" => Ok(VmVal::I64((eval_expr(&args[0], env)?.as_i64()? as u32) as i64)),
             "ushr" => {
@@ -1510,6 +1531,65 @@ pub fn generate_oracle_fuzz_vectors(
                     arg_specs.push((p.name.clone(), "bool", VmVal::Bool(val)));
                     args.push(VmVal::Bool(val));
                 }
+                Ty::I16 => {
+                    let val = ((next_u64() % 2000) as i64 - 1000) as i16 as i64;
+                    arg_specs.push((p.name.clone(), "i16", VmVal::I64(val)));
+                    args.push(VmVal::I64(val));
+                }
+                Ty::U16 => {
+                    let val = (next_u64() % 65536) as i64;
+                    arg_specs.push((p.name.clone(), "u16", VmVal::I64(val)));
+                    args.push(VmVal::I64(val));
+                }
+                Ty::U32 => {
+                    let val = (next_u64() % 100000) as i64;
+                    arg_specs.push((p.name.clone(), "u32", VmVal::I64(val)));
+                    args.push(VmVal::I64(val));
+                }
+                Ty::U64 => {
+                    let val = (next_u64() % 100000) as i64;
+                    arg_specs.push((p.name.clone(), "u64", VmVal::I64(val)));
+                    args.push(VmVal::I64(val));
+                }
+                Ty::BF16 => {
+                    let val = 1e-2f32 * (1.0 + (next_u64() % 50) as f32);
+                    arg_specs.push((p.name.clone(), "bf16", VmVal::F32(val)));
+                    args.push(VmVal::F32(val));
+                }
+                Ty::Slice(ElemTy::BF16) | Ty::MutSlice(ElemTy::BF16) => {
+                    let v: Vec<f32> = if p.ty.is_mut_slice() {
+                        vec![0.0; eff_len]
+                    } else {
+                        (0..eff_len).map(|_| (next_u64() % 2001) as f32 / 1000.0 - 1.0).collect()
+                    };
+                    arg_specs.push((p.name.clone(), "bf16_slice", VmVal::SliceF32(v.clone())));
+                    args.push(VmVal::SliceF32(v));
+                }
+                Ty::Slice(ElemTy::I16)
+                | Ty::MutSlice(ElemTy::I16)
+                | Ty::Slice(ElemTy::U16)
+                | Ty::MutSlice(ElemTy::U16)
+                | Ty::Slice(ElemTy::U32)
+                | Ty::MutSlice(ElemTy::U32)
+                | Ty::Slice(ElemTy::U64)
+                | Ty::MutSlice(ElemTy::U64) => {
+                    let v: Vec<i64> = if p.ty.is_mut_slice() {
+                        vec![0; eff_len]
+                    } else {
+                        (0..eff_len).map(|_| (next_u64() % 1000) as i64).collect()
+                    };
+                    arg_specs.push((p.name.clone(), "i64_slice", VmVal::SliceI64(v.clone())));
+                    args.push(VmVal::SliceI64(v));
+                }
+                Ty::Slice(ElemTy::Bool) | Ty::MutSlice(ElemTy::Bool) => {
+                    let v: Vec<u8> = if p.ty.is_mut_slice() {
+                        vec![0; eff_len]
+                    } else {
+                        (0..eff_len).map(|_| (next_u64() & 1) as u8).collect()
+                    };
+                    arg_specs.push((p.name.clone(), "bool_slice", VmVal::SliceU8(v.clone())));
+                    args.push(VmVal::SliceU8(v));
+                }
                 Ty::Slice2D(ety) | Ty::MutSlice2D(ety) => {
                     // Infer compatible 2D shapes from `requires` (3D-linked LSE, GEMM 3-mat, transpose, or same-shape)
                     let is_3d_lse = mat_from_3d_d01.contains(&p.name);
@@ -1640,7 +1720,7 @@ pub fn generate_oracle_fuzz_vectors(
                             arg_specs.push((p.name.clone(), "i32_slice2d", VmVal::Slice2DI32(v.clone(), r, c)));
                             args.push(VmVal::Slice2DI32(v, r, c));
                         }
-                        ElemTy::U8 => {
+                        ElemTy::U8 | ElemTy::Bool => {
                             let v: Vec<u8> = if p.ty.is_mut_slice() {
                                 vec![0; total]
                             } else {
@@ -1648,6 +1728,24 @@ pub fn generate_oracle_fuzz_vectors(
                             };
                             arg_specs.push((p.name.clone(), "u8_slice2d", VmVal::Slice2DU8(v.clone(), r, c)));
                             args.push(VmVal::Slice2DU8(v, r, c));
+                        }
+                        ElemTy::BF16 => {
+                            let v: Vec<f32> = if p.ty.is_mut_slice() {
+                                vec![0.0; total]
+                            } else {
+                                (0..total).map(|_| (next_u64() % 2001) as f32 / 1000.0 - 1.0).collect()
+                            };
+                            arg_specs.push((p.name.clone(), "bf16_slice2d", VmVal::Slice2DF32(v.clone(), r, c)));
+                            args.push(VmVal::Slice2DF32(v, r, c));
+                        }
+                        ElemTy::I16 | ElemTy::U16 | ElemTy::U32 | ElemTy::U64 => {
+                            let v: Vec<i64> = if p.ty.is_mut_slice() {
+                                vec![0; total]
+                            } else {
+                                (0..total).map(|_| (next_u64() % 1000) as i64).collect()
+                            };
+                            arg_specs.push((p.name.clone(), "i64_slice2d", VmVal::Slice2DI64(v.clone(), r, c)));
+                            args.push(VmVal::Slice2DI64(v, r, c));
                         }
                     }
                 }
@@ -1736,7 +1834,7 @@ pub fn generate_oracle_fuzz_vectors(
                             arg_specs.push((p.name.clone(), "i32_slice3d", VmVal::Slice3DI32(v.clone(), a0, a1, a2)));
                             args.push(VmVal::Slice3DI32(v, a0, a1, a2));
                         }
-                        ElemTy::U8 => {
+                        ElemTy::U8 | ElemTy::Bool => {
                             let v: Vec<u8> = if p.ty.is_mut_slice() {
                                 vec![0; total]
                             } else {
@@ -1744,6 +1842,24 @@ pub fn generate_oracle_fuzz_vectors(
                             };
                             arg_specs.push((p.name.clone(), "u8_slice3d", VmVal::Slice3DU8(v.clone(), a0, a1, a2)));
                             args.push(VmVal::Slice3DU8(v, a0, a1, a2));
+                        }
+                        ElemTy::BF16 => {
+                            let v: Vec<f32> = if p.ty.is_mut_slice() {
+                                vec![0.0; total]
+                            } else {
+                                (0..total).map(|_| (next_u64() % 2001) as f32 / 1000.0 - 1.0).collect()
+                            };
+                            arg_specs.push((p.name.clone(), "bf16_slice3d", VmVal::Slice3DF32(v.clone(), a0, a1, a2)));
+                            args.push(VmVal::Slice3DF32(v, a0, a1, a2));
+                        }
+                        ElemTy::I16 | ElemTy::U16 | ElemTy::U32 | ElemTy::U64 => {
+                            let v: Vec<i64> = if p.ty.is_mut_slice() {
+                                vec![0; total]
+                            } else {
+                                (0..total).map(|_| (next_u64() % 1000) as i64).collect()
+                            };
+                            arg_specs.push((p.name.clone(), "i64_slice3d", VmVal::Slice3DI64(v.clone(), a0, a1, a2)));
+                            args.push(VmVal::Slice3DI64(v, a0, a1, a2));
                         }
                     }
                 }

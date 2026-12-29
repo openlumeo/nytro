@@ -24,10 +24,16 @@ pub enum ElemTy {
     F64,
     F32,
     F16,
+    BF16,
     I64,
     I32,
+    I16,
     I8,
+    U64,
+    U32,
+    U16,
     U8,
+    Bool,
 }
 
 impl ElemTy {
@@ -36,19 +42,25 @@ impl ElemTy {
             ElemTy::F64 => "f64",
             ElemTy::F32 => "f32",
             ElemTy::F16 => "f16",
+            ElemTy::BF16 => "bf16",
             ElemTy::I64 => "i64",
             ElemTy::I32 => "i32",
+            ElemTy::I16 => "i16",
             ElemTy::I8 => "i8",
+            ElemTy::U64 => "u64",
+            ElemTy::U32 => "u32",
+            ElemTy::U16 => "u16",
             ElemTy::U8 => "u8",
+            ElemTy::Bool => "bool",
         }
     }
 
     pub fn byte_size(&self) -> usize {
         match self {
-            ElemTy::F64 | ElemTy::I64 => 8,
-            ElemTy::F32 | ElemTy::I32 => 4,
-            ElemTy::F16 => 2,
-            ElemTy::I8 | ElemTy::U8 => 1,
+            ElemTy::F64 | ElemTy::I64 | ElemTy::U64 => 8,
+            ElemTy::F32 | ElemTy::I32 | ElemTy::U32 => 4,
+            ElemTy::F16 | ElemTy::BF16 | ElemTy::I16 | ElemTy::U16 => 2,
+            ElemTy::I8 | ElemTy::U8 | ElemTy::Bool => 1,
         }
     }
 }
@@ -57,10 +69,15 @@ impl ElemTy {
 pub enum Ty {
     I64,
     I32,
+    I16,
     I8,
     F64,
     F32,
     F16,
+    BF16,
+    U64,
+    U32,
+    U16,
     U8,
     Bool,
     Slice(ElemTy),
@@ -106,11 +123,14 @@ impl Ty {
     }
 
     pub fn is_int(&self) -> bool {
-        matches!(self, Ty::I64 | Ty::I32 | Ty::I8 | Ty::U8)
+        matches!(
+            self,
+            Ty::I64 | Ty::I32 | Ty::I16 | Ty::I8 | Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8
+        )
     }
 
     pub fn is_float(&self) -> bool {
-        matches!(self, Ty::F64 | Ty::F32 | Ty::F16)
+        matches!(self, Ty::F64 | Ty::F32 | Ty::F16 | Ty::BF16)
     }
 }
 
@@ -127,12 +147,12 @@ pub fn is_f32_safe_float_lit(expr: &Expr) -> bool {
 }
 
 /// Shared float result type for binary ops and `min`/`max`:
-/// preserves `Ty::F32` when an `f32`/`f16` operand is paired with an `f32`-finite
+/// preserves `Ty::F32` when an `f32`/`f16`/`bf16` operand is paired with an `f32`-finite
 /// untyped float literal (e.g. `x_f32 + 1.0`, `max(x_f32, 0.0)`), while promoting
 /// huge literals (e.g. `1e100`) or explicit `f64` operands to `Ty::F64`.
 pub fn float_binop_ty(lt: Ty, rt: Ty, lhs: &Expr, rhs: &Expr) -> Ty {
-    if (matches!(lt, Ty::F32 | Ty::F16) && is_f32_safe_float_lit(rhs))
-        || (matches!(rt, Ty::F32 | Ty::F16) && is_f32_safe_float_lit(lhs))
+    if (matches!(lt, Ty::F32 | Ty::F16 | Ty::BF16) && is_f32_safe_float_lit(rhs))
+        || (matches!(rt, Ty::F32 | Ty::F16 | Ty::BF16) && is_f32_safe_float_lit(lhs))
     {
         Ty::F32
     } else if lt == Ty::F64 || rt == Ty::F64 {
@@ -147,10 +167,15 @@ impl fmt::Display for Ty {
         match self {
             Ty::I64 => write!(f, "i64"),
             Ty::I32 => write!(f, "i32"),
+            Ty::I16 => write!(f, "i16"),
             Ty::I8 => write!(f, "i8"),
             Ty::F64 => write!(f, "f64"),
             Ty::F32 => write!(f, "f32"),
             Ty::F16 => write!(f, "f16"),
+            Ty::BF16 => write!(f, "bf16"),
+            Ty::U64 => write!(f, "u64"),
+            Ty::U32 => write!(f, "u32"),
+            Ty::U16 => write!(f, "u16"),
             Ty::U8 => write!(f, "u8"),
             Ty::Bool => write!(f, "bool"),
             Ty::Slice(e) => write!(f, "Slice[{}]", e.as_str()),
