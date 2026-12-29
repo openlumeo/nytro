@@ -2807,6 +2807,10 @@ impl<'a> FnVerifier<'a> {
                         let _ = self.verify_expr(env, &args[0], *span)?;
                         Ok((Ty::F32, None, F64Sign::Any))
                     }
+                    "fp8_e4m3_to_f32" if args.len() == 1 => {
+                        let _ = self.verify_expr(env, &args[0], *span)?;
+                        Ok((Ty::F32, None, F64Sign::Any))
+                    }
                     "f64" | "float" | "f32" | "f16" | "bf16" if args.len() == 1 => {
                         let (t, iv, fs) = self.verify_expr(env, &args[0], *span)?;
                         let dst = match name.as_str() {

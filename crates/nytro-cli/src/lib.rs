@@ -841,6 +841,11 @@ pub fn compile_python_file_with_options(
                 cas::write_file_atomic(&sm90a_path, sm90a_ptx.as_bytes())
                     .map_err(|e| e.to_string())?;
             }
+            if let Some(ref sm89_ptx) = cuda_bundle.ada_ptx_src {
+                let sm89_path = out_dir.join(format!("{module_name}.sm89.ptx"));
+                cas::write_file_atomic(&sm89_path, sm89_ptx.as_bytes())
+                    .map_err(|e| e.to_string())?;
+            }
 
             let shim_src = codegen_c_abi3::emit_c_abi3_shim_with_cuda(
                 &module,

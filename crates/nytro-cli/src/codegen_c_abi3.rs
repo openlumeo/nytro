@@ -374,6 +374,17 @@ fn emit_c_abi3_shim_all(
              memcpy(&f, &u, sizeof(f));\n\
              return f;\n\
          }}\n\
+         static inline float pyr_fp8_e4m3_to_f32(uint8_t b) {{\n\
+             uint32_t s = ((uint32_t)b >> 7) & 1U;\n\
+             uint32_t e = ((uint32_t)b >> 3) & 0xFU;\n\
+             uint32_t m = (uint32_t)b & 0x7U;\n\
+             if (e == 0U) {{\n\
+                 float v = (float)m * (1.0f / 512.0f);\n\
+                 return s ? -v : v;\n\
+             }}\n\
+             if (e == 15U && m == 7U) return pyr_u32_to_f32(0x7FC00000U);\n\
+             return pyr_u32_to_f32((s << 31) | ((e + 120U) << 23) | (m << 20));\n\
+         }}\n\
          #endif"
     );
     let _ = writeln!(&mut out);
@@ -461,7 +472,7 @@ fn emit_c_abi3_shim_all(
          \x20   return (\n\
          \x20       (expect_kind == 0 && dt.code == 2 && dt.bits == 64) ||\n\
          \x20       (expect_kind == 1 && dt.code == 0 && dt.bits == 64) ||\n\
-         \x20       (expect_kind == 2 && dt.code == 1 && dt.bits == 8) ||\n\
+         \x20       (expect_kind == 2 && (dt.code == 1 || dt.code == 10) && dt.bits == 8) ||\n\
          \x20       (expect_kind == 3 && dt.code == 2 && dt.bits == 32) ||\n\
          \x20       (expect_kind == 4 && dt.code == 0 && dt.bits == 32) ||\n\
          \x20       (expect_kind == 5 && dt.code == 2 && dt.bits == 16) ||\n\

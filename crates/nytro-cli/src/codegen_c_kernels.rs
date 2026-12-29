@@ -96,6 +96,17 @@ pub fn emit_c_kernels_module_with_prefix(
              memcpy(&f, &u, sizeof(f));\n\
              return f;\n\
          }}\n\
+         static inline float pyr_fp8_e4m3_to_f32(uint8_t b) {{\n\
+             uint32_t s = ((uint32_t)b >> 7) & 1U;\n\
+             uint32_t e = ((uint32_t)b >> 3) & 0xFU;\n\
+             uint32_t m = (uint32_t)b & 0x7U;\n\
+             if (e == 0U) {{\n\
+                 float v = (float)m * (1.0f / 512.0f);\n\
+                 return s ? -v : v;\n\
+             }}\n\
+             if (e == 15U && m == 7U) return pyr_u32_to_f32(0x7FC00000U);\n\
+             return pyr_u32_to_f32((s << 31) | ((e + 120U) << 23) | (m << 20));\n\
+         }}\n\
          #endif\n\
          static inline int64_t pyr_avx512_popcount_xor_i64(const int64_t *a, const int64_t *b, int64_t n) {{\n\
              int64_t total = 0;\n\
@@ -1473,6 +1484,10 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
                 let inner = emit_c_expr(&args[0], var_types);
                 format!("pyr_u32_to_f32((uint32_t)({inner}))")
             }
+            "fp8_e4m3_to_f32" => {
+                let inner = emit_c_expr(&args[0], var_types);
+                format!("pyr_fp8_e4m3_to_f32((uint8_t)({inner}))")
+            }
             "f64" | "float" => {
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_c_expr(&emit_c_expr(&args[0], var_types), at, Ty::F64)
@@ -1578,6 +1593,7 @@ pub(crate) fn infer_expr_ty(expr: &Expr, var_types: &HashMap<String, Ty>) -> Ty 
             "i32" => Ty::I32,
             "u64" => Ty::U64,
             "f32_to_u32" => Ty::U32,
+            "fp8_e4m3_to_f32" => Ty::F32,
             "isfinite" | "isnan" | "isinf" => Ty::Bool,
             "i64" | "int" => Ty::I64,
             "exp" | "sqrt" | "log" | "tanh" | "sin" | "cos" if !args.is_empty() => {

@@ -127,6 +127,21 @@ def u32_to_f32(u: int) -> float:
     return float(struct.unpack("<f", struct.pack("<I", int(u) & 0xFFFFFFFF))[0])
 
 
+def fp8_e4m3_to_f32(b: int) -> float:
+    """Exact OCP / NVIDIA FP8 E4M3FN byte -> IEEE-754 float32 decoder."""
+    u = int(b) & 0xFF
+    s = (u >> 7) & 1
+    e = (u >> 3) & 0xF
+    m = u & 0x7
+    if e == 0:
+        v = float(m) * (1.0 / 512.0)
+        return -v if s else v
+    if e == 15 and m == 7:
+        return float("nan")
+    bits = (s << 31) | ((e + 120) << 23) | (m << 20)
+    return float(struct.unpack("<f", struct.pack("<I", bits))[0])
+
+
 def ushr(x: int, s: int) -> int:
     """Unsigned 64-bit logical right shift (`(x & 0xFFFFFFFFFFFFFFFF) >> s`)."""
     return (int(x) & 0xFFFFFFFFFFFFFFFF) >> int(s)

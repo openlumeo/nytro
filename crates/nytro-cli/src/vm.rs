@@ -886,6 +886,21 @@ fn eval_expr(expr: &Expr, env: &HashMap<String, VmVal>) -> Result<VmVal, String>
             "isinf" => Ok(VmVal::Bool(eval_expr(&args[0], env)?.as_f64()?.is_infinite())),
             "f32_to_u32" => Ok(VmVal::I64(eval_expr(&args[0], env)?.as_f32()?.to_bits() as i64)),
             "u32_to_f32" => Ok(VmVal::F32(f32::from_bits(eval_expr(&args[0], env)?.as_i64()? as u32))),
+            "fp8_e4m3_to_f32" => {
+                let b = (eval_expr(&args[0], env)?.as_i64()? & 0xFF) as u32;
+                let s = (b >> 7) & 1;
+                let e = (b >> 3) & 0xF;
+                let m = b & 0x7;
+                let v = if e == 0 {
+                    let mag = (m as f32) * (1.0f32 / 512.0f32);
+                    if s != 0 { -mag } else { mag }
+                } else if e == 15 && m == 7 {
+                    f32::NAN
+                } else {
+                    f32::from_bits((s << 31) | ((e + 120) << 23) | (m << 20))
+                };
+                Ok(VmVal::F32(v))
+            }
             "f64" | "float" => Ok(VmVal::F64(eval_expr(&args[0], env)?.as_f64()?)),
             "f32" => Ok(VmVal::F32(eval_expr(&args[0], env)?.as_f32()?)),
             "f16" => Ok(VmVal::F16(f32_to_f16_bits(eval_expr(&args[0], env)?.as_f32()?))),

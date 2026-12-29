@@ -2924,6 +2924,10 @@ fn audit_expr(
                 let _ = audit_expr(env, &args[0], line, cur)?;
                 Ok((VTy::F32, None, FSign::Any))
             }
+            "fp8_e4m3_to_f32" if args.len() == 1 => {
+                let _ = audit_expr(env, &args[0], line, cur)?;
+                Ok((VTy::F32, None, FSign::Any))
+            }
             "f64" | "float" | "f32" | "f16" | "bf16" if args.len() == 1 => {
                 let (t, iv, fs) = audit_expr(env, &args[0], line, cur)?;
                 let dst = match name.as_str() {

@@ -780,9 +780,9 @@ fn emit_ptx_bwd_dq_tc(
         }
         // dP += dO_ks @ V_ks^T
         if ks == 0 {
-            let _ = writeln!(&mut body, "    mov.u64 %rd31, %rd18; mov.u64 %rd32, %rd23;");
+            let _ = writeln!(&mut body, "    add.u64 %rd31, %rd17, {kv_bytes}; add.u64 %rd32, %rd22, {q_bytes};");
         } else {
-            let _ = writeln!(&mut body, "    xor.b64 %rd31, %rd18, {xoff}; xor.b64 %rd32, %rd23, {xoff};");
+            let _ = writeln!(&mut body, "    add.u64 %rd31, %rd17, {kv_bytes}; xor.b64 %rd31, %rd31, {xoff}; add.u64 %rd32, %rd22, {q_bytes}; xor.b64 %rd32, %rd32, {xoff};");
         }
         let _ = writeln!(
             &mut body,
@@ -1002,19 +1002,17 @@ fn emit_ptx_bwd_dkv_tc(
     let mut body = String::with_capacity(32768);
     let _ = writeln!(
         &mut body,
-        "    // Phase4A TensorCore FlashAttention-2 Backward dK/dV: Bc=64 Br=32 D={head_dim} causal={}\n\
+        "    // Phase4.5C TensorCore FlashAttention-2 Backward dK/dV (0-spill reg-tight): Bc=64 Br=32 D={head_dim} causal={}\n\
          \x20   ld.param.u64 %rd0, [p_q];\n\
          \x20   ld.param.u64 %rd1, [p_k];\n\
          \x20   ld.param.u64 %rd2, [p_v];\n\
          \x20   ld.param.u64 %rd3, [p_do];\n\
          \x20   ld.param.u64 %rd4, [p_lse];\n\
          \x20   ld.param.u64 %rd5, [p_delta];\n\
-         \x20   ld.param.u64 %rd6, [p_dk];\n\
-         \x20   ld.param.u64 %rd40, [p_dv];\n\
          \x20   ld.param.u64 %rd7, [p_sq];\n\
          \x20   ld.param.u64 %rd8, [p_sk];\n\
-         \x20   ld.param.f32 %f{f_scale_raw}, [p_scale];\n\
-         \x20   mul.f32 %f{f_scale_log2}, %f{f_scale_raw}, 0f3FB8AA3B;\n\
+         \x20   ld.param.f32 %f{f_scale_log2}, [p_scale];\n\
+         \x20   mul.f32 %f{f_scale_log2}, %f{f_scale_log2}, 0f3FB8AA3B;\n\
          \x20   mov.u32 %r0, %tid.x;\n\
          \x20   and.b32 %r1, %r0, 31;\n\
          \x20   shr.u32 %r2, %r0, 5;\n\
@@ -1028,21 +1026,16 @@ fn emit_ptx_bwd_dkv_tc(
          \x20   add.u64 %rd4, %rd4, %rd26; add.u64 %rd5, %rd5, %rd26;\n\
          \x20   mul.lo.u64 %rd25, %rd24, %rd8; shl.b64 %rd26, %rd25, {};\n\
          \x20   add.u64 %rd1, %rd1, %rd26; add.u64 %rd2, %rd2, %rd26;\n\
-         \x20   shl.b64 %rd26, %rd25, {};\n\
-         \x20   add.u64 %rd6, %rd6, %rd26; add.u64 %rd40, %rd40, %rd26;\n\
          \x20   shl.b32 %r8, %r5, 6; cvt.u64.u32 %rd9, %r8;    // k_block_base = k_tile * 64\n\
          \x20   mov.u64 %rd10, bwd_dkv_smem;                    // smem_k (64xD)\n\
          \x20   add.u64 %rd11, %rd10, {kv_bytes};               // smem_v (64xD)\n\
          \x20   add.u64 %rd12, %rd11, {kv_bytes};               // smem_q (32xD)\n\
-         \x20   add.u64 %rd13, %rd12, {q_bytes};                // smem_do (32xD)\n\
          \x20   shl.b32 %r9, %r2, 4; add.u32 %r9, %r9, %r3;\n\
          \x20   cvt.u64.u32 %rd19, %r9; add.u64 %rd19, %rd9, %rd19; // g_k0\n\
-         \x20   add.u64 %rd20, %rd19, 8;                            // g_k1\n\
          \x20   shl.b32 %r10, %r4, 1; cvt.u64.u32 %rd21, %r10;      // q_col_lane",
         plan.causal,
         d_shift + 1,
-        d_shift + 1,
-        d_shift + out_shift
+        d_shift + 1
     );
 
     for i in 0..(2 * n_o_regs) {
@@ -1074,19 +1067,16 @@ fn emit_ptx_bwd_dkv_tc(
          \x20   and.b32 %r20, %r17, 7; xor.b32 %r21, %r19, %r20;\n\
          \x20   shl.b32 %r22, %r17, {row_shift}; shl.b32 %r23, %r21, 4; or.b32 %r22, %r22, %r23;\n\
          \x20   cvt.u64.u32 %rd17, %r22; add.u64 %rd17, %rd10, %rd17; // smem_k_ld0\n\
-         \x20   add.u64 %rd18, %rd17, {kv_bytes};                     // smem_v_ld0\n\
          \x20   and.b32 %r17, %r1, 7; shr.u32 %r18, %r1, 1; and.b32 %r18, %r18, 8; add.u32 %r17, %r17, %r18;\n\
          \x20   shr.u32 %r19, %r1, 3; and.b32 %r19, %r19, 1;\n\
          \x20   and.b32 %r20, %r17, 7; xor.b32 %r21, %r19, %r20;\n\
          \x20   shl.b32 %r22, %r17, {row_shift}; shl.b32 %r23, %r21, 4; or.b32 %r22, %r22, %r23;\n\
          \x20   cvt.u64.u32 %rd22, %r22; add.u64 %rd22, %rd12, %rd22; // smem_q_ld0\n\
-         \x20   add.u64 %rd23, %rd22, {q_bytes};                      // smem_do_ld0\n\
          \x20   and.b32 %r17, %r1, 15;\n\
          \x20   shr.u32 %r19, %r1, 4; and.b32 %r19, %r19, 1;\n\
          \x20   and.b32 %r20, %r17, 7; xor.b32 %r21, %r19, %r20;\n\
          \x20   shl.b32 %r22, %r17, {row_shift}; shl.b32 %r23, %r21, 4; or.b32 %r22, %r22, %r23;\n\
-         \x20   cvt.u64.u32 %rd39, %r22; add.u64 %rd39, %rd12, %rd39; // smem_q_trans_ld0\n\
-         \x20   add.u64 %rd41, %rd39, {q_bytes};                      // smem_do_trans_ld0"
+         \x20   cvt.u64.u32 %rd39, %r22; add.u64 %rd39, %rd12, %rd39; // smem_q_trans_ld0"
     );
 
     let emit_cp = |body: &mut String, g_base: &str, tile_row: &str, max_r: &str, s_base_r: &str, iters: usize| {
@@ -1138,7 +1128,8 @@ fn emit_ptx_bwd_dkv_tc(
          \x20   shl.b64 %rd36, %rd35, 5;         // q_block_base = t * 32"
     );
     emit_cp(&mut body, "%rd0", "%rd36", "%rd7", "%rd12", cp_q_iters);
-    emit_cp(&mut body, "%rd3", "%rd36", "%rd7", "%rd13", cp_q_iters);
+    let _ = writeln!(&mut body, "    add.u64 %rd31, %rd12, {q_bytes};");
+    emit_cp(&mut body, "%rd3", "%rd36", "%rd7", "%rd31", cp_q_iters);
     let _ = writeln!(&mut body, "    cp.async.commit_group;\n    cp.async.wait_group 0;\n    bar.sync 0;");
 
     // 1. S^T[16x32] = K @ Q^T and dP^T[16x32] = V @ dO^T
@@ -1169,9 +1160,9 @@ fn emit_ptx_bwd_dkv_tc(
             );
         }
         if ks == 0 {
-            let _ = writeln!(&mut body, "    mov.u64 %rd31, %rd18; mov.u64 %rd32, %rd23;");
+            let _ = writeln!(&mut body, "    add.u64 %rd31, %rd17, {kv_bytes}; add.u64 %rd32, %rd22, {q_bytes};");
         } else {
-            let _ = writeln!(&mut body, "    xor.b64 %rd31, %rd18, {xoff}; xor.b64 %rd32, %rd23, {xoff};");
+            let _ = writeln!(&mut body, "    add.u64 %rd31, %rd17, {kv_bytes}; xor.b64 %rd31, %rd31, {xoff}; add.u64 %rd32, %rd22, {q_bytes}; xor.b64 %rd32, %rd32, {xoff};");
         }
         let _ = writeln!(
             &mut body,
@@ -1216,10 +1207,11 @@ fn emit_ptx_bwd_dkv_tc(
             // Causal: valid iff g_k <= g_q (i.e., g_q >= g_k) and g_q < Sq!
             let _ = writeln!(
                 &mut body,
-                "    setp.le.u64 %p5, %rd19, %rd31; and.pred %p5, %p5, %p3;\n\
+                "    add.u64 %rd29, %rd19, 8;\n\
+                 \x20   setp.le.u64 %p5, %rd19, %rd31; and.pred %p5, %p5, %p3;\n\
                  \x20   setp.le.u64 %p6, %rd19, %rd32; and.pred %p6, %p6, %p4;\n\
-                 \x20   setp.le.u64 %p7, %rd20, %rd31; and.pred %p7, %p7, %p3;\n\
-                 \x20   setp.le.u64 %p8, %rd20, %rd32; and.pred %p8, %p8, %p4;"
+                 \x20   setp.le.u64 %p7, %rd29, %rd31; and.pred %p7, %p7, %p3;\n\
+                 \x20   setp.le.u64 %p8, %rd29, %rd32; and.pred %p8, %p8, %p4;"
             );
         } else {
             let _ = writeln!(
@@ -1256,9 +1248,9 @@ fn emit_ptx_bwd_dkv_tc(
             p0 + 1, p0, p0 + 3, p0 + 2, p4 + 1, p4, p4 + 3, p4 + 2
         );
         if ks == 0 {
-            let _ = writeln!(&mut body, "    mov.u64 %rd32, %rd41;");
+            let _ = writeln!(&mut body, "    add.u64 %rd32, %rd39, {q_bytes};");
         } else {
-            let _ = writeln!(&mut body, "    add.u64 %rd32, %rd41, {q_row16_bytes};");
+            let _ = writeln!(&mut body, "    add.u64 %rd32, %rd39, {};", q_bytes + q_row16_bytes);
         }
         let _ = writeln!(&mut body, "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%r40, %r41, %r42, %r43}}, [%rd32];");
         for dp in 0..n_dp {
@@ -1331,6 +1323,14 @@ fn emit_ptx_bwd_dkv_tc(
          \x20   add.u64 %rd35, %rd35, 1;\n\
          \x20   bra L_DKV_QLOOP;\n\
          L_DKV_DONE:\n\
+         \x20   ld.param.u64 %rd6, [p_dk];\n\
+         \x20   ld.param.u64 %rd40, [p_dv];\n\
+         \x20   ld.param.u64 %rd8, [p_sk];\n\
+         \x20   ld.param.f32 %f{f_scale_raw}, [p_scale];\n\
+         \x20   mov.u32 %r6, %ctaid.y; cvt.u64.u32 %rd24, %r6;\n\
+         \x20   mul.lo.u64 %rd25, %rd24, %rd8; shl.b64 %rd26, %rd25, {};\n\
+         \x20   add.u64 %rd6, %rd6, %rd26; add.u64 %rd40, %rd40, %rd26;\n\
+         \x20   add.u64 %rd20, %rd19, 8;\n\
          \x20   setp.lt.u64 %p9,  %rd19, %rd8;\n\
          \x20   setp.lt.u64 %p10, %rd20, %rd8;\n\
          \x20   shl.b64 %rd37, %rd19, {};\n\
@@ -1340,6 +1340,7 @@ fn emit_ptx_bwd_dkv_tc(
          \x20   add.u64 %rd38, %rd38, %rd33;\n\
          \x20   add.u64 %rd27, %rd6, %rd37;  add.u64 %rd28, %rd6, %rd38;   // dK ptrs\n\
          \x20   add.u64 %rd29, %rd40, %rd37; add.u64 %rd30, %rd40, %rd38;  // dV ptrs",
+        d_shift + out_shift,
         d_shift + out_shift,
         d_shift + out_shift
     );

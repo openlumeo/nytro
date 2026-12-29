@@ -1340,6 +1340,7 @@ pub fn emit_ptx_tensorcore_gemm(
     if plan.layout == TcLayout::NT {
         emit_ptx_tensorcore_gemm_nt_bk64(out, func, plan, bias_elem, &ptx_params, false, compute_regs_fn);
         emit_ptx_tensorcore_gemm_nt_bk64(out, func, plan, bias_elem, &ptx_params, true, compute_regs_fn);
+        emit_ptx_tensorcore_gemm_nt_splitk_m32(out, func, plan, compute_regs_fn);
         emit_ptx_tensorcore_splitk_reduce(out, func, plan, bias_elem, compute_regs_fn);
     }
 }
@@ -1851,6 +1852,211 @@ fn emit_ptx_tensorcore_gemm_nt_bk64(
     let _ = writeln!(out, "}}\n");
 }
 
+/// Phase 4.5B: Dedicated Small-M Decode Split-K Tensor Core NT GEMM (`BM=32, BN=64, BK=64`,
+/// `128` threads = `1x4` warps, `24 KiB` static `.shared` = 4 CTAs/SM, `16` FP32 accumulators/thread).
+/// Zero wasted warps for `M = 1..32` (every warp owns 16 real output N-columns across rows `0..31`)!
+fn emit_ptx_tensorcore_gemm_nt_splitk_m32(
+    out: &mut String,
+    func: &Function,
+    plan: &TensorCoreGemmPlan,
+    compute_regs_fn: fn(&str) -> String,
+) {
+    let fname = &func.name;
+    let mma_in_ty = if plan.in_elem == ElemTy::BF16 { "bf16.bf16" } else { "f16.f16" };
+    let mut body = String::with_capacity(8192);
+    let _ = writeln!(
+        &mut body,
+        "    // Phase4.5B Small-M Decode Split-K: BM=32 BN=64 BK=64 (1x4 warps, 24 KiB SMEM, 16 acc/thread)\n\
+         \x20   ld.param.u64 %rd0, [p_a];\n\
+         \x20   ld.param.u64 %rd1, [p_b];\n\
+         \x20   ld.param.u64 %rd2, [p_out];\n\
+         \x20   ld.param.u64 %rd4, [p_m];\n\
+         \x20   ld.param.u64 %rd5, [p_n];\n\
+         \x20   ld.param.u64 %rd6, [p_k];\n\
+         \x20   mov.u32 %r0, %tid.x;\n\
+         \x20   and.b32 %r1, %r0, 31;            // lane (0..31)\n\
+         \x20   shr.u32 %r2, %r0, 5;             // wn = warp_id (0..3 -> 16 N-cols/warp)\n\
+         \x20   mov.u32 %r3, %ctaid.x;\n\
+         \x20   shl.b32 %r4, %r3, 6; cvt.u64.u32 %rd7, %r4; // block_n = ctaid.x * 64 (block_m = 0)\n\
+         \x20   mov.u32 %r5, %ctaid.y; cvt.u64.u32 %rd8, %r5; // sk_idx\n\
+         \x20   mov.u32 %r6, %nctaid.y; cvt.u64.u32 %rd9, %r6; // split_k\n\
+         \x20   mul.lo.u64 %rd10, %rd4, %rd5; mul.lo.u64 %rd10, %rd10, %rd8; shl.b64 %rd10, %rd10, 2;\n\
+         \x20   add.u64 %rd2, %rd2, %rd10;       // ws slice ptr\n\
+         \x20   mov.u64 %rd11, sk32_smem;\n\
+         \x20   // cp.async: 128 threads = 16 rows x 8 cvecs (row0 = tid>>3, cvec = tid&7)\n\
+         \x20   shr.u32 %r7, %r0, 3;             // row0 (0..15)\n\
+         \x20   and.b32 %r8, %r0, 7;             // cvec (0..7)\n\
+         \x20   and.b32 %r9, %r7, 7; xor.b32 %r10, %r8, %r9; // phys_cvec = cvec ^ (row0 & 7)\n\
+         \x20   shl.b32 %r11, %r7, 7; shl.b32 %r12, %r10, 4; or.b32 %r11, %r11, %r12;\n\
+         \x20   cvt.u64.u32 %rd12, %r11; add.u64 %rd12, %rd11, %rd12; // smem_a_cp0 (4 KiB)\n\
+         \x20   add.u64 %rd13, %rd12, 4096;                           // smem_b_cp0 (8 KiB)\n\
+         \x20   shl.b32 %r13, %r8, 3; cvt.u64.u32 %rd14, %r13;        // col_elems (0..56)\n\
+         \x20   cvt.u64.u32 %rd15, %r7;                               // g_row_a0 (0..15)\n\
+         \x20   shl.b64 %rd16, %rd6, 5;                               // 16 * K * 2B\n\
+         \x20   mul.lo.u64 %rd17, %rd15, %rd6; add.u64 %rd17, %rd17, %rd14; shl.b64 %rd17, %rd17, 1; add.u64 %rd17, %rd0, %rd17;\n\
+         \x20   add.u64 %rd18, %rd7, %rd15;                           // g_row_b0\n\
+         \x20   mul.lo.u64 %rd19, %rd18, %rd6; add.u64 %rd19, %rd19, %rd14; shl.b64 %rd19, %rd19, 1; add.u64 %rd19, %rd1, %rd19;\n\
+         \x20   // Warp ldmatrix bases: A row = lane&15, cvec = (lane>>4)&1; B row = wn*16 + (lane&7) + ((lane>>1)&8), cvec = (lane>>3)&1\n\
+         \x20   and.b32 %r14, %r1, 15; shr.u32 %r15, %r1, 4; and.b32 %r15, %r15, 1;\n\
+         \x20   and.b32 %r16, %r14, 7; xor.b32 %r17, %r15, %r16;\n\
+         \x20   shl.b32 %r18, %r14, 7; shl.b32 %r19, %r17, 4; or.b32 %r18, %r18, %r19;\n\
+         \x20   cvt.u64.u32 %rd20, %r18; add.u64 %rd20, %rd11, %rd20; // sA_ld0\n\
+         \x20   shl.b32 %r20, %r2, 4; and.b32 %r21, %r1, 7; shr.u32 %r22, %r1, 1; and.b32 %r22, %r22, 8;\n\
+         \x20   add.u32 %r20, %r20, %r21; add.u32 %r20, %r20, %r22;\n\
+         \x20   shr.u32 %r23, %r1, 3; and.b32 %r23, %r23, 1;\n\
+         \x20   and.b32 %r24, %r20, 7; xor.b32 %r25, %r23, %r24;\n\
+         \x20   shl.b32 %r26, %r20, 7; shl.b32 %r27, %r25, 4; or.b32 %r26, %r26, %r27;\n\
+         \x20   cvt.u64.u32 %rd21, %r26; add.u64 %rd21, %rd11, %rd21; add.u64 %rd21, %rd21, 4096; // sB_ld0"
+    );
+    for i in 0..16 {
+        let _ = writeln!(&mut body, "    mov.f32 %f{i}, 0f00000000;");
+    }
+    let emit_cp32 = |body: &mut String, ktile_r: &str, st_off: &str, lbl: &str| {
+        let _ = writeln!(
+            body,
+            "    shl.b64 %rd22, {ktile_r}, 6;\n\
+             \x20   setp.ge.u64 %p0, %rd22, %rd6; @%p0 bra {lbl};\n\
+             \x20   add.u64 %rd23, %rd22, %rd14; setp.lt.u64 %p1, %rd23, %rd6;\n\
+             \x20   shl.b64 %rd24, %rd22, 1;\n\
+             \x20   add.u64 %rd25, %rd17, %rd24; add.u64 %rd26, %rd12, {st_off}; mov.u64 %rd27, %rd15;"
+        );
+        for j in 0..2 {
+            let _ = writeln!(
+                body,
+                "    setp.lt.u64 %p2, %rd27, %rd4; and.pred %p2, %p2, %p1;\n\
+                 \x20   selp.u32 %r28, 16, 0, %p2; selp.u64 %rd28, %rd25, %rd0, %p2;\n\
+                 \x20   cp.async.cg.shared.global [%rd26], [%rd28], 16, %r28;"
+            );
+            if j == 0 {
+                let _ = writeln!(body, "    add.u64 %rd25, %rd25, %rd16; add.u64 %rd26, %rd26, 2048; add.u64 %rd27, %rd27, 16;");
+            }
+        }
+        let _ = writeln!(
+            body,
+            "    add.u64 %rd25, %rd19, %rd24; add.u64 %rd26, %rd13, {st_off}; mov.u64 %rd27, %rd18;"
+        );
+        for j in 0..4 {
+            let _ = writeln!(
+                body,
+                "    setp.lt.u64 %p2, %rd27, %rd5; and.pred %p2, %p2, %p1;\n\
+                 \x20   selp.u32 %r28, 16, 0, %p2; selp.u64 %rd28, %rd25, %rd1, %p2;\n\
+                 \x20   cp.async.cg.shared.global [%rd26], [%rd28], 16, %r28;"
+            );
+            if j < 3 {
+                let _ = writeln!(body, "    add.u64 %rd25, %rd25, %rd16; add.u64 %rd26, %rd26, 2048; add.u64 %rd27, %rd27, 16;");
+            }
+        }
+        let _ = writeln!(body, "{lbl}:\n    cp.async.commit_group;");
+    };
+
+    let _ = writeln!(
+        &mut body,
+        "    add.u64 %rd29, %rd6, 63; shr.u64 %rd29, %rd29, 6;\n\
+         \x20   mul.lo.u64 %rd30, %rd8, %rd29; div.u64 %rd30, %rd30, %rd9; // t_start\n\
+         \x20   add.u64 %rd31, %rd8, 1; mul.lo.u64 %rd31, %rd31, %rd29; div.u64 %rd31, %rd31, %rd9; // t_end\n\
+         \x20   setp.ge.u64 %p3, %rd30, %rd31; @%p3 bra L_SK32_DONE;\n\
+         \x20   mov.u64 %rd32, %rd30; mov.u64 %rd33, 0;"
+    );
+    emit_cp32(&mut body, "%rd32", "%rd33", "L_SK32_PRO0");
+    let _ = writeln!(
+        &mut body,
+        "    cp.async.wait_group 0;\n\
+         \x20   bar.sync 0;\n\
+         \x20   mov.u64 %rd34, 0;                // stage_read (0 or 12288)\n\
+         L_SK32_LOOP:\n\
+         \x20   setp.ge.u64 %p3, %rd30, %rd31; @%p3 bra L_SK32_DONE;\n\
+         \x20   add.u64 %rd32, %rd30, 1;\n\
+         \x20   sub.u64 %rd35, 12288, %rd34;     // stage_write\n\
+         \x20   setp.ge.u64 %p4, %rd32, %rd31; @%p4 bra L_SK32_PF;"
+    );
+    emit_cp32(&mut body, "%rd32", "%rd35", "L_SK32_PF");
+    let _ = writeln!(
+        &mut body,
+        "    add.u64 %rd36, %rd20, %rd34; add.u64 %rd37, %rd21, %rd34;"
+    );
+    let ks_xors = [0u64, 32, 64, 96];
+    for ks in 0..4 {
+        let (sa, sb) = if ks == 0 {
+            ("%rd36", "%rd37")
+        } else {
+            let x = ks_xors[ks];
+            let _ = writeln!(&mut body, "    xor.b64 %rd38, %rd36, {x}; xor.b64 %rd39, %rd37, {x};");
+            ("%rd38", "%rd39")
+        };
+        let _ = writeln!(
+            &mut body,
+            "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r30, %r31, %r32, %r33}}, [{sa}];\n\
+             \x20   add.u64 %rd40, {sa}, 2048;\n\
+             \x20   ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r34, %r35, %r36, %r37}}, [%rd40];\n\
+             \x20   ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r38, %r39, %r40, %r41}}, [{sb}];"
+        );
+        for mi in 0..2 {
+            let a0 = 30 + mi * 4;
+            for ni in 0..2 {
+                let b0 = 38 + ni * 2;
+                let d0 = (mi * 2 + ni) * 4;
+                let _ = writeln!(
+                    &mut body,
+                    "    mma.sync.aligned.m16n8k16.row.col.f32.{mma_in_ty}.f32 {{%f{}, %f{}, %f{}, %f{}}}, {{%r{}, %r{}, %r{}, %r{}}}, {{%r{}, %r{}}}, {{%f{}, %f{}, %f{}, %f{}}};",
+                    d0, d0 + 1, d0 + 2, d0 + 3, a0, a0 + 1, a0 + 2, a0 + 3, b0, b0 + 1, d0, d0 + 1, d0 + 2, d0 + 3
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        &mut body,
+        "    sub.u64 %rd34, 12288, %rd34;\n\
+         \x20   add.u64 %rd30, %rd30, 1;\n\
+         \x20   cp.async.wait_group 0;\n\
+         \x20   bar.sync 0;\n\
+         \x20   bra L_SK32_LOOP;\n\
+         L_SK32_DONE:\n\
+         \x20   shr.u32 %r42, %r1, 2; cvt.u64.u32 %rd41, %r42; // r0 (0..7)\n\
+         \x20   and.b32 %r43, %r1, 3; shl.b32 %r43, %r43, 1;\n\
+         \x20   shl.b32 %r44, %r2, 4; add.u32 %r44, %r44, %r43; cvt.u64.u32 %rd42, %r44; add.u64 %rd42, %rd7, %rd42; // c0"
+    );
+    for ni in 0..2 {
+        let coff = ni * 8;
+        let _ = writeln!(
+            &mut body,
+            "    add.u64 %rd43, %rd42, {coff}; add.u64 %rd44, %rd43, 1;\n\
+             \x20   setp.lt.u64 %p5, %rd43, %rd5; setp.lt.u64 %p6, %rd44, %rd5;"
+        );
+        for mi in 0..2 {
+            let d0 = (mi * 2 + ni) * 4;
+            for (sub_r, (f_lo, f_hi)) in [(mi * 16, (d0, d0 + 1)), (mi * 16 + 8, (d0 + 2, d0 + 3))] {
+                let _ = writeln!(
+                    &mut body,
+                    "    add.u64 %rd45, %rd41, {sub_r};\n\
+                     \x20   setp.lt.u64 %p7, %rd45, %rd4;\n\
+                     \x20   and.pred %p8, %p7, %p5; and.pred %p9, %p7, %p6;\n\
+                     \x20   mad.lo.u64 %rd46, %rd45, %rd5, %rd43; shl.b64 %rd46, %rd46, 2; add.u64 %rd46, %rd2, %rd46;\n\
+                     \x20   @%p8 st.global.f32 [%rd46], %f{f_lo};\n\
+                     \x20   @%p9 st.global.f32 [%rd46+4], %f{f_hi};"
+                );
+            }
+        }
+    }
+    let _ = writeln!(&mut body, "    ret;");
+
+    let regs = compute_regs_fn(&body);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}_splitk_m32(\n\
+         \x20   .param .u64 p_a,\n\
+         \x20   .param .u64 p_b,\n\
+         \x20   .param .u64 p_out,\n\
+         \x20   .param .u64 p_m,\n\
+         \x20   .param .u64 p_n,\n\
+         \x20   .param .u64 p_k\n\
+         ) {{\n\
+         \x20   .shared .align 128 .b8 sk32_smem[24576];"
+    );
+    out.push_str(&regs);
+    out.push_str(&body);
+    let _ = writeln!(out, "}}\n");
+}
+
 /// Deterministic FP32 Split-K reduction + optional 1D bias + optional fused ReLU/SiLU epilogue.
 fn emit_ptx_tensorcore_splitk_reduce(
     out: &mut String,
@@ -1973,6 +2179,7 @@ pub fn emit_c_dispatch_tensorcore_gemm(
     let fn_fb = format!("{fn_cache}_fb");
     let fn_bk64 = format!("{fn_cache}_bk64");
     let fn_sk = format!("{fn_cache}_sk");
+    let fn_sk32 = format!("{fn_cache}_sk32");
     let fn_skr = format!("{fn_cache}_skr");
     let a = c_ident(&plan.a_buf);
     let b = c_ident(&plan.b_buf);
@@ -1984,6 +2191,7 @@ pub fn emit_c_dispatch_tensorcore_gemm(
     if plan.layout == TcLayout::NT {
         let _ = writeln!(out, "    static PyrCUfunction {fn_bk64} = NULL;");
         let _ = writeln!(out, "    static PyrCUfunction {fn_sk} = NULL;");
+        let _ = writeln!(out, "    static PyrCUfunction {fn_sk32} = NULL;");
         let _ = writeln!(out, "    static PyrCUfunction {fn_skr} = NULL;");
     }
     let _ = writeln!(out, "    if (pyr_cuda_init()) {{");
@@ -1997,6 +2205,7 @@ pub fn emit_c_dispatch_tensorcore_gemm(
             out,
             "        if (!{fn_bk64}) p_cuModuleGetFunction(&{fn_bk64}, g_cuda_mod, \"{fname}_bk64\");\n\
              \x20       if (!{fn_sk}) p_cuModuleGetFunction(&{fn_sk}, g_cuda_mod, \"{fname}_splitk\");\n\
+             \x20       if (!{fn_sk32}) p_cuModuleGetFunction(&{fn_sk32}, g_cuda_mod, \"{fname}_splitk_m32\");\n\
              \x20       if (!{fn_skr}) p_cuModuleGetFunction(&{fn_skr}, g_cuda_mod, \"{fname}_splitk_red\");"
         );
     }
@@ -2067,7 +2276,26 @@ pub fn emit_c_dispatch_tensorcore_gemm(
              \x20                   unsigned int _base_ctas = _gm64 * _gn64;\n\
              \x20                   unsigned int _target_ctas = (unsigned int)(g_cuda_sm_count > 0 ? g_cuda_sm_count * 2 : 116);\n\
              \x20                   uint64_t _tc_mn = _tc_m * _tc_n;\n\
-             \x20                   if (({align_cond}) && {fn_sk} && {fn_skr} && _tc_k >= 1024ULL && (_tc_k & 63ULL) == 0ULL && _base_ctas < _target_ctas && _tc_mn <= (1ULL << 20)) {{\n\
+             \x20                   if (({align_cond}) && {fn_sk32} && {fn_skr} && _tc_m <= 32ULL && _tc_k >= 512ULL && (_tc_k & 63ULL) == 0ULL && _tc_mn <= (1ULL << 20)) {{\n\
+             \x20                       unsigned int _target32 = (unsigned int)(g_cuda_sm_count > 0 ? g_cuda_sm_count * 4 : 232);\n\
+             \x20                       unsigned int _sk_u32 = (_target32 + _gn64 - 1u) / _gn64;\n\
+             \x20                       if (_sk_u32 > 16u) _sk_u32 = 16u;\n\
+             \x20                       if (_sk_u32 < 2u) _sk_u32 = 2u;\n\
+             \x20                       unsigned int _max_sk = (unsigned int)((_tc_k >> 6) / 2ULL);\n\
+             \x20                       if (_sk_u32 > _max_sk) _sk_u32 = _max_sk;\n\
+             \x20                       PyrCUdeviceptr _dws = (_sk_u32 >= 2u) ? pyr_cuda_get_ws((size_t)_sk_u32 * (size_t)_tc_mn * sizeof(float)) : 0;\n\
+             \x20                       if (_dws) {{\n\
+             \x20                           void *_sk_args[] = {{ &_da, &_db, &_dws, &_tc_m, &_tc_n, &_tc_k }};\n\
+             \x20                           void *_red_args[] = {{ {red_args} }};\n\
+             \x20                           _lr = p_cuLaunchKernel({fn_sk32}, _gn64, _sk_u32, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _sk_args, NULL);\n\
+             \x20                           if (_lr == 0) {{\n\
+             \x20                               unsigned int _gr = (unsigned int)((_tc_mn + 255ULL) >> 8);\n\
+             \x20                               _lr = p_cuLaunchKernel({fn_skr}, _gr, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _red_args, NULL);\n\
+             \x20                           }}\n\
+             \x20                       }} else {{\n\
+             \x20                           _lr = p_cuLaunchKernel({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                       }}\n\
+             \x20                   }} else if (({align_cond}) && {fn_sk} && {fn_skr} && _tc_k >= 1024ULL && (_tc_k & 63ULL) == 0ULL && _base_ctas < _target_ctas && _tc_mn <= (1ULL << 20)) {{\n\
              \x20                       unsigned int _sk_u32 = (_target_ctas + _base_ctas - 1u) / _base_ctas;\n\
              \x20                       if (_sk_u32 > 8u) _sk_u32 = 8u;\n\
              \x20                       if (_sk_u32 < 2u) _sk_u32 = 2u;\n\
