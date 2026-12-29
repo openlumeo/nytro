@@ -1655,6 +1655,13 @@ pub fn emit_metal_bundle(
     let _ = writeln!(
         &mut msl,
         "static inline float pyr_tanh(float x) {{ return tanh(clamp(x, -20.0f, 20.0f)); }}\n\
+         static inline float pyr_bf16_to_f32(ushort h) {{ return as_type<float>((uint)h << 16); }}\n\
+         static inline ushort pyr_f32_to_bf16(float x) {{\n\
+             uint u = as_type<uint>(x);\n\
+             if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (ushort)((u >> 16) | 0x0040u);\n\
+             uint r = 0x7FFFu + ((u >> 16) & 1u);\n\
+             return (ushort)((u + r) >> 16);\n\
+         }}\n\
          static inline long pyr_min_i64(long a, long b) {{ return a < b ? a : b; }}\n\
          static inline long pyr_max_i64(long a, long b) {{ return a > b ? a : b; }}\n\
          static inline long pyr_abs_i64(long a) {{ return a < 0 ? -a : a; }}\n\
@@ -4100,6 +4107,12 @@ fn build_general_param_fields(func: &Function, start_c: &str, end_c: &str, step:
                 msl_ty: "half",
                 init_c: pn,
             }),
+            Ty::BF16 => f2.push(GenParamField {
+                name: format!("sc_{pn}"),
+                c_ty: "uint16_t",
+                msl_ty: "ushort",
+                init_c: pn,
+            }),
             Ty::I8 => f1.push(GenParamField {
                 name: format!("sc_{pn}"),
                 c_ty: "int8_t",
@@ -4156,7 +4169,7 @@ fn emit_msl_general_kernel(
                 sig.push(format!("device {} *_buf_{pn} [[buffer({slot})]]", msl_elem(e)));
                 slot += 1;
             }
-            Ty::I64 | Ty::I32 | Ty::I8 | Ty::F32 | Ty::F16 | Ty::U8 | Ty::Bool => {
+            Ty::I64 | Ty::I32 | Ty::I8 | Ty::F32 | Ty::F16 | Ty::BF16 | Ty::U8 | Ty::Bool => {
                 scalar_params.insert(p.name.clone());
             }
             _ => {}
@@ -4227,7 +4240,10 @@ fn emit_msl_stmt(
                 let _ = writeln!(out, "{pad}{cn} = {coerced};");
             }
         }
-        Stmt::LocalArray { .. } => {}
+        Stmt::LocalArray { name, elem, len, .. } => {
+            let cb = c_ident(name);
+            let _ = writeln!(out, "{pad}{} _buf_{cb}[{len}] = {{0}};", msl_elem(*elem));
+        }
         Stmt::AugAssign { name, op, value, .. } => {
             let tgt = vt.get(name).copied().unwrap_or(Ty::F32);
             let cn = msl_ident(name);
@@ -4357,7 +4373,14 @@ fn emit_msl_expr(expr: &Expr, vt: &HashMap<String, Ty>) -> String {
             )
         }
         Expr::UnaryOp { op, expr, .. } => match op {
-            UnaryOp::Neg => format!("(-({}))", emit_msl_expr(expr, vt)),
+            UnaryOp::Neg => {
+                let s = emit_msl_expr(expr, vt);
+                if infer_expr_ty(expr, vt) == Ty::BF16 {
+                    format!("(-pyr_bf16_to_f32({s}))")
+                } else {
+                    format!("(-({s}))")
+                }
+            }
             UnaryOp::Not => format!("(!({}))", emit_msl_expr(expr, vt)),
         },
         Expr::BinOp { op, lhs, rhs, .. } => {
@@ -4380,29 +4403,69 @@ fn emit_msl_expr(expr: &Expr, vt: &HashMap<String, Ty>) -> String {
             format!("({ls} {sym} {rs})")
         }
         Expr::Call { name, args, .. } => match name.as_str() {
-            "exp" => format!("exp(float({}))", emit_msl_expr(&args[0], vt)),
-            "sqrt" => format!("sqrt(float({}))", emit_msl_expr(&args[0], vt)),
-            "log" => format!("log(float({}))", emit_msl_expr(&args[0], vt)),
-            "tanh" => format!("pyr_tanh(float({}))", emit_msl_expr(&args[0], vt)),
-            "sin" => format!("sin(float({}))", emit_msl_expr(&args[0], vt)),
-            "cos" => format!("cos(float({}))", emit_msl_expr(&args[0], vt)),
+            "exp" => {
+                let a = emit_msl_expr(&args[0], vt);
+                format!("exp({})", coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::F32))
+            }
+            "sqrt" => {
+                let a = emit_msl_expr(&args[0], vt);
+                format!("sqrt({})", coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::F32))
+            }
+            "log" => {
+                let a = emit_msl_expr(&args[0], vt);
+                format!("log({})", coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::F32))
+            }
+            "tanh" => {
+                let a = emit_msl_expr(&args[0], vt);
+                format!("pyr_tanh({})", coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::F32))
+            }
+            "sin" => {
+                let a = emit_msl_expr(&args[0], vt);
+                format!("sin({})", coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::F32))
+            }
+            "cos" => {
+                let a = emit_msl_expr(&args[0], vt);
+                format!("cos({})", coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::F32))
+            }
             "abs" => {
                 let at = infer_expr_ty(&args[0], vt);
                 let a = emit_msl_expr(&args[0], vt);
                 if at.is_float() {
-                    format!("fabs(float({a}))")
+                    format!("fabs({})", coerce_msl_expr(&a, at, Ty::F32))
                 } else if at == Ty::I32 {
                     format!("pyr_abs_i32(int({a}))")
                 } else {
                     format!("pyr_abs_i64(long({a}))")
                 }
             }
-            "f32" | "f64" | "float" => format!("float({})", emit_msl_expr(&args[0], vt)),
-            "f16" => format!("half({})", emit_msl_expr(&args[0], vt)),
-            "i64" | "int" => format!("long({})", emit_msl_expr(&args[0], vt)),
-            "i32" => format!("int({})", emit_msl_expr(&args[0], vt)),
-            "i8" => format!("char({})", emit_msl_expr(&args[0], vt)),
-            "u8" => format!("uchar({})", emit_msl_expr(&args[0], vt)),
+            "f32" | "f64" | "float" => {
+                let a = emit_msl_expr(&args[0], vt);
+                coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::F32)
+            }
+            "f16" => {
+                let a = emit_msl_expr(&args[0], vt);
+                coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::F16)
+            }
+            "bf16" => {
+                let a = emit_msl_expr(&args[0], vt);
+                coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::BF16)
+            }
+            "i64" | "int" => {
+                let a = emit_msl_expr(&args[0], vt);
+                coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::I64)
+            }
+            "i32" => {
+                let a = emit_msl_expr(&args[0], vt);
+                coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::I32)
+            }
+            "i8" => {
+                let a = emit_msl_expr(&args[0], vt);
+                coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::I8)
+            }
+            "u8" => {
+                let a = emit_msl_expr(&args[0], vt);
+                coerce_msl_expr(&a, infer_expr_ty(&args[0], vt), Ty::U8)
+            }
             "min" | "max" => {
                 let lt = infer_expr_ty(&args[0], vt);
                 let rt = infer_expr_ty(&args[1], vt);
@@ -4410,7 +4473,11 @@ fn emit_msl_expr(expr: &Expr, vt: &HashMap<String, Ty>) -> String {
                 let b = emit_msl_expr(&args[1], vt);
                 if lt.is_float() || rt.is_float() {
                     let f = if name == "min" { "fmin" } else { "fmax" };
-                    format!("{f}(float({a}), float({b}))")
+                    format!(
+                        "{f}({}, {})",
+                        coerce_msl_expr(&a, lt, Ty::F32),
+                        coerce_msl_expr(&b, rt, Ty::F32)
+                    )
                 } else {
                     let f = if name == "min" { "pyr_min_i64" } else { "pyr_max_i64" };
                     format!("{f}(long({a}), long({b}))")
@@ -4424,6 +4491,20 @@ fn emit_msl_expr(expr: &Expr, vt: &HashMap<String, Ty>) -> String {
 fn coerce_msl_expr(s: &str, from: Ty, to: Ty) -> String {
     if from == to {
         s.to_string()
+    } else if from == Ty::BF16 {
+        let f = format!("pyr_bf16_to_f32({s})");
+        if to == Ty::F32 || to == Ty::F64 {
+            f
+        } else {
+            format!("{}({f})", msl_scalar(to))
+        }
+    } else if to == Ty::BF16 {
+        let f = if from == Ty::F32 || from == Ty::F64 {
+            s.to_string()
+        } else {
+            format!("float({s})")
+        };
+        format!("pyr_f32_to_bf16({f})")
     } else {
         format!("{}({s})", msl_scalar(to))
     }
@@ -8698,5 +8779,79 @@ mod tests {
             span: sp(),
         }];
         assert!(detect_metal_reduction_kernel(&bad_scatter).is_none());
+    }
+
+    #[test]
+    fn emit_metal_bundle_lowers_local_array_and_native_bf16_conversions() {
+        let f_loc_bf16 = Function {
+            name: "metal_local_bf16_test".into(),
+            params: vec![
+                param("x", Ty::Slice(ElemTy::BF16)),
+                param("out", Ty::MutSlice(ElemTy::BF16)),
+            ],
+            ret_ty: Ty::I64,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: Expr::Int(0, sp()),
+                    end: Expr::Len("x".into(), sp()),
+                    step: None,
+                    parallel: true,
+                    body: vec![
+                        Stmt::LocalArray { name: "tmp".into(), elem: ElemTy::F32, len: 4, span: sp() },
+                        Stmt::IndexAssign {
+                            buf: "tmp".into(),
+                            index: Expr::Int(0, sp()),
+                            value: Expr::BinOp {
+                                op: BinOp::Add,
+                                lhs: Box::new(Expr::Index {
+                                    buf: "x".into(),
+                                    index: Box::new(Expr::Var("i".into(), sp())),
+                                    span: sp(),
+                                }),
+                                rhs: Box::new(Expr::Float(1.0, sp())),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                        Stmt::IndexAssign {
+                            buf: "out".into(),
+                            index: Expr::Var("i".into(), sp()),
+                            value: Expr::Index {
+                                buf: "tmp".into(),
+                                index: Box::new(Expr::Int(0, sp())),
+                                span: sp(),
+                            },
+                            span: sp(),
+                        },
+                    ],
+                    span: sp(),
+                },
+                Stmt::Return(Some(Expr::Len("x".into(), sp())), sp()),
+            ],
+            span: sp(),
+        };
+        let mut fn_vt = HashMap::new();
+        let mut vt = HashMap::new();
+        vt.insert("x".into(), Ty::Slice(ElemTy::BF16));
+        vt.insert("out".into(), Ty::MutSlice(ElemTy::BF16));
+        vt.insert("tmp".into(), Ty::MutSlice(ElemTy::F32));
+        vt.insert("i".into(), Ty::I64);
+        fn_vt.insert("metal_local_bf16_test".into(), vt);
+        let module = Module {
+            name: "mtl_loc_bf16".into(),
+            structs: vec![],
+            functions: vec![f_loc_bf16],
+        };
+        let bundle = emit_metal_bundle(&module, &fn_vt, "deadcafe");
+        assert_eq!(bundle.gpu_kernel_names, vec!["metal_local_bf16_test"]);
+        assert!(bundle.metal_msl.contains("float _buf_tmp[4] = {0};"));
+        assert!(bundle.metal_msl.contains("pyr_bf16_to_f32(_buf_x[(ulong)(i)])"));
+        assert!(bundle.metal_msl.contains("pyr_f32_to_bf16("));
     }
 }

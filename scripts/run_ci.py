@@ -196,6 +196,7 @@ def main() -> None:
         ("84/86 v84 Verified PCM16 Decode, Kaldi FBank & FunASR LFR+CMVN", "benchmarks/test_v84_pcm16_and_kaldi_fbank.py"),
         ("85/86 v85 Verified Ryu Float/Int JSON Formatter & TITO Logprobs Renderer", "benchmarks/test_v85_json_num_format.py"),
         ("86/87 v86 Unsloth P1 CPU Wins (6-Format GGUF Enc/Dec, Whisper DTW, CCE Opts)", "benchmarks/test_v86_unsloth_gguf_dtw_cce.py"),
+        ("87/87 v87 GPU Phase 1 GeneralStructuredPTX, Split-K LSE & Decoupled Lookback", "benchmarks/test_v87_gpu_phase1_general_ptx.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
