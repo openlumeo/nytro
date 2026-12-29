@@ -11,6 +11,7 @@ Zero-proof Level-1 drop-in verified kernels across all 4 Nytro verticals:
   - `nytro.stdlib.serving` — `lora_meta_prep_i32`, `check_interleaved_av_u8`, `apply_grammar_bitmask_f32`, `bitmask_to_csr_i32`, `radix_match_prefix_i64`, `completion_head_i32`, `token_budget_partition_i64`, `gguf_q4_0_requant_f32`
   - `nytro.stdlib.reduce`  — `rel_l1_stats_f32`, `cosine_l2_stats_f32`, `mean_var_f32`, `row_logsumexp_max_f32`, `cfg_combine_rescale_f32`
   - `nytro.stdlib.jsonfmt` — `format_i64_ascii`, `format_i64_json_array`, `format_f64_json`, `format_f64_json_array`, `render_tito_logprobs_json`
+  - `nytro.stdlib.gguf`    — bit-exact verified GGUF encoders & CPU dequantizers (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`: `quantize_rows`, `dequantize_rows`)
 
 Every kernel is compiled once, cached with `.abi3.so.sha256`, and independently audited by
 `nytro-check` (`witnesses_bound=true`) before execution.
@@ -20,7 +21,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import audio, byteops, codecs, data, finance, jsonfmt, ml, reduce, risk, serving, stats, vision
+from . import audio, byteops, codecs, data, finance, gguf, jsonfmt, ml, reduce, risk, serving, stats, vision
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -139,6 +140,7 @@ def catalog() -> Dict[str, list[str]]:
             "g711_ulaw_decode",
             "wsola_best_offset_f32",
             "dtw_align_f32",
+            "dtw_trace_whisper_f32",
             "hysteresis_segments_f32",
             "rms_window_min_split_f32",
             "fft_f32",
@@ -184,6 +186,10 @@ def catalog() -> Dict[str, list[str]]:
             "format_f64_json_array",
             "render_tito_logprobs_json",
         ],
+        "gguf": [
+            "quantize_rows",
+            "dequantize_rows",
+        ],
     }
 
 
@@ -200,6 +206,7 @@ __all__ = [
     "serving",
     "reduce",
     "jsonfmt",
+    "gguf",
     "verify_stdlib",
     "catalog",
 ]

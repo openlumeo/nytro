@@ -42,6 +42,7 @@ from nytro import (
     ensures,
     exp,
     f32,
+    f64,
     finite,
     i64,
     log,
@@ -308,6 +309,130 @@ def cut_cross_entropy_bwd_dw_tgt_kahan_f32(
                 for k in range(0, d):
                     d_weight[tgt, k] = d_weight[tgt, k] + delta_g * hidden[t, k]
     return n
+
+
+@verified
+def cut_cross_entropy_opts_fwd_f32(
+    hidden: Slice2D[f32],
+    weight: Slice2D[f32],
+    bias: Slice[f32],
+    targets: Slice[i64],
+    losses: MutSlice[f32],
+    lse: MutSlice[f32],
+    ignore_index: i64,
+    has_bias: i64,
+    logit_scale: f32,
+    logit_softcap: f32,
+    label_smoothing: f32,
+) -> i64:
+    requires(rows(hidden) >= 1)
+    requires(cols(hidden) >= 1)
+    requires(rows(weight) >= 1)
+    requires(cols(weight) == cols(hidden))
+    requires(len(bias) == rows(weight))
+    requires(len(targets) == rows(hidden))
+    requires(len(losses) == rows(hidden))
+    requires(len(lse) == rows(hidden))
+    requires(finite(hidden))
+    requires(finite(weight))
+    requires(finite(bias))
+    requires(finite(logit_scale))
+    requires(finite(logit_softcap))
+    requires(finite(label_smoothing))
+    ensures(result >= 1)
+    ensures(finite(losses))
+    ensures(finite(lse))
+
+    n: i64 = rows(hidden)
+    d: i64 = cols(hidden)
+    v_size: i64 = rows(weight)
+    for t in prange(0, n):
+        tgt: i64 = targets[t]
+        if tgt == ignore_index:
+            losses[t] = f32(0.0)
+            lse[t] = f32(0.0)
+        else:
+            has_tgt: i64 = 0
+            if tgt >= 0 and tgt < v_size:
+                has_tgt = 1
+            has_oth: i64 = 0
+            m_oth: f32 = f32(0.0)
+            s_oth: f32 = f32(1.0)
+            z_tgt: f32 = f32(0.0)
+            sum_z: f64 = f64(0.0)
+            for v in range(0, v_size):
+                zv: f32 = f32(0.0)
+                for k in range(0, d):
+                    zv += hidden[t, k] * weight[v, k]
+                if has_bias != 0:
+                    zv = zv + bias[v]
+                if logit_scale != f32(1.0):
+                    zv = zv * logit_scale
+                if logit_softcap > f32(0.0):
+                    u: f32 = zv / logit_softcap
+                    if u >= f32(0.0):
+                        e2: f32 = exp(min(f32(-2.0) * u, f32(0.0)))
+                        den_p: f32 = f32(1.0) + e2
+                        if den_p > f32(0.0):
+                            zv = logit_softcap * ((f32(1.0) - e2) / den_p)
+                    else:
+                        e2n: f32 = exp(min(f32(2.0) * u, f32(0.0)))
+                        den_n: f32 = f32(1.0) + e2n
+                        if den_n > f32(0.0):
+                            zv = (-logit_softcap) * ((f32(1.0) - e2n) / den_n)
+                sum_z = sum_z + f64(zv)
+                if has_tgt == 1 and v == tgt:
+                    z_tgt = zv
+                else:
+                    if has_oth == 0:
+                        m_oth = zv
+                        s_oth = f32(1.0)
+                        has_oth = 1
+                    else:
+                        m_new: f32 = max(m_oth, zv)
+                        alpha: f32 = exp(m_oth - m_new)
+                        p: f32 = exp(zv - m_new)
+                        s_oth = s_oth * alpha + p
+                        m_oth = m_new
+            if has_tgt == 1:
+                if has_oth == 0:
+                    losses[t] = f32(0.0)
+                    lse[t] = z_tgt
+                else:
+                    lse_oth: f32 = m_oth + log(s_oth)
+                    dx: f32 = lse_oth - z_tgt
+                    loss_val: f32 = f32(0.0)
+                    if dx > f32(0.0):
+                        neg_dx: f32 = -dx
+                        u_hi: f32 = exp(neg_dx)
+                        y_hi: f32 = f32(1.0) + u_hi
+                        dm_hi: f32 = y_hi - f32(1.0)
+                        if dm_hi <= f32(0.0):
+                            loss_val = dx + u_hi
+                        else:
+                            loss_val = dx + log(y_hi) * (u_hi / dm_hi)
+                    else:
+                        u_lo: f32 = exp(dx)
+                        y_lo: f32 = f32(1.0) + u_lo
+                        dm_lo: f32 = y_lo - f32(1.0)
+                        if dm_lo <= f32(0.0):
+                            loss_val = u_lo
+                        else:
+                            loss_val = log(y_lo) * (u_lo / dm_lo)
+                    lse_t: f32 = z_tgt + loss_val
+                    if label_smoothing > f32(0.0):
+                        mean_z: f32 = f32(sum_z / f64(v_size))
+                        losses[t] = (f32(1.0) - label_smoothing) * loss_val + label_smoothing * (lse_t - mean_z)
+                    else:
+                        losses[t] = loss_val
+                    lse[t] = lse_t
+            else:
+                losses[t] = f32(0.0)
+                if has_oth == 1:
+                    lse[t] = m_oth + log(s_oth)
+                else:
+                    lse[t] = f32(0.0)
+    return n
 '''
 
 _CCE_MODS: Dict[str, Tuple[Any, str, str, str]] = {}
@@ -413,6 +538,8 @@ def get_cce_proof_summary(backend: str = "auto") -> Dict[str, Any]:
             "cut_cross_entropy_fwd_f32",
             "cut_cross_entropy_bwd_dh_f32",
             "cut_cross_entropy_bwd_dw_f32",
+            "cut_cross_entropy_bwd_dw_tgt_kahan_f32",
+            "cut_cross_entropy_opts_fwd_f32",
         ],
         "cert_path": cert,
         "pyvir_path": pyvir,
@@ -456,14 +583,26 @@ def cut_cross_entropy(
     reduction: str = "mean",
     backend: str = "auto",
     return_lse: bool = False,
+    bias: Optional[Any] = None,
+    logit_scale: float = 1.0,
+    logit_softcap: float = 0.0,
+    label_smoothing: float = 0.0,
 ) -> Union[float, Any, Tuple[Any, Any]]:
     """Compute exact fused LM-head cross-entropy directly from `(hidden, weight, targets)`
     without materializing the `[N, V]` logits matrix.
+
+    Supports optional `bias [V]`, `logit_scale` (Cohere), `logit_softcap` (Gemma-2/3),
+    and `label_smoothing` while preserving `arXiv:2610.31642` softplus-others stability
+    past 16.6 nats.
     """
     import numpy as np
 
     if reduction not in ("mean", "sum", "none"):
         raise ValueError(f"Unsupported reduction `{reduction}` (expected 'mean', 'sum', or 'none')")
+    if logit_softcap < 0.0:
+        raise ValueError(f"logit_softcap must be >= 0.0, got {logit_softcap}")
+    if label_smoothing < 0.0 or label_smoothing > 1.0:
+        raise ValueError(f"label_smoothing must be in [0.0, 1.0], got {label_smoothing}")
 
     h_arr = np.ascontiguousarray(hidden, dtype=np.float32)
     w_arr = np.ascontiguousarray(weight, dtype=np.float32)
@@ -482,8 +621,37 @@ def cut_cross_entropy(
     losses = np.empty((n_tok,), dtype=np.float32)
     lse = np.empty((n_tok,), dtype=np.float32)
 
+    use_opts = (
+        bias is not None
+        or float(logit_scale) != 1.0
+        or float(logit_softcap) > 0.0
+        or float(label_smoothing) > 0.0
+    )
     mod = get_cce_module(backend)
-    mod.cut_cross_entropy_fwd_f32(h2d, w_arr, t1d, losses, lse, int(ignore_index))
+    if use_opts:
+        if bias is not None:
+            b_arr = np.ascontiguousarray(bias, dtype=np.float32).reshape(-1)
+            if b_arr.shape[0] != v_size:
+                raise ValueError(f"bias length {b_arr.shape[0]} != vocab size {v_size}")
+            has_bias = 1
+        else:
+            b_arr = np.zeros((v_size,), dtype=np.float32)
+            has_bias = 0
+        mod.cut_cross_entropy_opts_fwd_f32(
+            h2d,
+            w_arr,
+            b_arr,
+            t1d,
+            losses,
+            lse,
+            int(ignore_index),
+            int(has_bias),
+            float(logit_scale),
+            float(logit_softcap),
+            float(label_smoothing),
+        )
+    else:
+        mod.cut_cross_entropy_fwd_f32(h2d, w_arr, t1d, losses, lse, int(ignore_index))
 
     if reduction == "none":
         out: Any = losses.reshape(orig_t_shape)

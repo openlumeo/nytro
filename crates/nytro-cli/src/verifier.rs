@@ -4284,7 +4284,8 @@ fn check_par_loop_race_free(
     _loop_span: Span,
 ) -> Result<Vec<(String, &'static str)>, VerifyError> {
     let mut buf_axes: Vec<(String, &'static str)> = Vec::new();
-    check_par_pass1_writes(fn_name, par_var, body, outer_env, 0, &mut buf_axes)?;
+    let mut priv_arrays: std::collections::HashSet<String> = std::collections::HashSet::new();
+    check_par_pass1_writes(fn_name, par_var, body, outer_env, 0, &mut priv_arrays, &mut buf_axes)?;
     check_par_pass2_reads(fn_name, par_var, body, &buf_axes)?;
     Ok(buf_axes)
 }
@@ -4324,10 +4325,29 @@ fn check_par_pass1_writes(
     stmts: &[Stmt],
     outer_env: &FluxEnv,
     seq_loop_depth: usize,
+    priv_arrays: &mut std::collections::HashSet<String>,
     buf_axes: &mut Vec<(String, &'static str)>,
 ) -> Result<(), VerifyError> {
     for stmt in stmts {
         match stmt {
+            Stmt::LocalArray { name, span, .. } => {
+                if name == par_var || outer_env.types.contains_key(name) {
+                    return Err(VerifyError {
+                        code: "PAR_SCALAR_RACE",
+                        function: fn_name.to_string(),
+                        span: *span,
+                        message: format!(
+                            "parallel data race: `prange` local_array `{name}` shadows outer-scope binding"
+                        ),
+                        counterexample: Some(format!(
+                            "local array `{name}` inside `prange` conflicts with outer binding `{name}`"
+                        )),
+                        z3_model: None,
+                        suggestion: Some(format!("rename thread-private local_array `{name}` to a fresh identifier")),
+                    });
+                }
+                priv_arrays.insert(name.clone());
+            }
             Stmt::Let { name, span, .. } | Stmt::AugAssign { name, span, .. } => {
                 if name == par_var || outer_env.types.contains_key(name) {
                     return Err(VerifyError {
@@ -4346,6 +4366,9 @@ fn check_par_pass1_writes(
                 }
             }
             Stmt::IndexAssign { buf, index, span, .. } => {
+                if priv_arrays.contains(buf) {
+                    continue;
+                }
                 if !matches!(index, Expr::Var(v, _) if v == par_var) {
                     return Err(VerifyError {
                         code: "PAR_WRITE_RACE",
@@ -4432,11 +4455,11 @@ fn check_par_pass1_writes(
                 });
             }
             Stmt::ForRange { parallel: false, body, .. } | Stmt::While { body, .. } => {
-                check_par_pass1_writes(fn_name, par_var, body, outer_env, seq_loop_depth + 1, buf_axes)?;
+                check_par_pass1_writes(fn_name, par_var, body, outer_env, seq_loop_depth + 1, priv_arrays, buf_axes)?;
             }
             Stmt::If { then_body, else_body, .. } => {
-                check_par_pass1_writes(fn_name, par_var, then_body, outer_env, seq_loop_depth, buf_axes)?;
-                check_par_pass1_writes(fn_name, par_var, else_body, outer_env, seq_loop_depth, buf_axes)?;
+                check_par_pass1_writes(fn_name, par_var, then_body, outer_env, seq_loop_depth, priv_arrays, buf_axes)?;
+                check_par_pass1_writes(fn_name, par_var, else_body, outer_env, seq_loop_depth, priv_arrays, buf_axes)?;
             }
             Stmt::Break(span) if seq_loop_depth == 0 => {
                 return Err(VerifyError {

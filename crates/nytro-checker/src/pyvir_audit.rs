@@ -4347,7 +4347,8 @@ fn verify_par_loop_race_free(
     loop_line: usize,
 ) -> Result<Vec<(String, &'static str)>, CheckError> {
     let mut buf_axes: Vec<(String, &'static str)> = Vec::new();
-    audit_par_pass1_writes(par_var, body, outer_env, 0, loop_line, &mut buf_axes)?;
+    let mut priv_arrays: HashSet<String> = HashSet::new();
+    audit_par_pass1_writes(par_var, body, outer_env, 0, loop_line, &mut priv_arrays, &mut buf_axes)?;
     audit_par_pass2_reads(par_var, body, &buf_axes)?;
     Ok(buf_axes)
 }
@@ -4379,10 +4380,22 @@ fn audit_par_pass1_writes(
     outer_env: &AuditEnv,
     seq_depth: usize,
     loop_line: usize,
+    priv_arrays: &mut HashSet<String>,
     buf_axes: &mut Vec<(String, &'static str)>,
 ) -> Result<(), CheckError> {
     for s in stmts {
         match s {
+            VStmt::LocalArray { name, line, .. } => {
+                if name == par_var || outer_env.types.contains_key(name) {
+                    return Err(err(
+                        *line,
+                        format!(
+                            "WITNESS_FABRICATED: parallel `prange` local_array `{name}` shadows outer binding at PyVIR line {line}"
+                        ),
+                    ));
+                }
+                priv_arrays.insert(name.clone());
+            }
             VStmt::Let { name, line, .. } | VStmt::AugAssign { name, line, .. } => {
                 if name == par_var || outer_env.types.contains_key(name) {
                     return Err(err(
@@ -4394,6 +4407,9 @@ fn audit_par_pass1_writes(
                 }
             }
             VStmt::IndexAssign { buf, index, line, .. } => {
+                if priv_arrays.contains(buf) {
+                    continue;
+                }
                 if !matches!(index, VExpr::Var(v) if v == par_var) {
                     return Err(err(
                         *line,
@@ -4443,11 +4459,11 @@ fn audit_par_pass1_writes(
                 ));
             }
             VStmt::ForRange { parallel: false, body, .. } | VStmt::While { body, .. } => {
-                audit_par_pass1_writes(par_var, body, outer_env, seq_depth + 1, loop_line, buf_axes)?;
+                audit_par_pass1_writes(par_var, body, outer_env, seq_depth + 1, loop_line, priv_arrays, buf_axes)?;
             }
             VStmt::If { then_body, else_body, .. } => {
-                audit_par_pass1_writes(par_var, then_body, outer_env, seq_depth, loop_line, buf_axes)?;
-                audit_par_pass1_writes(par_var, else_body, outer_env, seq_depth, loop_line, buf_axes)?;
+                audit_par_pass1_writes(par_var, then_body, outer_env, seq_depth, loop_line, priv_arrays, buf_axes)?;
+                audit_par_pass1_writes(par_var, else_body, outer_env, seq_depth, loop_line, priv_arrays, buf_axes)?;
             }
             VStmt::Break if seq_depth == 0 => {
                 return Err(err(

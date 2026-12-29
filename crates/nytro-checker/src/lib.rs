@@ -1368,6 +1368,64 @@ fn racy_write(x: Slice[f64], out: MutSlice[f64]) -> i64 {
         );
         let err_race = verify_certificate(&c_race, Some(race_pyvir)).unwrap_err();
         assert!(err_race.message.contains("WITNESS_FABRICATED"), "unexpected: {err_race}");
+
+        // 4. Thread-private `LocalArray` declared INSIDE `prange` is race-free; outer `LocalArray` race is still rejected!
+        let priv_la_pyvir = "\
+pyvir v1 module par_priv_la
+fn par_priv(x: Slice[i64], out: MutSlice[i64]) -> i64 {
+  requires (len(x) >= 1);
+  requires (len(out) == len(x));
+  for i in prange(0, len(x)) {
+    local_array tmp: i64[4];
+    tmp[0] = x[i];
+    out[i] = tmp[0];
+  }
+  return len(x);
+}
+";
+        let d_priv = sha256::sha256_hex(priv_la_pyvir.as_bytes());
+        let c_priv = format!(
+            "NYTRO_CERT v1\nMODULE par_priv_la\nPYVIR_SHA256 {d_priv}\n\
+             FUNC par_priv OBLIGATIONS 6\n\
+             RULE NON_VACUOUS WITNESS len_x=1,len_out=1 CHECKS len_x>=1;len_out==len_x\n\
+             RULE BOUNDS_INT tmp LO 0 HI 0 LEN_MIN 4\n\
+             RULE BOUNDS_REL x IDX_LO 0 OFF 0 UPPER_SLACK 1\n\
+             RULE BOUNDS_REL out IDX_LO 0 OFF 0 UPPER_SLACK 1\n\
+             RULE BOUNDS_INT tmp LO 0 HI 0 LEN_MIN 4\n\
+             RULE PAR_RACE_FREE out AXIS 1d VAR i\n\
+             END_FUNC\n"
+        );
+        let rep_priv = verify_certificate(&c_priv, Some(priv_la_pyvir))
+            .expect("thread-private LocalArray inside prange must pass");
+        assert!(rep_priv.semantic_witnesses_bound);
+
+        let outer_la_race_pyvir = "\
+pyvir v1 module par_outer_la
+fn par_outer(x: Slice[i64], out: MutSlice[i64]) -> i64 {
+  requires (len(x) >= 1);
+  requires (len(out) == len(x));
+  local_array tmp: i64[4];
+  for i in prange(0, len(x)) {
+    tmp[0] = x[i];
+    out[i] = tmp[0];
+  }
+  return len(x);
+}
+";
+        let d_outer = sha256::sha256_hex(outer_la_race_pyvir.as_bytes());
+        let c_outer = format!(
+            "NYTRO_CERT v1\nMODULE par_outer_la\nPYVIR_SHA256 {d_outer}\n\
+             FUNC par_outer OBLIGATIONS 6\n\
+             RULE NON_VACUOUS WITNESS len_x=1,len_out=1 CHECKS len_x>=1;len_out==len_x\n\
+             RULE BOUNDS_INT tmp LO 0 HI 0 LEN_MIN 4\n\
+             RULE BOUNDS_REL x IDX_LO 0 OFF 0 UPPER_SLACK 1\n\
+             RULE BOUNDS_REL out IDX_LO 0 OFF 0 UPPER_SLACK 1\n\
+             RULE BOUNDS_INT tmp LO 0 HI 0 LEN_MIN 4\n\
+             RULE PAR_RACE_FREE out AXIS 1d VAR i\n\
+             END_FUNC\n"
+        );
+        let err_outer = verify_certificate(&c_outer, Some(outer_la_race_pyvir)).unwrap_err();
+        assert!(err_outer.message.contains("WITNESS_FABRICATED"), "unexpected: {err_outer}");
     }
 
     #[test]

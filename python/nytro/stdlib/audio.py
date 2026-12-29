@@ -712,6 +712,103 @@ def get_dtw_align_f32() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_dtw_align_whisper_f32() -> Any:
+    """Verified Whisper/Unsloth-exact 2D DTW (`f32` DP, strict `<` tie-break matching `whisper.timing.dtw_cpu`).
+
+    Matches `_windows_without_scipy.py:179-193`:
+      `step = 0` (diag) if `both < up and both < left`,
+      `step = 1` (up)   if `up < both and up < left`,
+      else `step = 2` (left).
+    """
+
+    @verified
+    def stdlib_dtw_align_whisper_f32(
+        costs: Slice2D[f32],
+        dp: MutSlice2D[f32],
+        trace: MutSlice2D[u8],
+        out_text: MutSlice[i64],
+        out_time: MutSlice[i64],
+    ) -> i64:
+        requires(rows(costs) >= 1)
+        requires(cols(costs) >= 1)
+        requires(rows(costs) <= 16384)
+        requires(cols(costs) <= 16384)
+        requires(rows(dp) == rows(costs) + 1)
+        requires(cols(dp) == cols(costs) + 1)
+        requires(rows(trace) == rows(costs) + 1)
+        requires(cols(trace) == cols(costs) + 1)
+        requires(len(out_text) >= rows(costs) + cols(costs))
+        requires(len(out_time) == len(out_text))
+        requires(finite(costs))
+        ensures(result >= 1)
+        n: i64 = rows(costs)
+        m: i64 = cols(costs)
+        inf_v: f32 = f32(3.4e38)
+        for i in range(0, n + 1):
+            dp[i, 0] = inf_v
+            trace[i, 0] = u8(1)
+        for j in range(0, m + 1):
+            dp[0, j] = inf_v
+            trace[0, j] = u8(2)
+        dp[0, 0] = f32(0.0)
+        trace[0, 0] = u8(0)
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                both: f32 = dp[i - 1, j - 1]
+                up: f32 = dp[i - 1, j]
+                left: f32 = dp[i, j - 1]
+                best: f32 = left
+                tr: i64 = 2
+                if both < up and both < left:
+                    best = both
+                    tr = 0
+                elif up < both and up < left:
+                    best = up
+                    tr = 1
+                dp[i, j] = costs[i - 1, j - 1] + best
+                trace[i, j] = u8(tr)
+        ci: i64 = n
+        cj: i64 = m
+        k: i64 = 0
+        max_k: i64 = len(out_text)
+        max_steps: i64 = n + m
+        for _step in range(0, max_steps):
+            if ci <= 0 and cj <= 0:
+                break
+            if ci > 0 and cj > 0 and k < max_k:
+                out_text[k] = ci - 1
+                out_time[k] = cj - 1
+                k = k + 1
+            step: i64 = i64(trace[ci, cj])
+            if step == 0 and ci > 0 and cj > 0:
+                ci = ci - 1
+                cj = cj - 1
+            elif step == 1 and ci > 0:
+                ci = ci - 1
+            elif cj > 0:
+                cj = cj - 1
+            elif ci > 0:
+                ci = ci - 1
+        if k > max_k:
+            k = max_k
+        half: i64 = k // 2
+        for p in range(0, half):
+            q: i64 = k - 1 - p
+            if q >= 0 and q < max_k:
+                tt: i64 = out_text[p]
+                out_text[p] = out_text[q]
+                out_text[q] = tt
+                tm: i64 = out_time[p]
+                out_time[p] = out_time[q]
+                out_time[q] = tm
+        if k < 1:
+            return 1
+        return k
+
+    return stdlib_dtw_align_whisper_f32
+
+
+@lru_cache(maxsize=1)
 def get_hysteresis_segments_f32() -> Any:
     @verified
     def stdlib_hysteresis_segments_f32(
@@ -1079,8 +1176,33 @@ def wsola_best_offset_f32(window: Any, tail: Any, search: int, overlap: int) -> 
     return int(get_wsola_best_offset_f32()(wa_py, ta_py, s_i, ov_i))
 
 
-def dtw_align_f32(costs: Any) -> PyTuple[Any, Any]:
-    """No-GIL verified 2D DTW DP + backtrace returning `(text_indices, time_indices)`."""
+def dtw_trace_whisper_f32(costs: Any) -> Any:
+    """Whisper/Unsloth-exact 2D DTW returning the `(rows+1, cols+1)` `uint8` trace matrix (`0=diag, 1=up, 2=left`)."""
+    if np is None:
+        raise ImportError("dtw_trace_whisper_f32 requires numpy for 2D cost matrix")
+    ca = np.ascontiguousarray(costs, dtype=np.float32)
+    if ca.ndim != 2:
+        raise ValueError(f"dtw_trace_whisper_f32 expects a 2D array, got shape {ca.shape}")
+    n, m = ca.shape
+    if n == 0 or m == 0:
+        return np.zeros((n + 1, m + 1), dtype=np.uint8)
+    dp = np.empty((n + 1, m + 1), dtype=np.float32)
+    trace = np.empty((n + 1, m + 1), dtype=np.uint8)
+    out_text = np.empty(n + m, dtype=np.int64)
+    out_time = np.empty(n + m, dtype=np.int64)
+    get_dtw_align_whisper_f32()(ca, dp, trace, out_text, out_time)
+    return trace
+
+
+def dtw_align_f32(costs: Any, *, tie_mode: str = "standard") -> PyTuple[Any, Any]:
+    """No-GIL verified 2D DTW DP + backtrace returning `(text_indices, time_indices)`.
+
+    `tie_mode="standard"` (default): `f64` DP, diagonal wins ties.
+    `tie_mode="whisper"`: `f32` DP, strict `<` tie-break (`both==up<left -> left`), matching
+    `whisper.timing.dtw_cpu` and Unsloth `_windows_without_scipy._dtw_cpu`.
+    """
+    if tie_mode not in ("standard", "whisper"):
+        raise ValueError(f"tie_mode must be 'standard' or 'whisper', got {tie_mode!r}")
     if np is None:
         raise ImportError("dtw_align_f32 requires numpy for 2D cost matrix")
     ca = np.ascontiguousarray(costs, dtype=np.float32)
@@ -1089,11 +1211,15 @@ def dtw_align_f32(costs: Any) -> PyTuple[Any, Any]:
     n, m = ca.shape
     if n == 0 or m == 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-    dp = np.empty((n + 1, m + 1), dtype=np.float64)
     trace = np.empty((n + 1, m + 1), dtype=np.uint8)
     out_text = np.empty(n + m, dtype=np.int64)
     out_time = np.empty(n + m, dtype=np.int64)
-    k = int(get_dtw_align_f32()(ca, dp, trace, out_text, out_time))
+    if tie_mode == "whisper":
+        dp = np.empty((n + 1, m + 1), dtype=np.float32)
+        k = int(get_dtw_align_whisper_f32()(ca, dp, trace, out_text, out_time))
+    else:
+        dp = np.empty((n + 1, m + 1), dtype=np.float64)
+        k = int(get_dtw_align_f32()(ca, dp, trace, out_text, out_time))
     return out_text[:k].copy(), out_time[:k].copy()
 
 
