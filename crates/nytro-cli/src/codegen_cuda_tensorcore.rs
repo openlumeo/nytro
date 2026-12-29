@@ -1888,7 +1888,7 @@ pub fn emit_c_dispatch_tensorcore_gemm(
             out,
             "                PyrCUresult _lr = 1;\n\
              \x20               if ({ok_cond}) {{\n\
-             \x20                   if (({align_cond}) && {fn_bk64} && _tc_k >= 128ULL) {{\n\
+             \x20                   if (({align_cond}) && {fn_bk64} && _tc_k >= 128ULL && (_tc_m <= 2048ULL || _tc_n <= 1024ULL)) {{\n\
              \x20                       unsigned int _gm = (unsigned int)((_tc_m + 127ULL) >> 7);\n\
              \x20                       unsigned int _gn = (unsigned int)((_tc_n + 63ULL) >> 6);\n\
              \x20                       _lr = p_cuLaunchKernel({fn_bk64}, _gm * _gn, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\

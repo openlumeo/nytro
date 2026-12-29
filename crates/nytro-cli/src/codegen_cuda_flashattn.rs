@@ -1035,6 +1035,15 @@ fn emit_ptx_flashattn_tc_dim(
     );
 
     // Thread / warp / head geometry (128 threads = 4 warps x 16 Q-rows/warp)
+    // For causal attention, reverse `q_tile = (nctaid.x - 1) - ctaid.x` so the longest causal CTAs
+    // launch first and short CTAs backfill the tail wave (FlashAttention-2 wave-balance optimization!).
+    let causal_rev_ptx = if plan.causal {
+        "    mov.u32 %r7, %nctaid.x;\n\
+         \x20   sub.u32 %r5, %r7, %r5;\n\
+         \x20   sub.u32 %r5, %r5, 1;             // reverse q_tile for causal wave balance\n"
+    } else {
+        ""
+    };
     let _ = writeln!(
         &mut body,
         "    mov.u32 %r0, %tid.x;\n\
@@ -1043,6 +1052,7 @@ fn emit_ptx_flashattn_tc_dim(
          \x20   shr.u32 %r3, %r1, 2;             // group (0..7)\n\
          \x20   and.b32 %r4, %r1, 3;             // tid_in_grp (0..3)\n\
          \x20   mov.u32 %r5, %ctaid.x;           // q_tile\n\
+         {causal_rev_ptx}\
          \x20   mov.u32 %r6, %ctaid.y;           // h\n\
          \x20   cvt.u64.u32 %rd23, %r6;          // h_64\n\
          \x20   div.u64 %rd24, %rd23, %rd22;     // kv_h = h / kv_groups\n\
@@ -1330,13 +1340,44 @@ fn emit_ptx_flashattn_tc_dim(
          \x20   cp.async.commit_group;"
     );
 
-    // 5. Scale `S` by `scale * log2(e)`, apply boundary (+ causal) mask `-inf`, and compute Warp Online Softmax!
+    // 5. Scale `S` by `scale * log2(e)`, apply boundary (+ causal) mask `-inf` ONLY on boundary/diagonal tiles,
+    //    and compute Warp Online Softmax!
     let _ = writeln!(
         &mut body,
-        "    // 5. Scale + Mask + Warp Online Softmax (entirely in registers!)\n\
-         \x20   add.u64 %rd36, %rd18, %rd21;     // k_col0 = k_block_base + tid_in_grp*2\n\
+        "    // 5. Scale + Fast-Path Interior / Masked Boundary + Warp Online Softmax\n\
          \x20   mov.f32 %f{f_mb0}, 0fFF800000;\n\
-         \x20   mov.f32 %f{f_mb1}, 0fFF800000;"
+         \x20   mov.f32 %f{f_mb1}, 0fFF800000;\n\
+         \x20   add.u64 %rd37, %rd18, 64;\n\
+         \x20   setp.le.u64 %p11, %rd37, %rd5;   // k_block_base + 64 <= Sk (no Sk boundary)"
+    );
+    if plan.causal {
+        let _ = writeln!(
+            &mut body,
+            "    setp.le.u64 %p12, %rd37, %rd6;   // k_block_base + 64 <= q_block_base (strictly below diagonal!)\n\
+             \x20   and.pred %p11, %p11, %p12;"
+        );
+    }
+    let _ = writeln!(&mut body, "    @!%p11 bra L_FA_MASKED;");
+    // Fast unmasked interior path: scale + max ONLY (saves 100+ mask instructions per interior KV block!)
+    for ni in 0..8 {
+        let d0 = s_base + ni * 4;
+        let _ = writeln!(
+            &mut body,
+            "    mul.f32 %f{}, %f{}, %f{f_scale}; max.f32 %f{f_mb0}, %f{f_mb0}, %f{};\n\
+             \x20   mul.f32 %f{}, %f{}, %f{f_scale}; max.f32 %f{f_mb0}, %f{f_mb0}, %f{};\n\
+             \x20   mul.f32 %f{}, %f{}, %f{f_scale}; max.f32 %f{f_mb1}, %f{f_mb1}, %f{};\n\
+             \x20   mul.f32 %f{}, %f{}, %f{f_scale}; max.f32 %f{f_mb1}, %f{f_mb1}, %f{};",
+            d0, d0, d0,
+            d0 + 1, d0 + 1, d0 + 1,
+            d0 + 2, d0 + 2, d0 + 2,
+            d0 + 3, d0 + 3, d0 + 3
+        );
+    }
+    let _ = writeln!(
+        &mut body,
+        "    bra L_FA_MASK_DONE;\n\
+         L_FA_MASKED:\n\
+         \x20   add.u64 %rd36, %rd18, %rd21;     // k_col0 = k_block_base + tid_in_grp*2"
     );
     for ni in 0..8 {
         let d0 = s_base + ni * 4;
@@ -1395,6 +1436,7 @@ fn emit_ptx_flashattn_tc_dim(
             d0, d0 + 1, d0 + 2, d0 + 3
         );
     }
+    let _ = writeln!(&mut body, "L_FA_MASK_DONE:");
 
     // 4-thread butterfly max reduce (`off = 2`, `off = 1`) for row 0 and row 1
     let neg_1e30_hex = format!("0f{:08X}", (-1.0e30_f32).to_bits());
