@@ -61,7 +61,7 @@ pub fn emit_c_kernels_module_with_prefix(
          #endif\n\
          #if defined(__AVX512VPOPCNTDQ__) && defined(__AVX512F__)\n\
          #include <immintrin.h>\n\
-         #elif defined(__AVX2__) || defined(__AVX512F__)\n\
+         #elif defined(__AVX2__) || defined(__AVX512F__) || (defined(__SHA__) && defined(__SSE4_1__))\n\
          #include <immintrin.h>\n\
          #endif\n\
          #if defined(__ARM_FEATURE_CRC32) && !defined(_MSC_VER)\n\
@@ -894,6 +894,24 @@ fn emit_c_stmts(
                         var_types,
                         indent,
                     ) || try_emit_fast_crc32_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        &func.body,
+                        var_types,
+                        indent,
+                    ) || try_emit_hw_sha256_block_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        &func.body,
+                        var_types,
+                        indent,
+                    ) || try_emit_simd_xxh3_block_loop(
                         out,
                         var,
                         &s,
@@ -7748,6 +7766,1363 @@ fn try_emit_fast_crc32_loop(
     true
 }
 
+const FIPS_SHA256_K: [i64; 64] = [
+    0x428A2F98, 0x71374491, 0xB5C0FBCF, 0xE9B5DBA5, 0x3956C25B, 0x59F111F1, 0x923F82A4, 0xAB1C5ED5,
+    0xD807AA98, 0x12835B01, 0x243185BE, 0x550C7DC3, 0x72BE5D74, 0x80DEB1FE, 0x9BDC06A7, 0xC19BF174,
+    0xE49B69C1, 0xEFBE4786, 0x0FC19DC6, 0x240CA1CC, 0x2DE92C6F, 0x4A7484AA, 0x5CB0A9DC, 0x76F988DA,
+    0x983E5152, 0xA831C66D, 0xB00327C8, 0xBF597FC7, 0xC6E00BF3, 0xD5A79147, 0x06CA6351, 0x14292967,
+    0x27B70A85, 0x2E1B2138, 0x4D2C6DFC, 0x53380D13, 0x650A7354, 0x766A0ABB, 0x81C2C92E, 0x92722C85,
+    0xA2BFE8A1, 0xA81A664B, 0xC24B8B70, 0xC76C51A3, 0xD192E819, 0xD6990624, 0xF40E3585, 0x106AA070,
+    0x19A4C116, 0x1E376C08, 0x2748774C, 0x34B0BCB5, 0x391C0CB3, 0x4ED8AA4A, 0x5B9CCA4F, 0x682E6FF3,
+    0x748F82EE, 0x78A5636F, 0x84C87814, 0x8CC70208, 0x90BEFFFA, 0xA4506CEB, 0xBEF9A3F7, 0xC67178F2,
+];
+
+const XXH3_KSECRET: [i64; 192] = [
+    0xB8, 0xFE, 0x6C, 0x39, 0x23, 0xA4, 0x4B, 0xBE, 0x7C, 0x01, 0x81, 0x2C, 0xF7, 0x21, 0xAD, 0x1C,
+    0xDE, 0xD4, 0x6D, 0xE9, 0x83, 0x90, 0x97, 0xDB, 0x72, 0x40, 0xA4, 0xA4, 0xB7, 0xB3, 0x67, 0x1F,
+    0xCB, 0x79, 0xE6, 0x4E, 0xCC, 0xC0, 0xE5, 0x78, 0x82, 0x5A, 0xD0, 0x7D, 0xCC, 0xFF, 0x72, 0x21,
+    0xB8, 0x08, 0x46, 0x74, 0xF7, 0x43, 0x24, 0x8E, 0xE0, 0x35, 0x90, 0xE6, 0x81, 0x3A, 0x26, 0x4C,
+    0x3C, 0x28, 0x52, 0xBB, 0x91, 0xC3, 0x00, 0xCB, 0x88, 0xD0, 0x65, 0x8B, 0x1B, 0x53, 0x2E, 0xA3,
+    0x71, 0x64, 0x48, 0x97, 0xA2, 0x0D, 0xF9, 0x4E, 0x38, 0x19, 0xEF, 0x46, 0xA9, 0xDE, 0xAC, 0xD8,
+    0xA8, 0xFA, 0x76, 0x3F, 0xE3, 0x9C, 0x34, 0x3F, 0xF9, 0xDC, 0xBB, 0xC7, 0xC7, 0x0B, 0x4F, 0x1D,
+    0x8A, 0x51, 0xE0, 0x4B, 0xCD, 0xB4, 0x59, 0x31, 0xC8, 0x9F, 0x7E, 0xC9, 0xD9, 0x78, 0x73, 0x64,
+    0xEA, 0xC5, 0xAC, 0x83, 0x34, 0xD3, 0xEB, 0xC3, 0xC5, 0x81, 0xA0, 0xFF, 0xFA, 0x13, 0x63, 0xEB,
+    0x17, 0x0D, 0xDD, 0x51, 0xB7, 0xF0, 0xDA, 0x49, 0xD3, 0x16, 0x55, 0x26, 0x29, 0xD4, 0x68, 0x9E,
+    0x2B, 0x16, 0xBE, 0x58, 0x7D, 0x47, 0xA1, 0xFC, 0x8F, 0xF8, 0xB8, 0xD1, 0x7A, 0xD0, 0x31, 0xCE,
+    0x45, 0xCB, 0x3A, 0x8F, 0x95, 0x16, 0x04, 0x28, 0xAF, 0xD7, 0xFB, 0xCA, 0xBB, 0x4B, 0x40, 0x7E,
+];
+
+fn verify_local_array_len(stmts: &[Stmt], arr_name: &str, expected_len: usize) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::LocalArray { name, len, .. } => name == arr_name && *len == expected_len,
+        Stmt::If { then_body, else_body, .. } => {
+            verify_local_array_len(then_body, arr_name, expected_len)
+                || verify_local_array_len(else_body, arr_name, expected_len)
+        }
+        _ => false,
+    })
+}
+
+fn stmt_list_mutates_buf(stmts: &[Stmt], buf_name: &str) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::IndexAssign { buf, .. } | Stmt::Index2DAssign { buf, .. } | Stmt::Index3DAssign { buf, .. } => {
+                if buf == buf_name {
+                    return true;
+                }
+            }
+            Stmt::ForRange { body, .. } | Stmt::While { body, .. } => {
+                if stmt_list_mutates_buf(body, buf_name) {
+                    return true;
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                if stmt_list_mutates_buf(then_body, buf_name)
+                    || stmt_list_mutates_buf(else_body, buf_name)
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Strictly validates that `k_name` in `func_body` is a `LocalArray[i64, 64]` initialized
+/// to the exact 64 FIPS 180-4 SHA-256 round constants with zero mutations afterward.
+fn verify_sha256_k_table_init(func_body: &[Stmt], k_name: &str) -> bool {
+    let mut found_decl = false;
+    let mut seen = [false; 64];
+    for s in func_body {
+        match s {
+            Stmt::LocalArray { name, len, .. } if name == k_name && *len == 64 => {
+                found_decl = true;
+            }
+            Stmt::IndexAssign { buf, index: Expr::Int(idx, _), value, .. } if buf == k_name => {
+                if !found_decl || *idx < 0 || *idx >= 64 {
+                    return false;
+                }
+                let ui = *idx as usize;
+                let expected = FIPS_SHA256_K[ui];
+                let ok_val = match value {
+                    Expr::Int(v, _) => *v == expected,
+                    Expr::Call { name, args, .. } if name == "u32" && args.len() == 1 => {
+                        is_int_val(&args[0], expected)
+                    }
+                    _ => false,
+                };
+                if !ok_val || seen[ui] {
+                    return false;
+                }
+                seen[ui] = true;
+            }
+            Stmt::IndexAssign { buf, .. } if buf == k_name => return false,
+            Stmt::ForRange { body, .. } | Stmt::While { body, .. } => {
+                if stmt_list_mutates_buf(body, k_name) {
+                    return false;
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                if stmt_list_mutates_buf(then_body, k_name)
+                    || stmt_list_mutates_buf(else_body, k_name)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    found_decl && seen.iter().all(|&b| b)
+}
+
+/// Strictly validates that `sec_name` in `func_body` is a `LocalArray[u8, 192]` initialized
+/// to the exact 192 bytes of official Cyan4973 `XXH3_kSecret` with zero mutations afterward.
+fn verify_xxh3_secret_init(func_body: &[Stmt], sec_name: &str) -> bool {
+    let mut found_decl = false;
+    let mut seen = [false; 192];
+    for s in func_body {
+        match s {
+            Stmt::LocalArray { name, elem: ElemTy::U8, len, .. }
+                if name == sec_name && *len == 192 =>
+            {
+                found_decl = true;
+            }
+            Stmt::IndexAssign { buf, index: Expr::Int(idx, _), value, .. } if buf == sec_name => {
+                if !found_decl || *idx < 0 || *idx >= 192 {
+                    return false;
+                }
+                let ui = *idx as usize;
+                let expected = XXH3_KSECRET[ui];
+                let ok_val = match value {
+                    Expr::Int(v, _) => *v == expected,
+                    Expr::Call { name, args, .. } if name == "u8" && args.len() == 1 => {
+                        is_int_val(&args[0], expected)
+                    }
+                    _ => false,
+                };
+                if !ok_val || seen[ui] {
+                    return false;
+                }
+                seen[ui] = true;
+            }
+            Stmt::IndexAssign { buf, .. } if buf == sec_name => return false,
+            Stmt::ForRange { body, .. } | Stmt::While { body, .. } => {
+                if stmt_list_mutates_buf(body, sec_name) {
+                    return false;
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                if stmt_list_mutates_buf(then_body, sec_name)
+                    || stmt_list_mutates_buf(else_body, sec_name)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    found_decl && seen.iter().all(|&b| b)
+}
+
+fn unwrap_u32_call(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::Call { name, args, .. } if name == "u32" && args.len() == 1 => Some(&args[0]),
+        _ => None,
+    }
+}
+
+fn unwrap_mask32(expr: &Expr) -> Option<&Expr> {
+    match expr {
+        Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. } if is_int_val(rhs, 4294967295) => {
+            Some(lhs.as_ref())
+        }
+        Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. } if is_int_val(lhs, 4294967295) => {
+            Some(rhs.as_ref())
+        }
+        _ => None,
+    }
+}
+
+fn is_ushr_var_const(expr: &Expr, var: &str, shift: i64) -> bool {
+    matches!(
+        expr,
+        Expr::Call { name, args, .. }
+            if name == "ushr" && args.len() == 2 && is_var_named(&args[0], var) && is_int_val(&args[1], shift)
+    )
+}
+
+fn is_shl_var_const(expr: &Expr, var: &str, shift: i64) -> bool {
+    matches!(
+        expr,
+        Expr::BinOp { op: BinOp::Shl, lhs, rhs, .. }
+            if is_var_named(lhs, var) && is_int_val(rhs, shift)
+    )
+}
+
+fn is_rotr32_expr(expr: &Expr, var: &str, r: i64) -> bool {
+    let Expr::BinOp { op: BinOp::BitOr, lhs, rhs, .. } = expr else {
+        return false;
+    };
+    let l = 32 - r;
+    (is_ushr_var_const(lhs, var, r) && is_shl_var_const(rhs, var, l))
+        || (is_shl_var_const(lhs, var, l) && is_ushr_var_const(rhs, var, r))
+}
+
+fn is_var_mul_const(expr: &Expr, var: &str, c: i64) -> bool {
+    matches!(
+        expr,
+        Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. }
+            if (is_var_named(lhs, var) && is_int_val(rhs, c))
+                || (is_int_val(lhs, c) && is_var_named(rhs, var))
+    )
+}
+
+fn is_var_plus_const(expr: &Expr, var: &str, c: i64) -> bool {
+    if c == 0 {
+        return is_var_named(expr, var);
+    }
+    matches!(
+        expr,
+        Expr::BinOp { op: BinOp::Add, lhs, rhs, .. }
+            if (is_var_named(lhs, var) && is_int_val(rhs, c))
+                || (is_int_val(lhs, c) && is_var_named(rhs, var))
+    )
+}
+
+fn is_var_minus_const(expr: &Expr, var: &str, c: i64) -> bool {
+    matches!(
+        expr,
+        Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. }
+            if is_var_named(lhs, var) && is_int_val(rhs, c)
+    )
+}
+
+fn is_i64_buf_load(expr: &Expr, buf_name: &str, off_var: &str, delta: i64) -> bool {
+    let inner = match expr {
+        Expr::Call { name, args, .. } if name == "i64" && args.len() == 1 => &args[0],
+        _ => return false,
+    };
+    matches!(inner, Expr::Index { buf, index, .. } if buf == buf_name && is_var_plus_const(index, off_var, delta))
+}
+
+/// Validates a 4-byte little-endian `u32` load from `buf[off_var + base_delta .. +base_delta+3]`:
+/// `u32(i64(buf[off+d]) | (i64(buf[off+d+1]) << 8) | (i64(buf[off+d+2]) << 16) | (i64(buf[off+d+3]) << 24))`
+fn is_le32_load_expr(expr: &Expr, buf_name: &str, off_var: &str, base_delta: i64) -> bool {
+    let Some(inner) = unwrap_u32_call(expr) else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::BitOr, lhs: or2, rhs: t3, .. } = inner else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::BitOr, lhs: or1, rhs: t2, .. } = or2.as_ref() else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::BitOr, lhs: t0, rhs: t1, .. } = or1.as_ref() else {
+        return false;
+    };
+    let is_shifted = |e: &Expr, d: i64, sh: i64| -> bool {
+        matches!(e, Expr::BinOp { op: BinOp::Shl, lhs, rhs, .. } if is_int_val(rhs, sh) && is_i64_buf_load(lhs, buf_name, off_var, d))
+    };
+    is_i64_buf_load(t0, buf_name, off_var, base_delta)
+        && is_shifted(t1, base_delta + 1, 8)
+        && is_shifted(t2, base_delta + 2, 16)
+        && is_shifted(t3, base_delta + 3, 24)
+}
+
+/// Matches verified FIPS 180-4 SHA-256 64-byte block compression loops (both Slice[u8] guarded
+/// form in `stdlib_sha256` and LocalArray[u8] direct form in `stdlib_sha256` tail /
+/// `stdlib_chained_block_hash_sha256_i32`).
+///
+/// Strictly validates ALL 64 FIPS 180-4 round constants in `k[0..64]`, all message-schedule
+/// offsets/rotations (`7/18/3`, `17/19/10`), and all 64 compression-round operations (`6/11/25`,
+/// `2/13/22`, `ch`, `maj`, shift-register update, and state feed-forward). Rejects any perturbed
+/// constant or AST.
+///
+/// Emits 100% bit-exact multi-arch HW SHA-256:
+/// - ARMv8 Crypto (`__ARM_FEATURE_CRYPTO && __aarch64__`): `vsha256hq_u32`, `vsha256h2q_u32`,
+///   `vsha256su0q_u32`, `vsha256su1q_u32`
+/// - x86-64 SHA-NI (`__SHA__ && __SSE4_1__`): `_mm_sha256rnds2_epu32`, `_mm_sha256msg1_epu32`,
+///   `_mm_sha256msg2_epu32`
+/// - Portable C11 unrolled fallback (zero UB, MSVC/GCC/Clang warning-free, `NYTRO_STRICT_FP`-safe)
+fn try_emit_hw_sha256_block_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    func_body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    // Extract either Form 1 (guarded `base_b = blk * 64; if base_b >= 0 and base_b + 64 <= n: ...`)
+    // or Form 2 (direct 19-statement SHA-256 block compression body).
+    let (sha_stmts, base_var_opt, n_lim_opt): (&[Stmt], Option<&str>, Option<&str>) =
+        if body.len() == 2 {
+            let Stmt::Let { name: base_v, value: base_val, .. } = &body[0] else {
+                return false;
+            };
+            if !is_var_mul_const(base_val, loop_var, 64) {
+                return false;
+            }
+            let Stmt::If { cond, then_body, else_body, .. } = &body[1] else {
+                return false;
+            };
+            if !else_body.is_empty() {
+                return false;
+            }
+            let Expr::BinOp { op: BinOp::And, lhs: c1, rhs: c2, .. } = cond else {
+                return false;
+            };
+            let ok_ge0 = matches!(
+                c1.as_ref(),
+                Expr::BinOp { op: BinOp::Ge, lhs, rhs, .. }
+                    if is_var_named(lhs, base_v) && is_int_val(rhs, 0)
+            );
+            let n_lim = match c2.as_ref() {
+                Expr::BinOp { op: BinOp::Le, lhs, rhs, .. }
+                    if is_var_plus_const(lhs, base_v, 64) =>
+                {
+                    match rhs.as_ref() {
+                        Expr::Var(nl, _) => nl.as_str(),
+                        _ => return false,
+                    }
+                }
+                _ => return false,
+            };
+            if !ok_ge0 {
+                return false;
+            }
+            (then_body.as_slice(), Some(base_v.as_str()), Some(n_lim))
+        } else if body.len() == 19 {
+            (body, None, None)
+        } else {
+            return false;
+        };
+
+    if sha_stmts.len() != 19 {
+        return false;
+    }
+
+    // 1. Validate message load loop: `for i in range(0, 16):` loading big-endian u32 into `w[i]`
+    let Stmt::ForRange {
+        var: lvar,
+        start: lstart,
+        end: lend,
+        step: None,
+        parallel: false,
+        body: lbody,
+        ..
+    } = &sha_stmts[0]
+    else {
+        return false;
+    };
+    if !is_int_val(lstart, 0) || !is_int_val(lend, 16) {
+        return false;
+    }
+    let (off_var, load_inner): (&str, &[Stmt]) = if let Some(base_v) = base_var_opt {
+        if lbody.len() != 2 {
+            return false;
+        }
+        let Stmt::Let {
+            name: ov,
+            value: Expr::BinOp { op: BinOp::Add, lhs, rhs, .. },
+            ..
+        } = &lbody[0]
+        else {
+            return false;
+        };
+        if !(is_var_named(lhs, base_v) && is_var_mul_const(rhs, lvar, 4)) {
+            return false;
+        }
+        let Stmt::If { cond, then_body, else_body, .. } = &lbody[1] else {
+            return false;
+        };
+        if !else_body.is_empty() || then_body.len() != 5 {
+            return false;
+        }
+        let Expr::BinOp { op: BinOp::And, lhs: g1, rhs: g2, .. } = cond else {
+            return false;
+        };
+        let ok_g1 = matches!(g1.as_ref(), Expr::BinOp { op: BinOp::Ge, lhs, rhs, .. } if is_var_named(lhs, ov) && is_int_val(rhs, 0));
+        let ok_g2 = matches!(g2.as_ref(), Expr::BinOp { op: BinOp::Le, lhs, rhs, .. } if is_var_plus_const(lhs, ov, 4) && n_lim_opt.map(|nl| is_var_named(rhs, nl)).unwrap_or(false));
+        if !ok_g1 || !ok_g2 {
+            return false;
+        }
+        (ov.as_str(), then_body.as_slice())
+    } else {
+        if lbody.len() != 6 {
+            return false;
+        }
+        let Stmt::Let {
+            name: ov,
+            value: Expr::BinOp { op: BinOp::Add, lhs, rhs, .. },
+            ..
+        } = &lbody[0]
+        else {
+            return false;
+        };
+        if !(is_var_mul_const(lhs, loop_var, 64) && is_var_mul_const(rhs, lvar, 4)) {
+            return false;
+        }
+        (ov.as_str(), &lbody[1..6])
+    };
+    if load_inner.len() != 5 {
+        return false;
+    }
+    let (Stmt::Let { name: b0n, value: b0v, .. }, Stmt::Let { name: b1n, value: b1v, .. }, Stmt::Let { name: b2n, value: b2v, .. }, Stmt::Let { name: b3n, value: b3v, .. }, Stmt::IndexAssign { buf: w_name, index: w_idx, value: w_val, .. }) =
+        (&load_inner[0], &load_inner[1], &load_inner[2], &load_inner[3], &load_inner[4])
+    else {
+        return false;
+    };
+    // Extract src_buf from b3v = i64(src[off + 3])
+    let src_buf = match b3v {
+        Expr::Call { name, args, .. } if name == "i64" && args.len() == 1 => match &args[0] {
+            Expr::Index { buf, index, .. } if is_var_plus_const(index, off_var, 3) => buf.as_str(),
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if !matches!(var_types.get(src_buf), Some(Ty::Slice(ElemTy::U8) | Ty::MutSlice(ElemTy::U8))) {
+        return false;
+    }
+    let check_be_shift = |e: &Expr, d: i64, sh: i64| -> bool {
+        matches!(e, Expr::BinOp { op: BinOp::Shl, lhs, rhs, .. } if is_int_val(rhs, sh) && is_i64_buf_load(lhs, src_buf, off_var, d))
+    };
+    if !check_be_shift(b0v, 0, 24)
+        || !check_be_shift(b1v, 1, 16)
+        || !check_be_shift(b2v, 2, 8)
+        || !is_var_named(w_idx, lvar)
+    {
+        return false;
+    }
+    // Check w[i] = u32(b0 | b1 | b2 | b3)
+    let Some(Expr::BinOp { op: BinOp::BitOr, lhs: or2, rhs: r3, .. }) = unwrap_u32_call(w_val) else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::BitOr, lhs: or1, rhs: r2, .. } = or2.as_ref() else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::BitOr, lhs: r0, rhs: r1, .. } = or1.as_ref() else {
+        return false;
+    };
+    if !is_var_named(r0, b0n)
+        || !is_var_named(r1, b1n)
+        || !is_var_named(r2, b2n)
+        || !is_var_named(r3, b3n)
+    {
+        return false;
+    }
+
+    // 2. Validate message schedule loop: `for i in range(16, 64):`
+    let Stmt::ForRange {
+        var: svar,
+        start: sstart,
+        end: send,
+        step: None,
+        parallel: false,
+        body: sbody,
+        ..
+    } = &sha_stmts[1]
+    else {
+        return false;
+    };
+    if !is_int_val(sstart, 16) || !is_int_val(send, 64) || sbody.len() != 5 {
+        return false;
+    }
+    let (Stmt::Let { name: w15n, value: w15v, .. }, Stmt::Let { name: s0n, value: s0v, .. }, Stmt::Let { name: w2n, value: w2v, .. }, Stmt::Let { name: s1n, value: s1v, .. }, Stmt::IndexAssign { buf: w_name2, index: w_idx2, value: w_val2, .. }) =
+        (&sbody[0], &sbody[1], &sbody[2], &sbody[3], &sbody[4])
+    else {
+        return false;
+    };
+    if w_name2 != w_name || !is_var_named(w_idx2, svar) {
+        return false;
+    }
+    let is_w_masked = |e: &Expr, delta: i64| -> bool {
+        let Some(inner) = unwrap_mask32(e) else {
+            return false;
+        };
+        matches!(inner, Expr::Index { buf, index, .. } if buf == w_name && is_var_minus_const(index, svar, delta))
+    };
+    if !is_w_masked(w15v, 15) || !is_w_masked(w2v, 2) {
+        return false;
+    }
+    // Check s0 = u32((rotr(w15,7) ^ rotr(w15,18)) ^ ushr(w15,3))
+    let check_sigma_small = |e: &Expr, v: &str, r1: i64, r2: i64, sh: i64| -> bool {
+        let Some(Expr::BinOp { op: BinOp::BitXor, lhs: x1, rhs: x2, .. }) = unwrap_u32_call(e)
+        else {
+            return false;
+        };
+        let Expr::BinOp { op: BinOp::BitXor, lhs: a, rhs: b, .. } = x1.as_ref() else {
+            return false;
+        };
+        is_rotr32_expr(a, v, r1) && is_rotr32_expr(b, v, r2) && is_ushr_var_const(x2, v, sh)
+    };
+    if !check_sigma_small(s0v, w15n, 7, 18, 3) || !check_sigma_small(s1v, w2n, 17, 19, 10) {
+        return false;
+    }
+    // Check w[i] = u32((w[i-16] & mask) + s0 + (w[i-7] & mask) + s1)
+    let Some(Expr::BinOp { op: BinOp::Add, lhs: a2, rhs: r_s1, .. }) = unwrap_u32_call(w_val2) else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::Add, lhs: a1, rhs: r_w7, .. } = a2.as_ref() else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::Add, lhs: r_w16, rhs: r_s0, .. } = a1.as_ref() else {
+        return false;
+    };
+    if !is_w_masked(r_w16, 16)
+        || !is_var_named(r_s0, s0n)
+        || !is_w_masked(r_w7, 7)
+        || !is_var_named(r_s1, s1n)
+    {
+        return false;
+    }
+
+    // 3. Validate 8 working register loads `a..h = st[0..8] & 4294967295`
+    let mut work_vars: [&str; 8] = [""; 8];
+    let mut st_name_opt: Option<&str> = None;
+    for j in 0..8 {
+        let Stmt::Let { name, value, .. } = &sha_stmts[2 + j] else {
+            return false;
+        };
+        let Some(Expr::Index { buf, index, .. }) = unwrap_mask32(value) else {
+            return false;
+        };
+        if !is_int_val(index, j as i64) {
+            return false;
+        }
+        if let Some(prev) = st_name_opt {
+            if prev != buf {
+                return false;
+            }
+        } else {
+            st_name_opt = Some(buf.as_str());
+        }
+        work_vars[j] = name.as_str();
+    }
+    let Some(st_name) = st_name_opt else {
+        return false;
+    };
+    // Ensure all 8 working vars are distinct
+    for i in 0..8 {
+        for j in (i + 1)..8 {
+            if work_vars[i] == work_vars[j] {
+                return false;
+            }
+        }
+    }
+    let [va, vb, vc, vd, ve, vf, vg, vh] = work_vars;
+
+    // 4. Validate 64-round compression loop `sha_stmts[10]`
+    let Stmt::ForRange {
+        var: rvar,
+        start: rstart,
+        end: rend,
+        step: None,
+        parallel: false,
+        body: rbody,
+        ..
+    } = &sha_stmts[10]
+    else {
+        return false;
+    };
+    if !is_int_val(rstart, 0) || !is_int_val(rend, 64) || rbody.len() != 14 {
+        return false;
+    }
+    let check_sigma_big = |e: &Expr, v: &str, r1: i64, r2: i64, r3: i64| -> bool {
+        let Some(Expr::BinOp { op: BinOp::BitXor, lhs: x1, rhs: x2, .. }) = unwrap_u32_call(e)
+        else {
+            return false;
+        };
+        let Expr::BinOp { op: BinOp::BitXor, lhs: a, rhs: b, .. } = x1.as_ref() else {
+            return false;
+        };
+        is_rotr32_expr(a, v, r1) && is_rotr32_expr(b, v, r2) && is_rotr32_expr(x2, v, r3)
+    };
+    let Stmt::Let { name: s1_rn, value: s1_rv, .. } = &rbody[0] else {
+        return false;
+    };
+    if !check_sigma_big(s1_rv, ve, 6, 11, 25) {
+        return false;
+    }
+    // ch = u32((e & f) ^ ((e ^ 4294967295) & g))
+    let Stmt::Let { name: ch_n, value: ch_v, .. } = &rbody[1] else {
+        return false;
+    };
+    let Some(Expr::BinOp { op: BinOp::BitXor, lhs: ch_l, rhs: ch_r, .. }) = unwrap_u32_call(ch_v)
+    else {
+        return false;
+    };
+    let ok_ef = matches!(ch_l.as_ref(), Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. } if is_var_named(lhs, ve) && is_var_named(rhs, vf));
+    let ok_neg_eg = matches!(
+        ch_r.as_ref(),
+        Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. }
+            if matches!(lhs.as_ref(), Expr::BinOp { op: BinOp::BitXor, lhs: xl, rhs: xr, .. } if is_var_named(xl, ve) && is_int_val(xr, 4294967295))
+                && is_var_named(rhs, vg)
+    );
+    if !ok_ef || !ok_neg_eg {
+        return false;
+    }
+    // t1 = u32(h + S1 + ch + (k[i] & mask) + (w[i] & mask))
+    let Stmt::Let { name: t1_n, value: t1_v, .. } = &rbody[2] else {
+        return false;
+    };
+    let Some(Expr::BinOp { op: BinOp::Add, lhs: t1_a3, rhs: t1_w, .. }) = unwrap_u32_call(t1_v)
+    else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::Add, lhs: t1_a2, rhs: t1_k, .. } = t1_a3.as_ref() else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::Add, lhs: t1_a1, rhs: t1_ch, .. } = t1_a2.as_ref() else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::Add, lhs: t1_h, rhs: t1_s1, .. } = t1_a1.as_ref() else {
+        return false;
+    };
+    if !is_var_named(t1_h, vh) || !is_var_named(t1_s1, s1_rn) || !is_var_named(t1_ch, ch_n) {
+        return false;
+    }
+    let Some(Expr::Index { buf: k_name, index: k_idx, .. }) = unwrap_mask32(t1_k) else {
+        return false;
+    };
+    let Some(Expr::Index { buf: w_name3, index: w_idx3, .. }) = unwrap_mask32(t1_w) else {
+        return false;
+    };
+    if !is_var_named(k_idx, rvar) || w_name3 != w_name || !is_var_named(w_idx3, rvar) {
+        return false;
+    }
+    // S0 = u32(rotr(a,2) ^ rotr(a,13) ^ rotr(a,22))
+    let Stmt::Let { name: s0_rn, value: s0_rv, .. } = &rbody[3] else {
+        return false;
+    };
+    if !check_sigma_big(s0_rv, va, 2, 13, 22) {
+        return false;
+    }
+    // maj = u32((a & b) ^ (a & c) ^ (b & c))
+    let Stmt::Let { name: maj_n, value: maj_v, .. } = &rbody[4] else {
+        return false;
+    };
+    let Some(Expr::BinOp { op: BinOp::BitXor, lhs: m_x1, rhs: m_bc, .. }) = unwrap_u32_call(maj_v)
+    else {
+        return false;
+    };
+    let Expr::BinOp { op: BinOp::BitXor, lhs: m_ab, rhs: m_ac, .. } = m_x1.as_ref() else {
+        return false;
+    };
+    let is_and_vars = |e: &Expr, x: &str, y: &str| -> bool {
+        matches!(e, Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. } if is_var_named(lhs, x) && is_var_named(rhs, y))
+    };
+    if !is_and_vars(m_ab, va, vb) || !is_and_vars(m_ac, va, vc) || !is_and_vars(m_bc, vb, vc) {
+        return false;
+    }
+    // t2 = u32(S0 + maj)
+    let Stmt::Let { name: t2_n, value: t2_v, .. } = &rbody[5] else {
+        return false;
+    };
+    let Some(Expr::BinOp { op: BinOp::Add, lhs: t2_l, rhs: t2_r, .. }) = unwrap_u32_call(t2_v)
+    else {
+        return false;
+    };
+    if !is_var_named(t2_l, s0_rn) || !is_var_named(t2_r, maj_n) {
+        return false;
+    }
+    // Shift register updates: h=g, g=f, f=e, e=u32(d+t1), d=c, c=b, b=a, a=u32(t1+t2)
+    let is_copy_let = |s: &Stmt, dst: &str, src: &str| -> bool {
+        matches!(s, Stmt::Let { name, value, .. } if name == dst && is_var_named(value, src))
+    };
+    let is_add_u32_let = |s: &Stmt, dst: &str, x: &str, y: &str| -> bool {
+        matches!(
+            s,
+            Stmt::Let { name, value, .. }
+                if name == dst
+                    && matches!(unwrap_u32_call(value), Some(Expr::BinOp { op: BinOp::Add, lhs, rhs, .. }) if is_var_named(lhs, x) && is_var_named(rhs, y))
+        )
+    };
+    if !is_copy_let(&rbody[6], vh, vg)
+        || !is_copy_let(&rbody[7], vg, vf)
+        || !is_copy_let(&rbody[8], vf, ve)
+        || !is_add_u32_let(&rbody[9], ve, vd, t1_n)
+        || !is_copy_let(&rbody[10], vd, vc)
+        || !is_copy_let(&rbody[11], vc, vb)
+        || !is_copy_let(&rbody[12], vb, va)
+        || !is_add_u32_let(&rbody[13], va, t1_n, t2_n)
+    {
+        return false;
+    }
+
+    // 5. Validate 8 final feed-forward additions `st[j] = u32((st[j] & mask) + work_vars[j])`
+    for j in 0..8 {
+        let Stmt::IndexAssign { buf, index, value, .. } = &sha_stmts[11 + j] else {
+            return false;
+        };
+        if buf != st_name || !is_int_val(index, j as i64) {
+            return false;
+        }
+        let Some(Expr::BinOp { op: BinOp::Add, lhs, rhs, .. }) = unwrap_u32_call(value) else {
+            return false;
+        };
+        let Some(Expr::Index { buf: sb, index: si, .. }) = unwrap_mask32(lhs) else {
+            return false;
+        };
+        if sb != st_name || !is_int_val(si, j as i64) || !is_var_named(rhs, work_vars[j]) {
+            return false;
+        }
+    }
+
+    // 6. Strictly validate FIPS 180-4 K-table & LocalArray sizes in func_body
+    if !verify_sha256_k_table_init(func_body, k_name)
+        || !verify_local_array_len(func_body, w_name, 64)
+        || !verify_local_array_len(func_body, st_name, 8)
+    {
+        return false;
+    }
+
+    // Emit 100% bit-exact multi-arch HW SHA-256 (ARMv8 Crypto + x86-64 SHA-NI + Portable C11)
+    let pad = " ".repeat(indent);
+    let csrc = c_ident(src_buf);
+    let cst = c_ident(st_name);
+    let _ = writeln!(out, "{pad}/* Bit-exact FIPS 180-4 SHA-256 block compression (ARMv8 Crypto + x86 SHA-NI + Portable C11) */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    int64_t _bs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    int64_t _be = (int64_t)({end_s});");
+    if let Some(nl) = n_lim_opt {
+        let cnl = c_ident(nl);
+        let _ = writeln!(out, "{pad}    if (_bs < 0) _bs = 0;");
+        let _ = writeln!(out, "{pad}    int64_t _bmax = ((int64_t){cnl}) / 64;");
+        let _ = writeln!(out, "{pad}    if (_be > _bmax) _be = _bmax;");
+    }
+    let _ = writeln!(out, "{pad}    if (_bs < _be) {{");
+    let _ = writeln!(out, "{pad}        static const uint32_t _sk[64] = {{");
+    for row in 0..8 {
+        let _ = write!(out, "{pad}           ");
+        for col in 0..8 {
+            let idx = row * 8 + col;
+            let comma = if idx < 63 { "," } else { "" };
+            let _ = write!(out, " 0x{:08X}U{comma}", FIPS_SHA256_K[idx] as u32);
+        }
+        let _ = writeln!(out);
+    }
+    let _ = writeln!(out, "{pad}        }};");
+    let _ = writeln!(out, "{pad}        uint32_t _h[8];");
+    let _ = writeln!(out, "{pad}        for (int _j = 0; _j < 8; _j++) {{ _h[_j] = (uint32_t)_pyr_ptr_{cst}[_j]; }}");
+
+    // Branch 1: ARMv8 Crypto HW SHA-256 (Apple Silicon M1/M2/M3/M4, AWS Graviton, ARMv8-A)
+    // Software-pipelined schedule: hoists all 16 round-constant vectors outside the block loop
+    // and schedules `su0`/`su1` 4 groups ahead to hide message-schedule latency behind SHA rounds.
+    let _ = writeln!(out, "#if defined(__ARM_FEATURE_CRYPTO) && defined(__aarch64__) && !defined(_MSC_VER) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "{pad}        uint32x4_t _abcd = vld1q_u32(&_h[0]);");
+    let _ = writeln!(out, "{pad}        uint32x4_t _efgh = vld1q_u32(&_h[4]);");
+    for g in 0..16 {
+        let k_off = g * 4;
+        let _ = writeln!(out, "{pad}        const uint32x4_t _k{g} = vld1q_u32(&_sk[{k_off}]);");
+    }
+    let _ = writeln!(out, "{pad}        for (int64_t _bi = _bs; _bi < _be; _bi++) {{");
+    let _ = writeln!(out, "{pad}            const uint8_t *_bp = _pyr_ptr_{csrc} + (size_t)_bi * 64;");
+    let _ = writeln!(out, "{pad}            uint32x4_t _m0 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(_bp + 0)));");
+    let _ = writeln!(out, "{pad}            uint32x4_t _m1 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(_bp + 16)));");
+    let _ = writeln!(out, "{pad}            uint32x4_t _m2 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(_bp + 32)));");
+    let _ = writeln!(out, "{pad}            uint32x4_t _m3 = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(_bp + 48)));");
+    let _ = writeln!(out, "{pad}            uint32x4_t _abcd0 = _abcd, _efgh0 = _efgh, _t, _at;");
+    for g in 0..16 {
+        let m = g % 4;
+        let _ = writeln!(out, "{pad}            _t = vaddq_u32(_m{m}, _k{g});");
+        if g < 12 {
+            let m_next = (g + 1) % 4;
+            let m_n2 = (g + 2) % 4;
+            let m_n3 = (g + 3) % 4;
+            let _ = writeln!(
+                out,
+                "{pad}            _m{m} = vsha256su1q_u32(vsha256su0q_u32(_m{m}, _m{m_next}), _m{m_n2}, _m{m_n3});"
+            );
+        }
+        let _ = writeln!(out, "{pad}            _at = _abcd; _abcd = vsha256hq_u32(_abcd, _efgh, _t); _efgh = vsha256h2q_u32(_efgh, _at, _t);");
+    }
+    let _ = writeln!(out, "{pad}            _abcd = vaddq_u32(_abcd, _abcd0);");
+    let _ = writeln!(out, "{pad}            _efgh = vaddq_u32(_efgh, _efgh0);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        vst1q_u32(&_h[0], _abcd);");
+    let _ = writeln!(out, "{pad}        vst1q_u32(&_h[4], _efgh);");
+
+    // Branch 2: x86-64 Intel/AMD SHA-NI HW SHA-256
+    let _ = writeln!(out, "#elif defined(__SHA__) && defined(__SSE4_1__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "{pad}        const __m128i _bswap = _mm_set_epi64x((long long)0x0c0d0e0f08090a0bULL, (long long)0x0405060700010203ULL);");
+    let _ = writeln!(out, "{pad}        __m128i _st_tmp = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)&_h[0]), 0xB1);");
+    let _ = writeln!(out, "{pad}        __m128i _st1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i *)&_h[4]), 0x1B);");
+    let _ = writeln!(out, "{pad}        __m128i _st0 = _mm_alignr_epi8(_st_tmp, _st1, 8);");
+    let _ = writeln!(out, "{pad}        _st1 = _mm_blend_epi16(_st1, _st_tmp, 0xF0);");
+    let _ = writeln!(out, "{pad}        for (int64_t _bi = _bs; _bi < _be; _bi++) {{");
+    let _ = writeln!(out, "{pad}            const uint8_t *_bp = _pyr_ptr_{csrc} + (size_t)_bi * 64;");
+    let _ = writeln!(out, "{pad}            __m128i _m0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(_bp + 0)), _bswap);");
+    let _ = writeln!(out, "{pad}            __m128i _m1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(_bp + 16)), _bswap);");
+    let _ = writeln!(out, "{pad}            __m128i _m2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(_bp + 32)), _bswap);");
+    let _ = writeln!(out, "{pad}            __m128i _m3 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(_bp + 48)), _bswap);");
+    let _ = writeln!(out, "{pad}            __m128i _abef0 = _st0, _cdgh0 = _st1, _wk;");
+    for g in 0..16 {
+        let m = g % 4;
+        if g >= 4 {
+            let m_next = (g + 1) % 4;
+            let m_n2 = (g + 2) % 4;
+            let m_n3 = (g + 3) % 4;
+            let _ = writeln!(
+                out,
+                "{pad}            _m{m} = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(_m{m}, _m{m_next}), _mm_alignr_epi8(_m{m_n3}, _m{m_n2}, 4)), _m{m_n3});"
+            );
+        }
+        let k_off = g * 4;
+        let _ = writeln!(out, "{pad}            _wk = _mm_add_epi32(_m{m}, _mm_loadu_si128((const __m128i *)&_sk[{k_off}])); _st1 = _mm_sha256rnds2_epu32(_st1, _st0, _wk); _wk = _mm_shuffle_epi32(_wk, 0x0E); _st0 = _mm_sha256rnds2_epu32(_st0, _st1, _wk);");
+    }
+    let _ = writeln!(out, "{pad}            _st0 = _mm_add_epi32(_st0, _abef0);");
+    let _ = writeln!(out, "{pad}            _st1 = _mm_add_epi32(_st1, _cdgh0);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        _st_tmp = _mm_shuffle_epi32(_st0, 0x1B);");
+    let _ = writeln!(out, "{pad}        _st1 = _mm_shuffle_epi32(_st1, 0xB1);");
+    let _ = writeln!(out, "{pad}        _mm_storeu_si128((__m128i *)&_h[0], _mm_blend_epi16(_st_tmp, _st1, 0xF0));");
+    let _ = writeln!(out, "{pad}        _mm_storeu_si128((__m128i *)&_h[4], _mm_alignr_epi8(_st1, _st_tmp, 8));");
+
+    // Branch 3: Portable unrolled C11 fallback (MSVC / non-SHA-NI x86 / big-endian)
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}        for (int64_t _bi = _bs; _bi < _be; _bi++) {{");
+    let _ = writeln!(out, "{pad}            const uint8_t *_bp = _pyr_ptr_{csrc} + (size_t)_bi * 64;");
+    let _ = writeln!(out, "{pad}            uint32_t _w[64];");
+    let _ = writeln!(out, "{pad}            for (int _wi = 0; _wi < 16; _wi++) {{");
+    let _ = writeln!(out, "{pad}                _w[_wi] = ((uint32_t)_bp[_wi * 4] << 24) | ((uint32_t)_bp[_wi * 4 + 1] << 16) | ((uint32_t)_bp[_wi * 4 + 2] << 8) | (uint32_t)_bp[_wi * 4 + 3];");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            for (int _wi = 16; _wi < 64; _wi++) {{");
+    let _ = writeln!(out, "{pad}                uint32_t _x = _w[_wi - 15], _y = _w[_wi - 2];");
+    let _ = writeln!(out, "{pad}                uint32_t _s0 = ((_x >> 7) | (_x << 25)) ^ ((_x >> 18) | (_x << 14)) ^ (_x >> 3);");
+    let _ = writeln!(out, "{pad}                uint32_t _s1 = ((_y >> 17) | (_y << 15)) ^ ((_y >> 19) | (_y << 13)) ^ (_y >> 10);");
+    let _ = writeln!(out, "{pad}                _w[_wi] = _w[_wi - 16] + _s0 + _w[_wi - 7] + _s1;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            uint32_t _a = _h[0], _b = _h[1], _c = _h[2], _d = _h[3], _e = _h[4], _f = _h[5], _g = _h[6], _hh = _h[7];");
+    let _ = writeln!(out, "{pad}            for (int _ri = 0; _ri < 64; _ri++) {{");
+    let _ = writeln!(out, "{pad}                uint32_t _S1 = ((_e >> 6) | (_e << 26)) ^ ((_e >> 11) | (_e << 21)) ^ ((_e >> 25) | (_e << 7));");
+    let _ = writeln!(out, "{pad}                uint32_t _ch = (_e & _f) ^ ((~_e) & _g);");
+    let _ = writeln!(out, "{pad}                uint32_t _t1 = _hh + _S1 + _ch + _sk[_ri] + _w[_ri];");
+    let _ = writeln!(out, "{pad}                uint32_t _S0 = ((_a >> 2) | (_a << 30)) ^ ((_a >> 13) | (_a << 19)) ^ ((_a >> 22) | (_a << 10));");
+    let _ = writeln!(out, "{pad}                uint32_t _maj = (_a & _b) ^ (_a & _c) ^ (_b & _c);");
+    let _ = writeln!(out, "{pad}                uint32_t _t2 = _S0 + _maj;");
+    let _ = writeln!(out, "{pad}                _hh = _g; _g = _f; _f = _e; _e = _d + _t1; _d = _c; _c = _b; _b = _a; _a = _t1 + _t2;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _h[0] += _a; _h[1] += _b; _h[2] += _c; _h[3] += _d; _h[4] += _e; _h[5] += _f; _h[6] += _g; _h[7] += _hh;");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}        for (int _j = 0; _j < 8; _j++) {{ _pyr_ptr_{cst}[_j] = (int64_t)(uint64_t)_h[_j]; }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Matches verified canonical XXH3 1024-byte block loop (16 stripes of 64 bytes + 8-lane scramble
+/// with official 192-byte `XXH3_kSecret` and `PRIME32_1 = 0x9E3779B1`).
+///
+/// Strictly validates ALL 192 secret bytes in `func_body`, stripe/lane bounds (`16 x 8`),
+/// `i ^ 1` cross-lane add, `u64(dk_lo) * u64(dk_hi)` multiply-accumulate, xorshift-47 (`>> 15`
+/// on high 32-bit limb), secret offset `128`, and `PRIME32_1 = 2654435761`. Rejects any
+/// perturbed secret byte, prime, or AST structure.
+///
+/// Emits 100% bit-exact multi-arch SIMD XXH3:
+/// - x86-64 AVX-512F (`__AVX512F__`): `_mm512_mul_epu32` + `_mm512_shuffle_epi32`
+/// - x86-64 AVX2 (`__AVX2__`): `_mm256_mul_epu32` + `_mm256_shuffle_epi32`
+/// - ARM64 NEON (`__aarch64__`): `vmlal_u32` + `vextq_u64` + `vmull_u32`
+/// - Portable C11 scalar fallback (MSVC/GCC/Clang clean, `NYTRO_STRICT_FP`-safe)
+fn try_emit_simd_xxh3_block_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    func_body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 2 {
+        return false;
+    }
+    let Stmt::Let { name: blk_base, value: blk_val, .. } = &body[0] else {
+        return false;
+    };
+    if !is_var_mul_const(blk_val, loop_var, 1024) {
+        return false;
+    }
+    let Stmt::If { cond, then_body, else_body, .. } = &body[1] else {
+        return false;
+    };
+    if !else_body.is_empty() || then_body.len() != 2 {
+        return false;
+    }
+    let Expr::BinOp { op: BinOp::And, lhs: c1, rhs: c2, .. } = cond else {
+        return false;
+    };
+    let ok_ge0 = matches!(c1.as_ref(), Expr::BinOp { op: BinOp::Ge, lhs, rhs, .. } if is_var_named(lhs, blk_base) && is_int_val(rhs, 0));
+    let n_lim = match c2.as_ref() {
+        Expr::BinOp { op: BinOp::Le, lhs, rhs, .. }
+            if is_var_plus_const(lhs, blk_base, 1024) =>
+        {
+            match rhs.as_ref() {
+                Expr::Var(nl, _) => nl.as_str(),
+                _ => return false,
+            }
+        }
+        _ => return false,
+    };
+    if !ok_ge0 {
+        return false;
+    }
+
+    // 1. Validate 16-stripe accumulation loop: `for s in range(0, 16):`
+    let Stmt::ForRange {
+        var: svar,
+        start: sstart,
+        end: send,
+        step: None,
+        parallel: false,
+        body: sbody,
+        ..
+    } = &then_body[0]
+    else {
+        return false;
+    };
+    if !is_int_val(sstart, 0) || !is_int_val(send, 16) || sbody.len() != 2 {
+        return false;
+    }
+    let Stmt::Let {
+        name: s_base,
+        value: Expr::BinOp { op: BinOp::Add, lhs: sb_l, rhs: sb_r, .. },
+        ..
+    } = &sbody[0]
+    else {
+        return false;
+    };
+    if !(is_var_named(sb_l, blk_base) && is_var_mul_const(sb_r, svar, 64)) {
+        return false;
+    }
+    let Stmt::ForRange {
+        var: ivar,
+        start: istart,
+        end: iend,
+        step: None,
+        parallel: false,
+        body: ibody,
+        ..
+    } = &sbody[1]
+    else {
+        return false;
+    };
+    if !is_int_val(istart, 0) || !is_int_val(iend, 8) || ibody.len() != 3 {
+        return false;
+    }
+    let Stmt::Let {
+        name: boff_v,
+        value: Expr::BinOp { op: BinOp::Add, lhs: bo_l, rhs: bo_r, .. },
+        ..
+    } = &ibody[0]
+    else {
+        return false;
+    };
+    let Stmt::Let {
+        name: soff_v,
+        value: Expr::BinOp { op: BinOp::Add, lhs: so_l, rhs: so_r, .. },
+        ..
+    } = &ibody[1]
+    else {
+        return false;
+    };
+    if !(is_var_named(bo_l, s_base) && is_var_mul_const(bo_r, ivar, 8))
+        || !(is_var_mul_const(so_l, svar, 8) && is_var_mul_const(so_r, ivar, 8))
+    {
+        return false;
+    }
+    let Stmt::If { then_body: lane_body, else_body: lane_else, .. } = &ibody[2] else {
+        return false;
+    };
+    if !lane_else.is_empty() || lane_body.len() != 16 {
+        return false;
+    }
+
+    // Extract src_buf and sec_buf from dv_lo / sv_lo loads
+    let Stmt::Let { name: dv_lo_n, value: dv_lo_v, .. } = &lane_body[0] else {
+        return false;
+    };
+    let Stmt::Let { name: dv_hi_n, value: dv_hi_v, .. } = &lane_body[1] else {
+        return false;
+    };
+    let Stmt::Let { name: sv_lo_n, value: sv_lo_v, .. } = &lane_body[2] else {
+        return false;
+    };
+    let Stmt::Let { name: sv_hi_n, value: sv_hi_v, .. } = &lane_body[3] else {
+        return false;
+    };
+    fn extract_le32_buf<'a>(e: &'a Expr) -> Option<&'a str> {
+        let inner = unwrap_u32_call(e)?;
+        let Expr::BinOp { op: BinOp::BitOr, lhs: o2, .. } = inner else { return None };
+        let Expr::BinOp { op: BinOp::BitOr, lhs: o1, .. } = o2.as_ref() else { return None };
+        let Expr::BinOp { op: BinOp::BitOr, lhs: t0, .. } = o1.as_ref() else { return None };
+        let Expr::Call { name, args, .. } = t0.as_ref() else { return None };
+        if name != "i64" || args.len() != 1 {
+            return None;
+        }
+        match &args[0] {
+            Expr::Index { buf, .. } => Some(buf.as_str()),
+            _ => None,
+        }
+    }
+    let Some(src_buf) = extract_le32_buf(dv_lo_v) else { return false };
+    let Some(sec_buf) = extract_le32_buf(sv_lo_v) else { return false };
+    if !matches!(var_types.get(src_buf), Some(Ty::Slice(ElemTy::U8) | Ty::MutSlice(ElemTy::U8))) {
+        return false;
+    }
+    if !is_le32_load_expr(dv_lo_v, src_buf, boff_v, 0)
+        || !is_le32_load_expr(dv_hi_v, src_buf, boff_v, 4)
+        || !is_le32_load_expr(sv_lo_v, sec_buf, soff_v, 0)
+        || !is_le32_load_expr(sv_hi_v, sec_buf, soff_v, 4)
+    {
+        return false;
+    }
+
+    // dk_lo = dv_lo ^ sv_lo; dk_hi = dv_hi ^ sv_hi; prod = u64(dk_lo) * u64(dk_hi)
+    let Stmt::Let { name: dk_lo_n, value: Expr::BinOp { op: BinOp::BitXor, lhs: dl_l, rhs: dl_r, .. }, .. } = &lane_body[4] else {
+        return false;
+    };
+    let Stmt::Let { name: dk_hi_n, value: Expr::BinOp { op: BinOp::BitXor, lhs: dh_l, rhs: dh_r, .. }, .. } = &lane_body[5] else {
+        return false;
+    };
+    if !is_var_named(dl_l, dv_lo_n)
+        || !is_var_named(dl_r, sv_lo_n)
+        || !is_var_named(dh_l, dv_hi_n)
+        || !is_var_named(dh_r, sv_hi_n)
+    {
+        return false;
+    }
+    let Stmt::Let { name: prod_n, value: Expr::BinOp { op: BinOp::Mul, lhs: pm_l, rhs: pm_r, .. }, .. } = &lane_body[6] else {
+        return false;
+    };
+    let is_u64_var = |e: &Expr, v: &str| -> bool {
+        matches!(e, Expr::Call { name, args, .. } if name == "u64" && args.len() == 1 && is_var_named(&args[0], v))
+    };
+    let is_u64_int = |e: &Expr, c: i64| -> bool {
+        matches!(e, Expr::Call { name, args, .. } if name == "u64" && args.len() == 1 && is_int_val(&args[0], c))
+    };
+    if !is_u64_var(pm_l, dk_lo_n) || !is_u64_var(pm_r, dk_hi_n) {
+        return false;
+    }
+    let Stmt::Let { name: pr_lo_n, value: pr_lo_v, .. } = &lane_body[7] else { return false };
+    let Stmt::Let { name: pr_hi_n, value: pr_hi_v, .. } = &lane_body[8] else { return false };
+    if !matches!(unwrap_u32_call(pr_lo_v), Some(e) if is_var_named(e, prod_n)) {
+        return false;
+    }
+    let ok_pr_hi = matches!(
+        unwrap_u32_call(pr_hi_v),
+        Some(Expr::BinOp { op: BinOp::Shr, lhs, rhs, .. }) if is_var_named(lhs, prod_n) && is_u64_int(rhs, 32)
+    );
+    if !ok_pr_hi {
+        return false;
+    }
+    // p_idx = i ^ 1
+    let Stmt::Let { name: p_idx_n, value: Expr::BinOp { op: BinOp::BitXor, lhs: px_l, rhs: px_r, .. }, .. } = &lane_body[9] else {
+        return false;
+    };
+    if !is_var_named(px_l, ivar) || !is_int_val(px_r, 1) {
+        return false;
+    }
+    // Validate 64-bit split-limb adds to (acc_lo[p_idx], acc_hi[p_idx]) += dv and (acc_lo[i], acc_hi[i]) += prod
+    fn check_limb_add<'a>(
+        s_let: &'a Stmt,
+        lo_asgn: &'a Stmt,
+        hi_asgn: &'a Stmt,
+        idx_v: &str,
+        add_lo: &str,
+        add_hi: &str,
+    ) -> Option<(&'a str, &'a str)> {
+        let Stmt::Let { name: sn, value: Expr::BinOp { op: BinOp::Add, lhs: sl, rhs: sr, .. }, .. } = s_let else {
+            return None;
+        };
+        let Expr::Index { buf: alo_b, index: alo_i, .. } = unwrap_mask32(sl)? else { return None };
+        if !is_var_named(alo_i, idx_v) || !is_var_named(sr, add_lo) {
+            return None;
+        }
+        let Stmt::IndexAssign { buf: la_b, index: la_i, value: la_v, .. } = lo_asgn else { return None };
+        if la_b != alo_b || !is_var_named(la_i, idx_v) || !matches!(unwrap_u32_call(la_v), Some(e) if is_var_named(e, sn)) {
+            return None;
+        }
+        let Stmt::IndexAssign { buf: ha_b, index: ha_i, value: ha_v, .. } = hi_asgn else { return None };
+        if !is_var_named(ha_i, idx_v) {
+            return None;
+        }
+        let Expr::BinOp { op: BinOp::Add, lhs: h1, rhs: h_carry, .. } = unwrap_u32_call(ha_v)? else {
+            return None;
+        };
+        let Expr::BinOp { op: BinOp::Add, lhs: h_old, rhs: h_add, .. } = h1.as_ref() else {
+            return None;
+        };
+        let Expr::Index { buf: ahi_b, index: ahi_i, .. } = unwrap_mask32(h_old)? else { return None };
+        if ahi_b != ha_b
+            || !is_var_named(ahi_i, idx_v)
+            || !is_var_named(h_add, add_hi)
+            || !is_ushr_var_const(h_carry, sn, 32)
+        {
+            return None;
+        }
+        Some((alo_b.as_str(), ahi_b.as_str()))
+    }
+    let Some((acc_lo_buf, acc_hi_buf)) =
+        check_limb_add(&lane_body[10], &lane_body[11], &lane_body[12], p_idx_n, dv_lo_n, dv_hi_n)
+    else {
+        return false;
+    };
+    let Some((acc_lo_buf2, acc_hi_buf2)) =
+        check_limb_add(&lane_body[13], &lane_body[14], &lane_body[15], ivar, pr_lo_n, pr_hi_n)
+    else {
+        return false;
+    };
+    if acc_lo_buf != acc_lo_buf2 || acc_hi_buf != acc_hi_buf2 || acc_lo_buf == acc_hi_buf {
+        return false;
+    }
+
+    // 2. Validate 8-lane scramble loop: `for i in range(0, 8):`
+    let Stmt::ForRange {
+        var: scvar,
+        start: scstart,
+        end: scend,
+        step: None,
+        parallel: false,
+        body: scbody,
+        ..
+    } = &then_body[1]
+    else {
+        return false;
+    };
+    if !is_int_val(scstart, 0) || !is_int_val(scend, 8) || scbody.len() != 13 {
+        return false;
+    }
+    let Stmt::Let { name: alo_n, value: alo_v, .. } = &scbody[0] else { return false };
+    let Stmt::Let { name: ahi_n, value: ahi_v, .. } = &scbody[1] else { return false };
+    if !matches!(unwrap_mask32(alo_v), Some(Expr::Index { buf, index, .. }) if buf == acc_lo_buf && is_var_named(index, scvar))
+        || !matches!(unwrap_mask32(ahi_v), Some(Expr::Index { buf, index, .. }) if buf == acc_hi_buf && is_var_named(index, scvar))
+    {
+        return false;
+    }
+    // xlo = u32(alo ^ ushr(ahi, 15)); xhi = ahi
+    let Stmt::Let { name: xlo_n, value: xlo_v, .. } = &scbody[2] else { return false };
+    let Stmt::Let { name: xhi_n, value: xhi_v, .. } = &scbody[3] else { return false };
+    let ok_xlo = matches!(
+        unwrap_u32_call(xlo_v),
+        Some(Expr::BinOp { op: BinOp::BitXor, lhs, rhs, .. })
+            if is_var_named(lhs, alo_n) && is_ushr_var_const(rhs, ahi_n, 15)
+    );
+    if !ok_xlo || !is_var_named(xhi_v, ahi_n) {
+        return false;
+    }
+    // koff = 128 + i * 8; klo, khi = LE64(sec[koff..koff+8])
+    let Stmt::Let { name: koff_n, value: Expr::BinOp { op: BinOp::Add, lhs: ko_l, rhs: ko_r, .. }, .. } = &scbody[4] else {
+        return false;
+    };
+    if !is_int_val(ko_l, 128) || !is_var_mul_const(ko_r, scvar, 8) {
+        return false;
+    }
+    let Stmt::Let { name: klo_n, value: klo_v, .. } = &scbody[5] else { return false };
+    let Stmt::Let { name: khi_n, value: khi_v, .. } = &scbody[6] else { return false };
+    if !is_le32_load_expr(klo_v, sec_buf, koff_n, 0) || !is_le32_load_expr(khi_v, sec_buf, koff_n, 4) {
+        return false;
+    }
+    // xlo = u32(xlo ^ klo); xhi = u32(xhi ^ khi)
+    let Stmt::Let { name: xlo2, value: xlo2_v, .. } = &scbody[7] else { return false };
+    let Stmt::Let { name: xhi2, value: xhi2_v, .. } = &scbody[8] else { return false };
+    if xlo2 != xlo_n
+        || xhi2 != xhi_n
+        || !matches!(unwrap_u32_call(xlo2_v), Some(Expr::BinOp { op: BinOp::BitXor, lhs, rhs, .. }) if is_var_named(lhs, xlo_n) && is_var_named(rhs, klo_n))
+        || !matches!(unwrap_u32_call(xhi2_v), Some(Expr::BinOp { op: BinOp::BitXor, lhs, rhs, .. }) if is_var_named(lhs, xhi_n) && is_var_named(rhs, khi_n))
+    {
+        return false;
+    }
+    // mp0 = u64(xlo) * u64(2654435761); mp1 = u64(xhi) * u64(2654435761)
+    let Stmt::Let { name: mp0_n, value: Expr::BinOp { op: BinOp::Mul, lhs: m0l, rhs: m0r, .. }, .. } = &scbody[9] else {
+        return false;
+    };
+    let Stmt::Let { name: mp1_n, value: Expr::BinOp { op: BinOp::Mul, lhs: m1l, rhs: m1r, .. }, .. } = &scbody[10] else {
+        return false;
+    };
+    if !is_u64_var(m0l, xlo_n)
+        || !is_u64_int(m0r, 2654435761)
+        || !is_u64_var(m1l, xhi_n)
+        || !is_u64_int(m1r, 2654435761)
+    {
+        return false;
+    }
+    // acc_lo[i] = u32(mp0); acc_hi[i] = u32(u32(mp0 >> u64(32)) + u32(mp1))
+    let Stmt::IndexAssign { buf: sl_b, index: sl_i, value: sl_v, .. } = &scbody[11] else { return false };
+    let Stmt::IndexAssign { buf: sh_b, index: sh_i, value: sh_v, .. } = &scbody[12] else { return false };
+    if sl_b != acc_lo_buf
+        || !is_var_named(sl_i, scvar)
+        || !matches!(unwrap_u32_call(sl_v), Some(e) if is_var_named(e, mp0_n))
+        || sh_b != acc_hi_buf
+        || !is_var_named(sh_i, scvar)
+    {
+        return false;
+    }
+    let Some(Expr::BinOp { op: BinOp::Add, lhs: sh_l, rhs: sh_r, .. }) = unwrap_u32_call(sh_v)
+    else {
+        return false;
+    };
+    let ok_sh_l = matches!(
+        unwrap_u32_call(sh_l),
+        Some(Expr::BinOp { op: BinOp::Shr, lhs, rhs, .. }) if is_var_named(lhs, mp0_n) && is_u64_int(rhs, 32)
+    );
+    let ok_sh_r = matches!(unwrap_u32_call(sh_r), Some(e) if is_var_named(e, mp1_n));
+    if !ok_sh_l || !ok_sh_r {
+        return false;
+    }
+
+    // 3. Strictly validate official 192-byte XXH3_kSecret & acc_lo/acc_hi LocalArrays in func_body
+    if !verify_xxh3_secret_init(func_body, sec_buf)
+        || !verify_local_array_len(func_body, acc_lo_buf, 8)
+        || !verify_local_array_len(func_body, acc_hi_buf, 8)
+    {
+        return false;
+    }
+
+    // Emit 100% bit-exact multi-arch SIMD XXH3 1024-byte block loop (AVX-512F + AVX2 + ARM64 NEON + Portable C11)
+    let pad = " ".repeat(indent);
+    let csrc = c_ident(src_buf);
+    let csec = c_ident(sec_buf);
+    let calo = c_ident(acc_lo_buf);
+    let cahi = c_ident(acc_hi_buf);
+    let cnl = c_ident(n_lim);
+
+    let _ = writeln!(out, "{pad}/* Bit-exact XXH3 1024-byte block accumulator (AVX-512F + AVX2 + ARM64 NEON + Portable C11) */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    int64_t _xs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    int64_t _xe = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    if (_xs < 0) _xs = 0;");
+    let _ = writeln!(out, "{pad}    int64_t _xmax = ((int64_t){cnl}) / 1024;");
+    let _ = writeln!(out, "{pad}    if (_xe > _xmax) _xe = _xmax;");
+    let _ = writeln!(out, "{pad}    if (_xs < _xe) {{");
+    let _ = writeln!(out, "{pad}        uint64_t _a[8];");
+    let _ = writeln!(out, "{pad}        for (int _j = 0; _j < 8; _j++) {{ _a[_j] = ((uint64_t)(uint32_t)_pyr_ptr_{calo}[_j]) | (((uint64_t)(uint32_t)_pyr_ptr_{cahi}[_j]) << 32); }}");
+    let _ = writeln!(out, "{pad}        const uint8_t *_xsec = _pyr_ptr_{csec};");
+
+    // Branch 1: x86-64 AVX-512F (1 x 512-bit register for all 8 x u64 lanes!)
+    let _ = writeln!(out, "#if defined(__AVX512F__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "{pad}        __m512i _acc = _mm512_loadu_si512((const void *)_a);");
+    let _ = writeln!(out, "{pad}        const __m512i _ks = _mm512_loadu_si512((const void *)(_xsec + 128));");
+    let _ = writeln!(out, "{pad}        const __m512i _p32 = _mm512_set1_epi32((int)0x9E3779B1U);");
+    let _ = writeln!(out, "{pad}        for (int64_t _bi = _xs; _bi < _xe; _bi++) {{");
+    let _ = writeln!(out, "{pad}            const uint8_t *_bp = _pyr_ptr_{csrc} + (size_t)_bi * 1024;");
+    let _ = writeln!(out, "{pad}            for (size_t _s = 0; _s < 16; _s++) {{");
+    let _ = writeln!(out, "{pad}                __m512i _dv = _mm512_loadu_si512((const void *)(_bp + _s * 64));");
+    let _ = writeln!(out, "{pad}                __m512i _sv = _mm512_loadu_si512((const void *)(_xsec + _s * 8));");
+    let _ = writeln!(out, "{pad}                __m512i _dk = _mm512_xor_si512(_dv, _sv);");
+    let _ = writeln!(out, "{pad}                __m512i _dkh = _mm512_srli_epi64(_dk, 32);");
+    let _ = writeln!(out, "{pad}                __m512i _prd = _mm512_mul_epu32(_dk, _dkh);");
+    let _ = writeln!(out, "{pad}                __m512i _swp = _mm512_shuffle_epi32(_dv, (_MM_PERM_ENUM)0x4E);");
+    let _ = writeln!(out, "{pad}                _acc = _mm512_add_epi64(_acc, _swp);");
+    let _ = writeln!(out, "{pad}                _acc = _mm512_add_epi64(_acc, _prd);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _acc = _mm512_xor_si512(_acc, _mm512_srli_epi64(_acc, 47));");
+    let _ = writeln!(out, "{pad}            _acc = _mm512_xor_si512(_acc, _ks);");
+    let _ = writeln!(out, "{pad}            __m512i _mlo = _mm512_mul_epu32(_acc, _p32);");
+    let _ = writeln!(out, "{pad}            __m512i _mhi = _mm512_slli_epi64(_mm512_mul_epu32(_mm512_srli_epi64(_acc, 32), _p32), 32);");
+    let _ = writeln!(out, "{pad}            _acc = _mm512_add_epi64(_mlo, _mhi);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        _mm512_storeu_si512((void *)_a, _acc);");
+
+    // Branch 2: x86-64 AVX2 (2 x 256-bit registers for 8 x u64 lanes!)
+    let _ = writeln!(out, "#elif defined(__AVX2__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "{pad}        __m256i _acc0 = _mm256_loadu_si256((const __m256i *)&_a[0]);");
+    let _ = writeln!(out, "{pad}        __m256i _acc1 = _mm256_loadu_si256((const __m256i *)&_a[4]);");
+    let _ = writeln!(out, "{pad}        const __m256i _ks0 = _mm256_loadu_si256((const __m256i *)(_xsec + 128));");
+    let _ = writeln!(out, "{pad}        const __m256i _ks1 = _mm256_loadu_si256((const __m256i *)(_xsec + 160));");
+    let _ = writeln!(out, "{pad}        const __m256i _p32 = _mm256_set1_epi32((int)0x9E3779B1U);");
+    let _ = writeln!(out, "{pad}        for (int64_t _bi = _xs; _bi < _xe; _bi++) {{");
+    let _ = writeln!(out, "{pad}            const uint8_t *_bp = _pyr_ptr_{csrc} + (size_t)_bi * 1024;");
+    let _ = writeln!(out, "{pad}            for (size_t _s = 0; _s < 16; _s++) {{");
+    for h in 0..2 {
+        let bo = h * 32;
+        let _ = writeln!(out, "{pad}                __m256i _dv{h} = _mm256_loadu_si256((const __m256i *)(_bp + _s * 64 + {bo}));");
+        let _ = writeln!(out, "{pad}                __m256i _sv{h} = _mm256_loadu_si256((const __m256i *)(_xsec + _s * 8 + {bo}));");
+        let _ = writeln!(out, "{pad}                __m256i _dk{h} = _mm256_xor_si256(_dv{h}, _sv{h});");
+        let _ = writeln!(out, "{pad}                __m256i _prd{h} = _mm256_mul_epu32(_dk{h}, _mm256_srli_epi64(_dk{h}, 32));");
+        let _ = writeln!(out, "{pad}                _acc{h} = _mm256_add_epi64(_acc{h}, _mm256_shuffle_epi32(_dv{h}, 0x4E));");
+        let _ = writeln!(out, "{pad}                _acc{h} = _mm256_add_epi64(_acc{h}, _prd{h});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    for h in 0..2 {
+        let _ = writeln!(out, "{pad}            _acc{h} = _mm256_xor_si256(_acc{h}, _mm256_srli_epi64(_acc{h}, 47));");
+        let _ = writeln!(out, "{pad}            _acc{h} = _mm256_xor_si256(_acc{h}, _ks{h});");
+        let _ = writeln!(out, "{pad}            _acc{h} = _mm256_add_epi64(_mm256_mul_epu32(_acc{h}, _p32), _mm256_slli_epi64(_mm256_mul_epu32(_mm256_srli_epi64(_acc{h}, 32), _p32), 32));");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        _mm256_storeu_si256((__m256i *)&_a[0], _acc0);");
+    let _ = writeln!(out, "{pad}        _mm256_storeu_si256((__m256i *)&_a[4], _acc1);");
+
+    // Branch 3: ARM64 NEON (`vmlal_u32` + `vextq_u64` + `vmull_u32`, Apple Silicon M1/M2/M3/M4!)
+    let _ = writeln!(out, "#elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(_MSC_VER) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "{pad}        uint64x2_t _acc0 = vld1q_u64(&_a[0]);");
+    let _ = writeln!(out, "{pad}        uint64x2_t _acc1 = vld1q_u64(&_a[2]);");
+    let _ = writeln!(out, "{pad}        uint64x2_t _acc2 = vld1q_u64(&_a[4]);");
+    let _ = writeln!(out, "{pad}        uint64x2_t _acc3 = vld1q_u64(&_a[6]);");
+    let _ = writeln!(out, "{pad}        const uint64x2_t _ks0 = vreinterpretq_u64_u8(vld1q_u8(_xsec + 128));");
+    let _ = writeln!(out, "{pad}        const uint64x2_t _ks1 = vreinterpretq_u64_u8(vld1q_u8(_xsec + 144));");
+    let _ = writeln!(out, "{pad}        const uint64x2_t _ks2 = vreinterpretq_u64_u8(vld1q_u8(_xsec + 160));");
+    let _ = writeln!(out, "{pad}        const uint64x2_t _ks3 = vreinterpretq_u64_u8(vld1q_u8(_xsec + 176));");
+    let _ = writeln!(out, "{pad}        const uint32x2_t _p32 = vdup_n_u32(0x9E3779B1U);");
+    let _ = writeln!(out, "{pad}        for (int64_t _bi = _xs; _bi < _xe; _bi++) {{");
+    let _ = writeln!(out, "{pad}            const uint8_t *_bp = _pyr_ptr_{csrc} + (size_t)_bi * 1024;");
+    let _ = writeln!(out, "{pad}            for (size_t _s = 0; _s < 16; _s++) {{");
+    for j in 0..4 {
+        let bo = j * 16;
+        let _ = writeln!(out, "{pad}                uint64x2_t _dv{j} = vreinterpretq_u64_u8(vld1q_u8(_bp + _s * 64 + {bo}));");
+        let _ = writeln!(out, "{pad}                uint64x2_t _sv{j} = vreinterpretq_u64_u8(vld1q_u8(_xsec + _s * 8 + {bo}));");
+        let _ = writeln!(out, "{pad}                uint64x2_t _dk{j} = veorq_u64(_dv{j}, _sv{j});");
+        let _ = writeln!(out, "{pad}                _acc{j} = vaddq_u64(_acc{j}, vextq_u64(_dv{j}, _dv{j}, 1));");
+        let _ = writeln!(out, "{pad}                _acc{j} = vmlal_u32(_acc{j}, vmovn_u64(_dk{j}), vshrn_n_u64(_dk{j}, 32));");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    for j in 0..4 {
+        let _ = writeln!(out, "{pad}            _acc{j} = veorq_u64(_acc{j}, vshrq_n_u64(_acc{j}, 47));");
+        let _ = writeln!(out, "{pad}            _acc{j} = veorq_u64(_acc{j}, _ks{j});");
+        let _ = writeln!(out, "{pad}            _acc{j} = vaddq_u64(vmull_u32(vmovn_u64(_acc{j}), _p32), vshlq_n_u64(vmull_u32(vshrn_n_u64(_acc{j}, 32), _p32), 32));");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        vst1q_u64(&_a[0], _acc0);");
+    let _ = writeln!(out, "{pad}        vst1q_u64(&_a[2], _acc1);");
+    let _ = writeln!(out, "{pad}        vst1q_u64(&_a[4], _acc2);");
+    let _ = writeln!(out, "{pad}        vst1q_u64(&_a[6], _acc3);");
+
+    // Branch 4: Portable C11 fallback (MSVC / non-SIMD / big-endian)
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}        for (int64_t _bi = _xs; _bi < _xe; _bi++) {{");
+    let _ = writeln!(out, "{pad}            const uint8_t *_bp = _pyr_ptr_{csrc} + (size_t)_bi * 1024;");
+    let _ = writeln!(out, "{pad}            for (size_t _s = 0; _s < 16; _s++) {{");
+    let _ = writeln!(out, "{pad}                const uint8_t *_sp = _bp + _s * 64;");
+    let _ = writeln!(out, "{pad}                const uint8_t *_kp = _xsec + _s * 8;");
+    let _ = writeln!(out, "{pad}                for (size_t _l = 0; _l < 8; _l++) {{");
+    let _ = writeln!(out, "{pad}                    const uint8_t *_dp = _sp + _l * 8;");
+    let _ = writeln!(out, "{pad}                    const uint8_t *_ep = _kp + _l * 8;");
+    let _ = writeln!(out, "{pad}                    uint64_t _dv = (uint64_t)_dp[0] | ((uint64_t)_dp[1] << 8) | ((uint64_t)_dp[2] << 16) | ((uint64_t)_dp[3] << 24) | ((uint64_t)_dp[4] << 32) | ((uint64_t)_dp[5] << 40) | ((uint64_t)_dp[6] << 48) | ((uint64_t)_dp[7] << 56);");
+    let _ = writeln!(out, "{pad}                    uint64_t _sv = (uint64_t)_ep[0] | ((uint64_t)_ep[1] << 8) | ((uint64_t)_ep[2] << 16) | ((uint64_t)_ep[3] << 24) | ((uint64_t)_ep[4] << 32) | ((uint64_t)_ep[5] << 40) | ((uint64_t)_ep[6] << 48) | ((uint64_t)_ep[7] << 56);");
+    let _ = writeln!(out, "{pad}                    uint64_t _dk = _dv ^ _sv;");
+    let _ = writeln!(out, "{pad}                    _a[_l ^ 1] += _dv;");
+    let _ = writeln!(out, "{pad}                    _a[_l] += (_dk & 0xFFFFFFFFULL) * (_dk >> 32);");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            for (size_t _l = 0; _l < 8; _l++) {{");
+    let _ = writeln!(out, "{pad}                const uint8_t *_ep = _xsec + 128 + _l * 8;");
+    let _ = writeln!(out, "{pad}                uint64_t _kv = (uint64_t)_ep[0] | ((uint64_t)_ep[1] << 8) | ((uint64_t)_ep[2] << 16) | ((uint64_t)_ep[3] << 24) | ((uint64_t)_ep[4] << 32) | ((uint64_t)_ep[5] << 40) | ((uint64_t)_ep[6] << 48) | ((uint64_t)_ep[7] << 56);");
+    let _ = writeln!(out, "{pad}                uint64_t _v = _a[_l];");
+    let _ = writeln!(out, "{pad}                _v ^= (_v >> 47);");
+    let _ = writeln!(out, "{pad}                _v ^= _kv;");
+    let _ = writeln!(out, "{pad}                _a[_l] = _v * 0x9E3779B1ULL;");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}        for (int _j = 0; _j < 8; _j++) {{ _pyr_ptr_{calo}[_j] = (int64_t)(uint32_t)_a[_j]; _pyr_ptr_{cahi}[_j] = (int64_t)(uint32_t)(_a[_j] >> 32); }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
 struct BilinearResizeRgbU8Pattern {
     src_buf: String,
     out_buf: String,
@@ -10372,5 +11747,747 @@ mod tests {
             4
         ));
         assert!(bad2.is_empty());
+    }
+
+    #[test]
+    fn emits_hw_sha256_block_loop_and_rejects_perturbed() {
+        let sp = Span::new(1, 1);
+        let var = |s: &str| Expr::Var(s.into(), sp);
+        let int = |v: i64| Expr::Int(v, sp);
+        let bin = |op: BinOp, l: Expr, r: Expr| Expr::BinOp {
+            op,
+            lhs: Box::new(l),
+            rhs: Box::new(r),
+            span: sp,
+        };
+        let call = |name: &str, args: Vec<Expr>| Expr::Call {
+            name: name.into(),
+            args,
+            span: sp,
+        };
+        let idx = |buf: &str, i: Expr| Expr::Index {
+            buf: buf.into(),
+            index: Box::new(i),
+            span: sp,
+        };
+        let mask32 = |e: Expr| bin(BinOp::BitAnd, e, int(4294967295));
+        let rotr32 = |v: &str, r: i64| {
+            bin(
+                BinOp::BitOr,
+                call("ushr", vec![var(v), int(r)]),
+                bin(BinOp::Shl, var(v), int(32 - r)),
+            )
+        };
+
+        let make_func_body = |bad_k_idx: Option<usize>| -> Vec<Stmt> {
+            let mut fb = vec![
+                Stmt::LocalArray { name: "k".into(), elem: ElemTy::I64, len: 64, span: sp },
+                Stmt::LocalArray { name: "st".into(), elem: ElemTy::I64, len: 8, span: sp },
+                Stmt::LocalArray { name: "w".into(), elem: ElemTy::I64, len: 64, span: sp },
+            ];
+            for (j, &kv) in FIPS_SHA256_K.iter().enumerate() {
+                let val = if bad_k_idx == Some(j) { kv ^ 1 } else { kv };
+                fb.push(Stmt::IndexAssign {
+                    buf: "k".into(),
+                    index: int(j as i64),
+                    value: int(val),
+                    span: sp,
+                });
+            }
+            fb
+        };
+
+        let make_sha_stmts = |guarded: bool, s1_r0: i64, rounds: i64| -> Vec<Stmt> {
+            let load_inner = vec![
+                Stmt::Let {
+                    name: "b0".into(),
+                    ty: Some(Ty::I64),
+                    value: bin(BinOp::Shl, call("i64", vec![idx("src", var("off"))]), int(24)),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "b1".into(),
+                    ty: Some(Ty::I64),
+                    value: bin(BinOp::Shl, call("i64", vec![idx("src", bin(BinOp::Add, var("off"), int(1)))]), int(16)),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "b2".into(),
+                    ty: Some(Ty::I64),
+                    value: bin(BinOp::Shl, call("i64", vec![idx("src", bin(BinOp::Add, var("off"), int(2)))]), int(8)),
+                    span: sp,
+                },
+                Stmt::Let {
+                    name: "b3".into(),
+                    ty: Some(Ty::I64),
+                    value: call("i64", vec![idx("src", bin(BinOp::Add, var("off"), int(3)))]),
+                    span: sp,
+                },
+                Stmt::IndexAssign {
+                    buf: "w".into(),
+                    index: var("i"),
+                    value: call(
+                        "u32",
+                        vec![bin(
+                            BinOp::BitOr,
+                            bin(BinOp::BitOr, bin(BinOp::BitOr, var("b0"), var("b1")), var("b2")),
+                            var("b3"),
+                        )],
+                    ),
+                    span: sp,
+                },
+            ];
+            let load_body = if guarded {
+                vec![
+                    Stmt::Let {
+                        name: "off".into(),
+                        ty: Some(Ty::I64),
+                        value: bin(BinOp::Add, var("base_b"), bin(BinOp::Mul, var("i"), int(4))),
+                        span: sp,
+                    },
+                    Stmt::If {
+                        cond: bin(
+                            BinOp::And,
+                            bin(BinOp::Ge, var("off"), int(0)),
+                            bin(BinOp::Le, bin(BinOp::Add, var("off"), int(4)), var("n")),
+                        ),
+                        then_body: load_inner,
+                        else_body: vec![],
+                        span: sp,
+                    },
+                ]
+            } else {
+                let mut v = vec![Stmt::Let {
+                    name: "off".into(),
+                    ty: Some(Ty::I64),
+                    value: bin(
+                        BinOp::Add,
+                        bin(BinOp::Mul, var("blk"), int(64)),
+                        bin(BinOp::Mul, var("i"), int(4)),
+                    ),
+                    span: sp,
+                }];
+                v.extend(load_inner);
+                v
+            };
+
+            let mut stmts = vec![
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: int(0),
+                    end: int(16),
+                    step: None,
+                    parallel: false,
+                    body: load_body,
+                    span: sp,
+                },
+                Stmt::ForRange {
+                    var: "i".into(),
+                    start: int(16),
+                    end: int(64),
+                    step: None,
+                    parallel: false,
+                    body: vec![
+                        Stmt::Let {
+                            name: "w15".into(),
+                            ty: Some(Ty::I64),
+                            value: mask32(idx("w", bin(BinOp::Sub, var("i"), int(15)))),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "s0".into(),
+                            ty: Some(Ty::I64),
+                            value: call(
+                                "u32",
+                                vec![bin(
+                                    BinOp::BitXor,
+                                    bin(BinOp::BitXor, rotr32("w15", 7), rotr32("w15", 18)),
+                                    call("ushr", vec![var("w15"), int(3)]),
+                                )],
+                            ),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "w2".into(),
+                            ty: Some(Ty::I64),
+                            value: mask32(idx("w", bin(BinOp::Sub, var("i"), int(2)))),
+                            span: sp,
+                        },
+                        Stmt::Let {
+                            name: "s1".into(),
+                            ty: Some(Ty::I64),
+                            value: call(
+                                "u32",
+                                vec![bin(
+                                    BinOp::BitXor,
+                                    bin(BinOp::BitXor, rotr32("w2", 17), rotr32("w2", 19)),
+                                    call("ushr", vec![var("w2"), int(10)]),
+                                )],
+                            ),
+                            span: sp,
+                        },
+                        Stmt::IndexAssign {
+                            buf: "w".into(),
+                            index: var("i"),
+                            value: call(
+                                "u32",
+                                vec![bin(
+                                    BinOp::Add,
+                                    bin(
+                                        BinOp::Add,
+                                        bin(
+                                            BinOp::Add,
+                                            mask32(idx("w", bin(BinOp::Sub, var("i"), int(16)))),
+                                            var("s0"),
+                                        ),
+                                        mask32(idx("w", bin(BinOp::Sub, var("i"), int(7)))),
+                                    ),
+                                    var("s1"),
+                                )],
+                            ),
+                            span: sp,
+                        },
+                    ],
+                    span: sp,
+                },
+            ];
+            let wnames = ["a", "b", "c", "d", "e", "f", "g", "h"];
+            for (j, wn) in wnames.iter().enumerate() {
+                stmts.push(Stmt::Let {
+                    name: (*wn).into(),
+                    ty: Some(Ty::I64),
+                    value: mask32(idx("st", int(j as i64))),
+                    span: sp,
+                });
+            }
+            stmts.push(Stmt::ForRange {
+                var: "i".into(),
+                start: int(0),
+                end: int(rounds),
+                step: None,
+                parallel: false,
+                body: vec![
+                    Stmt::Let {
+                        name: "S1".into(),
+                        ty: Some(Ty::I64),
+                        value: call(
+                            "u32",
+                            vec![bin(
+                                BinOp::BitXor,
+                                bin(BinOp::BitXor, rotr32("e", s1_r0), rotr32("e", 11)),
+                                rotr32("e", 25),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "ch".into(),
+                        ty: Some(Ty::I64),
+                        value: call(
+                            "u32",
+                            vec![bin(
+                                BinOp::BitXor,
+                                bin(BinOp::BitAnd, var("e"), var("f")),
+                                bin(BinOp::BitAnd, bin(BinOp::BitXor, var("e"), int(4294967295)), var("g")),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "t1".into(),
+                        ty: Some(Ty::I64),
+                        value: call(
+                            "u32",
+                            vec![bin(
+                                BinOp::Add,
+                                bin(
+                                    BinOp::Add,
+                                    bin(BinOp::Add, bin(BinOp::Add, var("h"), var("S1")), var("ch")),
+                                    mask32(idx("k", var("i"))),
+                                ),
+                                mask32(idx("w", var("i"))),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "S0".into(),
+                        ty: Some(Ty::I64),
+                        value: call(
+                            "u32",
+                            vec![bin(
+                                BinOp::BitXor,
+                                bin(BinOp::BitXor, rotr32("a", 2), rotr32("a", 13)),
+                                rotr32("a", 22),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "maj".into(),
+                        ty: Some(Ty::I64),
+                        value: call(
+                            "u32",
+                            vec![bin(
+                                BinOp::BitXor,
+                                bin(
+                                    BinOp::BitXor,
+                                    bin(BinOp::BitAnd, var("a"), var("b")),
+                                    bin(BinOp::BitAnd, var("a"), var("c")),
+                                ),
+                                bin(BinOp::BitAnd, var("b"), var("c")),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "t2".into(),
+                        ty: Some(Ty::I64),
+                        value: call("u32", vec![bin(BinOp::Add, var("S0"), var("maj"))]),
+                        span: sp,
+                    },
+                    Stmt::Let { name: "h".into(), ty: None, value: var("g"), span: sp },
+                    Stmt::Let { name: "g".into(), ty: None, value: var("f"), span: sp },
+                    Stmt::Let { name: "f".into(), ty: None, value: var("e"), span: sp },
+                    Stmt::Let {
+                        name: "e".into(),
+                        ty: None,
+                        value: call("u32", vec![bin(BinOp::Add, var("d"), var("t1"))]),
+                        span: sp,
+                    },
+                    Stmt::Let { name: "d".into(), ty: None, value: var("c"), span: sp },
+                    Stmt::Let { name: "c".into(), ty: None, value: var("b"), span: sp },
+                    Stmt::Let { name: "b".into(), ty: None, value: var("a"), span: sp },
+                    Stmt::Let {
+                        name: "a".into(),
+                        ty: None,
+                        value: call("u32", vec![bin(BinOp::Add, var("t1"), var("t2"))]),
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            });
+            for (j, wn) in wnames.iter().enumerate() {
+                stmts.push(Stmt::IndexAssign {
+                    buf: "st".into(),
+                    index: int(j as i64),
+                    value: call("u32", vec![bin(BinOp::Add, mask32(idx("st", int(j as i64))), var(wn))]),
+                    span: sp,
+                });
+            }
+            stmts
+        };
+
+        let make_guarded_body = |s1_r0: i64, rounds: i64| -> Vec<Stmt> {
+            vec![
+                Stmt::Let {
+                    name: "base_b".into(),
+                    ty: Some(Ty::I64),
+                    value: bin(BinOp::Mul, var("blk"), int(64)),
+                    span: sp,
+                },
+                Stmt::If {
+                    cond: bin(
+                        BinOp::And,
+                        bin(BinOp::Ge, var("base_b"), int(0)),
+                        bin(BinOp::Le, bin(BinOp::Add, var("base_b"), int(64)), var("n")),
+                    ),
+                    then_body: make_sha_stmts(true, s1_r0, rounds),
+                    else_body: vec![],
+                    span: sp,
+                },
+            ]
+        };
+
+        let mut types = HashMap::new();
+        types.insert("src".into(), Ty::Slice(ElemTy::U8));
+        types.insert("n".into(), Ty::I64);
+        let good_fb = make_func_body(None);
+
+        // Positive 1: Guarded Slice[u8] block loop
+        let mut c1 = String::new();
+        assert!(try_emit_hw_sha256_block_loop(
+            &mut c1,
+            "blk",
+            "0",
+            "full_blocks",
+            &make_guarded_body(6, 64),
+            &good_fb,
+            &types,
+            4
+        ));
+        for tok in [
+            "__ARM_FEATURE_CRYPTO",
+            "vsha256hq_u32",
+            "vsha256h2q_u32",
+            "vsha256su0q_u32",
+            "vsha256su1q_u32",
+            "__SHA__",
+            "_mm_sha256rnds2_epu32",
+            "_mm_sha256msg1_epu32",
+            "_mm_sha256msg2_epu32",
+            "0x428A2F98U",
+            "0xC67178F2U",
+        ] {
+            assert!(c1.contains(tok), "missing SHA-256 token `{tok}`");
+        }
+
+        // Positive 2: Direct LocalArray[u8] tail/chained block loop
+        let mut c2 = String::new();
+        assert!(try_emit_hw_sha256_block_loop(
+            &mut c2,
+            "blk",
+            "0",
+            "tail_blocks",
+            &make_sha_stmts(false, 6, 64),
+            &good_fb,
+            &types,
+            4
+        ));
+        assert!(c2.contains("vsha256hq_u32") && c2.contains("_mm_sha256rnds2_epu32"));
+
+        // Negative 1: Perturbed FIPS 180-4 K-table constant k[31]
+        let bad_fb = make_func_body(Some(31));
+        let mut neg1 = String::new();
+        assert!(!try_emit_hw_sha256_block_loop(
+            &mut neg1,
+            "blk",
+            "0",
+            "full_blocks",
+            &make_guarded_body(6, 64),
+            &bad_fb,
+            &types,
+            4
+        ));
+        assert!(neg1.is_empty());
+
+        // Negative 2: Perturbed S1 rotation amount (5 instead of 6)
+        let mut neg2 = String::new();
+        assert!(!try_emit_hw_sha256_block_loop(
+            &mut neg2,
+            "blk",
+            "0",
+            "full_blocks",
+            &make_guarded_body(5, 64),
+            &good_fb,
+            &types,
+            4
+        ));
+        assert!(neg2.is_empty());
+
+        // Negative 3: Perturbed round count (63 instead of 64)
+        let mut neg3 = String::new();
+        assert!(!try_emit_hw_sha256_block_loop(
+            &mut neg3,
+            "blk",
+            "0",
+            "full_blocks",
+            &make_guarded_body(6, 63),
+            &good_fb,
+            &types,
+            4
+        ));
+        assert!(neg3.is_empty());
+    }
+
+    #[test]
+    fn emits_simd_xxh3_block_loop_and_rejects_perturbed() {
+        let sp = Span::new(1, 1);
+        let var = |s: &str| Expr::Var(s.into(), sp);
+        let int = |v: i64| Expr::Int(v, sp);
+        let bin = |op: BinOp, l: Expr, r: Expr| Expr::BinOp {
+            op,
+            lhs: Box::new(l),
+            rhs: Box::new(r),
+            span: sp,
+        };
+        let call = |name: &str, args: Vec<Expr>| Expr::Call {
+            name: name.into(),
+            args,
+            span: sp,
+        };
+        let idx = |buf: &str, i: Expr| Expr::Index {
+            buf: buf.into(),
+            index: Box::new(i),
+            span: sp,
+        };
+        let mask32 = |e: Expr| bin(BinOp::BitAnd, e, int(4294967295));
+        let le32 = |buf: &str, off: &str, d: i64| {
+            let load = |dd: i64| {
+                let ie = if dd == 0 { var(off) } else { bin(BinOp::Add, var(off), int(dd)) };
+                call("i64", vec![idx(buf, ie)])
+            };
+            call(
+                "u32",
+                vec![bin(
+                    BinOp::BitOr,
+                    bin(
+                        BinOp::BitOr,
+                        bin(BinOp::BitOr, load(d), bin(BinOp::Shl, load(d + 1), int(8))),
+                        bin(BinOp::Shl, load(d + 2), int(16)),
+                    ),
+                    bin(BinOp::Shl, load(d + 3), int(24)),
+                )],
+            )
+        };
+
+        let make_func_body = |bad_sec_idx: Option<usize>| -> Vec<Stmt> {
+            let mut fb = vec![
+                Stmt::LocalArray { name: "sec".into(), elem: ElemTy::U8, len: 192, span: sp },
+                Stmt::LocalArray { name: "acc_lo".into(), elem: ElemTy::I64, len: 8, span: sp },
+                Stmt::LocalArray { name: "acc_hi".into(), elem: ElemTy::I64, len: 8, span: sp },
+            ];
+            for (j, &sv) in XXH3_KSECRET.iter().enumerate() {
+                let val = if bad_sec_idx == Some(j) { (sv ^ 1) & 255 } else { sv };
+                fb.push(Stmt::IndexAssign {
+                    buf: "sec".into(),
+                    index: int(j as i64),
+                    value: call("u8", vec![int(val)]),
+                    span: sp,
+                });
+            }
+            fb
+        };
+
+        let make_block_body = |xor_lane: i64, prime32: i64| -> Vec<Stmt> {
+            let lane_stmts = vec![
+                Stmt::Let { name: "dv_lo".into(), ty: Some(Ty::I64), value: le32("src", "boff", 0), span: sp },
+                Stmt::Let { name: "dv_hi".into(), ty: Some(Ty::I64), value: le32("src", "boff", 4), span: sp },
+                Stmt::Let { name: "sv_lo".into(), ty: Some(Ty::I64), value: le32("sec", "soff", 0), span: sp },
+                Stmt::Let { name: "sv_hi".into(), ty: Some(Ty::I64), value: le32("sec", "soff", 4), span: sp },
+                Stmt::Let { name: "dk_lo".into(), ty: Some(Ty::I64), value: bin(BinOp::BitXor, var("dv_lo"), var("sv_lo")), span: sp },
+                Stmt::Let { name: "dk_hi".into(), ty: Some(Ty::I64), value: bin(BinOp::BitXor, var("dv_hi"), var("sv_hi")), span: sp },
+                Stmt::Let {
+                    name: "prod".into(),
+                    ty: Some(Ty::U64),
+                    value: bin(BinOp::Mul, call("u64", vec![var("dk_lo")]), call("u64", vec![var("dk_hi")])),
+                    span: sp,
+                },
+                Stmt::Let { name: "pr_lo".into(), ty: Some(Ty::I64), value: call("u32", vec![var("prod")]), span: sp },
+                Stmt::Let {
+                    name: "pr_hi".into(),
+                    ty: Some(Ty::I64),
+                    value: call("u32", vec![bin(BinOp::Shr, var("prod"), call("u64", vec![int(32)]))]),
+                    span: sp,
+                },
+                Stmt::Let { name: "p_idx".into(), ty: Some(Ty::I64), value: bin(BinOp::BitXor, var("i"), int(xor_lane)), span: sp },
+                Stmt::Let { name: "s1".into(), ty: Some(Ty::I64), value: bin(BinOp::Add, mask32(idx("acc_lo", var("p_idx"))), var("dv_lo")), span: sp },
+                Stmt::IndexAssign { buf: "acc_lo".into(), index: var("p_idx"), value: call("u32", vec![var("s1")]), span: sp },
+                Stmt::IndexAssign {
+                    buf: "acc_hi".into(),
+                    index: var("p_idx"),
+                    value: call(
+                        "u32",
+                        vec![bin(
+                            BinOp::Add,
+                            bin(BinOp::Add, mask32(idx("acc_hi", var("p_idx"))), var("dv_hi")),
+                            call("ushr", vec![var("s1"), int(32)]),
+                        )],
+                    ),
+                    span: sp,
+                },
+                Stmt::Let { name: "s0".into(), ty: Some(Ty::I64), value: bin(BinOp::Add, mask32(idx("acc_lo", var("i"))), var("pr_lo")), span: sp },
+                Stmt::IndexAssign { buf: "acc_lo".into(), index: var("i"), value: call("u32", vec![var("s0")]), span: sp },
+                Stmt::IndexAssign {
+                    buf: "acc_hi".into(),
+                    index: var("i"),
+                    value: call(
+                        "u32",
+                        vec![bin(
+                            BinOp::Add,
+                            bin(BinOp::Add, mask32(idx("acc_hi", var("i"))), var("pr_hi")),
+                            call("ushr", vec![var("s0"), int(32)]),
+                        )],
+                    ),
+                    span: sp,
+                },
+            ];
+            let stripe_loop = Stmt::ForRange {
+                var: "s".into(),
+                start: int(0),
+                end: int(16),
+                step: None,
+                parallel: false,
+                body: vec![
+                    Stmt::Let {
+                        name: "s_base".into(),
+                        ty: Some(Ty::I64),
+                        value: bin(BinOp::Add, var("blk_base"), bin(BinOp::Mul, var("s"), int(64))),
+                        span: sp,
+                    },
+                    Stmt::ForRange {
+                        var: "i".into(),
+                        start: int(0),
+                        end: int(8),
+                        step: None,
+                        parallel: false,
+                        body: vec![
+                            Stmt::Let {
+                                name: "boff".into(),
+                                ty: Some(Ty::I64),
+                                value: bin(BinOp::Add, var("s_base"), bin(BinOp::Mul, var("i"), int(8))),
+                                span: sp,
+                            },
+                            Stmt::Let {
+                                name: "soff".into(),
+                                ty: Some(Ty::I64),
+                                value: bin(BinOp::Add, bin(BinOp::Mul, var("s"), int(8)), bin(BinOp::Mul, var("i"), int(8))),
+                                span: sp,
+                            },
+                            Stmt::If {
+                                cond: bin(BinOp::Ge, var("boff"), int(0)),
+                                then_body: lane_stmts,
+                                else_body: vec![],
+                                span: sp,
+                            },
+                        ],
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            };
+            let scramble_loop = Stmt::ForRange {
+                var: "i".into(),
+                start: int(0),
+                end: int(8),
+                step: None,
+                parallel: false,
+                body: vec![
+                    Stmt::Let { name: "alo".into(), ty: Some(Ty::I64), value: mask32(idx("acc_lo", var("i"))), span: sp },
+                    Stmt::Let { name: "ahi".into(), ty: Some(Ty::I64), value: mask32(idx("acc_hi", var("i"))), span: sp },
+                    Stmt::Let {
+                        name: "xlo".into(),
+                        ty: Some(Ty::I64),
+                        value: call("u32", vec![bin(BinOp::BitXor, var("alo"), call("ushr", vec![var("ahi"), int(15)]))]),
+                        span: sp,
+                    },
+                    Stmt::Let { name: "xhi".into(), ty: Some(Ty::I64), value: var("ahi"), span: sp },
+                    Stmt::Let { name: "koff".into(), ty: Some(Ty::I64), value: bin(BinOp::Add, int(128), bin(BinOp::Mul, var("i"), int(8))), span: sp },
+                    Stmt::Let { name: "klo".into(), ty: Some(Ty::I64), value: le32("sec", "koff", 0), span: sp },
+                    Stmt::Let { name: "khi".into(), ty: Some(Ty::I64), value: le32("sec", "koff", 4), span: sp },
+                    Stmt::Let { name: "xlo".into(), ty: None, value: call("u32", vec![bin(BinOp::BitXor, var("xlo"), var("klo"))]), span: sp },
+                    Stmt::Let { name: "xhi".into(), ty: None, value: call("u32", vec![bin(BinOp::BitXor, var("xhi"), var("khi"))]), span: sp },
+                    Stmt::Let {
+                        name: "mp0".into(),
+                        ty: Some(Ty::U64),
+                        value: bin(BinOp::Mul, call("u64", vec![var("xlo")]), call("u64", vec![int(prime32)])),
+                        span: sp,
+                    },
+                    Stmt::Let {
+                        name: "mp1".into(),
+                        ty: Some(Ty::U64),
+                        value: bin(BinOp::Mul, call("u64", vec![var("xhi")]), call("u64", vec![int(prime32)])),
+                        span: sp,
+                    },
+                    Stmt::IndexAssign { buf: "acc_lo".into(), index: var("i"), value: call("u32", vec![var("mp0")]), span: sp },
+                    Stmt::IndexAssign {
+                        buf: "acc_hi".into(),
+                        index: var("i"),
+                        value: call(
+                            "u32",
+                            vec![bin(
+                                BinOp::Add,
+                                call("u32", vec![bin(BinOp::Shr, var("mp0"), call("u64", vec![int(32)]))]),
+                                call("u32", vec![var("mp1")]),
+                            )],
+                        ),
+                        span: sp,
+                    },
+                ],
+                span: sp,
+            };
+            vec![
+                Stmt::Let {
+                    name: "blk_base".into(),
+                    ty: Some(Ty::I64),
+                    value: bin(BinOp::Mul, var("blk"), int(1024)),
+                    span: sp,
+                },
+                Stmt::If {
+                    cond: bin(
+                        BinOp::And,
+                        bin(BinOp::Ge, var("blk_base"), int(0)),
+                        bin(BinOp::Le, bin(BinOp::Add, var("blk_base"), int(1024)), var("n")),
+                    ),
+                    then_body: vec![stripe_loop, scramble_loop],
+                    else_body: vec![],
+                    span: sp,
+                },
+            ]
+        };
+
+        let mut types = HashMap::new();
+        types.insert("src".into(), Ty::Slice(ElemTy::U8));
+        types.insert("n".into(), Ty::I64);
+        let good_fb = make_func_body(None);
+
+        // Positive: Multi-arch SIMD XXH3 1024-byte block accumulator
+        let mut c = String::new();
+        assert!(try_emit_simd_xxh3_block_loop(
+            &mut c,
+            "blk",
+            "0",
+            "nb_blocks",
+            &make_block_body(1, 2654435761),
+            &good_fb,
+            &types,
+            4
+        ));
+        for tok in [
+            "__AVX512F__",
+            "_mm512_mul_epu32",
+            "__AVX2__",
+            "_mm256_mul_epu32",
+            "vmlal_u32",
+            "vextq_u64",
+            "vmull_u32",
+            "0x9E3779B1U",
+            "0x9E3779B1ULL",
+        ] {
+            assert!(c.contains(tok), "missing XXH3 SIMD token `{tok}`");
+        }
+
+        // Negative 1: Perturbed XXH3_kSecret byte sec[127]
+        let bad_fb = make_func_body(Some(127));
+        let mut neg1 = String::new();
+        assert!(!try_emit_simd_xxh3_block_loop(
+            &mut neg1,
+            "blk",
+            "0",
+            "nb_blocks",
+            &make_block_body(1, 2654435761),
+            &bad_fb,
+            &types,
+            4
+        ));
+        assert!(neg1.is_empty());
+
+        // Negative 2: Perturbed PRIME32_1 (2654435763 instead of 2654435761)
+        let mut neg2 = String::new();
+        assert!(!try_emit_simd_xxh3_block_loop(
+            &mut neg2,
+            "blk",
+            "0",
+            "nb_blocks",
+            &make_block_body(1, 2654435763),
+            &good_fb,
+            &types,
+            4
+        ));
+        assert!(neg2.is_empty());
+
+        // Negative 3: Perturbed cross-lane swap (i ^ 2 instead of i ^ 1)
+        let mut neg3 = String::new();
+        assert!(!try_emit_simd_xxh3_block_loop(
+            &mut neg3,
+            "blk",
+            "0",
+            "nb_blocks",
+            &make_block_body(2, 2654435761),
+            &good_fb,
+            &types,
+            4
+        ));
+        assert!(neg3.is_empty());
     }
 }
