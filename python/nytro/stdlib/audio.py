@@ -1,7 +1,7 @@
-"""Pre-verified Audio DSP kernels (`nytro.stdlib.audio` — Audio DSP v2).
+"""Pre-verified Audio DSP kernels (`nytro.stdlib.audio` — Audio DSP v3).
 
-Zero-dependency verified replacements for common audio preprocessing & telephony
-paths across `vllm-omni`, `sglang-omni`, `vllm`, `truss`, and `hermes-agent`:
+Zero-dependency verified replacements for common audio preprocessing, spectral DSP,
+and telephony paths across `vllm-omni`, `sglang-omni`, `vllm`, `truss`, and `hermes-agent`:
   - `pcm_clamp_f32` / `get_pcm_clamp_f32` — hard limiter / gain scaling into `[-limit, limit]`
   - `preemphasis_f32` / `get_preemphasis_f32` — first-order FIR pre-emphasis filter
     (`y[0] = x[0]`, `y[i] = x[i] - coeff * x[i - 1]`)
@@ -23,6 +23,19 @@ paths across `vllm-omni`, `sglang-omni`, `vllm`, `truss`, and `hermes-agent`:
     multi-speaker hysteresis segment extractor
   - `rms_window_min_split_f32` / `get_rms_window_min_split_f32` — single-pass
     `f64`-accumulated windowed minimum-RMS split finder
+  - `fft_f32` / `ifft_f32` (`get_fft_radix2_f32`, `get_ifft_radix2_f32`) — batched
+    verified radix-2 Cooley-Tukey FFT/IFFT (`16 <= N <= 4096`)
+  - `rfft_f32` / `irfft_f32` (`get_rfft_radix2_f32`, `get_rfft_bluestein_f32`,
+    `get_irfft_radix2_f32`, `get_irfft_bluestein_f32`) — verified real FFT/iFFT for
+    both power-of-2 and arbitrary `N` (`400`, `768`, odd sizes) via half-size packing
+    and Bluestein Chirp-Z
+  - `stft_f32` / `stft_power_f32` (`get_stft_radix2_f32`, `get_stft_power_radix2_f32`,
+    `get_stft_bluestein_f32`, `get_stft_power_bluestein_f32`) — single-pass fused
+    reflect-pad + window + `rfft` (+ power) with zero intermediate frame matrix
+  - `istft_f32` (`get_istft_ola_f32`) — batched `irfft_f32` + `prange`-parallel
+    NOLA-safe overlap-add waveform reconstruction
+  - `log_mel_spectrogram_f32` (`get_mel_log_project_f32`) — fused preemphasis +
+    STFT power + sparse-aware mel filterbank projection + `log`/`log10` floor
 """
 
 from __future__ import annotations
@@ -39,10 +52,12 @@ except ImportError:
     np = None  # type: ignore[assignment]
 
 from nytro import (
+    LocalArray,
     MutSlice,
     MutSlice2D,
     Slice,
     Slice2D,
+    bitrev,
     cols,
     decreases,
     ensures,
@@ -52,6 +67,8 @@ from nytro import (
     i32,
     i64,
     invariant,
+    local_array,
+    log,
     prange,
     requires,
     rows,
@@ -989,6 +1006,3150 @@ def rms_window_min_split_f32(samples: Any, window_size: int) -> int:
     return int(get_rms_window_min_split_f32()(sa_py, w_i))
 
 
+# ---------------------------------------------------------------------------
+# Audio DSP v3: Formally Verified Batched FFT / rfft / irfft / STFT / iSTFT / Log-Mel
+# ---------------------------------------------------------------------------
+
+
+def _next_pow2(n: int) -> int:
+    p = 1
+    while p < n:
+        p <<= 1
+    return p
+
+
+def _is_pow2(n: int) -> bool:
+    return n >= 1 and (n & (n - 1)) == 0
+
+
+def _py_fft_f64(re_in: list[float], im_in: list[float]) -> PyTuple[list[float], list[float]]:
+    """Pure-Python f64 radix-2 forward FFT for one-time `@lru_cache` Bluestein table precomputation."""
+    n = len(re_in)
+    log2_n = n.bit_length() - 1
+    re = [0.0] * n
+    im = [0.0] * n
+    for i in range(n):
+        r = 0
+        x = i
+        for _ in range(log2_n):
+            r = (r << 1) | (x & 1)
+            x >>= 1
+        re[r] = re_in[i]
+        im[r] = im_in[i]
+    half = 1
+    while half < n:
+        step = half << 1
+        ang_step = -math.pi / float(half)
+        for base in range(0, n, step):
+            for j in range(half):
+                ang = ang_step * float(j)
+                c = math.cos(ang)
+                s = math.sin(ang)
+                i1 = base + j
+                i2 = i1 + half
+                br = re[i2]
+                bi = im[i2]
+                vr = br * c - bi * s
+                vi = br * s + bi * c
+                re[i2] = re[i1] - vr
+                im[i2] = im[i1] - vi
+                re[i1] = re[i1] + vr
+                im[i1] = im[i1] + vi
+        half = step
+    return re, im
+
+
+@lru_cache(maxsize=64)
+def _fft_stage_twiddles_f32(n: int) -> PyTuple[Any, Any]:
+    """Return stage-packed contiguous `(cos_tw, sin_tw)` of length `n` for radix-2 FFT & rfft unpack.
+
+    For stage `half = 1 << s` (`1 <= half <= n // 2`), entry `[half + j]` holds
+    `cos(pi * j / half)` and `sin(pi * j / half)` for `0 <= j < half`.
+    For an `N = 2*H` real FFT, indices `1..H-1` hold all `H`-point FFT twiddles and
+    indices `H..2*H-1` hold all unpack/pack twiddles `cos(2*pi*k/N), sin(2*pi*k/N)`.
+    """
+    cos_list = [0.0] * n
+    sin_list = [0.0] * n
+    cos_list[0] = 1.0
+    sin_list[0] = 0.0
+    half = 1
+    while half < n:
+        inv_half = math.pi / float(half)
+        for j in range(half):
+            ang = inv_half * float(j)
+            cos_list[half + j] = math.cos(ang)
+            sin_list[half + j] = math.sin(ang)
+        half <<= 1
+    if np is not None:
+        return np.array(cos_list, dtype=np.float32), np.array(sin_list, dtype=np.float32)
+    return array("f", cos_list), array("f", sin_list)
+
+
+@lru_cache(maxsize=64)
+def _bluestein_tables_f32(n: int, inverse: bool = False) -> PyTuple[Any, ...]:
+    """Return cached Bluestein Chirp-Z tables for non-power-of-2 length `n`.
+
+    For even `n = 2*H` (e.g., Whisper `400`, AudioMixin `768`), packs into a half-size
+    length-`H` complex Bluestein transform with `M = next_pow2(2*H - 1)` (2x faster:
+    `400 -> M=512`, `768 -> M=1024`). For odd `n`, uses length-`n` with `M = next_pow2(2*n - 1)`.
+
+    Returns `(is_even, core_len, m_len, log2_m, chirp_re, chirp_im, b_fft_re, b_fft_im, cos_tw, sin_tw, unpack_cos, unpack_sin)`.
+    """
+    is_even = 1 if (n & 1) == 0 else 0
+    core_len = n // 2 if is_even else n
+    m_len = max(16, _next_pow2(2 * core_len - 1))
+    log2_m = m_len.bit_length() - 1
+
+    # Exact modular j^2 mod (2 * core_len) eliminates catastrophic range-reduction loss
+    two_l = 2 * core_len
+    chirp_re = [0.0] * core_len
+    chirp_im = [0.0] * core_len
+    for j in range(core_len):
+        sq_mod = (j * j) % two_l
+        ang = (math.pi * float(sq_mod)) / float(core_len)
+        chirp_re[j] = math.cos(ang)
+        chirp_im[j] = -math.sin(ang)
+
+    b_re = [0.0] * m_len
+    b_im = [0.0] * m_len
+    b_re[0] = 1.0
+    b_im[0] = 0.0
+    for j in range(1, core_len):
+        cr = chirp_re[j]
+        ci = -chirp_im[j]  # conj(w[j]) = e^{+i pi j^2 / core_len}
+        b_re[j] = cr
+        b_im[j] = ci
+        b_re[m_len - j] = cr
+        b_im[m_len - j] = ci
+
+    bf_re, bf_im = _py_fft_f64(b_re, b_im)
+    # Bake 1/M (and 1/core_len for inverse) directly into B_fft to save a full pass
+    scale = 1.0 / (float(m_len) * (float(core_len) if inverse else 1.0))
+    bf_re = [v * scale for v in bf_re]
+    bf_im = [v * scale for v in bf_im]
+
+    n_bins = n // 2 + 1
+    up_cos = [math.cos(2.0 * math.pi * float(k) / float(n)) for k in range(n_bins)]
+    up_sin = [math.sin(2.0 * math.pi * float(k) / float(n)) for k in range(n_bins)]
+
+    cos_tw, sin_tw = _fft_stage_twiddles_f32(m_len)
+    if np is not None:
+        return (
+            is_even,
+            core_len,
+            m_len,
+            log2_m,
+            np.array(chirp_re, dtype=np.float32),
+            np.array(chirp_im, dtype=np.float32),
+            np.array(bf_re, dtype=np.float32),
+            np.array(bf_im, dtype=np.float32),
+            cos_tw,
+            sin_tw,
+            np.array(up_cos, dtype=np.float32),
+            np.array(up_sin, dtype=np.float32),
+        )
+    return (
+        is_even,
+        core_len,
+        m_len,
+        log2_m,
+        array("f", chirp_re),
+        array("f", chirp_im),
+        array("f", bf_re),
+        array("f", bf_im),
+        cos_tw,
+        sin_tw,
+        array("f", up_cos),
+        array("f", up_sin),
+    )
+
+
+@lru_cache(maxsize=64)
+def _default_hann_window_f32(n_fft: int) -> Any:
+    """Cached periodic Hann window (`0.5 - 0.5 * cos(2*pi*k/n_fft)`, matches Whisper/PyTorch/librosa)."""
+    vals = [0.5 - 0.5 * math.cos(2.0 * math.pi * float(k) / float(n_fft)) for k in range(n_fft)]
+    if np is not None:
+        return np.array(vals, dtype=np.float32)
+    return array("f", vals)
+
+
+@lru_cache(maxsize=1)
+def get_fft_radix2_f32() -> Any:
+    @verified
+    def stdlib_fft_radix2_f32(
+        re: Slice2D[f32],
+        im: Slice2D[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        log2_n: i64,
+        out_re: MutSlice2D[f32],
+        out_im: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(re) >= 1)
+        requires(rows(re) <= 1000000)
+        requires(cols(re) >= 16)
+        requires(cols(re) <= 4096)
+        requires(rows(im) == rows(re))
+        requires(cols(im) == cols(re))
+        requires(rows(out_re) == rows(re))
+        requires(cols(out_re) == cols(re))
+        requires(rows(out_im) == rows(re))
+        requires(cols(out_im) == cols(re))
+        requires(len(cos_tw) == cols(re))
+        requires(len(sin_tw) == cols(re))
+        requires(log2_n >= 4)
+        requires(log2_n <= 12)
+        requires(finite(re))
+        requires(finite(im))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        ensures(result >= 1)
+        batch: i64 = rows(re)
+        n: i64 = cols(re)
+        brev: LocalArray[i32, 4096] = local_array(i32, 4096)
+        shift: i64 = 12 - log2_n
+        for k in range(0, n):
+            r: i64 = bitrev(k, 12) >> shift
+            if r < 0:
+                r = 0
+            if r >= n:
+                r = n - 1
+            brev[k] = i32(r)
+        n_quads: i64 = n >> 2
+        for b in prange(0, batch):
+            # Fused bit-reversed load + Radix-4 Stage 0 & Stage 1 (zero multiplies)
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < n:
+                    k0: i64 = i64(brev[base0])
+                    k1: i64 = i64(brev[base0 + 1])
+                    k2: i64 = i64(brev[base0 + 2])
+                    k3: i64 = i64(brev[base0 + 3])
+                    if k0 < 0 or k0 >= n:
+                        k0 = 0
+                    if k1 < 0 or k1 >= n:
+                        k1 = 0
+                    if k2 < 0 or k2 >= n:
+                        k2 = 0
+                    if k3 < 0 or k3 >= n:
+                        k3 = 0
+                    x0r: f32 = re[b, k0]
+                    x0i: f32 = im[b, k0]
+                    x1r: f32 = re[b, k1]
+                    x1i: f32 = im[b, k1]
+                    x2r: f32 = re[b, k2]
+                    x2i: f32 = im[b, k2]
+                    x3r: f32 = re[b, k3]
+                    x3i: f32 = im[b, k3]
+                    t0r: f32 = x0r + x1r
+                    t0i: f32 = x0i + x1i
+                    t1r: f32 = x0r - x1r
+                    t1i: f32 = x0i - x1i
+                    t2r: f32 = x2r + x3r
+                    t2i: f32 = x2i + x3i
+                    t3r: f32 = x2r - x3r
+                    t3i: f32 = x2i - x3i
+                    out_re[b, base0] = t0r + t2r
+                    out_im[b, base0] = t0i + t2i
+                    out_re[b, base0 + 2] = t0r - t2r
+                    out_im[b, base0 + 2] = t0i - t2i
+                    out_re[b, base0 + 1] = t1r + t3i
+                    out_im[b, base0 + 1] = t1i - t3r
+                    out_re[b, base0 + 3] = t1r - t3i
+                    out_im[b, base0 + 3] = t1i + t3r
+            # Vectorizable unit-stride Cooley-Tukey stages s = 2 .. log2_n - 1
+            for s in range(2, log2_n):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = n >> (s + 1)
+                if half + half <= n:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= n and base_hi >= 0 and base_hi + half <= n:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = out_re[b, base_hi + j]
+                                bi: f32 = out_im[b, base_hi + j]
+                                vr: f32 = br * c + bi * sn
+                                vi: f32 = bi * c - br * sn
+                                ar: f32 = out_re[b, base + j]
+                                ai: f32 = out_im[b, base + j]
+                                out_re[b, base + j] = ar + vr
+                                out_im[b, base + j] = ai + vi
+                                out_re[b, base_hi + j] = ar - vr
+                                out_im[b, base_hi + j] = ai - vi
+        return batch
+
+    return stdlib_fft_radix2_f32
+
+
+@lru_cache(maxsize=1)
+def get_ifft_radix2_f32() -> Any:
+    @verified
+    def stdlib_ifft_radix2_f32(
+        re: Slice2D[f32],
+        im: Slice2D[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        log2_n: i64,
+        out_re: MutSlice2D[f32],
+        out_im: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(re) >= 1)
+        requires(rows(re) <= 1000000)
+        requires(cols(re) >= 16)
+        requires(cols(re) <= 4096)
+        requires(rows(im) == rows(re))
+        requires(cols(im) == cols(re))
+        requires(rows(out_re) == rows(re))
+        requires(cols(out_re) == cols(re))
+        requires(rows(out_im) == rows(re))
+        requires(cols(out_im) == cols(re))
+        requires(len(cos_tw) == cols(re))
+        requires(len(sin_tw) == cols(re))
+        requires(log2_n >= 4)
+        requires(log2_n <= 12)
+        requires(finite(re))
+        requires(finite(im))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        ensures(result >= 1)
+        batch: i64 = rows(re)
+        n: i64 = cols(re)
+        inv_n: f32 = f32(1.0 / f64(n))
+        brev: LocalArray[i32, 4096] = local_array(i32, 4096)
+        shift: i64 = 12 - log2_n
+        for k in range(0, n):
+            r: i64 = bitrev(k, 12) >> shift
+            if r < 0:
+                r = 0
+            if r >= n:
+                r = n - 1
+            brev[k] = i32(r)
+        n_quads: i64 = n >> 2
+        for b in prange(0, batch):
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < n:
+                    k0: i64 = i64(brev[base0])
+                    k1: i64 = i64(brev[base0 + 1])
+                    k2: i64 = i64(brev[base0 + 2])
+                    k3: i64 = i64(brev[base0 + 3])
+                    if k0 < 0 or k0 >= n:
+                        k0 = 0
+                    if k1 < 0 or k1 >= n:
+                        k1 = 0
+                    if k2 < 0 or k2 >= n:
+                        k2 = 0
+                    if k3 < 0 or k3 >= n:
+                        k3 = 0
+                    x0r: f32 = re[b, k0]
+                    x0i: f32 = im[b, k0]
+                    x1r: f32 = re[b, k1]
+                    x1i: f32 = im[b, k1]
+                    x2r: f32 = re[b, k2]
+                    x2i: f32 = im[b, k2]
+                    x3r: f32 = re[b, k3]
+                    x3i: f32 = im[b, k3]
+                    t0r: f32 = x0r + x1r
+                    t0i: f32 = x0i + x1i
+                    t1r: f32 = x0r - x1r
+                    t1i: f32 = x0i - x1i
+                    t2r: f32 = x2r + x3r
+                    t2i: f32 = x2i + x3i
+                    t3r: f32 = x2r - x3r
+                    t3i: f32 = x2i - x3i
+                    out_re[b, base0] = t0r + t2r
+                    out_im[b, base0] = t0i + t2i
+                    out_re[b, base0 + 2] = t0r - t2r
+                    out_im[b, base0 + 2] = t0i - t2i
+                    out_re[b, base0 + 1] = t1r - t3i
+                    out_im[b, base0 + 1] = t1i + t3r
+                    out_re[b, base0 + 3] = t1r + t3i
+                    out_im[b, base0 + 3] = t1i - t3r
+            for s in range(2, log2_n):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = n >> (s + 1)
+                if half + half <= n:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= n and base_hi >= 0 and base_hi + half <= n:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = out_re[b, base_hi + j]
+                                bi: f32 = out_im[b, base_hi + j]
+                                vr: f32 = br * c - bi * sn
+                                vi: f32 = bi * c + br * sn
+                                ar: f32 = out_re[b, base + j]
+                                ai: f32 = out_im[b, base + j]
+                                out_re[b, base + j] = ar + vr
+                                out_im[b, base + j] = ai + vi
+                                out_re[b, base_hi + j] = ar - vr
+                                out_im[b, base_hi + j] = ai - vi
+            for k in range(0, n):
+                out_re[b, k] = out_re[b, k] * inv_n
+                out_im[b, k] = out_im[b, k] * inv_n
+        return batch
+
+    return stdlib_ifft_radix2_f32
+
+
+@lru_cache(maxsize=1)
+def get_rfft_radix2_f32() -> Any:
+    @verified
+    def stdlib_rfft_radix2_f32(
+        x: Slice2D[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        log2_h: i64,
+        out_re: MutSlice2D[f32],
+        out_im: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(x) >= 1)
+        requires(rows(x) <= 1000000)
+        requires(cols(x) >= 16)
+        requires(cols(x) <= 4096)
+        requires(rows(out_re) == rows(x))
+        requires(rows(out_im) == rows(x))
+        requires(cols(out_re) >= 9)
+        requires(cols(out_re) <= 2049)
+        requires(cols(out_im) == cols(out_re))
+        requires(len(cos_tw) == cols(x))
+        requires(len(sin_tw) == cols(x))
+        requires(log2_h >= 3)
+        requires(log2_h <= 11)
+        requires(finite(x))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        ensures(result >= 1)
+        batch: i64 = rows(x)
+        n: i64 = cols(x)
+        h: i64 = cols(out_re) - 1
+        brev: LocalArray[i32, 2048] = local_array(i32, 2048)
+        shift: i64 = 11 - log2_h
+        for k in range(0, h):
+            r: i64 = bitrev(k, 11) >> shift
+            if r < 0:
+                r = 0
+            if r >= h:
+                r = h - 1
+            brev[k] = i32(r)
+        n_quads: i64 = h >> 2
+        half_h: i64 = h >> 1
+        half_f: f32 = f32(0.5)
+        for b in prange(0, batch):
+            # Half-size real-to-complex pack + bit-reversal + Radix-4 Stage 0 & 1 directly in out_re/out_im
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < h:
+                    j0: i64 = i64(brev[base0]) * 2
+                    j1: i64 = i64(brev[base0 + 1]) * 2
+                    j2: i64 = i64(brev[base0 + 2]) * 2
+                    j3: i64 = i64(brev[base0 + 3]) * 2
+                    if j0 < 0:
+                        j0 = 0
+                    if j0 + 1 >= n:
+                        j0 = 0
+                    if j1 < 0:
+                        j1 = 0
+                    if j1 + 1 >= n:
+                        j1 = 0
+                    if j2 < 0:
+                        j2 = 0
+                    if j2 + 1 >= n:
+                        j2 = 0
+                    if j3 < 0:
+                        j3 = 0
+                    if j3 + 1 >= n:
+                        j3 = 0
+                    x0r: f32 = x[b, j0]
+                    x0i: f32 = x[b, j0 + 1]
+                    x1r: f32 = x[b, j1]
+                    x1i: f32 = x[b, j1 + 1]
+                    x2r: f32 = x[b, j2]
+                    x2i: f32 = x[b, j2 + 1]
+                    x3r: f32 = x[b, j3]
+                    x3i: f32 = x[b, j3 + 1]
+                    t0r: f32 = x0r + x1r
+                    t0i: f32 = x0i + x1i
+                    t1r: f32 = x0r - x1r
+                    t1i: f32 = x0i - x1i
+                    t2r: f32 = x2r + x3r
+                    t2i: f32 = x2i + x3i
+                    t3r: f32 = x2r - x3r
+                    t3i: f32 = x2i - x3i
+                    out_re[b, base0] = t0r + t2r
+                    out_im[b, base0] = t0i + t2i
+                    out_re[b, base0 + 2] = t0r - t2r
+                    out_im[b, base0 + 2] = t0i - t2i
+                    out_re[b, base0 + 1] = t1r + t3i
+                    out_im[b, base0 + 1] = t1i - t3r
+                    out_re[b, base0 + 3] = t1r - t3i
+                    out_im[b, base0 + 3] = t1i + t3r
+            for s in range(2, log2_h):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = h >> (s + 1)
+                if half + half <= h and half + half <= n:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = out_re[b, base_hi + j]
+                                bi: f32 = out_im[b, base_hi + j]
+                                vr: f32 = br * c + bi * sn
+                                vi: f32 = bi * c - br * sn
+                                ar: f32 = out_re[b, base + j]
+                                ai: f32 = out_im[b, base + j]
+                                out_re[b, base + j] = ar + vr
+                                out_im[b, base + j] = ai + vi
+                                out_re[b, base_hi + j] = ar - vr
+                                out_im[b, base_hi + j] = ai - vi
+            # In-place real-FFT unpack from H-point Z into (H+1)-point X
+            z0r: f32 = out_re[b, 0]
+            z0i: f32 = out_im[b, 0]
+            out_re[b, 0] = z0r + z0i
+            out_im[b, 0] = f32(0.0)
+            out_re[b, h] = z0r - z0i
+            out_im[b, h] = f32(0.0)
+            for k in range(1, half_h + 1):
+                hk: i64 = h - k
+                twk: i64 = h + k
+                if k < h and hk >= 1 and hk < h and twk < n:
+                    zkr: f32 = out_re[b, k]
+                    zki: f32 = out_im[b, k]
+                    zhr: f32 = out_re[b, hk]
+                    zhi: f32 = out_im[b, hk]
+                    er: f32 = half_f * (zkr + zhr)
+                    ei: f32 = half_f * (zki - zhi)
+                    or_: f32 = half_f * (zki + zhi)
+                    oi: f32 = half_f * (zhr - zkr)
+                    ck: f32 = cos_tw[twk]
+                    sk: f32 = sin_tw[twk]
+                    tr: f32 = ck * or_ + sk * oi
+                    ti: f32 = ck * oi - sk * or_
+                    out_re[b, k] = er + tr
+                    out_im[b, k] = ei + ti
+                    out_re[b, hk] = er - tr
+                    out_im[b, hk] = ti - ei
+        return batch
+
+    return stdlib_rfft_radix2_f32
+
+
+@lru_cache(maxsize=1)
+def get_irfft_radix2_f32() -> Any:
+    @verified
+    def stdlib_irfft_radix2_f32(
+        re: Slice2D[f32],
+        im: Slice2D[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        log2_h: i64,
+        work_re: MutSlice2D[f32],
+        work_im: MutSlice2D[f32],
+        out: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(re) >= 1)
+        requires(rows(re) <= 1000000)
+        requires(cols(re) >= 9)
+        requires(cols(re) <= 2049)
+        requires(rows(im) == rows(re))
+        requires(cols(im) == cols(re))
+        requires(rows(work_re) == rows(re))
+        requires(cols(work_re) == cols(re) - 1)
+        requires(rows(work_im) == rows(re))
+        requires(cols(work_im) == cols(re) - 1)
+        requires(rows(out) == rows(re))
+        requires(cols(out) >= 16)
+        requires(cols(out) <= 4096)
+        requires(len(cos_tw) == cols(out))
+        requires(len(sin_tw) == cols(out))
+        requires(log2_h >= 3)
+        requires(log2_h <= 11)
+        requires(finite(re))
+        requires(finite(im))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        ensures(result >= 1)
+        batch: i64 = rows(re)
+        h: i64 = cols(re) - 1
+        n: i64 = cols(out)
+        inv_h: f32 = f32(1.0 / f64(h))
+        half_f: f32 = f32(0.5)
+        brev: LocalArray[i32, 2048] = local_array(i32, 2048)
+        shift: i64 = 11 - log2_h
+        for k in range(0, h):
+            r: i64 = bitrev(k, 11) >> shift
+            if r < 0:
+                r = 0
+            if r >= h:
+                r = h - 1
+            brev[k] = i32(r)
+        n_quads: i64 = h >> 2
+        for b in prange(0, batch):
+            # Pack (H+1)-bin Hermitian spectrum into H-point complex Z in bit-reversed order
+            x0r: f32 = re[b, 0]
+            xhr: f32 = re[b, h]
+            work_re[b, 0] = half_f * (x0r + xhr)
+            work_im[b, 0] = half_f * (x0r - xhr)
+            for k in range(1, h):
+                hk: i64 = h - k
+                twk: i64 = h + k
+                rev_k: i64 = i64(brev[k])
+                if rev_k >= 0 and rev_k < h and hk >= 1 and hk < h and twk < n:
+                    xkr: f32 = re[b, k]
+                    xki: f32 = im[b, k]
+                    xhkr: f32 = re[b, hk]
+                    xhki: f32 = im[b, hk]
+                    er: f32 = half_f * (xkr + xhkr)
+                    ei: f32 = half_f * (xki - xhki)
+                    dr: f32 = half_f * (xkr - xhkr)
+                    di: f32 = half_f * (xki + xhki)
+                    ck: f32 = cos_tw[twk]
+                    sk: f32 = sin_tw[twk]
+                    # O = W_N^{-k} * D = (c + i*s) * (dr + i*di)
+                    or_: f32 = ck * dr - sk * di
+                    oi: f32 = ck * di + sk * dr
+                    # Z = E + i * O = (er - oi) + i*(ei + or_)
+                    work_re[b, rev_k] = er - oi
+                    work_im[b, rev_k] = ei + or_
+            # Inverse Radix-4 Stage 0 & Stage 1
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < h:
+                    w0r: f32 = work_re[b, base0]
+                    w0i: f32 = work_im[b, base0]
+                    w1r: f32 = work_re[b, base0 + 1]
+                    w1i: f32 = work_im[b, base0 + 1]
+                    w2r: f32 = work_re[b, base0 + 2]
+                    w2i: f32 = work_im[b, base0 + 2]
+                    w3r: f32 = work_re[b, base0 + 3]
+                    w3i: f32 = work_im[b, base0 + 3]
+                    t0r: f32 = w0r + w1r
+                    t0i: f32 = w0i + w1i
+                    t1r: f32 = w0r - w1r
+                    t1i: f32 = w0i - w1i
+                    t2r: f32 = w2r + w3r
+                    t2i: f32 = w2i + w3i
+                    t3r: f32 = w2r - w3r
+                    t3i: f32 = w2i - w3i
+                    work_re[b, base0] = t0r + t2r
+                    work_im[b, base0] = t0i + t2i
+                    work_re[b, base0 + 2] = t0r - t2r
+                    work_im[b, base0 + 2] = t0i - t2i
+                    work_re[b, base0 + 1] = t1r - t3i
+                    work_im[b, base0 + 1] = t1i + t3r
+                    work_re[b, base0 + 3] = t1r + t3i
+                    work_im[b, base0 + 3] = t1i - t3r
+            for s in range(2, log2_h):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = h >> (s + 1)
+                if half + half <= h and half + half <= n:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[b, base_hi + j]
+                                bi: f32 = work_im[b, base_hi + j]
+                                vr: f32 = br * c - bi * sn
+                                vi: f32 = bi * c + br * sn
+                                ar: f32 = work_re[b, base + j]
+                                ai: f32 = work_im[b, base + j]
+                                work_re[b, base + j] = ar + vr
+                                work_im[b, base + j] = ai + vi
+                                work_re[b, base_hi + j] = ar - vr
+                                work_im[b, base_hi + j] = ai - vi
+            for k in range(0, h):
+                idx2: i64 = k * 2
+                if idx2 + 1 < n:
+                    out[b, idx2] = work_re[b, k] * inv_h
+                    out[b, idx2 + 1] = work_im[b, k] * inv_h
+        return batch
+
+    return stdlib_irfft_radix2_f32
+
+
+@lru_cache(maxsize=1)
+def get_rfft_bluestein_f32() -> Any:
+    @verified
+    def stdlib_rfft_bluestein_f32(
+        x: Slice2D[f32],
+        chirp_re: Slice[f32],
+        chirp_im: Slice[f32],
+        b_fft_re: Slice[f32],
+        b_fft_im: Slice[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        unpack_cos: Slice[f32],
+        unpack_sin: Slice[f32],
+        is_even: i64,
+        log2_m: i64,
+        work_re: MutSlice2D[f32],
+        work_im: MutSlice2D[f32],
+        out_re: MutSlice2D[f32],
+        out_im: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(x) >= 1)
+        requires(rows(x) <= 1000000)
+        requires(cols(x) >= 16)
+        requires(cols(x) <= 4096)
+        requires(len(chirp_re) >= 8)
+        requires(len(chirp_re) <= 4096)
+        requires(len(chirp_im) == len(chirp_re))
+        requires(len(b_fft_re) >= 16)
+        requires(len(b_fft_re) <= 8192)
+        requires(len(b_fft_im) == len(b_fft_re))
+        requires(len(cos_tw) == len(b_fft_re))
+        requires(len(sin_tw) == len(b_fft_re))
+        requires(len(unpack_cos) == cols(out_re))
+        requires(len(unpack_sin) == cols(out_re))
+        requires(rows(work_re) == rows(x))
+        requires(cols(work_re) == len(b_fft_re))
+        requires(rows(work_im) == rows(x))
+        requires(cols(work_im) == len(b_fft_re))
+        requires(rows(out_re) == rows(x))
+        requires(cols(out_re) >= 9)
+        requires(cols(out_re) <= 2049)
+        requires(rows(out_im) == rows(x))
+        requires(cols(out_im) == cols(out_re))
+        requires(log2_m >= 4)
+        requires(log2_m <= 13)
+        requires(finite(x))
+        requires(finite(chirp_re))
+        requires(finite(chirp_im))
+        requires(finite(b_fft_re))
+        requires(finite(b_fft_im))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        requires(finite(unpack_cos))
+        requires(finite(unpack_sin))
+        ensures(result >= 1)
+        batch: i64 = rows(x)
+        n: i64 = cols(x)
+        core_len: i64 = len(chirp_re)
+        m_len: i64 = len(b_fft_re)
+        n_bins: i64 = cols(out_re)
+        brev: LocalArray[i32, 8192] = local_array(i32, 8192)
+        shift: i64 = 13 - log2_m
+        for k in range(0, m_len):
+            r: i64 = bitrev(k, 13) >> shift
+            if r < 0:
+                r = 0
+            if r >= m_len:
+                r = m_len - 1
+            brev[k] = i32(r)
+        n_quads: i64 = m_len >> 2
+        half_f: f32 = f32(0.5)
+        for b in prange(0, batch):
+            # 1. Bit-reversed chirp-multiplied load into work_re/work_im[b, 0..M]
+            for k in range(0, m_len):
+                rev: i64 = i64(brev[k])
+                if rev >= 0 and rev < m_len:
+                    if k < core_len:
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        if is_even != 0:
+                            idx2: i64 = k * 2
+                            if idx2 + 1 < n:
+                                xr: f32 = x[b, idx2]
+                                xi: f32 = x[b, idx2 + 1]
+                                work_re[b, rev] = xr * cr - xi * ci
+                                work_im[b, rev] = xr * ci + xi * cr
+                            else:
+                                work_re[b, rev] = f32(0.0)
+                                work_im[b, rev] = f32(0.0)
+                        else:
+                            if k < n:
+                                xv: f32 = x[b, k]
+                                work_re[b, rev] = xv * cr
+                                work_im[b, rev] = xv * ci
+                            else:
+                                work_re[b, rev] = f32(0.0)
+                                work_im[b, rev] = f32(0.0)
+                    else:
+                        work_re[b, rev] = f32(0.0)
+                        work_im[b, rev] = f32(0.0)
+            # 2. Forward M-point Radix-2 FFT (Radix-4 Stage 0+1 + Stages 2..log2_m)
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < m_len:
+                    w0r: f32 = work_re[b, base0]
+                    w0i: f32 = work_im[b, base0]
+                    w1r: f32 = work_re[b, base0 + 1]
+                    w1i: f32 = work_im[b, base0 + 1]
+                    w2r: f32 = work_re[b, base0 + 2]
+                    w2i: f32 = work_im[b, base0 + 2]
+                    w3r: f32 = work_re[b, base0 + 3]
+                    w3i: f32 = work_im[b, base0 + 3]
+                    t0r: f32 = w0r + w1r
+                    t0i: f32 = w0i + w1i
+                    t1r: f32 = w0r - w1r
+                    t1i: f32 = w0i - w1i
+                    t2r: f32 = w2r + w3r
+                    t2i: f32 = w2i + w3i
+                    t3r: f32 = w2r - w3r
+                    t3i: f32 = w2i - w3i
+                    work_re[b, base0] = t0r + t2r
+                    work_im[b, base0] = t0i + t2i
+                    work_re[b, base0 + 2] = t0r - t2r
+                    work_im[b, base0 + 2] = t0i - t2i
+                    work_re[b, base0 + 1] = t1r + t3i
+                    work_im[b, base0 + 1] = t1i - t3r
+                    work_re[b, base0 + 3] = t1r - t3i
+                    work_im[b, base0 + 3] = t1i + t3r
+            for s in range(2, log2_m):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = m_len >> (s + 1)
+                if half + half <= m_len:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= m_len and base_hi >= 0 and base_hi + half <= m_len:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[b, base_hi + j]
+                                bi: f32 = work_im[b, base_hi + j]
+                                vr: f32 = br * c + bi * sn
+                                vi: f32 = bi * c - br * sn
+                                ar: f32 = work_re[b, base + j]
+                                ai: f32 = work_im[b, base + j]
+                                work_re[b, base + j] = ar + vr
+                                work_im[b, base + j] = ai + vi
+                                work_re[b, base_hi + j] = ar - vr
+                                work_im[b, base_hi + j] = ai - vi
+            # 3. Fused pointwise multiply by B_fft (1/M baked in) + in-place bit-reversal swap
+            for k in range(0, m_len):
+                rev2: i64 = i64(brev[k])
+                if rev2 >= 0 and rev2 < m_len:
+                    if rev2 > k:
+                        ar1: f32 = work_re[b, k]
+                        ai1: f32 = work_im[b, k]
+                        br1: f32 = b_fft_re[k]
+                        bi1: f32 = b_fft_im[k]
+                        pr1: f32 = ar1 * br1 - ai1 * bi1
+                        pi1: f32 = ar1 * bi1 + ai1 * br1
+                        ar2: f32 = work_re[b, rev2]
+                        ai2: f32 = work_im[b, rev2]
+                        br2: f32 = b_fft_re[rev2]
+                        bi2: f32 = b_fft_im[rev2]
+                        pr2: f32 = ar2 * br2 - ai2 * bi2
+                        pi2: f32 = ar2 * bi2 + ai2 * br2
+                        work_re[b, k] = pr2
+                        work_im[b, k] = pi2
+                        work_re[b, rev2] = pr1
+                        work_im[b, rev2] = pi1
+                    elif rev2 == k:
+                        ar3: f32 = work_re[b, k]
+                        ai3: f32 = work_im[b, k]
+                        br3: f32 = b_fft_re[k]
+                        bi3: f32 = b_fft_im[k]
+                        work_re[b, k] = ar3 * br3 - ai3 * bi3
+                        work_im[b, k] = ar3 * bi3 + ai3 * br3
+            # 4. Inverse M-point Radix-2 FFT (unscaled, 1/M already in B_fft)
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < m_len:
+                    w0r: f32 = work_re[b, base0]
+                    w0i: f32 = work_im[b, base0]
+                    w1r: f32 = work_re[b, base0 + 1]
+                    w1i: f32 = work_im[b, base0 + 1]
+                    w2r: f32 = work_re[b, base0 + 2]
+                    w2i: f32 = work_im[b, base0 + 2]
+                    w3r: f32 = work_re[b, base0 + 3]
+                    w3i: f32 = work_im[b, base0 + 3]
+                    t0r: f32 = w0r + w1r
+                    t0i: f32 = w0i + w1i
+                    t1r: f32 = w0r - w1r
+                    t1i: f32 = w0i - w1i
+                    t2r: f32 = w2r + w3r
+                    t2i: f32 = w2i + w3i
+                    t3r: f32 = w2r - w3r
+                    t3i: f32 = w2i - w3i
+                    work_re[b, base0] = t0r + t2r
+                    work_im[b, base0] = t0i + t2i
+                    work_re[b, base0 + 2] = t0r - t2r
+                    work_im[b, base0 + 2] = t0i - t2i
+                    work_re[b, base0 + 1] = t1r - t3i
+                    work_im[b, base0 + 1] = t1i + t3r
+                    work_re[b, base0 + 3] = t1r + t3i
+                    work_im[b, base0 + 3] = t1i - t3r
+            for s in range(2, log2_m):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = m_len >> (s + 1)
+                if half + half <= m_len:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= m_len and base_hi >= 0 and base_hi + half <= m_len:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[b, base_hi + j]
+                                bi: f32 = work_im[b, base_hi + j]
+                                vr: f32 = br * c - bi * sn
+                                vi: f32 = bi * c + br * sn
+                                ar: f32 = work_re[b, base + j]
+                                ai: f32 = work_im[b, base + j]
+                                work_re[b, base + j] = ar + vr
+                                work_im[b, base + j] = ai + vi
+                                work_re[b, base_hi + j] = ar - vr
+                                work_im[b, base_hi + j] = ai - vi
+            # 5. Chirp demodulation (+ half-size real unpack when is_even != 0)
+            if is_even != 0:
+                for k in range(0, core_len):
+                    if k < m_len:
+                        vr: f32 = work_re[b, k]
+                        vi: f32 = work_im[b, k]
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        work_re[b, k] = vr * cr - vi * ci
+                        work_im[b, k] = vr * ci + vi * cr
+                z0r: f32 = work_re[b, 0]
+                z0i: f32 = work_im[b, 0]
+                out_re[b, 0] = z0r + z0i
+                out_im[b, 0] = f32(0.0)
+                if core_len < n_bins:
+                    out_re[b, core_len] = z0r - z0i
+                    out_im[b, core_len] = f32(0.0)
+                half_c: i64 = core_len >> 1
+                for k in range(1, half_c + 1):
+                    hk: i64 = core_len - k
+                    if k < n_bins and hk >= 1 and hk < core_len and hk < n_bins and k < m_len and hk < m_len:
+                        zkr: f32 = work_re[b, k]
+                        zki: f32 = work_im[b, k]
+                        zhr: f32 = work_re[b, hk]
+                        zhi: f32 = work_im[b, hk]
+                        er: f32 = half_f * (zkr + zhr)
+                        ei: f32 = half_f * (zki - zhi)
+                        or_: f32 = half_f * (zki + zhi)
+                        oi: f32 = half_f * (zhr - zkr)
+                        ck: f32 = unpack_cos[k]
+                        sk: f32 = unpack_sin[k]
+                        tr: f32 = ck * or_ + sk * oi
+                        ti: f32 = ck * oi - sk * or_
+                        out_re[b, k] = er + tr
+                        out_im[b, k] = ei + ti
+                        out_re[b, hk] = er - tr
+                        out_im[b, hk] = ti - ei
+            else:
+                for k in range(0, n_bins):
+                    if k < core_len and k < m_len:
+                        vr: f32 = work_re[b, k]
+                        vi: f32 = work_im[b, k]
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        out_re[b, k] = vr * cr - vi * ci
+                        out_im[b, k] = vr * ci + vi * cr
+        return batch
+
+    return stdlib_rfft_bluestein_f32
+
+
+@lru_cache(maxsize=1)
+def get_irfft_bluestein_f32() -> Any:
+    @verified
+    def stdlib_irfft_bluestein_f32(
+        re: Slice2D[f32],
+        im: Slice2D[f32],
+        chirp_re: Slice[f32],
+        chirp_im: Slice[f32],
+        b_fft_re: Slice[f32],
+        b_fft_im: Slice[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        unpack_cos: Slice[f32],
+        unpack_sin: Slice[f32],
+        is_even: i64,
+        log2_m: i64,
+        work_re: MutSlice2D[f32],
+        work_im: MutSlice2D[f32],
+        out: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(re) >= 1)
+        requires(rows(re) <= 1000000)
+        requires(cols(re) >= 9)
+        requires(cols(re) <= 2049)
+        requires(rows(im) == rows(re))
+        requires(cols(im) == cols(re))
+        requires(len(chirp_re) >= 8)
+        requires(len(chirp_re) <= 4096)
+        requires(len(chirp_im) == len(chirp_re))
+        requires(len(b_fft_re) >= 16)
+        requires(len(b_fft_re) <= 8192)
+        requires(len(b_fft_im) == len(b_fft_re))
+        requires(len(cos_tw) == len(b_fft_re))
+        requires(len(sin_tw) == len(b_fft_re))
+        requires(len(unpack_cos) == cols(re))
+        requires(len(unpack_sin) == cols(re))
+        requires(rows(work_re) == rows(re))
+        requires(cols(work_re) == len(b_fft_re))
+        requires(rows(work_im) == rows(re))
+        requires(cols(work_im) == len(b_fft_re))
+        requires(rows(out) == rows(re))
+        requires(cols(out) >= 16)
+        requires(cols(out) <= 4096)
+        requires(log2_m >= 4)
+        requires(log2_m <= 13)
+        requires(finite(re))
+        requires(finite(im))
+        requires(finite(chirp_re))
+        requires(finite(chirp_im))
+        requires(finite(b_fft_re))
+        requires(finite(b_fft_im))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        requires(finite(unpack_cos))
+        requires(finite(unpack_sin))
+        ensures(result >= 1)
+        batch: i64 = rows(re)
+        n_bins: i64 = cols(re)
+        n: i64 = cols(out)
+        core_len: i64 = len(chirp_re)
+        m_len: i64 = len(b_fft_re)
+        brev: LocalArray[i32, 8192] = local_array(i32, 8192)
+        shift: i64 = 13 - log2_m
+        for k in range(0, m_len):
+            r: i64 = bitrev(k, 13) >> shift
+            if r < 0:
+                r = 0
+            if r >= m_len:
+                r = m_len - 1
+            brev[k] = i32(r)
+        n_quads: i64 = m_len >> 2
+        half_f: f32 = f32(0.5)
+        for b in prange(0, batch):
+            # 1. Load conjugate input spectrum (half-size packed if even, Hermitian expanded if odd)
+            #    multiplied by chirp in bit-reversed order into work_re/work_im[b, 0..M]
+            for k in range(0, m_len):
+                rev: i64 = i64(brev[k])
+                if rev >= 0 and rev < m_len:
+                    if k < core_len:
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        zr: f32 = f32(0.0)
+                        zi: f32 = f32(0.0)
+                        if is_even != 0:
+                            if k == 0:
+                                x0r: f32 = re[b, 0]
+                                xhr: f32 = f32(0.0)
+                                if core_len < n_bins:
+                                    xhr = re[b, core_len]
+                                zr = half_f * (x0r + xhr)
+                                # conj(Z[0]) has negated imag part
+                                zi = -half_f * (x0r - xhr)
+                            else:
+                                hk: i64 = core_len - k
+                                if k < n_bins and hk >= 1 and hk < n_bins:
+                                    xkr: f32 = re[b, k]
+                                    xki: f32 = im[b, k]
+                                    xhkr: f32 = re[b, hk]
+                                    xhki: f32 = im[b, hk]
+                                    er: f32 = half_f * (xkr + xhkr)
+                                    ei: f32 = half_f * (xki - xhki)
+                                    dr: f32 = half_f * (xkr - xhkr)
+                                    di: f32 = half_f * (xki + xhki)
+                                    ck: f32 = unpack_cos[k]
+                                    sk: f32 = unpack_sin[k]
+                                    or_: f32 = ck * dr - sk * di
+                                    oi: f32 = ck * di + sk * dr
+                                    # Z = (er - oi) + i*(ei + or_), pass conj(Z) to forward Bluestein
+                                    zr = er - oi
+                                    zi = -(ei + or_)
+                        else:
+                            if k == 0:
+                                zr = re[b, 0]
+                                zi = f32(0.0)
+                            elif k < n_bins:
+                                zr = re[b, k]
+                                zi = -im[b, k]
+                            else:
+                                mk: i64 = n - k
+                                if mk >= 1 and mk < n_bins:
+                                    zr = re[b, mk]
+                                    zi = im[b, mk]
+                        work_re[b, rev] = zr * cr - zi * ci
+                        work_im[b, rev] = zr * ci + zi * cr
+                    else:
+                        work_re[b, rev] = f32(0.0)
+                        work_im[b, rev] = f32(0.0)
+            # 2. Forward M-point Radix-2 FFT
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < m_len:
+                    w0r: f32 = work_re[b, base0]
+                    w0i: f32 = work_im[b, base0]
+                    w1r: f32 = work_re[b, base0 + 1]
+                    w1i: f32 = work_im[b, base0 + 1]
+                    w2r: f32 = work_re[b, base0 + 2]
+                    w2i: f32 = work_im[b, base0 + 2]
+                    w3r: f32 = work_re[b, base0 + 3]
+                    w3i: f32 = work_im[b, base0 + 3]
+                    t0r: f32 = w0r + w1r
+                    t0i: f32 = w0i + w1i
+                    t1r: f32 = w0r - w1r
+                    t1i: f32 = w0i - w1i
+                    t2r: f32 = w2r + w3r
+                    t2i: f32 = w2i + w3i
+                    t3r: f32 = w2r - w3r
+                    t3i: f32 = w2i - w3i
+                    work_re[b, base0] = t0r + t2r
+                    work_im[b, base0] = t0i + t2i
+                    work_re[b, base0 + 2] = t0r - t2r
+                    work_im[b, base0 + 2] = t0i - t2i
+                    work_re[b, base0 + 1] = t1r + t3i
+                    work_im[b, base0 + 1] = t1i - t3r
+                    work_re[b, base0 + 3] = t1r - t3i
+                    work_im[b, base0 + 3] = t1i + t3r
+            for s in range(2, log2_m):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = m_len >> (s + 1)
+                if half + half <= m_len:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= m_len and base_hi >= 0 and base_hi + half <= m_len:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[b, base_hi + j]
+                                bi: f32 = work_im[b, base_hi + j]
+                                vr: f32 = br * c + bi * sn
+                                vi: f32 = bi * c - br * sn
+                                ar: f32 = work_re[b, base + j]
+                                ai: f32 = work_im[b, base + j]
+                                work_re[b, base + j] = ar + vr
+                                work_im[b, base + j] = ai + vi
+                                work_re[b, base_hi + j] = ar - vr
+                                work_im[b, base_hi + j] = ai - vi
+            # 3. Pointwise multiply by B_fft (1/(M*core_len) baked in) + bit-reversal swap
+            for k in range(0, m_len):
+                rev2: i64 = i64(brev[k])
+                if rev2 >= 0 and rev2 < m_len:
+                    if rev2 > k:
+                        ar1: f32 = work_re[b, k]
+                        ai1: f32 = work_im[b, k]
+                        br1: f32 = b_fft_re[k]
+                        bi1: f32 = b_fft_im[k]
+                        pr1: f32 = ar1 * br1 - ai1 * bi1
+                        pi1: f32 = ar1 * bi1 + ai1 * br1
+                        ar2: f32 = work_re[b, rev2]
+                        ai2: f32 = work_im[b, rev2]
+                        br2: f32 = b_fft_re[rev2]
+                        bi2: f32 = b_fft_im[rev2]
+                        pr2: f32 = ar2 * br2 - ai2 * bi2
+                        pi2: f32 = ar2 * bi2 + ai2 * br2
+                        work_re[b, k] = pr2
+                        work_im[b, k] = pi2
+                        work_re[b, rev2] = pr1
+                        work_im[b, rev2] = pi1
+                    elif rev2 == k:
+                        ar3: f32 = work_re[b, k]
+                        ai3: f32 = work_im[b, k]
+                        br3: f32 = b_fft_re[k]
+                        bi3: f32 = b_fft_im[k]
+                        work_re[b, k] = ar3 * br3 - ai3 * bi3
+                        work_im[b, k] = ar3 * bi3 + ai3 * br3
+            # 4. Inverse M-point Radix-2 FFT
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < m_len:
+                    w0r: f32 = work_re[b, base0]
+                    w0i: f32 = work_im[b, base0]
+                    w1r: f32 = work_re[b, base0 + 1]
+                    w1i: f32 = work_im[b, base0 + 1]
+                    w2r: f32 = work_re[b, base0 + 2]
+                    w2i: f32 = work_im[b, base0 + 2]
+                    w3r: f32 = work_re[b, base0 + 3]
+                    w3i: f32 = work_im[b, base0 + 3]
+                    t0r: f32 = w0r + w1r
+                    t0i: f32 = w0i + w1i
+                    t1r: f32 = w0r - w1r
+                    t1i: f32 = w0i - w1i
+                    t2r: f32 = w2r + w3r
+                    t2i: f32 = w2i + w3i
+                    t3r: f32 = w2r - w3r
+                    t3i: f32 = w2i - w3i
+                    work_re[b, base0] = t0r + t2r
+                    work_im[b, base0] = t0i + t2i
+                    work_re[b, base0 + 2] = t0r - t2r
+                    work_im[b, base0 + 2] = t0i - t2i
+                    work_re[b, base0 + 1] = t1r - t3i
+                    work_im[b, base0 + 1] = t1i + t3r
+                    work_re[b, base0 + 3] = t1r + t3i
+                    work_im[b, base0 + 3] = t1i - t3r
+            for s in range(2, log2_m):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = m_len >> (s + 1)
+                if half + half <= m_len:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= m_len and base_hi >= 0 and base_hi + half <= m_len:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[b, base_hi + j]
+                                bi: f32 = work_im[b, base_hi + j]
+                                vr: f32 = br * c - bi * sn
+                                vi: f32 = bi * c + br * sn
+                                ar: f32 = work_re[b, base + j]
+                                ai: f32 = work_im[b, base + j]
+                                work_re[b, base + j] = ar + vr
+                                work_im[b, base + j] = ai + vi
+                                work_re[b, base_hi + j] = ar - vr
+                                work_im[b, base_hi + j] = ai - vi
+            # 5. Chirp demodulation & write real output (conjugating when even)
+            if is_even != 0:
+                for k in range(0, core_len):
+                    idx2: i64 = k * 2
+                    if k < m_len and idx2 + 1 < n:
+                        vr: f32 = work_re[b, k]
+                        vi: f32 = work_im[b, k]
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        out[b, idx2] = vr * cr - vi * ci
+                        out[b, idx2 + 1] = -(vr * ci + vi * cr)
+            else:
+                for k in range(0, core_len):
+                    if k < m_len and k < n:
+                        vr: f32 = work_re[b, k]
+                        vi: f32 = work_im[b, k]
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        out[b, k] = vr * cr - vi * ci
+        return batch
+
+    return stdlib_irfft_bluestein_f32
+
+
+@lru_cache(maxsize=1)
+def get_stft_radix2_f32() -> Any:
+    @verified
+    def stdlib_stft_radix2_f32(
+        samples: Slice[f32],
+        window: Slice[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        hop_length: i64,
+        pad: i64,
+        log2_h: i64,
+        out_re: MutSlice2D[f32],
+        out_im: MutSlice2D[f32],
+    ) -> i64:
+        requires(len(samples) >= 1)
+        requires(len(samples) <= 50000000)
+        requires(len(window) >= 16)
+        requires(len(window) <= 4096)
+        requires(len(cos_tw) == len(window))
+        requires(len(sin_tw) == len(window))
+        requires(hop_length >= 1)
+        requires(hop_length <= 65536)
+        requires(pad >= 0)
+        requires(pad <= 4096)
+        requires(log2_h >= 3)
+        requires(log2_h <= 11)
+        requires(rows(out_re) >= 1)
+        requires(rows(out_re) <= 1000000)
+        requires(cols(out_re) >= 9)
+        requires(cols(out_re) <= 2049)
+        requires(rows(out_im) == rows(out_re))
+        requires(cols(out_im) == cols(out_re))
+        requires(finite(samples))
+        requires(finite(window))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        ensures(result >= 1)
+        n_sig: i64 = len(samples)
+        n_fft: i64 = len(window)
+        h: i64 = cols(out_re) - 1
+        n_frames: i64 = rows(out_re)
+        brev: LocalArray[i32, 2048] = local_array(i32, 2048)
+        shift: i64 = 11 - log2_h
+        for k in range(0, h):
+            r: i64 = bitrev(k, 11) >> shift
+            if r < 0:
+                r = 0
+            if r >= h:
+                r = h - 1
+            brev[k] = i32(r)
+        n_quads: i64 = h >> 2
+        half_h: i64 = h >> 1
+        half_f: f32 = f32(0.5)
+        for f in prange(0, n_frames):
+            f_start: i64 = f * hop_length - pad
+            done_load: i64 = 0
+            if f_start >= 0:
+                if f_start + n_fft <= n_sig:
+                    # Interior frame fast path: zero reflect-padding branches!
+                    for q in range(0, n_quads):
+                        base0: i64 = q * 4
+                        if base0 + 3 < h:
+                            j0: i64 = i64(brev[base0]) * 2
+                            j1: i64 = i64(brev[base0 + 1]) * 2
+                            j2: i64 = i64(brev[base0 + 2]) * 2
+                            j3: i64 = i64(brev[base0 + 3]) * 2
+                            if j0 < 0:
+                                j0 = 0
+                            if j0 + 1 >= n_fft:
+                                j0 = 0
+                            if j1 < 0:
+                                j1 = 0
+                            if j1 + 1 >= n_fft:
+                                j1 = 0
+                            if j2 < 0:
+                                j2 = 0
+                            if j2 + 1 >= n_fft:
+                                j2 = 0
+                            if j3 < 0:
+                                j3 = 0
+                            if j3 + 1 >= n_fft:
+                                j3 = 0
+                            x0r: f32 = samples[f_start + j0] * window[j0]
+                            x0i: f32 = samples[f_start + j0 + 1] * window[j0 + 1]
+                            x1r: f32 = samples[f_start + j1] * window[j1]
+                            x1i: f32 = samples[f_start + j1 + 1] * window[j1 + 1]
+                            x2r: f32 = samples[f_start + j2] * window[j2]
+                            x2i: f32 = samples[f_start + j2 + 1] * window[j2 + 1]
+                            x3r: f32 = samples[f_start + j3] * window[j3]
+                            x3i: f32 = samples[f_start + j3 + 1] * window[j3 + 1]
+                            t0r: f32 = x0r + x1r
+                            t0i: f32 = x0i + x1i
+                            t1r: f32 = x0r - x1r
+                            t1i: f32 = x0i - x1i
+                            t2r: f32 = x2r + x3r
+                            t2i: f32 = x2i + x3i
+                            t3r: f32 = x2r - x3r
+                            t3i: f32 = x2i - x3i
+                            out_re[f, base0] = t0r + t2r
+                            out_im[f, base0] = t0i + t2i
+                            out_re[f, base0 + 2] = t0r - t2r
+                            out_im[f, base0 + 2] = t0i - t2i
+                            out_re[f, base0 + 1] = t1r + t3i
+                            out_im[f, base0 + 1] = t1i - t3r
+                            out_re[f, base0 + 3] = t1r - t3i
+                            out_im[f, base0 + 3] = t1i + t3r
+                    done_load = 1
+            if done_load == 0:
+                # Boundary frame: fused virtual reflect-padding + window + bit-reversed pack
+                for k in range(0, h):
+                    rev: i64 = i64(brev[k])
+                    if rev >= 0 and rev < h:
+                        j_e: i64 = k * 2
+                        j_o: i64 = j_e + 1
+                        if j_o < n_fft:
+                            se: i64 = f_start + j_e
+                            if n_sig <= 1:
+                                se = 0
+                            elif se < 0 or se >= n_sig:
+                                per_e: i64 = 2 * (n_sig - 1)
+                                re_m: i64 = se % per_e
+                                if re_m < 0:
+                                    re_m = re_m + per_e
+                                if re_m >= n_sig:
+                                    re_m = per_e - re_m
+                                se = re_m
+                            if se < 0:
+                                se = 0
+                            if se >= n_sig:
+                                se = n_sig - 1
+                            so: i64 = f_start + j_o
+                            if n_sig <= 1:
+                                so = 0
+                            elif so < 0 or so >= n_sig:
+                                per_o: i64 = 2 * (n_sig - 1)
+                                ro_m: i64 = so % per_o
+                                if ro_m < 0:
+                                    ro_m = ro_m + per_o
+                                if ro_m >= n_sig:
+                                    ro_m = per_o - ro_m
+                                so = ro_m
+                            if so < 0:
+                                so = 0
+                            if so >= n_sig:
+                                so = n_sig - 1
+                            out_re[f, rev] = samples[se] * window[j_e]
+                            out_im[f, rev] = samples[so] * window[j_o]
+                for q in range(0, n_quads):
+                    base0: i64 = q * 4
+                    if base0 + 3 < h:
+                        w0r: f32 = out_re[f, base0]
+                        w0i: f32 = out_im[f, base0]
+                        w1r: f32 = out_re[f, base0 + 1]
+                        w1i: f32 = out_im[f, base0 + 1]
+                        w2r: f32 = out_re[f, base0 + 2]
+                        w2i: f32 = out_im[f, base0 + 2]
+                        w3r: f32 = out_re[f, base0 + 3]
+                        w3i: f32 = out_im[f, base0 + 3]
+                        t0r: f32 = w0r + w1r
+                        t0i: f32 = w0i + w1i
+                        t1r: f32 = w0r - w1r
+                        t1i: f32 = w0i - w1i
+                        t2r: f32 = w2r + w3r
+                        t2i: f32 = w2i + w3i
+                        t3r: f32 = w2r - w3r
+                        t3i: f32 = w2i - w3i
+                        out_re[f, base0] = t0r + t2r
+                        out_im[f, base0] = t0i + t2i
+                        out_re[f, base0 + 2] = t0r - t2r
+                        out_im[f, base0 + 2] = t0i - t2i
+                        out_re[f, base0 + 1] = t1r + t3i
+                        out_im[f, base0 + 1] = t1i - t3r
+                        out_re[f, base0 + 3] = t1r - t3i
+                        out_im[f, base0 + 3] = t1i + t3r
+            for s in range(2, log2_h):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = h >> (s + 1)
+                if half + half <= h and half + half <= n_fft:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = out_re[f, base_hi + j]
+                                bi: f32 = out_im[f, base_hi + j]
+                                vr: f32 = br * c + bi * sn
+                                vi: f32 = bi * c - br * sn
+                                ar: f32 = out_re[f, base + j]
+                                ai: f32 = out_im[f, base + j]
+                                out_re[f, base + j] = ar + vr
+                                out_im[f, base + j] = ai + vi
+                                out_re[f, base_hi + j] = ar - vr
+                                out_im[f, base_hi + j] = ai - vi
+            z0r: f32 = out_re[f, 0]
+            z0i: f32 = out_im[f, 0]
+            out_re[f, 0] = z0r + z0i
+            out_im[f, 0] = f32(0.0)
+            out_re[f, h] = z0r - z0i
+            out_im[f, h] = f32(0.0)
+            for k in range(1, half_h + 1):
+                hk: i64 = h - k
+                twk: i64 = h + k
+                if k < h and hk >= 1 and hk < h and twk < n_fft:
+                    zkr: f32 = out_re[f, k]
+                    zki: f32 = out_im[f, k]
+                    zhr: f32 = out_re[f, hk]
+                    zhi: f32 = out_im[f, hk]
+                    er: f32 = half_f * (zkr + zhr)
+                    ei: f32 = half_f * (zki - zhi)
+                    or_: f32 = half_f * (zki + zhi)
+                    oi: f32 = half_f * (zhr - zkr)
+                    ck: f32 = cos_tw[twk]
+                    sk: f32 = sin_tw[twk]
+                    tr: f32 = ck * or_ + sk * oi
+                    ti: f32 = ck * oi - sk * or_
+                    out_re[f, k] = er + tr
+                    out_im[f, k] = ei + ti
+                    out_re[f, hk] = er - tr
+                    out_im[f, hk] = ti - ei
+        return n_frames
+
+    return stdlib_stft_radix2_f32
+
+
+@lru_cache(maxsize=1)
+def get_stft_power_radix2_f32() -> Any:
+    @verified
+    def stdlib_stft_power_radix2_f32(
+        samples: Slice[f32],
+        window: Slice[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        hop_length: i64,
+        pad: i64,
+        log2_h: i64,
+        work_im: MutSlice2D[f32],
+        out_power: MutSlice2D[f32],
+    ) -> i64:
+        requires(len(samples) >= 1)
+        requires(len(samples) <= 50000000)
+        requires(len(window) >= 16)
+        requires(len(window) <= 4096)
+        requires(len(cos_tw) == len(window))
+        requires(len(sin_tw) == len(window))
+        requires(hop_length >= 1)
+        requires(hop_length <= 65536)
+        requires(pad >= 0)
+        requires(pad <= 4096)
+        requires(log2_h >= 3)
+        requires(log2_h <= 11)
+        requires(rows(out_power) >= 1)
+        requires(rows(out_power) <= 1000000)
+        requires(cols(out_power) >= 9)
+        requires(cols(out_power) <= 2049)
+        requires(rows(work_im) == rows(out_power))
+        requires(cols(work_im) == cols(out_power) - 1)
+        requires(finite(samples))
+        requires(finite(window))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        ensures(result >= 1)
+        n_sig: i64 = len(samples)
+        n_fft: i64 = len(window)
+        h: i64 = cols(out_power) - 1
+        n_frames: i64 = rows(out_power)
+        brev: LocalArray[i32, 2048] = local_array(i32, 2048)
+        shift: i64 = 11 - log2_h
+        for k in range(0, h):
+            r: i64 = bitrev(k, 11) >> shift
+            if r < 0:
+                r = 0
+            if r >= h:
+                r = h - 1
+            brev[k] = i32(r)
+        n_quads: i64 = h >> 2
+        half_h: i64 = h >> 1
+        half_f: f32 = f32(0.5)
+        for f in prange(0, n_frames):
+            f_start: i64 = f * hop_length - pad
+            done_load: i64 = 0
+            if f_start >= 0:
+                if f_start + n_fft <= n_sig:
+                    for q in range(0, n_quads):
+                        base0: i64 = q * 4
+                        if base0 + 3 < h:
+                            j0: i64 = i64(brev[base0]) * 2
+                            j1: i64 = i64(brev[base0 + 1]) * 2
+                            j2: i64 = i64(brev[base0 + 2]) * 2
+                            j3: i64 = i64(brev[base0 + 3]) * 2
+                            if j0 < 0:
+                                j0 = 0
+                            if j0 + 1 >= n_fft:
+                                j0 = 0
+                            if j1 < 0:
+                                j1 = 0
+                            if j1 + 1 >= n_fft:
+                                j1 = 0
+                            if j2 < 0:
+                                j2 = 0
+                            if j2 + 1 >= n_fft:
+                                j2 = 0
+                            if j3 < 0:
+                                j3 = 0
+                            if j3 + 1 >= n_fft:
+                                j3 = 0
+                            x0r: f32 = samples[f_start + j0] * window[j0]
+                            x0i: f32 = samples[f_start + j0 + 1] * window[j0 + 1]
+                            x1r: f32 = samples[f_start + j1] * window[j1]
+                            x1i: f32 = samples[f_start + j1 + 1] * window[j1 + 1]
+                            x2r: f32 = samples[f_start + j2] * window[j2]
+                            x2i: f32 = samples[f_start + j2 + 1] * window[j2 + 1]
+                            x3r: f32 = samples[f_start + j3] * window[j3]
+                            x3i: f32 = samples[f_start + j3 + 1] * window[j3 + 1]
+                            t0r: f32 = x0r + x1r
+                            t0i: f32 = x0i + x1i
+                            t1r: f32 = x0r - x1r
+                            t1i: f32 = x0i - x1i
+                            t2r: f32 = x2r + x3r
+                            t2i: f32 = x2i + x3i
+                            t3r: f32 = x2r - x3r
+                            t3i: f32 = x2i - x3i
+                            out_power[f, base0] = t0r + t2r
+                            work_im[f, base0] = t0i + t2i
+                            out_power[f, base0 + 2] = t0r - t2r
+                            work_im[f, base0 + 2] = t0i - t2i
+                            out_power[f, base0 + 1] = t1r + t3i
+                            work_im[f, base0 + 1] = t1i - t3r
+                            out_power[f, base0 + 3] = t1r - t3i
+                            work_im[f, base0 + 3] = t1i + t3r
+                    done_load = 1
+            if done_load == 0:
+                for k in range(0, h):
+                    rev: i64 = i64(brev[k])
+                    if rev >= 0 and rev < h:
+                        j_e: i64 = k * 2
+                        j_o: i64 = j_e + 1
+                        if j_o < n_fft:
+                            se: i64 = f_start + j_e
+                            if n_sig <= 1:
+                                se = 0
+                            elif se < 0 or se >= n_sig:
+                                per_e: i64 = 2 * (n_sig - 1)
+                                re_m: i64 = se % per_e
+                                if re_m < 0:
+                                    re_m = re_m + per_e
+                                if re_m >= n_sig:
+                                    re_m = per_e - re_m
+                                se = re_m
+                            if se < 0:
+                                se = 0
+                            if se >= n_sig:
+                                se = n_sig - 1
+                            so: i64 = f_start + j_o
+                            if n_sig <= 1:
+                                so = 0
+                            elif so < 0 or so >= n_sig:
+                                per_o: i64 = 2 * (n_sig - 1)
+                                ro_m: i64 = so % per_o
+                                if ro_m < 0:
+                                    ro_m = ro_m + per_o
+                                if ro_m >= n_sig:
+                                    ro_m = per_o - ro_m
+                                so = ro_m
+                            if so < 0:
+                                so = 0
+                            if so >= n_sig:
+                                so = n_sig - 1
+                            out_power[f, rev] = samples[se] * window[j_e]
+                            work_im[f, rev] = samples[so] * window[j_o]
+                for q in range(0, n_quads):
+                    base0: i64 = q * 4
+                    if base0 + 3 < h:
+                        w0r: f32 = out_power[f, base0]
+                        w0i: f32 = work_im[f, base0]
+                        w1r: f32 = out_power[f, base0 + 1]
+                        w1i: f32 = work_im[f, base0 + 1]
+                        w2r: f32 = out_power[f, base0 + 2]
+                        w2i: f32 = work_im[f, base0 + 2]
+                        w3r: f32 = out_power[f, base0 + 3]
+                        w3i: f32 = work_im[f, base0 + 3]
+                        t0r: f32 = w0r + w1r
+                        t0i: f32 = w0i + w1i
+                        t1r: f32 = w0r - w1r
+                        t1i: f32 = w0i - w1i
+                        t2r: f32 = w2r + w3r
+                        t2i: f32 = w2i + w3i
+                        t3r: f32 = w2r - w3r
+                        t3i: f32 = w2i - w3i
+                        out_power[f, base0] = t0r + t2r
+                        work_im[f, base0] = t0i + t2i
+                        out_power[f, base0 + 2] = t0r - t2r
+                        work_im[f, base0 + 2] = t0i - t2i
+                        out_power[f, base0 + 1] = t1r + t3i
+                        work_im[f, base0 + 1] = t1i - t3r
+                        out_power[f, base0 + 3] = t1r - t3i
+                        work_im[f, base0 + 3] = t1i + t3r
+            for s in range(2, log2_h):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = h >> (s + 1)
+                if half + half <= h and half + half <= n_fft:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= h and base_hi >= 0 and base_hi + half <= h:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = out_power[f, base_hi + j]
+                                bi: f32 = work_im[f, base_hi + j]
+                                vr: f32 = br * c + bi * sn
+                                vi: f32 = bi * c - br * sn
+                                ar: f32 = out_power[f, base + j]
+                                ai: f32 = work_im[f, base + j]
+                                out_power[f, base + j] = ar + vr
+                                work_im[f, base + j] = ai + vi
+                                out_power[f, base_hi + j] = ar - vr
+                                work_im[f, base_hi + j] = ai - vi
+            # Fused real-FFT unpack -> power = re^2 + im^2 in-place
+            z0r: f32 = out_power[f, 0]
+            z0i: f32 = work_im[f, 0]
+            dc: f32 = z0r + z0i
+            nyq: f32 = z0r - z0i
+            out_power[f, 0] = dc * dc
+            out_power[f, h] = nyq * nyq
+            for k in range(1, half_h + 1):
+                hk: i64 = h - k
+                twk: i64 = h + k
+                if k < h and hk >= 1 and hk < h and twk < n_fft:
+                    zkr: f32 = out_power[f, k]
+                    zki: f32 = work_im[f, k]
+                    zhr: f32 = out_power[f, hk]
+                    zhi: f32 = work_im[f, hk]
+                    er: f32 = half_f * (zkr + zhr)
+                    ei: f32 = half_f * (zki - zhi)
+                    or_: f32 = half_f * (zki + zhi)
+                    oi: f32 = half_f * (zhr - zkr)
+                    ck: f32 = cos_tw[twk]
+                    sk: f32 = sin_tw[twk]
+                    tr: f32 = ck * or_ + sk * oi
+                    ti: f32 = ck * oi - sk * or_
+                    rk1: f32 = er + tr
+                    ik1: f32 = ei + ti
+                    rk2: f32 = er - tr
+                    ik2: f32 = ti - ei
+                    out_power[f, k] = rk1 * rk1 + ik1 * ik1
+                    out_power[f, hk] = rk2 * rk2 + ik2 * ik2
+        return n_frames
+
+    return stdlib_stft_power_radix2_f32
+
+
+@lru_cache(maxsize=1)
+def get_stft_bluestein_f32() -> Any:
+    @verified
+    def stdlib_stft_bluestein_f32(
+        samples: Slice[f32],
+        window: Slice[f32],
+        chirp_re: Slice[f32],
+        chirp_im: Slice[f32],
+        b_fft_re: Slice[f32],
+        b_fft_im: Slice[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        unpack_cos: Slice[f32],
+        unpack_sin: Slice[f32],
+        hop_length: i64,
+        pad: i64,
+        frame_offset: i64,
+        is_even: i64,
+        log2_m: i64,
+        work_re: MutSlice2D[f32],
+        work_im: MutSlice2D[f32],
+        out_re: MutSlice2D[f32],
+        out_im: MutSlice2D[f32],
+    ) -> i64:
+        requires(len(samples) >= 1)
+        requires(len(samples) <= 50000000)
+        requires(len(window) >= 16)
+        requires(len(window) <= 4096)
+        requires(len(chirp_re) >= 8)
+        requires(len(chirp_re) <= 4096)
+        requires(len(chirp_im) == len(chirp_re))
+        requires(len(b_fft_re) >= 16)
+        requires(len(b_fft_re) <= 8192)
+        requires(len(b_fft_im) == len(b_fft_re))
+        requires(len(cos_tw) == len(b_fft_re))
+        requires(len(sin_tw) == len(b_fft_re))
+        requires(len(unpack_cos) == cols(out_re))
+        requires(len(unpack_sin) == cols(out_re))
+        requires(hop_length >= 1)
+        requires(hop_length <= 65536)
+        requires(pad >= 0)
+        requires(pad <= 4096)
+        requires(frame_offset >= 0)
+        requires(frame_offset <= 1000000)
+        requires(log2_m >= 4)
+        requires(log2_m <= 13)
+        requires(rows(out_re) >= 1)
+        requires(rows(out_re) <= 1000000)
+        requires(cols(out_re) >= 9)
+        requires(cols(out_re) <= 2049)
+        requires(rows(out_im) == rows(out_re))
+        requires(cols(out_im) == cols(out_re))
+        requires(rows(work_re) == rows(out_re))
+        requires(cols(work_re) == len(b_fft_re))
+        requires(rows(work_im) == rows(out_re))
+        requires(cols(work_im) == len(b_fft_re))
+        requires(finite(samples))
+        requires(finite(window))
+        requires(finite(chirp_re))
+        requires(finite(chirp_im))
+        requires(finite(b_fft_re))
+        requires(finite(b_fft_im))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        requires(finite(unpack_cos))
+        requires(finite(unpack_sin))
+        ensures(result >= 1)
+        n_sig: i64 = len(samples)
+        n_fft: i64 = len(window)
+        core_len: i64 = len(chirp_re)
+        m_len: i64 = len(b_fft_re)
+        n_frames: i64 = rows(out_re)
+        n_bins: i64 = cols(out_re)
+        brev: LocalArray[i32, 8192] = local_array(i32, 8192)
+        shift: i64 = 13 - log2_m
+        for k in range(0, m_len):
+            r: i64 = bitrev(k, 13) >> shift
+            if r < 0:
+                r = 0
+            if r >= m_len:
+                r = m_len - 1
+            brev[k] = i32(r)
+        n_quads: i64 = m_len >> 2
+        half_f: f32 = f32(0.5)
+        for f in prange(0, n_frames):
+            f_start: i64 = (frame_offset + f) * hop_length - pad
+            done_load: i64 = 0
+            if is_even != 0 and f_start >= 0 and f_start + n_fft <= n_sig:
+                # Interior even-N fast path: fuse bit-rev load + window + chirp + Radix-4 Stage 0+1
+                for q in range(0, n_quads):
+                    base0: i64 = q * 4
+                    if base0 + 3 < m_len:
+                        k0: i64 = i64(brev[base0])
+                        k1: i64 = i64(brev[base0 + 1])
+                        k2: i64 = i64(brev[base0 + 2])
+                        k3: i64 = i64(brev[base0 + 3])
+                        w0r: f32 = f32(0.0)
+                        w0i: f32 = f32(0.0)
+                        if k0 >= 0 and k0 < core_len:
+                            j0: i64 = k0 * 2
+                            if j0 + 1 < n_fft:
+                                xr0: f32 = samples[f_start + j0] * window[j0]
+                                xi0: f32 = samples[f_start + j0 + 1] * window[j0 + 1]
+                                cr0: f32 = chirp_re[k0]
+                                ci0: f32 = chirp_im[k0]
+                                w0r = xr0 * cr0 - xi0 * ci0
+                                w0i = xr0 * ci0 + xi0 * cr0
+                        w1r: f32 = f32(0.0)
+                        w1i: f32 = f32(0.0)
+                        if k1 >= 0 and k1 < core_len:
+                            j1: i64 = k1 * 2
+                            if j1 + 1 < n_fft:
+                                xr1: f32 = samples[f_start + j1] * window[j1]
+                                xi1: f32 = samples[f_start + j1 + 1] * window[j1 + 1]
+                                cr1: f32 = chirp_re[k1]
+                                ci1: f32 = chirp_im[k1]
+                                w1r = xr1 * cr1 - xi1 * ci1
+                                w1i = xr1 * ci1 + xi1 * cr1
+                        w2r: f32 = f32(0.0)
+                        w2i: f32 = f32(0.0)
+                        if k2 >= 0 and k2 < core_len:
+                            j2: i64 = k2 * 2
+                            if j2 + 1 < n_fft:
+                                xr2: f32 = samples[f_start + j2] * window[j2]
+                                xi2: f32 = samples[f_start + j2 + 1] * window[j2 + 1]
+                                cr2: f32 = chirp_re[k2]
+                                ci2: f32 = chirp_im[k2]
+                                w2r = xr2 * cr2 - xi2 * ci2
+                                w2i = xr2 * ci2 + xi2 * cr2
+                        w3r: f32 = f32(0.0)
+                        w3i: f32 = f32(0.0)
+                        if k3 >= 0 and k3 < core_len:
+                            j3: i64 = k3 * 2
+                            if j3 + 1 < n_fft:
+                                xr3: f32 = samples[f_start + j3] * window[j3]
+                                xi3: f32 = samples[f_start + j3 + 1] * window[j3 + 1]
+                                cr3: f32 = chirp_re[k3]
+                                ci3: f32 = chirp_im[k3]
+                                w3r = xr3 * cr3 - xi3 * ci3
+                                w3i = xr3 * ci3 + xi3 * cr3
+                        t0r: f32 = w0r + w1r
+                        t0i: f32 = w0i + w1i
+                        t1r: f32 = w0r - w1r
+                        t1i: f32 = w0i - w1i
+                        t2r: f32 = w2r + w3r
+                        t2i: f32 = w2i + w3i
+                        t3r: f32 = w2r - w3r
+                        t3i: f32 = w2i - w3i
+                        work_re[f, base0] = t0r + t2r
+                        work_im[f, base0] = t0i + t2i
+                        work_re[f, base0 + 2] = t0r - t2r
+                        work_im[f, base0 + 2] = t0i - t2i
+                        work_re[f, base0 + 1] = t1r + t3i
+                        work_im[f, base0 + 1] = t1i - t3r
+                        work_re[f, base0 + 3] = t1r - t3i
+                        work_im[f, base0 + 3] = t1i + t3r
+                done_load = 1
+            if done_load == 0:
+                if f_start >= 0 and f_start + n_fft <= n_sig:
+                    for k in range(0, m_len):
+                        rev: i64 = i64(brev[k])
+                        if rev >= 0 and rev < m_len:
+                            if k < core_len and k < n_fft:
+                                cr: f32 = chirp_re[k]
+                                ci: f32 = chirp_im[k]
+                                xv: f32 = samples[f_start + k] * window[k]
+                                work_re[f, rev] = xv * cr
+                                work_im[f, rev] = xv * ci
+                            else:
+                                work_re[f, rev] = f32(0.0)
+                                work_im[f, rev] = f32(0.0)
+                else:
+                    for k in range(0, m_len):
+                        rev: i64 = i64(brev[k])
+                        if rev >= 0 and rev < m_len:
+                            if k < core_len:
+                                cr: f32 = chirp_re[k]
+                                ci: f32 = chirp_im[k]
+                                if is_even != 0:
+                                    idx2: i64 = k * 2
+                                    if idx2 + 1 < n_fft:
+                                        se: i64 = f_start + idx2
+                                        if n_sig <= 1:
+                                            se = 0
+                                        elif se < 0 or se >= n_sig:
+                                            pe: i64 = 2 * (n_sig - 1)
+                                            rme: i64 = se % pe
+                                            if rme < 0:
+                                                rme = rme + pe
+                                            if rme >= n_sig:
+                                                rme = pe - rme
+                                            se = rme
+                                        if se < 0:
+                                            se = 0
+                                        if se >= n_sig:
+                                            se = n_sig - 1
+                                        so: i64 = f_start + idx2 + 1
+                                        if n_sig <= 1:
+                                            so = 0
+                                        elif so < 0 or so >= n_sig:
+                                            po: i64 = 2 * (n_sig - 1)
+                                            rmo: i64 = so % po
+                                            if rmo < 0:
+                                                rmo = rmo + po
+                                            if rmo >= n_sig:
+                                                rmo = po - rmo
+                                            so = rmo
+                                        if so < 0:
+                                            so = 0
+                                        if so >= n_sig:
+                                            so = n_sig - 1
+                                        xr: f32 = samples[se] * window[idx2]
+                                        xi: f32 = samples[so] * window[idx2 + 1]
+                                        work_re[f, rev] = xr * cr - xi * ci
+                                        work_im[f, rev] = xr * ci + xi * cr
+                                    else:
+                                        work_re[f, rev] = f32(0.0)
+                                        work_im[f, rev] = f32(0.0)
+                                else:
+                                    if k < n_fft:
+                                        sk_idx: i64 = f_start + k
+                                        if n_sig <= 1:
+                                            sk_idx = 0
+                                        elif sk_idx < 0 or sk_idx >= n_sig:
+                                            pk: i64 = 2 * (n_sig - 1)
+                                            rmk: i64 = sk_idx % pk
+                                            if rmk < 0:
+                                                rmk = rmk + pk
+                                            if rmk >= n_sig:
+                                                rmk = pk - rmk
+                                            sk_idx = rmk
+                                        if sk_idx < 0:
+                                            sk_idx = 0
+                                        if sk_idx >= n_sig:
+                                            sk_idx = n_sig - 1
+                                        xv: f32 = samples[sk_idx] * window[k]
+                                        work_re[f, rev] = xv * cr
+                                        work_im[f, rev] = xv * ci
+                                    else:
+                                        work_re[f, rev] = f32(0.0)
+                                        work_im[f, rev] = f32(0.0)
+                            else:
+                                work_re[f, rev] = f32(0.0)
+                                work_im[f, rev] = f32(0.0)
+                # Forward M-point Radix-4 Stage 0+1 for boundary/odd frames
+                for q in range(0, n_quads):
+                    base0: i64 = q * 4
+                    if base0 + 3 < m_len:
+                        w0r: f32 = work_re[f, base0]
+                        w0i: f32 = work_im[f, base0]
+                        w1r: f32 = work_re[f, base0 + 1]
+                        w1i: f32 = work_im[f, base0 + 1]
+                        w2r: f32 = work_re[f, base0 + 2]
+                        w2i: f32 = work_im[f, base0 + 2]
+                        w3r: f32 = work_re[f, base0 + 3]
+                        w3i: f32 = work_im[f, base0 + 3]
+                        t0r: f32 = w0r + w1r
+                        t0i: f32 = w0i + w1i
+                        t1r: f32 = w0r - w1r
+                        t1i: f32 = w0i - w1i
+                        t2r: f32 = w2r + w3r
+                        t2i: f32 = w2i + w3i
+                        t3r: f32 = w2r - w3r
+                        t3i: f32 = w2i - w3i
+                        work_re[f, base0] = t0r + t2r
+                        work_im[f, base0] = t0i + t2i
+                        work_re[f, base0 + 2] = t0r - t2r
+                        work_im[f, base0 + 2] = t0i - t2i
+                        work_re[f, base0 + 1] = t1r + t3i
+                        work_im[f, base0 + 1] = t1i - t3r
+                        work_re[f, base0 + 3] = t1r - t3i
+                        work_im[f, base0 + 3] = t1i + t3r
+            for s in range(2, log2_m):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = m_len >> (s + 1)
+                if half + half <= m_len:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= m_len and base_hi >= 0 and base_hi + half <= m_len:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[f, base_hi + j]
+                                bi: f32 = work_im[f, base_hi + j]
+                                vr: f32 = br * c + bi * sn
+                                vi: f32 = bi * c - br * sn
+                                ar: f32 = work_re[f, base + j]
+                                ai: f32 = work_im[f, base + j]
+                                work_re[f, base + j] = ar + vr
+                                work_im[f, base + j] = ai + vi
+                                work_re[f, base_hi + j] = ar - vr
+                                work_im[f, base_hi + j] = ai - vi
+            # Pointwise multiply by B_fft + in-place bitrev swap
+            for k in range(0, m_len):
+                rev2: i64 = i64(brev[k])
+                if rev2 >= 0 and rev2 < m_len:
+                    if rev2 > k:
+                        ar1: f32 = work_re[f, k]
+                        ai1: f32 = work_im[f, k]
+                        br1: f32 = b_fft_re[k]
+                        bi1: f32 = b_fft_im[k]
+                        pr1: f32 = ar1 * br1 - ai1 * bi1
+                        pi1: f32 = ar1 * bi1 + ai1 * br1
+                        ar2: f32 = work_re[f, rev2]
+                        ai2: f32 = work_im[f, rev2]
+                        br2: f32 = b_fft_re[rev2]
+                        bi2: f32 = b_fft_im[rev2]
+                        pr2: f32 = ar2 * br2 - ai2 * bi2
+                        pi2: f32 = ar2 * bi2 + ai2 * br2
+                        work_re[f, k] = pr2
+                        work_im[f, k] = pi2
+                        work_re[f, rev2] = pr1
+                        work_im[f, rev2] = pi1
+                    elif rev2 == k:
+                        ar3: f32 = work_re[f, k]
+                        ai3: f32 = work_im[f, k]
+                        br3: f32 = b_fft_re[k]
+                        bi3: f32 = b_fft_im[k]
+                        work_re[f, k] = ar3 * br3 - ai3 * bi3
+                        work_im[f, k] = ar3 * bi3 + ai3 * br3
+            # Inverse M-point FFT
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < m_len:
+                    w0r: f32 = work_re[f, base0]
+                    w0i: f32 = work_im[f, base0]
+                    w1r: f32 = work_re[f, base0 + 1]
+                    w1i: f32 = work_im[f, base0 + 1]
+                    w2r: f32 = work_re[f, base0 + 2]
+                    w2i: f32 = work_im[f, base0 + 2]
+                    w3r: f32 = work_re[f, base0 + 3]
+                    w3i: f32 = work_im[f, base0 + 3]
+                    t0r: f32 = w0r + w1r
+                    t0i: f32 = w0i + w1i
+                    t1r: f32 = w0r - w1r
+                    t1i: f32 = w0i - w1i
+                    t2r: f32 = w2r + w3r
+                    t2i: f32 = w2i + w3i
+                    t3r: f32 = w2r - w3r
+                    t3i: f32 = w2i - w3i
+                    work_re[f, base0] = t0r + t2r
+                    work_im[f, base0] = t0i + t2i
+                    work_re[f, base0 + 2] = t0r - t2r
+                    work_im[f, base0 + 2] = t0i - t2i
+                    work_re[f, base0 + 1] = t1r - t3i
+                    work_im[f, base0 + 1] = t1i + t3r
+                    work_re[f, base0 + 3] = t1r + t3i
+                    work_im[f, base0 + 3] = t1i - t3r
+            for s in range(2, log2_m):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = m_len >> (s + 1)
+                if half + half <= m_len:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= m_len and base_hi >= 0 and base_hi + half <= m_len:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[f, base_hi + j]
+                                bi: f32 = work_im[f, base_hi + j]
+                                vr: f32 = br * c - bi * sn
+                                vi: f32 = bi * c + br * sn
+                                ar: f32 = work_re[f, base + j]
+                                ai: f32 = work_im[f, base + j]
+                                work_re[f, base + j] = ar + vr
+                                work_im[f, base + j] = ai + vi
+                                work_re[f, base_hi + j] = ar - vr
+                                work_im[f, base_hi + j] = ai - vi
+            # Demodulate + unpack into (out_re, out_im)
+            if is_even != 0:
+                for k in range(0, core_len):
+                    if k < m_len:
+                        vr: f32 = work_re[f, k]
+                        vi: f32 = work_im[f, k]
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        work_re[f, k] = vr * cr - vi * ci
+                        work_im[f, k] = vr * ci + vi * cr
+                z0r: f32 = work_re[f, 0]
+                z0i: f32 = work_im[f, 0]
+                out_re[f, 0] = z0r + z0i
+                out_im[f, 0] = f32(0.0)
+                if core_len < n_bins:
+                    out_re[f, core_len] = z0r - z0i
+                    out_im[f, core_len] = f32(0.0)
+                half_c: i64 = core_len >> 1
+                for k in range(1, half_c + 1):
+                    hk: i64 = core_len - k
+                    if k < n_bins and hk >= 1 and hk < core_len and hk < n_bins and k < m_len and hk < m_len:
+                        zkr: f32 = work_re[f, k]
+                        zki: f32 = work_im[f, k]
+                        zhr: f32 = work_re[f, hk]
+                        zhi: f32 = work_im[f, hk]
+                        er: f32 = half_f * (zkr + zhr)
+                        ei: f32 = half_f * (zki - zhi)
+                        or_: f32 = half_f * (zki + zhi)
+                        oi: f32 = half_f * (zhr - zkr)
+                        ck: f32 = unpack_cos[k]
+                        sk: f32 = unpack_sin[k]
+                        tr: f32 = ck * or_ + sk * oi
+                        ti: f32 = ck * oi - sk * or_
+                        out_re[f, k] = er + tr
+                        out_im[f, k] = ei + ti
+                        out_re[f, hk] = er - tr
+                        out_im[f, hk] = ti - ei
+            else:
+                for k in range(0, n_bins):
+                    if k < core_len and k < m_len:
+                        vr: f32 = work_re[f, k]
+                        vi: f32 = work_im[f, k]
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        out_re[f, k] = vr * cr - vi * ci
+                        out_im[f, k] = vr * ci + vi * cr
+        return n_frames
+
+    return stdlib_stft_bluestein_f32
+
+
+@lru_cache(maxsize=1)
+def get_stft_power_bluestein_f32() -> Any:
+    @verified
+    def stdlib_stft_power_bluestein_f32(
+        samples: Slice[f32],
+        window: Slice[f32],
+        chirp_re: Slice[f32],
+        chirp_im: Slice[f32],
+        b_fft_re: Slice[f32],
+        b_fft_im: Slice[f32],
+        cos_tw: Slice[f32],
+        sin_tw: Slice[f32],
+        unpack_cos: Slice[f32],
+        unpack_sin: Slice[f32],
+        hop_length: i64,
+        pad: i64,
+        frame_offset: i64,
+        is_even: i64,
+        log2_m: i64,
+        work_re: MutSlice2D[f32],
+        work_im: MutSlice2D[f32],
+        out_power: MutSlice2D[f32],
+    ) -> i64:
+        requires(len(samples) >= 1)
+        requires(len(samples) <= 50000000)
+        requires(len(window) >= 16)
+        requires(len(window) <= 4096)
+        requires(len(chirp_re) >= 8)
+        requires(len(chirp_re) <= 4096)
+        requires(len(chirp_im) == len(chirp_re))
+        requires(len(b_fft_re) >= 16)
+        requires(len(b_fft_re) <= 8192)
+        requires(len(b_fft_im) == len(b_fft_re))
+        requires(len(cos_tw) == len(b_fft_re))
+        requires(len(sin_tw) == len(b_fft_re))
+        requires(len(unpack_cos) == cols(out_power))
+        requires(len(unpack_sin) == cols(out_power))
+        requires(hop_length >= 1)
+        requires(hop_length <= 65536)
+        requires(pad >= 0)
+        requires(pad <= 4096)
+        requires(frame_offset >= 0)
+        requires(frame_offset <= 1000000)
+        requires(log2_m >= 4)
+        requires(log2_m <= 13)
+        requires(rows(out_power) >= 1)
+        requires(rows(out_power) <= 1000000)
+        requires(cols(out_power) >= 9)
+        requires(cols(out_power) <= 2049)
+        requires(rows(work_re) == rows(out_power))
+        requires(cols(work_re) == len(b_fft_re))
+        requires(rows(work_im) == rows(out_power))
+        requires(cols(work_im) == len(b_fft_re))
+        requires(finite(samples))
+        requires(finite(window))
+        requires(finite(chirp_re))
+        requires(finite(chirp_im))
+        requires(finite(b_fft_re))
+        requires(finite(b_fft_im))
+        requires(finite(cos_tw))
+        requires(finite(sin_tw))
+        requires(finite(unpack_cos))
+        requires(finite(unpack_sin))
+        ensures(result >= 1)
+        n_sig: i64 = len(samples)
+        n_fft: i64 = len(window)
+        core_len: i64 = len(chirp_re)
+        m_len: i64 = len(b_fft_re)
+        n_frames: i64 = rows(out_power)
+        n_bins: i64 = cols(out_power)
+        brev: LocalArray[i32, 8192] = local_array(i32, 8192)
+        shift: i64 = 13 - log2_m
+        for k in range(0, m_len):
+            r: i64 = bitrev(k, 13) >> shift
+            if r < 0:
+                r = 0
+            if r >= m_len:
+                r = m_len - 1
+            brev[k] = i32(r)
+        n_quads: i64 = m_len >> 2
+        half_f: f32 = f32(0.5)
+        for f in prange(0, n_frames):
+            f_start: i64 = (frame_offset + f) * hop_length - pad
+            done_load: i64 = 0
+            if is_even != 0 and f_start >= 0 and f_start + n_fft <= n_sig:
+                # Interior even-N fast path: fuse bit-rev load + window + chirp + Radix-4 Stage 0+1
+                for q in range(0, n_quads):
+                    base0: i64 = q * 4
+                    if base0 + 3 < m_len:
+                        k0: i64 = i64(brev[base0])
+                        k1: i64 = i64(brev[base0 + 1])
+                        k2: i64 = i64(brev[base0 + 2])
+                        k3: i64 = i64(brev[base0 + 3])
+                        w0r: f32 = f32(0.0)
+                        w0i: f32 = f32(0.0)
+                        if k0 >= 0 and k0 < core_len:
+                            j0: i64 = k0 * 2
+                            if j0 + 1 < n_fft:
+                                xr0: f32 = samples[f_start + j0] * window[j0]
+                                xi0: f32 = samples[f_start + j0 + 1] * window[j0 + 1]
+                                cr0: f32 = chirp_re[k0]
+                                ci0: f32 = chirp_im[k0]
+                                w0r = xr0 * cr0 - xi0 * ci0
+                                w0i = xr0 * ci0 + xi0 * cr0
+                        w1r: f32 = f32(0.0)
+                        w1i: f32 = f32(0.0)
+                        if k1 >= 0 and k1 < core_len:
+                            j1: i64 = k1 * 2
+                            if j1 + 1 < n_fft:
+                                xr1: f32 = samples[f_start + j1] * window[j1]
+                                xi1: f32 = samples[f_start + j1 + 1] * window[j1 + 1]
+                                cr1: f32 = chirp_re[k1]
+                                ci1: f32 = chirp_im[k1]
+                                w1r = xr1 * cr1 - xi1 * ci1
+                                w1i = xr1 * ci1 + xi1 * cr1
+                        w2r: f32 = f32(0.0)
+                        w2i: f32 = f32(0.0)
+                        if k2 >= 0 and k2 < core_len:
+                            j2: i64 = k2 * 2
+                            if j2 + 1 < n_fft:
+                                xr2: f32 = samples[f_start + j2] * window[j2]
+                                xi2: f32 = samples[f_start + j2 + 1] * window[j2 + 1]
+                                cr2: f32 = chirp_re[k2]
+                                ci2: f32 = chirp_im[k2]
+                                w2r = xr2 * cr2 - xi2 * ci2
+                                w2i = xr2 * ci2 + xi2 * cr2
+                        w3r: f32 = f32(0.0)
+                        w3i: f32 = f32(0.0)
+                        if k3 >= 0 and k3 < core_len:
+                            j3: i64 = k3 * 2
+                            if j3 + 1 < n_fft:
+                                xr3: f32 = samples[f_start + j3] * window[j3]
+                                xi3: f32 = samples[f_start + j3 + 1] * window[j3 + 1]
+                                cr3: f32 = chirp_re[k3]
+                                ci3: f32 = chirp_im[k3]
+                                w3r = xr3 * cr3 - xi3 * ci3
+                                w3i = xr3 * ci3 + xi3 * cr3
+                        t0r: f32 = w0r + w1r
+                        t0i: f32 = w0i + w1i
+                        t1r: f32 = w0r - w1r
+                        t1i: f32 = w0i - w1i
+                        t2r: f32 = w2r + w3r
+                        t2i: f32 = w2i + w3i
+                        t3r: f32 = w2r - w3r
+                        t3i: f32 = w2i - w3i
+                        work_re[f, base0] = t0r + t2r
+                        work_im[f, base0] = t0i + t2i
+                        work_re[f, base0 + 2] = t0r - t2r
+                        work_im[f, base0 + 2] = t0i - t2i
+                        work_re[f, base0 + 1] = t1r + t3i
+                        work_im[f, base0 + 1] = t1i - t3r
+                        work_re[f, base0 + 3] = t1r - t3i
+                        work_im[f, base0 + 3] = t1i + t3r
+                done_load = 1
+            if done_load == 0:
+                if f_start >= 0 and f_start + n_fft <= n_sig:
+                    for k in range(0, m_len):
+                        rev: i64 = i64(brev[k])
+                        if rev >= 0 and rev < m_len:
+                            if k < core_len and k < n_fft:
+                                cr: f32 = chirp_re[k]
+                                ci: f32 = chirp_im[k]
+                                xv: f32 = samples[f_start + k] * window[k]
+                                work_re[f, rev] = xv * cr
+                                work_im[f, rev] = xv * ci
+                            else:
+                                work_re[f, rev] = f32(0.0)
+                                work_im[f, rev] = f32(0.0)
+                else:
+                    for k in range(0, m_len):
+                        rev: i64 = i64(brev[k])
+                        if rev >= 0 and rev < m_len:
+                            if k < core_len:
+                                cr: f32 = chirp_re[k]
+                                ci: f32 = chirp_im[k]
+                                if is_even != 0:
+                                    idx2: i64 = k * 2
+                                    if idx2 + 1 < n_fft:
+                                        se: i64 = f_start + idx2
+                                        if n_sig <= 1:
+                                            se = 0
+                                        elif se < 0 or se >= n_sig:
+                                            pe: i64 = 2 * (n_sig - 1)
+                                            rme: i64 = se % pe
+                                            if rme < 0:
+                                                rme = rme + pe
+                                            if rme >= n_sig:
+                                                rme = pe - rme
+                                            se = rme
+                                        if se < 0:
+                                            se = 0
+                                        if se >= n_sig:
+                                            se = n_sig - 1
+                                        so: i64 = f_start + idx2 + 1
+                                        if n_sig <= 1:
+                                            so = 0
+                                        elif so < 0 or so >= n_sig:
+                                            po: i64 = 2 * (n_sig - 1)
+                                            rmo: i64 = so % po
+                                            if rmo < 0:
+                                                rmo = rmo + po
+                                            if rmo >= n_sig:
+                                                rmo = po - rmo
+                                            so = rmo
+                                        if so < 0:
+                                            so = 0
+                                        if so >= n_sig:
+                                            so = n_sig - 1
+                                        xr: f32 = samples[se] * window[idx2]
+                                        xi: f32 = samples[so] * window[idx2 + 1]
+                                        work_re[f, rev] = xr * cr - xi * ci
+                                        work_im[f, rev] = xr * ci + xi * cr
+                                    else:
+                                        work_re[f, rev] = f32(0.0)
+                                        work_im[f, rev] = f32(0.0)
+                                else:
+                                    if k < n_fft:
+                                        sk_idx: i64 = f_start + k
+                                        if n_sig <= 1:
+                                            sk_idx = 0
+                                        elif sk_idx < 0 or sk_idx >= n_sig:
+                                            pk: i64 = 2 * (n_sig - 1)
+                                            rmk: i64 = sk_idx % pk
+                                            if rmk < 0:
+                                                rmk = rmk + pk
+                                            if rmk >= n_sig:
+                                                rmk = pk - rmk
+                                            sk_idx = rmk
+                                        if sk_idx < 0:
+                                            sk_idx = 0
+                                        if sk_idx >= n_sig:
+                                            sk_idx = n_sig - 1
+                                        xv: f32 = samples[sk_idx] * window[k]
+                                        work_re[f, rev] = xv * cr
+                                        work_im[f, rev] = xv * ci
+                                    else:
+                                        work_re[f, rev] = f32(0.0)
+                                        work_im[f, rev] = f32(0.0)
+                            else:
+                                work_re[f, rev] = f32(0.0)
+                                work_im[f, rev] = f32(0.0)
+                # Forward M-point Radix-4 Stage 0+1 for boundary/odd frames
+                for q in range(0, n_quads):
+                    base0: i64 = q * 4
+                    if base0 + 3 < m_len:
+                        w0r: f32 = work_re[f, base0]
+                        w0i: f32 = work_im[f, base0]
+                        w1r: f32 = work_re[f, base0 + 1]
+                        w1i: f32 = work_im[f, base0 + 1]
+                        w2r: f32 = work_re[f, base0 + 2]
+                        w2i: f32 = work_im[f, base0 + 2]
+                        w3r: f32 = work_re[f, base0 + 3]
+                        w3i: f32 = work_im[f, base0 + 3]
+                        t0r: f32 = w0r + w1r
+                        t0i: f32 = w0i + w1i
+                        t1r: f32 = w0r - w1r
+                        t1i: f32 = w0i - w1i
+                        t2r: f32 = w2r + w3r
+                        t2i: f32 = w2i + w3i
+                        t3r: f32 = w2r - w3r
+                        t3i: f32 = w2i - w3i
+                        work_re[f, base0] = t0r + t2r
+                        work_im[f, base0] = t0i + t2i
+                        work_re[f, base0 + 2] = t0r - t2r
+                        work_im[f, base0 + 2] = t0i - t2i
+                        work_re[f, base0 + 1] = t1r + t3i
+                        work_im[f, base0 + 1] = t1i - t3r
+                        work_re[f, base0 + 3] = t1r - t3i
+                        work_im[f, base0 + 3] = t1i + t3r
+            for s in range(2, log2_m):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = m_len >> (s + 1)
+                if half + half <= m_len:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= m_len and base_hi >= 0 and base_hi + half <= m_len:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[f, base_hi + j]
+                                bi: f32 = work_im[f, base_hi + j]
+                                vr: f32 = br * c + bi * sn
+                                vi: f32 = bi * c - br * sn
+                                ar: f32 = work_re[f, base + j]
+                                ai: f32 = work_im[f, base + j]
+                                work_re[f, base + j] = ar + vr
+                                work_im[f, base + j] = ai + vi
+                                work_re[f, base_hi + j] = ar - vr
+                                work_im[f, base_hi + j] = ai - vi
+            # Pointwise multiply by B_fft + in-place bitrev swap
+            for k in range(0, m_len):
+                rev2: i64 = i64(brev[k])
+                if rev2 >= 0 and rev2 < m_len:
+                    if rev2 > k:
+                        ar1: f32 = work_re[f, k]
+                        ai1: f32 = work_im[f, k]
+                        br1: f32 = b_fft_re[k]
+                        bi1: f32 = b_fft_im[k]
+                        pr1: f32 = ar1 * br1 - ai1 * bi1
+                        pi1: f32 = ar1 * bi1 + ai1 * br1
+                        ar2: f32 = work_re[f, rev2]
+                        ai2: f32 = work_im[f, rev2]
+                        br2: f32 = b_fft_re[rev2]
+                        bi2: f32 = b_fft_im[rev2]
+                        pr2: f32 = ar2 * br2 - ai2 * bi2
+                        pi2: f32 = ar2 * bi2 + ai2 * br2
+                        work_re[f, k] = pr2
+                        work_im[f, k] = pi2
+                        work_re[f, rev2] = pr1
+                        work_im[f, rev2] = pi1
+                    elif rev2 == k:
+                        ar3: f32 = work_re[f, k]
+                        ai3: f32 = work_im[f, k]
+                        br3: f32 = b_fft_re[k]
+                        bi3: f32 = b_fft_im[k]
+                        work_re[f, k] = ar3 * br3 - ai3 * bi3
+                        work_im[f, k] = ar3 * bi3 + ai3 * br3
+            # Inverse M-point FFT
+            for q in range(0, n_quads):
+                base0: i64 = q * 4
+                if base0 + 3 < m_len:
+                    w0r: f32 = work_re[f, base0]
+                    w0i: f32 = work_im[f, base0]
+                    w1r: f32 = work_re[f, base0 + 1]
+                    w1i: f32 = work_im[f, base0 + 1]
+                    w2r: f32 = work_re[f, base0 + 2]
+                    w2i: f32 = work_im[f, base0 + 2]
+                    w3r: f32 = work_re[f, base0 + 3]
+                    w3i: f32 = work_im[f, base0 + 3]
+                    t0r: f32 = w0r + w1r
+                    t0i: f32 = w0i + w1i
+                    t1r: f32 = w0r - w1r
+                    t1i: f32 = w0i - w1i
+                    t2r: f32 = w2r + w3r
+                    t2i: f32 = w2i + w3i
+                    t3r: f32 = w2r - w3r
+                    t3i: f32 = w2i - w3i
+                    work_re[f, base0] = t0r + t2r
+                    work_im[f, base0] = t0i + t2i
+                    work_re[f, base0 + 2] = t0r - t2r
+                    work_im[f, base0 + 2] = t0i - t2i
+                    work_re[f, base0 + 1] = t1r - t3i
+                    work_im[f, base0 + 1] = t1i + t3r
+                    work_re[f, base0 + 3] = t1r + t3i
+                    work_im[f, base0 + 3] = t1i - t3r
+            for s in range(2, log2_m):
+                half: i64 = 1 << s
+                step: i64 = half * 2
+                n_blocks: i64 = m_len >> (s + 1)
+                if half + half <= m_len:
+                    for blk in range(0, n_blocks):
+                        base: i64 = blk * step
+                        base_hi: i64 = base + half
+                        if base >= 0 and base + half <= m_len and base_hi >= 0 and base_hi + half <= m_len:
+                            for j in range(0, half):
+                                c: f32 = cos_tw[half + j]
+                                sn: f32 = sin_tw[half + j]
+                                br: f32 = work_re[f, base_hi + j]
+                                bi: f32 = work_im[f, base_hi + j]
+                                vr: f32 = br * c - bi * sn
+                                vi: f32 = bi * c + br * sn
+                                ar: f32 = work_re[f, base + j]
+                                ai: f32 = work_im[f, base + j]
+                                work_re[f, base + j] = ar + vr
+                                work_im[f, base + j] = ai + vi
+                                work_re[f, base_hi + j] = ar - vr
+                                work_im[f, base_hi + j] = ai - vi
+            # Demodulate + fused unpack -> power = re^2 + im^2
+            if is_even != 0:
+                for k in range(0, core_len):
+                    if k < m_len:
+                        vr: f32 = work_re[f, k]
+                        vi: f32 = work_im[f, k]
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        work_re[f, k] = vr * cr - vi * ci
+                        work_im[f, k] = vr * ci + vi * cr
+                z0r: f32 = work_re[f, 0]
+                z0i: f32 = work_im[f, 0]
+                dc: f32 = z0r + z0i
+                nyq: f32 = z0r - z0i
+                out_power[f, 0] = dc * dc
+                if core_len < n_bins:
+                    out_power[f, core_len] = nyq * nyq
+                half_c: i64 = core_len >> 1
+                for k in range(1, half_c + 1):
+                    hk: i64 = core_len - k
+                    if k < n_bins and hk >= 1 and hk < core_len and hk < n_bins and k < m_len and hk < m_len:
+                        zkr: f32 = work_re[f, k]
+                        zki: f32 = work_im[f, k]
+                        zhr: f32 = work_re[f, hk]
+                        zhi: f32 = work_im[f, hk]
+                        er: f32 = half_f * (zkr + zhr)
+                        ei: f32 = half_f * (zki - zhi)
+                        or_: f32 = half_f * (zki + zhi)
+                        oi: f32 = half_f * (zhr - zkr)
+                        ck: f32 = unpack_cos[k]
+                        sk: f32 = unpack_sin[k]
+                        tr: f32 = ck * or_ + sk * oi
+                        ti: f32 = ck * oi - sk * or_
+                        rk1: f32 = er + tr
+                        ik1: f32 = ei + ti
+                        rk2: f32 = er - tr
+                        ik2: f32 = ti - ei
+                        out_power[f, k] = rk1 * rk1 + ik1 * ik1
+                        out_power[f, hk] = rk2 * rk2 + ik2 * ik2
+            else:
+                for k in range(0, n_bins):
+                    if k < core_len and k < m_len:
+                        vr: f32 = work_re[f, k]
+                        vi: f32 = work_im[f, k]
+                        cr: f32 = chirp_re[k]
+                        ci: f32 = chirp_im[k]
+                        rk: f32 = vr * cr - vi * ci
+                        ik: f32 = vr * ci + vi * cr
+                        out_power[f, k] = rk * rk + ik * ik
+        return n_frames
+
+    return stdlib_stft_power_bluestein_f32
+
+
+@lru_cache(maxsize=1)
+def get_istft_ola_f32() -> Any:
+    @verified
+    def stdlib_istft_ola_f32(
+        frames: Slice2D[f32],
+        window: Slice[f32],
+        hop_length: i64,
+        trim_start: i64,
+        out: MutSlice[f32],
+    ) -> i64:
+        requires(rows(frames) >= 1)
+        requires(rows(frames) <= 1000000)
+        requires(cols(frames) >= 16)
+        requires(cols(frames) <= 4096)
+        requires(len(window) == cols(frames))
+        requires(hop_length >= 1)
+        requires(hop_length <= 65536)
+        requires(trim_start >= 0)
+        requires(trim_start <= 4096)
+        requires(len(out) >= 1)
+        requires(len(out) <= 50000000)
+        requires(finite(frames))
+        requires(finite(window))
+        ensures(result >= 1)
+        n_frames: i64 = rows(frames)
+        n_fft: i64 = cols(frames)
+        n_out: i64 = len(out)
+        for t in prange(0, n_out):
+            tf: i64 = t + trim_start
+            f_hi: i64 = tf // hop_length
+            if f_hi >= n_frames:
+                f_hi = n_frames - 1
+            f_lo: i64 = 0
+            if tf >= n_fft:
+                f_lo = (tf - n_fft + hop_length) // hop_length
+            if f_lo < 0:
+                f_lo = 0
+            num: f64 = 0.0
+            den: f64 = 0.0
+            if f_lo <= f_hi:
+                for fi in range(f_lo, f_hi + 1):
+                    k: i64 = tf - fi * hop_length
+                    if k >= 0 and k < n_fft:
+                        w: f64 = f64(window[k])
+                        num = num + f64(frames[fi, k]) * w
+                        den = den + w * w
+            if den > 1e-11:
+                out[t] = f32(num / den)
+            else:
+                out[t] = f32(0.0)
+        return n_out
+
+    return stdlib_istft_ola_f32
+
+
+@lru_cache(maxsize=1)
+def get_mel_log_project_f32() -> Any:
+    @verified
+    def stdlib_mel_log_project_f32(
+        power: Slice2D[f32],
+        mel_fb_t: Slice2D[f32],
+        log_floor: f32,
+        log_scale: f32,
+        out_mel: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(power) >= 1)
+        requires(rows(power) <= 1000000)
+        requires(cols(power) >= 1)
+        requires(cols(power) <= 4096)
+        requires(rows(mel_fb_t) >= 1)
+        requires(rows(mel_fb_t) <= 2048)
+        requires(cols(mel_fb_t) == cols(power))
+        requires(rows(out_mel) == rows(power))
+        requires(cols(out_mel) == rows(mel_fb_t))
+        requires(finite(power))
+        requires(finite(mel_fb_t))
+        requires(finite(log_floor))
+        requires(log_floor > 0.0)
+        requires(finite(log_scale))
+        ensures(result >= 1)
+        n_frames: i64 = rows(power)
+        n_bins: i64 = cols(power)
+        n_mels: i64 = rows(mel_fb_t)
+        log_floor_val: f32 = log(log_floor) * log_scale
+        zero_f: f32 = f32(0.0)
+        # Compute exact nonzero [b_lo[m], b_hi[m]) support per mel filter once before prange
+        b_lo: LocalArray[i32, 2048] = local_array(i32, 2048)
+        b_hi: LocalArray[i32, 2048] = local_array(i32, 2048)
+        for m in range(0, n_mels):
+            lo: i64 = n_bins
+            hi: i64 = 0
+            for b in range(0, n_bins):
+                if mel_fb_t[m, b] != zero_f:
+                    if b < lo:
+                        lo = b
+                    hi = b + 1
+            if lo >= hi:
+                lo = 0
+                hi = 0
+            b_lo[m] = i32(lo)
+            b_hi[m] = i32(hi)
+        for f in prange(0, n_frames):
+            for m in range(0, n_mels):
+                lo_m: i64 = i64(b_lo[m])
+                hi_m: i64 = i64(b_hi[m])
+                acc: f32 = zero_f
+                if lo_m >= 0 and hi_m <= n_bins and lo_m < hi_m:
+                    for b in range(lo_m, hi_m):
+                        acc = acc + power[f, b] * mel_fb_t[m, b]
+                if acc > 0.0:
+                    if acc > log_floor:
+                        out_mel[f, m] = log(acc) * log_scale
+                    else:
+                        out_mel[f, m] = log_floor_val
+                else:
+                    out_mel[f, m] = log_floor_val
+        return n_frames
+
+    return stdlib_mel_log_project_f32
+
+
+# ---------------------------------------------------------------------------
+# Python wrappers for Audio DSP v3 (FFT / rfft / irfft / STFT / iSTFT / Log-Mel)
+# ---------------------------------------------------------------------------
+
+
+def _prep_complex_batch_f32(re: Any, im: Any, fn_name: str) -> PyTuple[Any, Any, bool]:
+    if np is None:
+        raise ImportError(f"{fn_name} requires numpy")
+    ra = np.ascontiguousarray(re, dtype=np.float32)
+    ia = np.ascontiguousarray(im, dtype=np.float32)
+    if ra.shape != ia.shape:
+        raise ValueError(f"{fn_name}: re shape {ra.shape} != im shape {ia.shape}")
+    if ra.ndim == 1:
+        return ra.reshape(1, ra.size), ia.reshape(1, ia.size), True
+    if ra.ndim == 2:
+        return ra, ia, False
+    raise ValueError(f"{fn_name} expects 1D [N] or 2D [B, N] arrays, got shape {ra.shape}")
+
+
+def fft_f32(re: Any, im: Any) -> PyTuple[Any, Any]:
+    """Batched verified radix-2 Cooley-Tukey complex FFT over `[N]` or `[B, N]` (`16 <= N <= 4096`, power-of-2)."""
+    ra, ia, is_1d = _prep_complex_batch_f32(re, im, "fft_f32")
+    batch, n = ra.shape
+    if n < 16 or n > 4096 or not _is_pow2(n):
+        raise ValueError(f"fft_f32 requires power-of-2 N in [16, 4096], got {n}")
+    if batch == 0:
+        out_r = np.empty((0, n), dtype=np.float32)
+        out_i = np.empty((0, n), dtype=np.float32)
+        return out_r, out_i
+    cos_tw, sin_tw = _fft_stage_twiddles_f32(n)
+    log2_n = n.bit_length() - 1
+    out_r = np.empty((batch, n), dtype=np.float32)
+    out_i = np.empty((batch, n), dtype=np.float32)
+    get_fft_radix2_f32()(ra, ia, cos_tw, sin_tw, log2_n, out_r, out_i)
+    if is_1d:
+        return out_r[0], out_i[0]
+    return out_r, out_i
+
+
+def ifft_f32(re: Any, im: Any) -> PyTuple[Any, Any]:
+    """Batched verified radix-2 Cooley-Tukey inverse complex FFT over `[N]` or `[B, N]` (`16 <= N <= 4096`, power-of-2)."""
+    ra, ia, is_1d = _prep_complex_batch_f32(re, im, "ifft_f32")
+    batch, n = ra.shape
+    if n < 16 or n > 4096 or not _is_pow2(n):
+        raise ValueError(f"ifft_f32 requires power-of-2 N in [16, 4096], got {n}")
+    if batch == 0:
+        out_r = np.empty((0, n), dtype=np.float32)
+        out_i = np.empty((0, n), dtype=np.float32)
+        return out_r, out_i
+    cos_tw, sin_tw = _fft_stage_twiddles_f32(n)
+    log2_n = n.bit_length() - 1
+    out_r = np.empty((batch, n), dtype=np.float32)
+    out_i = np.empty((batch, n), dtype=np.float32)
+    get_ifft_radix2_f32()(ra, ia, cos_tw, sin_tw, log2_n, out_r, out_i)
+    if is_1d:
+        return out_r[0], out_i[0]
+    return out_r, out_i
+
+
+def rfft_f32(x: Any) -> PyTuple[Any, Any]:
+    """Verified real-to-complex FFT over `[N]` or `[B, N]` (`16 <= N <= 4096`, power-of-2 OR arbitrary `N` via Bluestein).
+
+    Returns `(re, im)` of shape `[..., N // 2 + 1]` matching `np.fft.rfft(x)`.
+    """
+    if np is None:
+        raise ImportError("rfft_f32 requires numpy")
+    xa = np.ascontiguousarray(x, dtype=np.float32)
+    if xa.ndim == 1:
+        is_1d = True
+        xa2 = xa.reshape(1, xa.size)
+    elif xa.ndim == 2:
+        is_1d = False
+        xa2 = xa
+    else:
+        raise ValueError(f"rfft_f32 expects 1D [N] or 2D [B, N] input, got shape {xa.shape}")
+    batch, n = xa2.shape
+    if n < 16 or n > 4096:
+        raise ValueError(f"rfft_f32 requires 16 <= N <= 4096, got {n}")
+    n_bins = n // 2 + 1
+    if batch == 0:
+        return np.empty((0, n_bins), dtype=np.float32), np.empty((0, n_bins), dtype=np.float32)
+    out_r = np.empty((batch, n_bins), dtype=np.float32)
+    out_i = np.empty((batch, n_bins), dtype=np.float32)
+    if _is_pow2(n):
+        cos_tw, sin_tw = _fft_stage_twiddles_f32(n)
+        log2_h = (n // 2).bit_length() - 1
+        get_rfft_radix2_f32()(xa2, cos_tw, sin_tw, log2_h, out_r, out_i)
+    else:
+        (
+            is_even,
+            _core_len,
+            m_len,
+            log2_m,
+            chirp_re,
+            chirp_im,
+            b_fft_re,
+            b_fft_im,
+            cos_tw,
+            sin_tw,
+            up_cos,
+            up_sin,
+        ) = _bluestein_tables_f32(n, inverse=False)
+        chunk = min(batch, 2048)
+        work_re = np.empty((chunk, m_len), dtype=np.float32)
+        work_im = np.empty((chunk, m_len), dtype=np.float32)
+        kfn = get_rfft_bluestein_f32()
+        for start in range(0, batch, chunk):
+            end = min(start + chunk, batch)
+            c = end - start
+            kfn(
+                xa2[start:end],
+                chirp_re,
+                chirp_im,
+                b_fft_re,
+                b_fft_im,
+                cos_tw,
+                sin_tw,
+                up_cos,
+                up_sin,
+                is_even,
+                log2_m,
+                work_re[:c],
+                work_im[:c],
+                out_r[start:end],
+                out_i[start:end],
+            )
+    if is_1d:
+        return out_r[0], out_i[0]
+    return out_r, out_i
+
+
+def irfft_f32(re: Any, im: Any, n: Optional[int] = None) -> Any:
+    """Verified inverse real FFT from `(re, im)` of shape `[..., n // 2 + 1]` -> real `[..., n]` `f32`.
+
+    Supports both power-of-2 and arbitrary `16 <= n <= 4096` (via Bluestein), matching `np.fft.irfft`.
+    """
+    ra, ia, is_1d = _prep_complex_batch_f32(re, im, "irfft_f32")
+    batch, n_bins = ra.shape
+    if n is None:
+        n_out = 2 * (n_bins - 1)
+    else:
+        n_out = int(n)
+    if n_out < 16 or n_out > 4096:
+        raise ValueError(f"irfft_f32 requires 16 <= n <= 4096, got {n_out}")
+    if n_bins != n_out // 2 + 1:
+        raise ValueError(f"irfft_f32 expects n_bins == n // 2 + 1 ({n_out // 2 + 1}), got {n_bins}")
+    if batch == 0:
+        return np.empty((0, n_out), dtype=np.float32)
+    out = np.empty((batch, n_out), dtype=np.float32)
+    if _is_pow2(n_out):
+        h = n_out // 2
+        cos_tw, sin_tw = _fft_stage_twiddles_f32(n_out)
+        log2_h = h.bit_length() - 1
+        chunk = min(batch, 2048)
+        work_re = np.empty((chunk, h), dtype=np.float32)
+        work_im = np.empty((chunk, h), dtype=np.float32)
+        kfn = get_irfft_radix2_f32()
+        for start in range(0, batch, chunk):
+            end = min(start + chunk, batch)
+            c = end - start
+            kfn(
+                ra[start:end],
+                ia[start:end],
+                cos_tw,
+                sin_tw,
+                log2_h,
+                work_re[:c],
+                work_im[:c],
+                out[start:end],
+            )
+    else:
+        (
+            is_even,
+            _core_len,
+            m_len,
+            log2_m,
+            chirp_re,
+            chirp_im,
+            b_fft_re,
+            b_fft_im,
+            cos_tw,
+            sin_tw,
+            up_cos,
+            up_sin,
+        ) = _bluestein_tables_f32(n_out, inverse=True)
+        chunk = min(batch, 2048)
+        work_re = np.empty((chunk, m_len), dtype=np.float32)
+        work_im = np.empty((chunk, m_len), dtype=np.float32)
+        kfn = get_irfft_bluestein_f32()
+        for start in range(0, batch, chunk):
+            end = min(start + chunk, batch)
+            c = end - start
+            kfn(
+                ra[start:end],
+                ia[start:end],
+                chirp_re,
+                chirp_im,
+                b_fft_re,
+                b_fft_im,
+                cos_tw,
+                sin_tw,
+                up_cos,
+                up_sin,
+                is_even,
+                log2_m,
+                work_re[:c],
+                work_im[:c],
+                out[start:end],
+            )
+    if is_1d:
+        return out[0]
+    return out
+
+
+def _resolve_stft_args(
+    samples: Any,
+    n_fft: int,
+    hop_length: int,
+    window: Any,
+    center: bool,
+    fn_name: str,
+) -> PyTuple[Any, Any, int, int, int, int]:
+    if np is None:
+        raise ImportError(f"{fn_name} requires numpy")
+    nf = int(n_fft)
+    hop = int(hop_length)
+    if nf < 16 or nf > 4096:
+        raise ValueError(f"{fn_name} requires 16 <= n_fft <= 4096, got {nf}")
+    if hop < 1 or hop > 65536:
+        raise ValueError(f"{fn_name} requires 1 <= hop_length <= 65536, got {hop}")
+    sa = _as_contig_1d_f32(samples)
+    if window is None:
+        win = _default_hann_window_f32(nf)
+    else:
+        win = _as_contig_1d_f32(window)
+        if win.size != nf:
+            raise ValueError(f"{fn_name} window length ({win.size}) != n_fft ({nf})")
+    pad = nf // 2 if center else 0
+    if sa.size == 0:
+        return sa, win, nf, hop, pad, 0
+    padded_len = sa.size + 2 * pad
+    if padded_len < nf:
+        return sa, win, nf, hop, pad, 0
+    n_frames = 1 + (padded_len - nf) // hop
+    return sa, win, nf, hop, pad, n_frames
+
+
+def stft_f32(
+    samples: Any,
+    n_fft: int = 512,
+    hop_length: int = 160,
+    window: Any = None,
+    center: bool = True,
+) -> PyTuple[Any, Any]:
+    """Fused single-pass verified complex STFT returning `(re, im)` of shape `[num_frames, n_fft // 2 + 1]`."""
+    sa, win, nf, hop, pad, n_frames = _resolve_stft_args(
+        samples, n_fft, hop_length, window, center, "stft_f32"
+    )
+    n_bins = nf // 2 + 1
+    if n_frames == 0:
+        return np.empty((0, n_bins), dtype=np.float32), np.empty((0, n_bins), dtype=np.float32)
+    out_r = np.empty((n_frames, n_bins), dtype=np.float32)
+    out_i = np.empty((n_frames, n_bins), dtype=np.float32)
+    if _is_pow2(nf):
+        cos_tw, sin_tw = _fft_stage_twiddles_f32(nf)
+        log2_h = (nf // 2).bit_length() - 1
+        get_stft_radix2_f32()(sa, win, cos_tw, sin_tw, hop, pad, log2_h, out_r, out_i)
+    else:
+        (
+            is_even,
+            _core_len,
+            m_len,
+            log2_m,
+            chirp_re,
+            chirp_im,
+            b_fft_re,
+            b_fft_im,
+            cos_tw,
+            sin_tw,
+            up_cos,
+            up_sin,
+        ) = _bluestein_tables_f32(nf, inverse=False)
+        chunk = min(n_frames, 2048)
+        work_re = np.empty((chunk, m_len), dtype=np.float32)
+        work_im = np.empty((chunk, m_len), dtype=np.float32)
+        kfn = get_stft_bluestein_f32()
+        for start in range(0, n_frames, chunk):
+            end = min(start + chunk, n_frames)
+            c = end - start
+            kfn(
+                sa,
+                win,
+                chirp_re,
+                chirp_im,
+                b_fft_re,
+                b_fft_im,
+                cos_tw,
+                sin_tw,
+                up_cos,
+                up_sin,
+                hop,
+                pad,
+                start,
+                is_even,
+                log2_m,
+                work_re[:c],
+                work_im[:c],
+                out_r[start:end],
+                out_i[start:end],
+            )
+    return out_r, out_i
+
+
+def stft_power_f32(
+    samples: Any,
+    n_fft: int = 512,
+    hop_length: int = 160,
+    window: Any = None,
+    center: bool = True,
+) -> Any:
+    """Fused single-pass verified STFT power spectrogram `[num_frames, n_fft // 2 + 1]` (`re^2 + im^2`).
+
+    Fuses virtual reflect-padding (`center=True`), windowing, `rfft` (Radix-2 or Bluestein),
+    and `re*re + im*im` into ONE `prange`-parallel verified C11 kernel with zero intermediate
+    `[num_frames, n_fft]` frame matrix allocations.
+    """
+    sa, win, nf, hop, pad, n_frames = _resolve_stft_args(
+        samples, n_fft, hop_length, window, center, "stft_power_f32"
+    )
+    n_bins = nf // 2 + 1
+    if n_frames == 0:
+        return np.empty((0, n_bins), dtype=np.float32)
+    out_power = np.empty((n_frames, n_bins), dtype=np.float32)
+    if _is_pow2(nf):
+        h = nf // 2
+        cos_tw, sin_tw = _fft_stage_twiddles_f32(nf)
+        log2_h = h.bit_length() - 1
+        work_im = np.empty((n_frames, h), dtype=np.float32)
+        get_stft_power_radix2_f32()(sa, win, cos_tw, sin_tw, hop, pad, log2_h, work_im, out_power)
+    else:
+        (
+            is_even,
+            _core_len,
+            m_len,
+            log2_m,
+            chirp_re,
+            chirp_im,
+            b_fft_re,
+            b_fft_im,
+            cos_tw,
+            sin_tw,
+            up_cos,
+            up_sin,
+        ) = _bluestein_tables_f32(nf, inverse=False)
+        chunk = min(n_frames, 2048)
+        work_re = np.empty((chunk, m_len), dtype=np.float32)
+        work_im = np.empty((chunk, m_len), dtype=np.float32)
+        kfn = get_stft_power_bluestein_f32()
+        for start in range(0, n_frames, chunk):
+            end = min(start + chunk, n_frames)
+            c = end - start
+            kfn(
+                sa,
+                win,
+                chirp_re,
+                chirp_im,
+                b_fft_re,
+                b_fft_im,
+                cos_tw,
+                sin_tw,
+                up_cos,
+                up_sin,
+                hop,
+                pad,
+                start,
+                is_even,
+                log2_m,
+                work_re[:c],
+                work_im[:c],
+                out_power[start:end],
+            )
+    return out_power
+
+
+def istft_f32(
+    re: Any,
+    im: Any,
+    n_fft: int = 512,
+    hop_length: int = 160,
+    window: Any = None,
+    center: bool = True,
+    length: Optional[int] = None,
+) -> Any:
+    """Verified inverse STFT: batched `irfft_f32` + `prange`-parallel NOLA-safe overlap-add reconstruction."""
+    if np is None:
+        raise ImportError("istft_f32 requires numpy")
+    nf = int(n_fft)
+    hop = int(hop_length)
+    if nf < 16 or nf > 4096:
+        raise ValueError(f"istft_f32 requires 16 <= n_fft <= 4096, got {nf}")
+    if hop < 1 or hop > 65536:
+        raise ValueError(f"istft_f32 requires 1 <= hop_length <= 65536, got {hop}")
+    ra = np.ascontiguousarray(re, dtype=np.float32)
+    ia = np.ascontiguousarray(im, dtype=np.float32)
+    if ra.ndim != 2 or ra.shape != ia.shape:
+        raise ValueError(f"istft_f32 expects matching 2D [num_frames, n_fft//2+1] arrays, got {ra.shape} and {ia.shape}")
+    n_frames, n_bins = ra.shape
+    if n_bins != nf // 2 + 1:
+        raise ValueError(f"istft_f32 expects n_bins={nf // 2 + 1}, got {n_bins}")
+    if window is None:
+        win = _default_hann_window_f32(nf)
+    else:
+        win = _as_contig_1d_f32(window)
+        if win.size != nf:
+            raise ValueError(f"istft_f32 window length ({win.size}) != n_fft ({nf})")
+    if length is not None:
+        out_len = int(length)
+        if out_len < 0:
+            raise ValueError(f"istft_f32 length must be >= 0, got {out_len}")
+        if out_len == 0:
+            return np.empty(0, dtype=np.float32)
+        if n_frames == 0:
+            return np.zeros(out_len, dtype=np.float32)
+    else:
+        if n_frames == 0:
+            return np.empty(0, dtype=np.float32)
+        full_len = nf + (n_frames - 1) * hop
+        pad = nf // 2 if center else 0
+        out_len = max(0, full_len - 2 * pad)
+        if out_len == 0:
+            return np.empty(0, dtype=np.float32)
+
+    frames = irfft_f32(ra, ia, n=nf)
+    trim_start = nf // 2 if center else 0
+    out = np.empty(out_len, dtype=np.float32)
+    get_istft_ola_f32()(frames, win, hop, trim_start, out)
+    return out
+
+
+def log_mel_spectrogram_f32(
+    samples: Any,
+    mel_filterbank: Any,
+    n_fft: int = 400,
+    hop_length: int = 160,
+    window: Any = None,
+    preemph: float = 0.0,
+    center: bool = True,
+    log_floor: float = 1e-10,
+    log10: bool = True,
+) -> Any:
+    """Fused verified Log-Mel spectrogram (`[num_frames, n_mels]`).
+
+    Fuses optional preemphasis + `stft_power_f32` + `[num_frames, n_bins] @ [n_bins, n_mels]`
+    mel projection + `log`/`log10(max(val, log_floor))` with zero redundant intermediates.
+    """
+    if np is None:
+        raise ImportError("log_mel_spectrogram_f32 requires numpy")
+    pre_f = _check_finite_f32(preemph, "preemph")
+    floor_f = _check_finite_f32(log_floor, "log_floor", nonneg=True)
+    if floor_f <= 0.0:
+        raise ValueError(f"log_floor must be strictly positive in float32, got {log_floor!r}")
+    nf = int(n_fft)
+    hop = int(hop_length)
+    if nf < 16 or nf > 4096:
+        raise ValueError(f"log_mel_spectrogram_f32 requires 16 <= n_fft <= 4096, got {nf}")
+    if hop < 1 or hop > 65536:
+        raise ValueError(f"log_mel_spectrogram_f32 requires 1 <= hop_length <= 65536, got {hop}")
+    mel_fb = np.ascontiguousarray(mel_filterbank, dtype=np.float32)
+    n_bins = nf // 2 + 1
+    if mel_fb.ndim != 2 or mel_fb.shape[0] != n_bins or mel_fb.shape[1] < 1:
+        raise ValueError(
+            f"mel_filterbank must have shape ({n_bins}, n_mels>=1), got {mel_fb.shape}"
+        )
+    n_mels = mel_fb.shape[1]
+    sa = _as_contig_1d_f32(samples)
+    if sa.size == 0:
+        return np.empty((0, n_mels), dtype=np.float32)
+    sig = preemphasis_f32(sa, coeff=pre_f) if pre_f != 0.0 else sa
+    power = stft_power_f32(sig, n_fft=nf, hop_length=hop, window=window, center=center)
+    if power.shape[0] == 0:
+        return np.empty((0, n_mels), dtype=np.float32)
+    log_scale = float(struct.unpack("f", struct.pack("f", 0.4342944819032518 if log10 else 1.0))[0])
+    mel_fb_t = np.ascontiguousarray(mel_fb.T, dtype=np.float32)
+    out_mel = np.empty((power.shape[0], n_mels), dtype=np.float32)
+    get_mel_log_project_f32()(power, mel_fb_t, floor_f, log_scale, out_mel)
+    return out_mel
+
+
 __all__ = [
     "get_pcm_clamp_f32",
     "get_preemphasis_f32",
@@ -1003,6 +4164,18 @@ __all__ = [
     "get_dtw_align_f32",
     "get_hysteresis_segments_f32",
     "get_rms_window_min_split_f32",
+    "get_fft_radix2_f32",
+    "get_ifft_radix2_f32",
+    "get_rfft_radix2_f32",
+    "get_irfft_radix2_f32",
+    "get_rfft_bluestein_f32",
+    "get_irfft_bluestein_f32",
+    "get_stft_radix2_f32",
+    "get_stft_power_radix2_f32",
+    "get_stft_bluestein_f32",
+    "get_stft_power_bluestein_f32",
+    "get_istft_ola_f32",
+    "get_mel_log_project_f32",
     "pcm_clamp_f32",
     "preemphasis_f32",
     "rms_energy_f32",
@@ -1016,4 +4189,12 @@ __all__ = [
     "dtw_align_f32",
     "hysteresis_segments_f32",
     "rms_window_min_split_f32",
+    "fft_f32",
+    "ifft_f32",
+    "rfft_f32",
+    "irfft_f32",
+    "stft_f32",
+    "stft_power_f32",
+    "istft_f32",
+    "log_mel_spectrogram_f32",
 ]
