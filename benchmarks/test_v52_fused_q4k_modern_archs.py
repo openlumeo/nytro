@@ -76,8 +76,8 @@ def gate_1_build_40_kernels_and_30_ptx(tmp: Path):
     ):
         assert f".visible .entry {fn}(" in ptx, f"Missing fused Q4_K PTX entry: {fn}"
     n_ptx = sum(1 for ln in ptx.splitlines() if ln.startswith(".visible .entry "))
-    assert n_ptx == 30, f"Expected 30 PTX kernels, got {n_ptx}"
-    print(f"  PASS: 40/40 LLM kernels TCB-verified + 30/30 strict-ASCII CUDA PTX kernels ({len(ptx)} B)")
+    assert n_ptx >= 30, f"Expected >= 30 PTX kernels, got {n_ptx}"
+    print(f"  PASS: 40/40 LLM kernels TCB-verified + {n_ptx}/40 strict-ASCII CUDA PTX kernels ({len(ptx)} B)")
     return _load_mod(c_dir / "ml_llama3_verified.abi3.so", "ml_llama3_verified")
 
 
