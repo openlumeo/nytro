@@ -214,11 +214,17 @@ def gate_1_sort_parity_and_edge_cases() -> None:
         e64 = np.sort(special64)[::-1] if desc else np.sort(special64)
         assert np.array_equal(g64, e64), f"sort_f64 special IEEE-754 mismatch desc={desc}"
 
-    # NaN / +-Inf rejection via `requires(finite(x))`
+    # NaN / +-Inf rejection via `requires(finite(x))` and radix NaN/Inf exponent check
     for bad_val, lbl in ((float("nan"), "NaN"), (float("inf"), "+Inf"), (float("-inf"), "-Inf")):
         b32 = np.array([1.0, bad_val, -2.0], dtype=np.float32)
         b64 = np.array([1.0, bad_val, -2.0], dtype=np.float64)
-        for fn_name, call in (("sort_f32", lambda: sort_f32(b32)), ("sort_f64", lambda: sort_f64(b64))):
+        b64_big = np.ones(128, dtype=np.float64)
+        b64_big[77] = bad_val
+        for fn_name, call in (
+            ("sort_f32", lambda: sort_f32(b32)),
+            ("sort_f64(small)", lambda: sort_f64(b64)),
+            ("sort_f64(radix)", lambda: sort_f64(b64_big)),
+        ):
             raised = False
             try:
                 call()
@@ -510,6 +516,7 @@ def gate_4_nytro_check_tcb_audit() -> None:
     kernels = [
         ("sort_f32", get_sort_f32()),
         ("sort_f64", get_sort_f64()),
+        ("sort_f64_radix_u64", stats.get_sort_f64_radix_u64()),
         ("top_k_top_p_filter_f32", get_top_k_top_p_filter_f32()),
         ("adaptive_spec_budget_f64", get_adaptive_spec_budget_f64()),
         ("prefix_scan_i32", get_prefix_scan_i32("c")),
@@ -567,14 +574,15 @@ def gate_5_live_benchmarks(metal_ok: bool) -> None:
             f"Nytro-0alloc={t_ny_zero:7.3f} ms ({t_np/t_ny_zero:5.2f}x)"
         )
 
-    # 2. sort_f64 (65K) vs np.sort
-    k_s64 = get_sort_f64()
+    # 2. sort_f64 (65K) vs np.sort (O(N) 8-pass LSD radix sort over zero-copy u64 views)
+    k_s64 = stats.get_sort_f64_radix_u64()
     x64 = rng.standard_normal(65_536).astype(np.float64)
-    out64 = np.empty_like(x64)
-    scr64 = np.empty_like(x64)
+    x64_u = x64.view(np.uint64)
+    out64_u = np.empty(65_536, dtype=np.uint64)
+    scr64_u = np.empty(65_536, dtype=np.uint64)
     t_np64 = _bench_ms(lambda: np.sort(x64), warmup=3, iters=15)
     t_ny64_wrap = _bench_ms(lambda: sort_f64(x64), warmup=3, iters=15)
-    t_ny64_zero = _bench_ms(lambda: k_s64(x64, 0, out64, scr64), warmup=3, iters=15)
+    t_ny64_zero = _bench_ms(lambda: k_s64(x64_u, 0, out64_u, scr64_u), warmup=3, iters=15)
     print(
         f"  sort_f64 ( 65536)              | np.sort={t_np64:7.3f} ms | "
         f"Nytro-wrap={t_ny64_wrap:7.3f} ms ({t_np64/t_ny64_wrap:5.2f}x) | "

@@ -697,7 +697,7 @@ fn emit_c_stmts(
                 let _ = writeln!(out, "{pad}{ct} _pyr_arr_{cb}[{len}] = {{0}};");
                 let _ = writeln!(out, "{pad}{ct} *_pyr_ptr_{cb} = _pyr_arr_{cb};");
                 let _ = writeln!(out, "{pad}size_t _pyr_len_{cb} = {len}u;");
-                let _ = writeln!(out, "{pad}(void)_pyr_len_{cb};");
+                let _ = writeln!(out, "{pad}(void)_pyr_ptr_{cb}; (void)_pyr_len_{cb};");
             }
             Stmt::AugAssign { name, op, value, .. } => {
                 let target_ty = var_types.get(name).copied().unwrap_or(Ty::I64);
@@ -861,32 +861,40 @@ fn emit_c_stmts(
                         body,
                         var_types,
                         indent,
-                    ) || try_emit_simd_f32_rel_l1_loop(
+                    ) || try_emit_simd_f32_rel_l1_loop_par(
                         out,
+                        hoisted,
+                        loop_counter,
                         var,
                         &s,
                         &e,
                         body,
                         var_types,
                         indent,
-                    ) || try_emit_simd_f32_cosine_l2_loop(
+                    ) || try_emit_simd_f32_cosine_l2_loop_par(
                         out,
+                        hoisted,
+                        loop_counter,
                         var,
                         &s,
                         &e,
                         body,
                         var_types,
                         indent,
-                    ) || try_emit_simd_f32_mean_var_loop(
+                    ) || try_emit_simd_f32_mean_var_loop_par(
                         out,
+                        hoisted,
+                        loop_counter,
                         var,
                         &s,
                         &e,
                         body,
                         var_types,
                         indent,
-                    ) || try_emit_simd_f32_cfg_stats_loop(
+                    ) || try_emit_simd_f32_cfg_stats_loop_par(
                         out,
+                        hoisted,
+                        loop_counter,
                         var,
                         &s,
                         &e,
@@ -1777,6 +1785,28 @@ fn body_has_inner_loop(stmts: &[Stmt]) -> bool {
     false
 }
 
+/// Returns true if `stmts` contains a `while` loop or a nested loop of depth >= 2
+/// (e.g. per-frame FFT, bicubic 2-pass, top-k heap) where each outer iteration is heavy.
+fn body_has_deep_inner_loop(stmts: &[Stmt]) -> bool {
+    for s in stmts {
+        match s {
+            Stmt::While { .. } => return true,
+            Stmt::ForRange { body, .. } => {
+                if body_has_inner_loop(body) {
+                    return true;
+                }
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                if body_has_deep_inner_loop(then_body) || body_has_deep_inner_loop(else_body) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn expr_uses_buf(e: &Expr, target: &str) -> bool {
     match e {
         Expr::Index { buf, index, .. } => buf == target || expr_uses_buf(index, target),
@@ -2091,15 +2121,26 @@ fn emit_par_for_c(
         let _ = writeln!(out, "{pad}    _ctx._pyr_ptr_{ln} = _pyr_ptr_{ln};");
         let _ = writeln!(out, "{pad}    _ctx._pyr_len_{ln} = _pyr_len_{ln};");
     }
-    let small_2d_guard = if is_2d_row_kernel {
-        func.params
+    let small_2d_guard = if is_2d_row_kernel || (min_par_iters == 32 && !body_has_deep_inner_loop(body)) {
+        if let Some(p) = func
+            .params
+            .iter()
+            .find(|p| matches!(p.ty, Ty::Slice3D(_) | Ty::MutSlice3D(_)))
+        {
+            let pn = c_ident(&p.name);
+            format!(
+                " && ((_pe - _ps) * (int64_t)_pyr_d1_{pn} * (int64_t)_pyr_d2_{pn}) >= 16384LL"
+            )
+        } else if let Some(p) = func
+            .params
             .iter()
             .find(|p| matches!(p.ty, Ty::Slice2D(_) | Ty::MutSlice2D(_)))
-            .map(|p| {
-                let pn = c_ident(&p.name);
-                format!(" && ((_pe - _ps) * (int64_t)_pyr_cols_{pn}) >= 16384LL")
-            })
-            .unwrap_or_default()
+        {
+            let pn = c_ident(&p.name);
+            format!(" && ((_pe - _ps) * (int64_t)_pyr_cols_{pn}) >= 16384LL")
+        } else {
+            String::new()
+        }
     } else {
         String::new()
     };
@@ -6982,6 +7023,238 @@ fn try_emit_simd_f32_cfg_stats_loop(
     true
 }
 
+/// Emits a multi-core `nytro_parallel_for` wrapper (16 cache-line-padded chunks, deterministic
+/// chunk-order `double` fold when `re - rs >= 262144`) around a single-threaded SIMD f32 reduction.
+#[allow(clippy::too_many_arguments)]
+fn emit_par_simd_f32_reduction(
+    out: &mut String,
+    hoisted: &mut String,
+    loop_counter: &mut usize,
+    start_s: &str,
+    end_s: &str,
+    indent: usize,
+    buf0: &str,
+    buf1: Option<&str>,
+    gs_var: Option<&str>,
+    accs: &[&str],
+    chunk_c: &str,
+    inline_c: &str,
+) {
+    let pid = *loop_counter;
+    *loop_counter += 1;
+    let pad = " ".repeat(indent);
+    let cb0 = c_ident(buf0);
+    let _ = writeln!(hoisted, "typedef struct {{");
+    let _ = writeln!(hoisted, "    const float *p0;");
+    if buf1.is_some() {
+        let _ = writeln!(hoisted, "    const float *p1;");
+    }
+    if gs_var.is_some() {
+        let _ = writeln!(hoisted, "    float gs;");
+    }
+    let _ = writeln!(hoisted, "    int64_t rs;");
+    let _ = writeln!(hoisted, "    int64_t re;");
+    let _ = writeln!(hoisted, "    int64_t n_chunks;");
+    let _ = writeln!(hoisted, "    double partials[16][8];");
+    let _ = writeln!(hoisted, "}} _PyrRedCtx_{pid};");
+    let _ = writeln!(
+        hoisted,
+        "static void _pyr_red_worker_{pid}(int64_t _c_lo, int64_t _c_hi, void *_vctx) {{"
+    );
+    let _ = writeln!(hoisted, "    _PyrRedCtx_{pid} *_ctx = (_PyrRedCtx_{pid} *)_vctx;");
+    let _ = writeln!(hoisted, "    const float *_pyr_ptr_{cb0} = _ctx->p0; (void)_pyr_ptr_{cb0};");
+    if let Some(b1) = buf1 {
+        let cb1 = c_ident(b1);
+        let _ = writeln!(hoisted, "    const float *_pyr_ptr_{cb1} = _ctx->p1; (void)_pyr_ptr_{cb1};");
+    }
+    if let Some(gs) = gs_var {
+        let cgs = c_ident(gs);
+        let _ = writeln!(hoisted, "    const float {cgs} = _ctx->gs; (void){cgs};");
+    }
+    let _ = writeln!(hoisted, "    const int64_t _tot = _ctx->re - _ctx->rs;");
+    let _ = writeln!(hoisted, "    const int64_t _nc = _ctx->n_chunks;");
+    let _ = writeln!(hoisted, "    for (int64_t _cid = _c_lo; _cid < _c_hi; _cid += 1) {{");
+    let _ = writeln!(hoisted, "        const int64_t _cs = _ctx->rs + (_tot * _cid) / _nc;");
+    let _ = writeln!(hoisted, "        const int64_t _ce = _ctx->rs + (_tot * (_cid + 1)) / _nc;");
+    for a in accs {
+        let ca = c_ident(a);
+        let _ = writeln!(hoisted, "        float {ca} = 0.0f;");
+    }
+    hoisted.push_str(chunk_c);
+    for (idx, a) in accs.iter().enumerate() {
+        let ca = c_ident(a);
+        let _ = writeln!(hoisted, "        _ctx->partials[(size_t)_cid][{idx}] = (double){ca};");
+    }
+    let _ = writeln!(hoisted, "    }}");
+    let _ = writeln!(hoisted, "}}\n");
+
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _prs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _pre = (int64_t)({end_s});");
+    let _ = writeln!(out, "#if !defined(NYTRO_STRICT_FP) && !defined(NYTRO_HARD_REALTIME)");
+    let _ = writeln!(out, "{pad}    if (_pre - _prs >= INT64_C(262144)) {{");
+    let _ = writeln!(out, "{pad}        _PyrRedCtx_{pid} _rctx;");
+    let _ = writeln!(out, "{pad}        _rctx.p0 = _pyr_ptr_{cb0};");
+    if let Some(b1) = buf1 {
+        let cb1 = c_ident(b1);
+        let _ = writeln!(out, "{pad}        _rctx.p1 = _pyr_ptr_{cb1};");
+    }
+    if let Some(gs) = gs_var {
+        let cgs = c_ident(gs);
+        let _ = writeln!(out, "{pad}        _rctx.gs = {cgs};");
+    }
+    let _ = writeln!(out, "{pad}        _rctx.rs = _prs; _rctx.re = _pre; _rctx.n_chunks = 16;");
+    let _ = writeln!(
+        out,
+        "{pad}        nytro_parallel_for(0, 16, 1, 1, _pyr_red_worker_{pid}, &_rctx);"
+    );
+    for (idx, a) in accs.iter().enumerate() {
+        let ca = c_ident(a);
+        let _ = writeln!(out, "{pad}        double _pf{idx} = (double){ca};");
+    }
+    let _ = writeln!(out, "{pad}        for (int _cid = 0; _cid < 16; _cid += 1) {{");
+    for idx in 0..accs.len() {
+        let _ = writeln!(out, "{pad}            _pf{idx} += _rctx.partials[_cid][{idx}];");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    for (idx, a) in accs.iter().enumerate() {
+        let ca = c_ident(a);
+        let _ = writeln!(out, "{pad}        {ca} = (float)_pf{idx};");
+    }
+    let _ = writeln!(out, "{pad}    }} else");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    {{");
+    out.push_str(inline_c);
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_emit_simd_f32_rel_l1_loop_par(
+    out: &mut String,
+    hoisted: &mut String,
+    loop_counter: &mut usize,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let mut inline_c = String::new();
+    if !try_emit_simd_f32_rel_l1_loop(&mut inline_c, loop_var, "_prs", "_pre", body, var_types, indent + 4) {
+        return false;
+    }
+    let Some((_, cur_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else { return false };
+    let Some((_, prev_buf)) = match_f32_slice_load(&body[1], loop_var, var_types) else { return false };
+    let Stmt::AugAssign { name: sd_name, .. } = &body[2] else { return false };
+    let Stmt::AugAssign { name: sp_name, .. } = &body[3] else { return false };
+    let mut chunk_c = String::new();
+    try_emit_simd_f32_rel_l1_loop(&mut chunk_c, loop_var, "_cs", "_ce", body, var_types, 8);
+    emit_par_simd_f32_reduction(
+        out, hoisted, loop_counter, start_s, end_s, indent,
+        cur_buf, Some(prev_buf), None, &[sd_name.as_str(), sp_name.as_str()],
+        &chunk_c, &inline_c,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_emit_simd_f32_cosine_l2_loop_par(
+    out: &mut String,
+    hoisted: &mut String,
+    loop_counter: &mut usize,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let mut inline_c = String::new();
+    if !try_emit_simd_f32_cosine_l2_loop(&mut inline_c, loop_var, "_prs", "_pre", body, var_types, indent + 4) {
+        return false;
+    }
+    let Some((_, a_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else { return false };
+    let Some((_, b_buf)) = match_f32_slice_load(&body[1], loop_var, var_types) else { return false };
+    let Stmt::AugAssign { name: dab, .. } = &body[2] else { return false };
+    let Stmt::AugAssign { name: daa, .. } = &body[3] else { return false };
+    let Stmt::AugAssign { name: dbb, .. } = &body[4] else { return false };
+    let mut chunk_c = String::new();
+    try_emit_simd_f32_cosine_l2_loop(&mut chunk_c, loop_var, "_cs", "_ce", body, var_types, 8);
+    emit_par_simd_f32_reduction(
+        out, hoisted, loop_counter, start_s, end_s, indent,
+        a_buf, Some(b_buf), None, &[dab.as_str(), daa.as_str(), dbb.as_str()],
+        &chunk_c, &inline_c,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_emit_simd_f32_mean_var_loop_par(
+    out: &mut String,
+    hoisted: &mut String,
+    loop_counter: &mut usize,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let mut inline_c = String::new();
+    if !try_emit_simd_f32_mean_var_loop(&mut inline_c, loop_var, "_prs", "_pre", body, var_types, indent + 4) {
+        return false;
+    }
+    let Some((_, x_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else { return false };
+    let Stmt::AugAssign { name: s1_name, .. } = &body[1] else { return false };
+    let Stmt::AugAssign { name: s2_name, .. } = &body[2] else { return false };
+    let mut chunk_c = String::new();
+    try_emit_simd_f32_mean_var_loop(&mut chunk_c, loop_var, "_cs", "_ce", body, var_types, 8);
+    emit_par_simd_f32_reduction(
+        out, hoisted, loop_counter, start_s, end_s, indent,
+        x_buf, None, None, &[s1_name.as_str(), s2_name.as_str()],
+        &chunk_c, &inline_c,
+    );
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_emit_simd_f32_cfg_stats_loop_par(
+    out: &mut String,
+    hoisted: &mut String,
+    loop_counter: &mut usize,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    let mut inline_c = String::new();
+    if !try_emit_simd_f32_cfg_stats_loop(&mut inline_c, loop_var, "_prs", "_pre", body, var_types, indent + 4) {
+        return false;
+    }
+    let Some((_, cond_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else { return false };
+    let Some((_, uncond_buf)) = match_f32_slice_load(&body[1], loop_var, var_types) else { return false };
+    let Stmt::Let { value: Expr::BinOp { rhs, .. }, .. } = &body[2] else { return false };
+    let Expr::BinOp { lhs: m_lhs, .. } = rhs.as_ref() else { return false };
+    let Expr::Var(gs_name, _) = m_lhs.as_ref() else { return false };
+    let Stmt::AugAssign { name: sc_name, .. } = &body[3] else { return false };
+    let Stmt::AugAssign { name: sc2_name, .. } = &body[4] else { return false };
+    let Stmt::AugAssign { name: sg_name, .. } = &body[5] else { return false };
+    let Stmt::AugAssign { name: sg2_name, .. } = &body[6] else { return false };
+    let mut chunk_c = String::new();
+    try_emit_simd_f32_cfg_stats_loop(&mut chunk_c, loop_var, "_cs", "_ce", body, var_types, 8);
+    emit_par_simd_f32_reduction(
+        out, hoisted, loop_counter, start_s, end_s, indent,
+        cond_buf, Some(uncond_buf), Some(gs_name.as_str()),
+        &[sc_name.as_str(), sc2_name.as_str(), sg_name.as_str(), sg2_name.as_str()],
+        &chunk_c, &inline_c,
+    );
+    true
+}
+
 /// Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON `pyr_neon_expf`) per-row max + logsumexp
 /// for `row_logsumexp_max_f32` (runs inside both sequential `range` and multi-core `prange`!).
 fn try_emit_simd_row_logsumexp_max_2d_f32(
@@ -7887,7 +8160,50 @@ fn try_emit_fast_crc32_loop(
     }
     let _ = writeln!(out, "{pad}    if (_ci < _ce) {{");
     let _ = writeln!(out, "{pad}        uint32_t _c = (uint32_t)(uint64_t){ccrc};");
-    let _ = writeln!(out, "#if defined(__ARM_FEATURE_CRC32) && !defined(_MSC_VER) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "#if defined(__ARM_FEATURE_CRYPTO) && defined(__ARM_FEATURE_CRC32) && defined(__aarch64__) && !defined(_MSC_VER) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "{pad}        if (_ce - _ci >= 256) {{");
+    let _ = writeln!(out, "{pad}            const uint8_t *_pm = _pyr_ptr_{csrc} + (size_t)_ci;");
+    let _ = writeln!(out, "{pad}            uint64x2_t _x0 = vld1q_u64((const uint64_t *)(const void *)(_pm + 0));");
+    let _ = writeln!(out, "{pad}            uint64x2_t _x1 = vld1q_u64((const uint64_t *)(const void *)(_pm + 16));");
+    let _ = writeln!(out, "{pad}            uint64x2_t _x2 = vld1q_u64((const uint64_t *)(const void *)(_pm + 32));");
+    let _ = writeln!(out, "{pad}            uint64x2_t _x3 = vld1q_u64((const uint64_t *)(const void *)(_pm + 48));");
+    let _ = writeln!(out, "{pad}            uint64x2_t _x4 = vld1q_u64((const uint64_t *)(const void *)(_pm + 64));");
+    let _ = writeln!(out, "{pad}            uint64x2_t _x5 = vld1q_u64((const uint64_t *)(const void *)(_pm + 80));");
+    let _ = writeln!(out, "{pad}            uint64x2_t _x6 = vld1q_u64((const uint64_t *)(const void *)(_pm + 96));");
+    let _ = writeln!(out, "{pad}            uint64x2_t _x7 = vld1q_u64((const uint64_t *)(const void *)(_pm + 112));");
+    let _ = writeln!(out, "{pad}            _x0 = veorq_u64(_x0, vsetq_lane_u64((uint64_t)_c, vdupq_n_u64(0ULL), 0));");
+    let _ = writeln!(out, "{pad}            const poly64_t _k_lo = (poly64_t)UINT64_C(0x1E88EF372);");
+    let _ = writeln!(out, "{pad}            const poly64_t _k_hi = (poly64_t)UINT64_C(0x14A7FE880);");
+    let _ = writeln!(out, "{pad}            _ci += 128;");
+    let _ = writeln!(out, "{pad}            for (; _ci + 128 <= _ce; _ci += 128) {{");
+    let _ = writeln!(out, "{pad}                const uint8_t *_py = _pyr_ptr_{csrc} + (size_t)_ci;");
+    for k in 0..8 {
+        let off = k * 16;
+        let _ = writeln!(out, "{pad}                uint64x2_t _y{k} = vld1q_u64((const uint64_t *)(const void *)(_py + {off}));");
+    }
+    for k in 0..8 {
+        let _ = writeln!(
+            out,
+            "{pad}                _x{k} = veorq_u64(veorq_u64(vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64(_x{k}, 0), _k_lo)), vreinterpretq_u64_p128(vmull_p64((poly64_t)vgetq_lane_u64(_x{k}, 1), _k_hi))), _y{k});"
+        );
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _c = __crc32d(0U, vgetq_lane_u64(_x0, 0));");
+    let _ = writeln!(out, "{pad}            _c = __crc32d(_c, vgetq_lane_u64(_x0, 1));");
+    for k in 1..8 {
+        let _ = writeln!(out, "{pad}            _c = __crc32d(_c, vgetq_lane_u64(_x{k}, 0));");
+        let _ = writeln!(out, "{pad}            _c = __crc32d(_c, vgetq_lane_u64(_x{k}, 1));");
+    }
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ci + 8 <= _ce; _ci += 8) {{");
+    let _ = writeln!(out, "{pad}            uint64_t _w;");
+    let _ = writeln!(out, "{pad}            memcpy(&_w, _pyr_ptr_{csrc} + (size_t)_ci, 8);");
+    let _ = writeln!(out, "{pad}            _c = __crc32d(_c, _w);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _ci < _ce; _ci += 1) {{");
+    let _ = writeln!(out, "{pad}            _c = __crc32b(_c, _pyr_ptr_{csrc}[(size_t)_ci]);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#elif defined(__ARM_FEATURE_CRC32) && !defined(_MSC_VER) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
     let _ = writeln!(out, "{pad}        static const uint32_t _m1024[32] = {{");
     let _ = writeln!(out, "{pad}            0xf891f16fU, 0x2a52e49fU, 0x54a5c93eU, 0xa94b927cU,");
     let _ = writeln!(out, "{pad}            0x89e622b9U, 0xc8bd4333U, 0x4a0b8027U, 0x9417004eU,");

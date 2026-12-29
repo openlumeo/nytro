@@ -5789,7 +5789,10 @@ fn emit_objc_dispatch_quant_gemm(
     let o = c_ident(&qg.out_buf);
     match qg.kind {
         QuantGemmKind::Q6K => {
-            let qh = c_ident(qg.aux_buf.as_deref().unwrap());
+            let Some(aux) = qg.aux_buf.as_deref() else {
+                return;
+            };
+            let qh = c_ident(aux);
             let _ = writeln!(
                 out,
                 "        struct {{ uint64_t T, M, K, x_cols, ql_cols, qh_cols, s_cols, o_cols; }} _qp = {{\n\

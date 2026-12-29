@@ -57,6 +57,7 @@ from nytro import (
     rows,
     u32,
     u32_to_f32,
+    u64,
     verified,
 )
 
@@ -487,6 +488,345 @@ def get_sort_f32() -> Any:
         return n
 
     return stdlib_sort_f32
+
+
+@lru_cache(maxsize=1)
+def get_sort_f64_radix_u64() -> Any:
+    """Verified O(N) 8-pass 8-bit LSD radix sort over zero-copy IEEE-754 `f64` bit views (`Slice[u64]`).
+
+    Returns `n` on success, or `-1` if any input element is NaN or +/-Inf (exponent `0x7FF`).
+    Automatically skips any byte pass where all `n` keys share the same byte value.
+    """
+
+    @verified
+    def stdlib_sort_f64_radix_u64(
+        x_bits: Slice[u64],
+        desc: i64,
+        out_bits: MutSlice[u64],
+        scratch_bits: MutSlice[u64],
+    ) -> i64:
+        requires(len(x_bits) >= 1)
+        requires(len(x_bits) <= 50000000)
+        requires(len(out_bits) == len(x_bits))
+        requires(len(scratch_bits) == len(x_bits))
+        requires(desc >= 0)
+        requires(desc <= 1)
+        n: i64 = len(x_bits)
+        sign_bit: u64 = u64(1) << u64(63)
+        all_ones: u64 = (u64(4294967295) << u64(32)) | u64(4294967295)
+        exp_mask: u64 = u64(2047) << u64(52)
+        mask255: u64 = u64(255)
+
+        c0: LocalArray[i32, 256] = local_array(i32, 256)
+        c1: LocalArray[i32, 256] = local_array(i32, 256)
+        c2: LocalArray[i32, 256] = local_array(i32, 256)
+        c3: LocalArray[i32, 256] = local_array(i32, 256)
+        c4: LocalArray[i32, 256] = local_array(i32, 256)
+        c5: LocalArray[i32, 256] = local_array(i32, 256)
+        c6: LocalArray[i32, 256] = local_array(i32, 256)
+        c7: LocalArray[i32, 256] = local_array(i32, 256)
+        for b in range(0, 256):
+            c0[b] = i32(0)
+            c1[b] = i32(0)
+            c2[b] = i32(0)
+            c3[b] = i32(0)
+            c4[b] = i32(0)
+            c5[b] = i32(0)
+            c6[b] = i32(0)
+            c7[b] = i32(0)
+
+        # Single fused pass: reject NaN/Inf, flip IEEE-754 bits -> sortable u64 keys, fill all 8 histograms
+        for i in range(0, n):
+            u: u64 = x_bits[i]
+            if (u & exp_mask) == exp_mask:
+                return -1
+            k: u64 = u ^ sign_bit
+            if (u & sign_bit) != u64(0):
+                k = u ^ all_ones
+            if desc != 0:
+                k = k ^ all_ones
+            out_bits[i] = k
+            b0: i64 = i64(k & mask255)
+            b1: i64 = i64((k >> u64(8)) & mask255)
+            b2: i64 = i64((k >> u64(16)) & mask255)
+            b3: i64 = i64((k >> u64(24)) & mask255)
+            b4: i64 = i64((k >> u64(32)) & mask255)
+            b5: i64 = i64((k >> u64(40)) & mask255)
+            b6: i64 = i64((k >> u64(48)) & mask255)
+            b7: i64 = i64((k >> u64(56)) & mask255)
+            if b0 >= 0 and b0 < 256:
+                c0[b0] = i32(i64(c0[b0]) + 1)
+            if b1 >= 0 and b1 < 256:
+                c1[b1] = i32(i64(c1[b1]) + 1)
+            if b2 >= 0 and b2 < 256:
+                c2[b2] = i32(i64(c2[b2]) + 1)
+            if b3 >= 0 and b3 < 256:
+                c3[b3] = i32(i64(c3[b3]) + 1)
+            if b4 >= 0 and b4 < 256:
+                c4[b4] = i32(i64(c4[b4]) + 1)
+            if b5 >= 0 and b5 < 256:
+                c5[b5] = i32(i64(c5[b5]) + 1)
+            if b6 >= 0 and b6 < 256:
+                c6[b6] = i32(i64(c6[b6]) + 1)
+            if b7 >= 0 and b7 < 256:
+                c7[b7] = i32(i64(c7[b7]) + 1)
+
+        # Prefix sums + constant-byte skip flags
+        skip0: i64 = 0
+        skip1: i64 = 0
+        skip2: i64 = 0
+        skip3: i64 = 0
+        skip4: i64 = 0
+        skip5: i64 = 0
+        skip6: i64 = 0
+        skip7: i64 = 0
+        s0: i64 = 0
+        s1: i64 = 0
+        s2: i64 = 0
+        s3: i64 = 0
+        s4: i64 = 0
+        s5: i64 = 0
+        s6: i64 = 0
+        s7: i64 = 0
+        for b in range(0, 256):
+            t0: i64 = i64(c0[b])
+            if t0 == n:
+                skip0 = 1
+            c0[b] = i32(s0)
+            if t0 >= 0 and t0 <= n and s0 <= n:
+                s0 = s0 + t0
+            t1: i64 = i64(c1[b])
+            if t1 == n:
+                skip1 = 1
+            c1[b] = i32(s1)
+            if t1 >= 0 and t1 <= n and s1 <= n:
+                s1 = s1 + t1
+            t2: i64 = i64(c2[b])
+            if t2 == n:
+                skip2 = 1
+            c2[b] = i32(s2)
+            if t2 >= 0 and t2 <= n and s2 <= n:
+                s2 = s2 + t2
+            t3: i64 = i64(c3[b])
+            if t3 == n:
+                skip3 = 1
+            c3[b] = i32(s3)
+            if t3 >= 0 and t3 <= n and s3 <= n:
+                s3 = s3 + t3
+            t4: i64 = i64(c4[b])
+            if t4 == n:
+                skip4 = 1
+            c4[b] = i32(s4)
+            if t4 >= 0 and t4 <= n and s4 <= n:
+                s4 = s4 + t4
+            t5: i64 = i64(c5[b])
+            if t5 == n:
+                skip5 = 1
+            c5[b] = i32(s5)
+            if t5 >= 0 and t5 <= n and s5 <= n:
+                s5 = s5 + t5
+            t6: i64 = i64(c6[b])
+            if t6 == n:
+                skip6 = 1
+            c6[b] = i32(s6)
+            if t6 >= 0 and t6 <= n and s6 <= n:
+                s6 = s6 + t6
+            t7: i64 = i64(c7[b])
+            if t7 == n:
+                skip7 = 1
+            c7[b] = i32(s7)
+            if t7 >= 0 and t7 <= n and s7 <= n:
+                s7 = s7 + t7
+
+        # Ping-pong byte scatter passes (`in_out == 1` means current data lives in `out_bits`)
+        in_out: i64 = 1
+        if skip0 == 0:
+            for i in range(0, n):
+                v: u64 = out_bits[i]
+                d: i64 = i64(v & mask255)
+                if d >= 0 and d < 256:
+                    p: i64 = i64(c0[d])
+                    if p >= 0 and p < n:
+                        scratch_bits[p] = v
+                        c0[d] = i32(p + 1)
+            in_out = 0
+
+        if skip1 == 0:
+            if in_out == 1:
+                for i in range(0, n):
+                    v1: u64 = out_bits[i]
+                    d1: i64 = i64((v1 >> u64(8)) & mask255)
+                    if d1 >= 0 and d1 < 256:
+                        p1: i64 = i64(c1[d1])
+                        if p1 >= 0 and p1 < n:
+                            scratch_bits[p1] = v1
+                            c1[d1] = i32(p1 + 1)
+                in_out = 0
+            else:
+                for i in range(0, n):
+                    v1b: u64 = scratch_bits[i]
+                    d1b: i64 = i64((v1b >> u64(8)) & mask255)
+                    if d1b >= 0 and d1b < 256:
+                        p1b: i64 = i64(c1[d1b])
+                        if p1b >= 0 and p1b < n:
+                            out_bits[p1b] = v1b
+                            c1[d1b] = i32(p1b + 1)
+                in_out = 1
+
+        if skip2 == 0:
+            if in_out == 1:
+                for i in range(0, n):
+                    v2: u64 = out_bits[i]
+                    d2: i64 = i64((v2 >> u64(16)) & mask255)
+                    if d2 >= 0 and d2 < 256:
+                        p2: i64 = i64(c2[d2])
+                        if p2 >= 0 and p2 < n:
+                            scratch_bits[p2] = v2
+                            c2[d2] = i32(p2 + 1)
+                in_out = 0
+            else:
+                for i in range(0, n):
+                    v2b: u64 = scratch_bits[i]
+                    d2b: i64 = i64((v2b >> u64(16)) & mask255)
+                    if d2b >= 0 and d2b < 256:
+                        p2b: i64 = i64(c2[d2b])
+                        if p2b >= 0 and p2b < n:
+                            out_bits[p2b] = v2b
+                            c2[d2b] = i32(p2b + 1)
+                in_out = 1
+
+        if skip3 == 0:
+            if in_out == 1:
+                for i in range(0, n):
+                    v3: u64 = out_bits[i]
+                    d3: i64 = i64((v3 >> u64(24)) & mask255)
+                    if d3 >= 0 and d3 < 256:
+                        p3: i64 = i64(c3[d3])
+                        if p3 >= 0 and p3 < n:
+                            scratch_bits[p3] = v3
+                            c3[d3] = i32(p3 + 1)
+                in_out = 0
+            else:
+                for i in range(0, n):
+                    v3b: u64 = scratch_bits[i]
+                    d3b: i64 = i64((v3b >> u64(24)) & mask255)
+                    if d3b >= 0 and d3b < 256:
+                        p3b: i64 = i64(c3[d3b])
+                        if p3b >= 0 and p3b < n:
+                            out_bits[p3b] = v3b
+                            c3[d3b] = i32(p3b + 1)
+                in_out = 1
+
+        if skip4 == 0:
+            if in_out == 1:
+                for i in range(0, n):
+                    v4: u64 = out_bits[i]
+                    d4: i64 = i64((v4 >> u64(32)) & mask255)
+                    if d4 >= 0 and d4 < 256:
+                        p4: i64 = i64(c4[d4])
+                        if p4 >= 0 and p4 < n:
+                            scratch_bits[p4] = v4
+                            c4[d4] = i32(p4 + 1)
+                in_out = 0
+            else:
+                for i in range(0, n):
+                    v4b: u64 = scratch_bits[i]
+                    d4b: i64 = i64((v4b >> u64(32)) & mask255)
+                    if d4b >= 0 and d4b < 256:
+                        p4b: i64 = i64(c4[d4b])
+                        if p4b >= 0 and p4b < n:
+                            out_bits[p4b] = v4b
+                            c4[d4b] = i32(p4b + 1)
+                in_out = 1
+
+        if skip5 == 0:
+            if in_out == 1:
+                for i in range(0, n):
+                    v5: u64 = out_bits[i]
+                    d5: i64 = i64((v5 >> u64(40)) & mask255)
+                    if d5 >= 0 and d5 < 256:
+                        p5: i64 = i64(c5[d5])
+                        if p5 >= 0 and p5 < n:
+                            scratch_bits[p5] = v5
+                            c5[d5] = i32(p5 + 1)
+                in_out = 0
+            else:
+                for i in range(0, n):
+                    v5b: u64 = scratch_bits[i]
+                    d5b: i64 = i64((v5b >> u64(40)) & mask255)
+                    if d5b >= 0 and d5b < 256:
+                        p5b: i64 = i64(c5[d5b])
+                        if p5b >= 0 and p5b < n:
+                            out_bits[p5b] = v5b
+                            c5[d5b] = i32(p5b + 1)
+                in_out = 1
+
+        if skip6 == 0:
+            if in_out == 1:
+                for i in range(0, n):
+                    v6: u64 = out_bits[i]
+                    d6: i64 = i64((v6 >> u64(48)) & mask255)
+                    if d6 >= 0 and d6 < 256:
+                        p6: i64 = i64(c6[d6])
+                        if p6 >= 0 and p6 < n:
+                            scratch_bits[p6] = v6
+                            c6[d6] = i32(p6 + 1)
+                in_out = 0
+            else:
+                for i in range(0, n):
+                    v6b: u64 = scratch_bits[i]
+                    d6b: i64 = i64((v6b >> u64(48)) & mask255)
+                    if d6b >= 0 and d6b < 256:
+                        p6b: i64 = i64(c6[d6b])
+                        if p6b >= 0 and p6b < n:
+                            out_bits[p6b] = v6b
+                            c6[d6b] = i32(p6b + 1)
+                in_out = 1
+
+        if skip7 == 0:
+            if in_out == 1:
+                for i in range(0, n):
+                    v7: u64 = out_bits[i]
+                    d7: i64 = i64((v7 >> u64(56)) & mask255)
+                    if d7 >= 0 and d7 < 256:
+                        p7: i64 = i64(c7[d7])
+                        if p7 >= 0 and p7 < n:
+                            scratch_bits[p7] = v7
+                            c7[d7] = i32(p7 + 1)
+                in_out = 0
+            else:
+                for i in range(0, n):
+                    v7b: u64 = scratch_bits[i]
+                    d7b: i64 = i64((v7b >> u64(56)) & mask255)
+                    if d7b >= 0 and d7b < 256:
+                        p7b: i64 = i64(c7[d7b])
+                        if p7b >= 0 and p7b < n:
+                            out_bits[p7b] = v7b
+                            c7[d7b] = i32(p7b + 1)
+                in_out = 1
+
+        # Invert flipped keys back to IEEE-754 `f64` bit patterns in `out_bits`
+        if in_out == 1:
+            for i in range(0, n):
+                kf: u64 = out_bits[i]
+                if desc != 0:
+                    kf = kf ^ all_ones
+                uf: u64 = kf ^ sign_bit
+                if (kf & sign_bit) == u64(0):
+                    uf = kf ^ all_ones
+                out_bits[i] = uf
+        else:
+            for i in range(0, n):
+                kf2: u64 = scratch_bits[i]
+                if desc != 0:
+                    kf2 = kf2 ^ all_ones
+                uf2: u64 = kf2 ^ sign_bit
+                if (kf2 & sign_bit) == u64(0):
+                    uf2 = kf2 ^ all_ones
+                out_bits[i] = uf2
+        return n
+
+    return stdlib_sort_f64_radix_u64
 
 
 @lru_cache(maxsize=1)
@@ -1211,7 +1551,7 @@ def sort_f32(x: Any, descending: bool = False) -> Any:
 
 
 def sort_f64(x: Any, descending: bool = False) -> Any:
-    """Verified O(N log N) stable iterative bottom-up merge sort over finite `f64` values."""
+    """Verified O(N) 8-pass LSD radix sort over finite `f64` values (with small-N merge fallback)."""
     desc_flag = 1 if descending else 0
     if np is not None:
         if isinstance(x, np.ndarray) and x.dtype == np.float64 and x.ndim == 1 and x.flags.c_contiguous:
@@ -1222,6 +1562,18 @@ def sort_f64(x: Any, descending: bool = False) -> Any:
             return np.empty(0, dtype=np.float64)
         out = np.empty_like(xa)
         scratch = np.empty_like(xa)
+        if xa.size > 64:
+            rc = int(
+                get_sort_f64_radix_u64()(
+                    xa.view(np.uint64),
+                    desc_flag,
+                    out.view(np.uint64),
+                    scratch.view(np.uint64),
+                )
+            )
+            if rc < 0:
+                raise ValueError("Nytro precondition failed: input array contains non-finite (NaN/Inf) f64 values")
+            return out
         get_sort_f64()(xa, desc_flag, out, scratch)
         return out
 

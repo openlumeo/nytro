@@ -936,7 +936,7 @@ fn emit_c_abi3_shim_all(
     for f in &module.functions {
         let _ = writeln!(
             &mut out,
-            "    {{\"{}\", (PyCFunction)pywrap_{}, METH_FASTCALL, \"Nytro verified kernel {}\"}},",
+            "    {{\"{}\", (PyCFunction)(void (*)(void))pywrap_{}, METH_FASTCALL, \"Nytro verified kernel {}\"}},",
             f.name, f.name, f.name
         );
     }
@@ -946,7 +946,7 @@ fn emit_c_abi3_shim_all(
     );
     let _ = writeln!(
         &mut out,
-        "    {{\"__nytro_attest_bounds__\", (PyCFunction)nytro_attest_bounds_fn, METH_FASTCALL, \"Verify & attest read-only 1D i64 buffer bounds [lo, hi] once for O(1) calls\"}},"
+        "    {{\"__nytro_attest_bounds__\", (PyCFunction)(void (*)(void))nytro_attest_bounds_fn, METH_FASTCALL, \"Verify & attest read-only 1D i64 buffer bounds [lo, hi] once for O(1) calls\"}},"
     );
     let _ = writeln!(
         &mut out,
@@ -1173,14 +1173,14 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda
             Ty::Slice(e) | Ty::MutSlice(e) => {
                 slice_indices.push((idx, p.name.as_str(), e, p.ty.is_mut_slice()));
                 let _ = writeln!(out, "    PyrSliceHandle h_{idx}; h_{idx}.kind = 0; h_{idx}.got_borrow = 0; h_{idx}.is_device = 0; h_{idx}.owned_cap = NULL;");
-                let _ = writeln!(out, "    int64_t len_{} = 0;", p.name);
+                let _ = writeln!(out, "    int64_t len_{} = 0; (void)len_{};", p.name, p.name);
             }
             Ty::Slice2D(e) | Ty::MutSlice2D(e) => {
                 slice_indices.push((idx, p.name.as_str(), e, p.ty.is_mut_slice()));
                 let _ = writeln!(out, "    PyrSliceHandle h_{idx} = {{0}};");
                 let _ = writeln!(out, "    int64_t rows_{} = 0;", p.name);
                 let _ = writeln!(out, "    int64_t cols_{} = 0;", p.name);
-                let _ = writeln!(out, "    int64_t len_{} = 0;", p.name);
+                let _ = writeln!(out, "    int64_t len_{} = 0; (void)len_{};", p.name, p.name);
             }
             Ty::Slice3D(e) | Ty::MutSlice3D(e) => {
                 slice_indices.push((idx, p.name.as_str(), e, p.ty.is_mut_slice()));
@@ -1188,7 +1188,7 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda
                 let _ = writeln!(out, "    int64_t dim0_{} = 0;", p.name);
                 let _ = writeln!(out, "    int64_t dim1_{} = 0;", p.name);
                 let _ = writeln!(out, "    int64_t dim2_{} = 0;", p.name);
-                let _ = writeln!(out, "    int64_t len_{} = 0;", p.name);
+                let _ = writeln!(out, "    int64_t len_{} = 0; (void)len_{};", p.name, p.name);
             }
             Ty::I64 => {
                 let _ = writeln!(out, "    int64_t arg_{} = 0;", p.name);
