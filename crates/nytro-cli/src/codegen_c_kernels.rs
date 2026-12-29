@@ -166,6 +166,29 @@ pub fn emit_c_kernels_module_with_prefix(
          #if defined(__aarch64__) || defined(_M_ARM64)\n\
          #include <arm_neon.h>\n\
          #endif\n\
+         #if defined(__aarch64__) && !defined(NYTRO_STRICT_FP)\n\
+         static inline float32x4_t pyr_neon_expf(float32x4_t x) {{\n\
+             const float32x4_t _lo = vdupq_n_f32(-87.33654475f);\n\
+             const float32x4_t _hi = vdupq_n_f32(88.37626266f);\n\
+             const float32x4_t _xc = vmaxq_f32(_lo, vminq_f32(_hi, x));\n\
+             const float32x4_t _kf = vrndnq_f32(vmulq_f32(_xc, vdupq_n_f32(1.4426950408889634f)));\n\
+             const int32x4_t _k = vcvtq_s32_f32(_kf);\n\
+             const float32x4_t _r = vfmaq_f32(vfmsq_f32(_xc, _kf, vdupq_n_f32(0.693359375f)), _kf, vdupq_n_f32(2.12194440e-4f));\n\
+             float32x4_t _p = vdupq_n_f32(1.98412698e-4f);\n\
+             _p = vfmaq_f32(vdupq_n_f32(1.38888889e-3f), _p, _r);\n\
+             _p = vfmaq_f32(vdupq_n_f32(8.33333333e-3f), _p, _r);\n\
+             _p = vfmaq_f32(vdupq_n_f32(4.16666667e-2f), _p, _r);\n\
+             _p = vfmaq_f32(vdupq_n_f32(1.66666667e-1f), _p, _r);\n\
+             _p = vfmaq_f32(vdupq_n_f32(5.00000000e-1f), _p, _r);\n\
+             _p = vfmaq_f32(vdupq_n_f32(1.0f), _p, _r);\n\
+             _p = vfmaq_f32(vdupq_n_f32(1.0f), _p, _r);\n\
+             const int32x4_t _pow2i = vshlq_n_s32(vaddq_s32(_k, vdupq_n_s32(127)), 23);\n\
+             float32x4_t _res = vmulq_f32(_p, vreinterpretq_f32_s32(_pow2i));\n\
+             _res = vbslq_f32(vcleq_f32(x, _lo), vdupq_n_f32(0.0f), _res);\n\
+             _res = vbslq_f32(vcgeq_f32(x, vdupq_n_f32(88.72283905f)), vdupq_n_f32(INFINITY), _res);\n\
+             return vbslq_f32(vceqq_f32(x, x), _res, x);\n\
+         }}\n\
+         #endif\n\
          #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)\n\
          #include <immintrin.h>\n\
          static inline __m256 pyr_avx2_logf(__m256 x) {{\n\
@@ -830,6 +853,38 @@ fn emit_c_stmts(
                         body,
                         var_types,
                         indent,
+                    ) || try_emit_simd_f32_rel_l1_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_simd_f32_cosine_l2_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_simd_f32_mean_var_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_simd_f32_cfg_stats_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
                     ) || try_emit_simd_adler32_loop(
                         out,
                         var,
@@ -1018,6 +1073,14 @@ fn emit_c_stmts(
                         var_types,
                         indent,
                     ) || try_emit_avx2_row_softmax_2d_f32(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_simd_row_logsumexp_max_2d_f32(
                         out,
                         var,
                         &s,
@@ -1935,7 +1998,9 @@ fn emit_par_for_c(
             || try_emit_avx2_f32_elemwise_loop(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4);
         if avx2_emitted {
             par_align = 16;
-        } else if try_emit_avx2_row_softmax_2d_f32(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4) {
+        } else if try_emit_avx2_row_softmax_2d_f32(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4)
+            || try_emit_simd_row_logsumexp_max_2d_f32(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4)
+        {
             avx2_emitted = true;
             par_align = 1;
         }
@@ -6060,6 +6125,910 @@ fn try_emit_simd_f64_finite_count_loop(
     true
 }
 
+fn match_f32_slice_load<'a>(
+    stmt: &'a Stmt,
+    loop_var: &str,
+    var_types: &HashMap<String, Ty>,
+) -> Option<(&'a str, &'a str)> {
+    let Stmt::Let { name, value, .. } = stmt else {
+        return None;
+    };
+    if var_types.get(name).copied() != Some(Ty::F32) {
+        return None;
+    }
+    let Expr::Index { buf, index, .. } = value else {
+        return None;
+    };
+    if !is_var_named(index, loop_var) {
+        return None;
+    }
+    if !matches!(
+        var_types.get(buf).copied(),
+        Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32))
+    ) {
+        return None;
+    }
+    Some((name.as_str(), buf.as_str()))
+}
+
+fn emit_avx2_hsum_f32_into_double(out: &mut String, pad: &str, vec_expr: &str, dst_d: &str) {
+    let _ = writeln!(out, "{pad}            {{");
+    let _ = writeln!(out, "{pad}                __m256 _hv = ({vec_expr});");
+    let _ = writeln!(out, "{pad}                __m128 _h = _mm_add_ps(_mm256_castps256_ps128(_hv), _mm256_extractf128_ps(_hv, 1));");
+    let _ = writeln!(out, "{pad}                _h = _mm_add_ps(_h, _mm_movehl_ps(_h, _h));");
+    let _ = writeln!(out, "{pad}                _h = _mm_add_ss(_h, _mm_shuffle_ps(_h, _h, 1));");
+    let _ = writeln!(out, "{pad}                {dst_d} += (double)_mm_cvtss_f32(_h);");
+    let _ = writeln!(out, "{pad}            }}");
+}
+
+/// Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON `vabdq_f32`) 4-accumulator blocked reduction
+/// for `rel_l1_reduce_f32`: `s_diff += abs(cur[i] - prev[i]); s_prev += abs(prev[i])`.
+fn try_emit_simd_f32_rel_l1_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 4 {
+        return false;
+    }
+    let Some((c_name, cur_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else {
+        return false;
+    };
+    let Some((p_name, prev_buf)) = match_f32_slice_load(&body[1], loop_var, var_types) else {
+        return false;
+    };
+    let Stmt::AugAssign { name: sd_name, op: BinOp::Add, value: sd_val, .. } = &body[2] else {
+        return false;
+    };
+    let Stmt::AugAssign { name: sp_name, op: BinOp::Add, value: sp_val, .. } = &body[3] else {
+        return false;
+    };
+    if var_types.get(sd_name).copied() != Some(Ty::F32)
+        || var_types.get(sp_name).copied() != Some(Ty::F32)
+        || sd_name == sp_name
+    {
+        return false;
+    }
+    let ok_sd = matches!(
+        sd_val,
+        Expr::Call { name, args, .. }
+            if name == "abs" && args.len() == 1 && matches!(
+                &args[0],
+                Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. }
+                    if (is_var_named(lhs, c_name) && is_var_named(rhs, p_name))
+                        || (is_var_named(lhs, p_name) && is_var_named(rhs, c_name))
+            )
+    );
+    let ok_sp = matches!(
+        sp_val,
+        Expr::Call { name, args, .. } if name == "abs" && args.len() == 1 && is_var_named(&args[0], p_name)
+    );
+    if !ok_sd || !ok_sp {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cc = c_ident(cur_buf);
+    let cp = c_ident(prev_buf);
+    let csd = c_ident(sd_name);
+    let csp = c_ident(sp_name);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Multi-arch SIMD (AVX-512F / AVX2 / ARM64 NEON) fused rel_l1_reduce_f32 with double block fold */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _rs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _re = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _ri = _rs;");
+    let _ = writeln!(out, "{pad}    double _sd_acc = (double){csd}, _sp_acc = (double){csp};");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m512i _amask = _mm512_set1_epi32(0x7FFFFFFF);");
+    let _ = writeln!(out, "{pad}        while (_ri + 64 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(63));");
+    let _ = writeln!(out, "{pad}            __m512 _d0 = _mm512_setzero_ps(), _d1 = _mm512_setzero_ps(), _d2 = _mm512_setzero_ps(), _d3 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m512 _p0 = _mm512_setzero_ps(), _p1 = _mm512_setzero_ps(), _p2 = _mm512_setzero_ps(), _p3 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 64) {{");
+    for k in 0..4 {
+        let off = k * 16;
+        let _ = writeln!(out, "{pad}                __m512 _vc{k} = _mm512_loadu_ps(_pyr_ptr_{cc} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                __m512 _vp{k} = _mm512_loadu_ps(_pyr_ptr_{cp} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _d{k} = _mm512_add_ps(_d{k}, _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_mm512_sub_ps(_vc{k}, _vp{k})), _amask)));");
+        let _ = writeln!(out, "{pad}                _p{k} = _mm512_add_ps(_p{k}, _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(_vp{k}), _amask)));");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _sd_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(_d0, _d1), _mm512_add_ps(_d2, _d3)));");
+    let _ = writeln!(out, "{pad}            _sp_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(_p0, _p1), _mm512_add_ps(_p2, _p3)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m256 _neg0 = _mm256_set1_ps(-0.0f);");
+    let _ = writeln!(out, "{pad}        while (_ri + 32 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(31));");
+    let _ = writeln!(out, "{pad}            __m256 _d0 = _mm256_setzero_ps(), _d1 = _mm256_setzero_ps(), _d2 = _mm256_setzero_ps(), _d3 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m256 _p0 = _mm256_setzero_ps(), _p1 = _mm256_setzero_ps(), _p2 = _mm256_setzero_ps(), _p3 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 32) {{");
+    for k in 0..4 {
+        let off = k * 8;
+        let _ = writeln!(out, "{pad}                __m256 _vc{k} = _mm256_loadu_ps(_pyr_ptr_{cc} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                __m256 _vp{k} = _mm256_loadu_ps(_pyr_ptr_{cp} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _d{k} = _mm256_add_ps(_d{k}, _mm256_andnot_ps(_neg0, _mm256_sub_ps(_vc{k}, _vp{k})));");
+        let _ = writeln!(out, "{pad}                _p{k} = _mm256_add_ps(_p{k}, _mm256_andnot_ps(_neg0, _vp{k}));");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_mm256_add_ps(_d0, _d1), _mm256_add_ps(_d2, _d3))", "_sd_acc");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_mm256_add_ps(_p0, _p1), _mm256_add_ps(_p2, _p3))", "_sp_acc");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        while (_ri + 16 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(15));");
+    let _ = writeln!(out, "{pad}            float32x4_t _d0 = vdupq_n_f32(0.0f), _d1 = vdupq_n_f32(0.0f), _d2 = vdupq_n_f32(0.0f), _d3 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            float32x4_t _p0 = vdupq_n_f32(0.0f), _p1 = vdupq_n_f32(0.0f), _p2 = vdupq_n_f32(0.0f), _p3 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 16) {{");
+    for k in 0..4 {
+        let off = k * 4;
+        let _ = writeln!(out, "{pad}                float32x4_t _vc{k} = vld1q_f32(_pyr_ptr_{cc} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                float32x4_t _vp{k} = vld1q_f32(_pyr_ptr_{cp} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _d{k} = vaddq_f32(_d{k}, vabdq_f32(_vc{k}, _vp{k}));");
+        let _ = writeln!(out, "{pad}                _p{k} = vaddq_f32(_p{k}, vabsq_f32(_vp{k}));");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _sd_acc += (double)vaddvq_f32(vaddq_f32(vaddq_f32(_d0, _d1), vaddq_f32(_d2, _d3)));");
+    let _ = writeln!(out, "{pad}            _sp_acc += (double)vaddvq_f32(vaddq_f32(vaddq_f32(_p0, _p1), vaddq_f32(_p2, _p3)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "#if defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    (void)_sd_acc; (void)_sp_acc;");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _rs; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sc = _pyr_ptr_{cc}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        float _sp = _pyr_ptr_{cp}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        {csd} += fabsf(_sc - _sp);");
+    let _ = writeln!(out, "{pad}        {csp} += fabsf(_sp);");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _ri; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sc = _pyr_ptr_{cc}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        float _sp = _pyr_ptr_{cp}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        _sd_acc += (double)fabsf(_sc - _sp);");
+    let _ = writeln!(out, "{pad}        _sp_acc += (double)fabsf(_sp);");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}    {csd} = (float)_sd_acc;");
+    let _ = writeln!(out, "{pad}    {csp} = (float)_sp_acc;");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON) 4-accumulator blocked FMA reduction
+/// for `cosine_l2_reduce_f32`: `s_ab += av*bv; s_aa += av*av; s_bb += bv*bv`.
+fn try_emit_simd_f32_cosine_l2_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 5 {
+        return false;
+    }
+    let Some((av_name, a_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else {
+        return false;
+    };
+    let Some((bv_name, b_buf)) = match_f32_slice_load(&body[1], loop_var, var_types) else {
+        return false;
+    };
+    let (
+        Stmt::AugAssign { name: dab, op: BinOp::Add, value: Expr::BinOp { op: BinOp::Mul, lhs: l1, rhs: r1, .. }, .. },
+        Stmt::AugAssign { name: daa, op: BinOp::Add, value: Expr::BinOp { op: BinOp::Mul, lhs: l2, rhs: r2, .. }, .. },
+        Stmt::AugAssign { name: dbb, op: BinOp::Add, value: Expr::BinOp { op: BinOp::Mul, lhs: l3, rhs: r3, .. }, .. },
+    ) = (&body[2], &body[3], &body[4])
+    else {
+        return false;
+    };
+    if var_types.get(dab).copied() != Some(Ty::F32)
+        || var_types.get(daa).copied() != Some(Ty::F32)
+        || var_types.get(dbb).copied() != Some(Ty::F32)
+        || dab == daa
+        || dab == dbb
+        || daa == dbb
+    {
+        return false;
+    }
+    let ok1 = (is_var_named(l1, av_name) && is_var_named(r1, bv_name))
+        || (is_var_named(l1, bv_name) && is_var_named(r1, av_name));
+    let ok2 = is_var_named(l2, av_name) && is_var_named(r2, av_name);
+    let ok3 = is_var_named(l3, bv_name) && is_var_named(r3, bv_name);
+    if !ok1 || !ok2 || !ok3 {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let ca = c_ident(a_buf);
+    let cb = c_ident(b_buf);
+    let cab = c_ident(dab);
+    let caa = c_ident(daa);
+    let cbb = c_ident(dbb);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON) fused cosine_l2_reduce_f32 with double block fold */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _rs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _re = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _ri = _rs;");
+    let _ = writeln!(out, "{pad}    double _ab_acc = (double){cab}, _aa_acc = (double){caa}, _bb_acc = (double){cbb};");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        while (_ri + 64 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(63));");
+    let _ = writeln!(out, "{pad}            __m512 _ab0 = _mm512_setzero_ps(), _ab1 = _mm512_setzero_ps(), _ab2 = _mm512_setzero_ps(), _ab3 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m512 _aa0 = _mm512_setzero_ps(), _aa1 = _mm512_setzero_ps(), _aa2 = _mm512_setzero_ps(), _aa3 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m512 _bb0 = _mm512_setzero_ps(), _bb1 = _mm512_setzero_ps(), _bb2 = _mm512_setzero_ps(), _bb3 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 64) {{");
+    for k in 0..4 {
+        let off = k * 16;
+        let _ = writeln!(out, "{pad}                __m512 _va{k} = _mm512_loadu_ps(_pyr_ptr_{ca} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                __m512 _vb{k} = _mm512_loadu_ps(_pyr_ptr_{cb} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _ab{k} = _mm512_fmadd_ps(_va{k}, _vb{k}, _ab{k});");
+        let _ = writeln!(out, "{pad}                _aa{k} = _mm512_fmadd_ps(_va{k}, _va{k}, _aa{k});");
+        let _ = writeln!(out, "{pad}                _bb{k} = _mm512_fmadd_ps(_vb{k}, _vb{k}, _bb{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _ab_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(_ab0, _ab1), _mm512_add_ps(_ab2, _ab3)));");
+    let _ = writeln!(out, "{pad}            _aa_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(_aa0, _aa1), _mm512_add_ps(_aa2, _aa3)));");
+    let _ = writeln!(out, "{pad}            _bb_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(_bb0, _bb1), _mm512_add_ps(_bb2, _bb3)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        while (_ri + 32 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(31));");
+    let _ = writeln!(out, "{pad}            __m256 _ab0 = _mm256_setzero_ps(), _ab1 = _mm256_setzero_ps(), _ab2 = _mm256_setzero_ps(), _ab3 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m256 _aa0 = _mm256_setzero_ps(), _aa1 = _mm256_setzero_ps(), _aa2 = _mm256_setzero_ps(), _aa3 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m256 _bb0 = _mm256_setzero_ps(), _bb1 = _mm256_setzero_ps(), _bb2 = _mm256_setzero_ps(), _bb3 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 32) {{");
+    for k in 0..4 {
+        let off = k * 8;
+        let _ = writeln!(out, "{pad}                __m256 _va{k} = _mm256_loadu_ps(_pyr_ptr_{ca} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                __m256 _vb{k} = _mm256_loadu_ps(_pyr_ptr_{cb} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _ab{k} = _mm256_fmadd_ps(_va{k}, _vb{k}, _ab{k});");
+        let _ = writeln!(out, "{pad}                _aa{k} = _mm256_fmadd_ps(_va{k}, _va{k}, _aa{k});");
+        let _ = writeln!(out, "{pad}                _bb{k} = _mm256_fmadd_ps(_vb{k}, _vb{k}, _bb{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_mm256_add_ps(_ab0, _ab1), _mm256_add_ps(_ab2, _ab3))", "_ab_acc");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_mm256_add_ps(_aa0, _aa1), _mm256_add_ps(_aa2, _aa3))", "_aa_acc");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_mm256_add_ps(_bb0, _bb1), _mm256_add_ps(_bb2, _bb3))", "_bb_acc");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        while (_ri + 16 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(15));");
+    let _ = writeln!(out, "{pad}            float32x4_t _ab0 = vdupq_n_f32(0.0f), _ab1 = vdupq_n_f32(0.0f), _ab2 = vdupq_n_f32(0.0f), _ab3 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            float32x4_t _aa0 = vdupq_n_f32(0.0f), _aa1 = vdupq_n_f32(0.0f), _aa2 = vdupq_n_f32(0.0f), _aa3 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            float32x4_t _bb0 = vdupq_n_f32(0.0f), _bb1 = vdupq_n_f32(0.0f), _bb2 = vdupq_n_f32(0.0f), _bb3 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 16) {{");
+    for k in 0..4 {
+        let off = k * 4;
+        let _ = writeln!(out, "{pad}                float32x4_t _va{k} = vld1q_f32(_pyr_ptr_{ca} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                float32x4_t _vb{k} = vld1q_f32(_pyr_ptr_{cb} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _ab{k} = vfmaq_f32(_ab{k}, _va{k}, _vb{k});");
+        let _ = writeln!(out, "{pad}                _aa{k} = vfmaq_f32(_aa{k}, _va{k}, _va{k});");
+        let _ = writeln!(out, "{pad}                _bb{k} = vfmaq_f32(_bb{k}, _vb{k}, _vb{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _ab_acc += (double)vaddvq_f32(vaddq_f32(vaddq_f32(_ab0, _ab1), vaddq_f32(_ab2, _ab3)));");
+    let _ = writeln!(out, "{pad}            _aa_acc += (double)vaddvq_f32(vaddq_f32(vaddq_f32(_aa0, _aa1), vaddq_f32(_aa2, _aa3)));");
+    let _ = writeln!(out, "{pad}            _bb_acc += (double)vaddvq_f32(vaddq_f32(vaddq_f32(_bb0, _bb1), vaddq_f32(_bb2, _bb3)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "#if defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    (void)_ab_acc; (void)_aa_acc; (void)_bb_acc;");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _rs; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sa = _pyr_ptr_{ca}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        float _sb = _pyr_ptr_{cb}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        {cab} += _sa * _sb; {caa} += _sa * _sa; {cbb} += _sb * _sb;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _ri; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sa = _pyr_ptr_{ca}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        float _sb = _pyr_ptr_{cb}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        _ab_acc += (double)_sa * (double)_sb;");
+    let _ = writeln!(out, "{pad}        _aa_acc += (double)_sa * (double)_sa;");
+    let _ = writeln!(out, "{pad}        _bb_acc += (double)_sb * (double)_sb;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}    {cab} = (float)_ab_acc; {caa} = (float)_aa_acc; {cbb} = (float)_bb_acc;");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON) 4-accumulator blocked reduction
+/// for `mean_var_reduce_f32`: `s1 += x[i]; s2 += x[i]*x[i]`.
+fn try_emit_simd_f32_mean_var_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 3 {
+        return false;
+    }
+    let Some((v_name, x_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else {
+        return false;
+    };
+    let (
+        Stmt::AugAssign { name: s1_name, op: BinOp::Add, value: v1, .. },
+        Stmt::AugAssign { name: s2_name, op: BinOp::Add, value: Expr::BinOp { op: BinOp::Mul, lhs: l2, rhs: r2, .. }, .. },
+    ) = (&body[1], &body[2])
+    else {
+        return false;
+    };
+    if var_types.get(s1_name).copied() != Some(Ty::F32)
+        || var_types.get(s2_name).copied() != Some(Ty::F32)
+        || s1_name == s2_name
+        || !is_var_named(v1, v_name)
+        || !is_var_named(l2, v_name)
+        || !is_var_named(r2, v_name)
+    {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cx = c_ident(x_buf);
+    let cs1 = c_ident(s1_name);
+    let cs2 = c_ident(s2_name);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON) fused mean_var_reduce_f32 with double block fold */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _rs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _re = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _ri = _rs;");
+    let _ = writeln!(out, "{pad}    double _s1_acc = (double){cs1}, _s2_acc = (double){cs2};");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        while (_ri + 64 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(63));");
+    let _ = writeln!(out, "{pad}            __m512 _a0 = _mm512_setzero_ps(), _a1 = _mm512_setzero_ps(), _a2 = _mm512_setzero_ps(), _a3 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m512 _q0 = _mm512_setzero_ps(), _q1 = _mm512_setzero_ps(), _q2 = _mm512_setzero_ps(), _q3 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 64) {{");
+    for k in 0..4 {
+        let off = k * 16;
+        let _ = writeln!(out, "{pad}                __m512 _vx{k} = _mm512_loadu_ps(_pyr_ptr_{cx} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _a{k} = _mm512_add_ps(_a{k}, _vx{k});");
+        let _ = writeln!(out, "{pad}                _q{k} = _mm512_fmadd_ps(_vx{k}, _vx{k}, _q{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _s1_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(_a0, _a1), _mm512_add_ps(_a2, _a3)));");
+    let _ = writeln!(out, "{pad}            _s2_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(_q0, _q1), _mm512_add_ps(_q2, _q3)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        while (_ri + 32 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(31));");
+    let _ = writeln!(out, "{pad}            __m256 _a0 = _mm256_setzero_ps(), _a1 = _mm256_setzero_ps(), _a2 = _mm256_setzero_ps(), _a3 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m256 _q0 = _mm256_setzero_ps(), _q1 = _mm256_setzero_ps(), _q2 = _mm256_setzero_ps(), _q3 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 32) {{");
+    for k in 0..4 {
+        let off = k * 8;
+        let _ = writeln!(out, "{pad}                __m256 _vx{k} = _mm256_loadu_ps(_pyr_ptr_{cx} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _a{k} = _mm256_add_ps(_a{k}, _vx{k});");
+        let _ = writeln!(out, "{pad}                _q{k} = _mm256_fmadd_ps(_vx{k}, _vx{k}, _q{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_mm256_add_ps(_a0, _a1), _mm256_add_ps(_a2, _a3))", "_s1_acc");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_mm256_add_ps(_q0, _q1), _mm256_add_ps(_q2, _q3))", "_s2_acc");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        while (_ri + 16 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(15));");
+    let _ = writeln!(out, "{pad}            float32x4_t _a0 = vdupq_n_f32(0.0f), _a1 = vdupq_n_f32(0.0f), _a2 = vdupq_n_f32(0.0f), _a3 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            float32x4_t _q0 = vdupq_n_f32(0.0f), _q1 = vdupq_n_f32(0.0f), _q2 = vdupq_n_f32(0.0f), _q3 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 16) {{");
+    for k in 0..4 {
+        let off = k * 4;
+        let _ = writeln!(out, "{pad}                float32x4_t _vx{k} = vld1q_f32(_pyr_ptr_{cx} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                _a{k} = vaddq_f32(_a{k}, _vx{k});");
+        let _ = writeln!(out, "{pad}                _q{k} = vfmaq_f32(_q{k}, _vx{k}, _vx{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _s1_acc += (double)vaddvq_f32(vaddq_f32(vaddq_f32(_a0, _a1), vaddq_f32(_a2, _a3)));");
+    let _ = writeln!(out, "{pad}            _s2_acc += (double)vaddvq_f32(vaddq_f32(vaddq_f32(_q0, _q1), vaddq_f32(_q2, _q3)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "#if defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    (void)_s1_acc; (void)_s2_acc;");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _rs; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sv = _pyr_ptr_{cx}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        {cs1} += _sv; {cs2} += _sv * _sv;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _ri; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sv = _pyr_ptr_{cx}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        _s1_acc += (double)_sv; _s2_acc += (double)_sv * (double)_sv;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}    {cs1} = (float)_s1_acc; {cs2} = (float)_s2_acc;");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON) 4-way fused CFG statistics loop:
+/// `c = cond[i]; u = uncond[i]; g = u + gs * (c - u); sum_c += c; sum_c2 += c*c; sum_g += g; sum_g2 += g*g`.
+fn try_emit_simd_f32_cfg_stats_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 7 {
+        return false;
+    }
+    let Some((c_name, cond_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else {
+        return false;
+    };
+    let Some((u_name, uncond_buf)) = match_f32_slice_load(&body[1], loop_var, var_types) else {
+        return false;
+    };
+    let Stmt::Let {
+        name: g_name,
+        value: Expr::BinOp { op: BinOp::Add, lhs: g_lhs, rhs: g_rhs, .. },
+        ..
+    } = &body[2]
+    else {
+        return false;
+    };
+    if var_types.get(g_name).copied() != Some(Ty::F32) || !is_var_named(g_lhs, u_name) {
+        return false;
+    }
+    let Expr::BinOp { op: BinOp::Mul, lhs: m_lhs, rhs: m_rhs, .. } = g_rhs.as_ref() else {
+        return false;
+    };
+    let Expr::Var(gs_name, _) = m_lhs.as_ref() else {
+        return false;
+    };
+    if var_types.get(gs_name).copied() != Some(Ty::F32) {
+        return false;
+    }
+    let ok_diff = matches!(
+        m_rhs.as_ref(),
+        Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. }
+            if is_var_named(lhs, c_name) && is_var_named(rhs, u_name)
+    );
+    if !ok_diff {
+        return false;
+    }
+    let (
+        Stmt::AugAssign { name: sc_name, op: BinOp::Add, value: v3, .. },
+        Stmt::AugAssign { name: sc2_name, op: BinOp::Add, value: Expr::BinOp { op: BinOp::Mul, lhs: l4, rhs: r4, .. }, .. },
+        Stmt::AugAssign { name: sg_name, op: BinOp::Add, value: v5, .. },
+        Stmt::AugAssign { name: sg2_name, op: BinOp::Add, value: Expr::BinOp { op: BinOp::Mul, lhs: l6, rhs: r6, .. }, .. },
+    ) = (&body[3], &body[4], &body[5], &body[6])
+    else {
+        return false;
+    };
+    if var_types.get(sc_name).copied() != Some(Ty::F32)
+        || var_types.get(sc2_name).copied() != Some(Ty::F32)
+        || var_types.get(sg_name).copied() != Some(Ty::F32)
+        || var_types.get(sg2_name).copied() != Some(Ty::F32)
+        || !is_var_named(v3, c_name)
+        || !is_var_named(l4, c_name)
+        || !is_var_named(r4, c_name)
+        || !is_var_named(v5, g_name)
+        || !is_var_named(l6, g_name)
+        || !is_var_named(r6, g_name)
+    {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cc = c_ident(cond_buf);
+    let cu = c_ident(uncond_buf);
+    let cgs = c_ident(gs_name);
+    let csc = c_ident(sc_name);
+    let csc2 = c_ident(sc2_name);
+    let csg = c_ident(sg_name);
+    let csg2 = c_ident(sg2_name);
+    let cvar = c_ident(loop_var);
+    let _ = writeln!(out, "{pad}/* Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON) fused CFG 4-way stats reduction */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _rs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _re = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _ri = _rs;");
+    let _ = writeln!(out, "{pad}    double _sc_acc = (double){csc}, _sc2_acc = (double){csc2}, _sg_acc = (double){csg}, _sg2_acc = (double){csg2};");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m512 _vgs = _mm512_set1_ps({cgs});");
+    let _ = writeln!(out, "{pad}        while (_ri + 32 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(31));");
+    let _ = writeln!(out, "{pad}            __m512 _c0 = _mm512_setzero_ps(), _c1 = _mm512_setzero_ps(), _q0 = _mm512_setzero_ps(), _q1 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m512 _g0 = _mm512_setzero_ps(), _g1 = _mm512_setzero_ps(), _r0 = _mm512_setzero_ps(), _r1 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 32) {{");
+    for k in 0..2 {
+        let off = k * 16;
+        let _ = writeln!(out, "{pad}                __m512 _vc{k} = _mm512_loadu_ps(_pyr_ptr_{cc} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                __m512 _vu{k} = _mm512_loadu_ps(_pyr_ptr_{cu} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                __m512 _vg{k} = _mm512_fmadd_ps(_vgs, _mm512_sub_ps(_vc{k}, _vu{k}), _vu{k});");
+        let _ = writeln!(out, "{pad}                _c{k} = _mm512_add_ps(_c{k}, _vc{k}); _q{k} = _mm512_fmadd_ps(_vc{k}, _vc{k}, _q{k});");
+        let _ = writeln!(out, "{pad}                _g{k} = _mm512_add_ps(_g{k}, _vg{k}); _r{k} = _mm512_fmadd_ps(_vg{k}, _vg{k}, _r{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _sc_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_c0, _c1));");
+    let _ = writeln!(out, "{pad}            _sc2_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_q0, _q1));");
+    let _ = writeln!(out, "{pad}            _sg_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_g0, _g1));");
+    let _ = writeln!(out, "{pad}            _sg2_acc += (double)_mm512_reduce_add_ps(_mm512_add_ps(_r0, _r1));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m256 _vgs = _mm256_set1_ps({cgs});");
+    let _ = writeln!(out, "{pad}        while (_ri + 16 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(15));");
+    let _ = writeln!(out, "{pad}            __m256 _c0 = _mm256_setzero_ps(), _c1 = _mm256_setzero_ps(), _q0 = _mm256_setzero_ps(), _q1 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            __m256 _g0 = _mm256_setzero_ps(), _g1 = _mm256_setzero_ps(), _r0 = _mm256_setzero_ps(), _r1 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 16) {{");
+    for k in 0..2 {
+        let off = k * 8;
+        let _ = writeln!(out, "{pad}                __m256 _vc{k} = _mm256_loadu_ps(_pyr_ptr_{cc} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                __m256 _vu{k} = _mm256_loadu_ps(_pyr_ptr_{cu} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                __m256 _vg{k} = _mm256_fmadd_ps(_vgs, _mm256_sub_ps(_vc{k}, _vu{k}), _vu{k});");
+        let _ = writeln!(out, "{pad}                _c{k} = _mm256_add_ps(_c{k}, _vc{k}); _q{k} = _mm256_fmadd_ps(_vc{k}, _vc{k}, _q{k});");
+        let _ = writeln!(out, "{pad}                _g{k} = _mm256_add_ps(_g{k}, _vg{k}); _r{k} = _mm256_fmadd_ps(_vg{k}, _vg{k}, _r{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_c0, _c1)", "_sc_acc");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_q0, _q1)", "_sc2_acc");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_g0, _g1)", "_sg_acc");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_r0, _r1)", "_sg2_acc");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const float32x4_t _vgs = vdupq_n_f32({cgs});");
+    let _ = writeln!(out, "{pad}        while (_ri + 16 <= _re) {{");
+    let _ = writeln!(out, "{pad}            int64_t _blk = _re - _ri; if (_blk > 1024) _blk = 1024;");
+    let _ = writeln!(out, "{pad}            int64_t _bend = _ri + (_blk & ~INT64_C(15));");
+    let _ = writeln!(out, "{pad}            float32x4_t _c0 = vdupq_n_f32(0.0f), _c1 = vdupq_n_f32(0.0f), _q0 = vdupq_n_f32(0.0f), _q1 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            float32x4_t _g0 = vdupq_n_f32(0.0f), _g1 = vdupq_n_f32(0.0f), _r0 = vdupq_n_f32(0.0f), _r1 = vdupq_n_f32(0.0f);");
+    let _ = writeln!(out, "{pad}            for (; _ri < _bend; _ri += 16) {{");
+    for k in 0..4 {
+        let off = k * 4;
+        let a = k & 1;
+        let _ = writeln!(out, "{pad}                float32x4_t _vc{k} = vld1q_f32(_pyr_ptr_{cc} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                float32x4_t _vu{k} = vld1q_f32(_pyr_ptr_{cu} + (size_t)(_ri + {off}));");
+        let _ = writeln!(out, "{pad}                float32x4_t _vg{k} = vfmaq_f32(_vu{k}, _vgs, vsubq_f32(_vc{k}, _vu{k}));");
+        let _ = writeln!(out, "{pad}                _c{a} = vaddq_f32(_c{a}, _vc{k}); _q{a} = vfmaq_f32(_q{a}, _vc{k}, _vc{k});");
+        let _ = writeln!(out, "{pad}                _g{a} = vaddq_f32(_g{a}, _vg{k}); _r{a} = vfmaq_f32(_r{a}, _vg{k}, _vg{k});");
+    }
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _sc_acc += (double)vaddvq_f32(vaddq_f32(_c0, _c1));");
+    let _ = writeln!(out, "{pad}            _sc2_acc += (double)vaddvq_f32(vaddq_f32(_q0, _q1));");
+    let _ = writeln!(out, "{pad}            _sg_acc += (double)vaddvq_f32(vaddq_f32(_g0, _g1));");
+    let _ = writeln!(out, "{pad}            _sg2_acc += (double)vaddvq_f32(vaddq_f32(_r0, _r1));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "#if defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    (void)_sc_acc; (void)_sc2_acc; (void)_sg_acc; (void)_sg2_acc;");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _rs; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sc = _pyr_ptr_{cc}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        float _su = _pyr_ptr_{cu}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        float _sg = _su + {cgs} * (_sc - _su);");
+    let _ = writeln!(out, "{pad}        {csc} += _sc; {csc2} += _sc * _sc; {csg} += _sg; {csg2} += _sg * _sg;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _ri; {cvar} < _re; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        float _sc = _pyr_ptr_{cc}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        float _su = _pyr_ptr_{cu}[(size_t){cvar}];");
+    let _ = writeln!(out, "{pad}        float _sg = _su + {cgs} * (_sc - _su);");
+    let _ = writeln!(out, "{pad}        _sc_acc += (double)_sc; _sc2_acc += (double)_sc * (double)_sc;");
+    let _ = writeln!(out, "{pad}        _sg_acc += (double)_sg; _sg2_acc += (double)_sg * (double)_sg;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}    {csc} = (float)_sc_acc; {csc2} = (float)_sc2_acc; {csg} = (float)_sg_acc; {csg2} = (float)_sg2_acc;");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON `pyr_neon_expf`) per-row max + logsumexp
+/// for `row_logsumexp_max_f32` (runs inside both sequential `range` and multi-core `prange`!).
+fn try_emit_simd_row_logsumexp_max_2d_f32(
+    out: &mut String,
+    row_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 6 {
+        return false;
+    }
+    // 0: mx: f32 = x[i, 0]
+    let Stmt::Let {
+        name: mx_var,
+        value: Expr::Index2D { buf: x_buf, row: r0, col: c0, .. },
+        ..
+    } = &body[0]
+    else {
+        return false;
+    };
+    if var_types.get(mx_var).copied() != Some(Ty::F32)
+        || !matches!(var_types.get(x_buf).copied(), Some(Ty::Slice2D(ElemTy::F32)))
+        || !is_var_named(r0, row_var)
+        || !is_int_val(c0, 0)
+    {
+        return false;
+    }
+    // 1: for j in range(1, cols): v = x[i, j]; if v > mx: mx = v
+    let Stmt::ForRange {
+        var: j1,
+        start: s1,
+        end: e1,
+        step: None,
+        parallel: false,
+        body: b1,
+        ..
+    } = &body[1]
+    else {
+        return false;
+    };
+    if !is_int_val(s1, 1) || b1.len() != 2 {
+        return false;
+    }
+    let Stmt::Let {
+        name: v_var,
+        value: Expr::Index2D { buf: xb1, row: r1, col: c1, .. },
+        ..
+    } = &b1[0]
+    else {
+        return false;
+    };
+    if xb1 != x_buf || !is_var_named(r1, row_var) || !is_var_named(c1, j1) {
+        return false;
+    }
+    let ok_if_mx = matches!(
+        &b1[1],
+        Stmt::If {
+            cond: Expr::BinOp { op: BinOp::Gt, lhs, rhs, .. },
+            then_body,
+            else_body,
+            ..
+        } if else_body.is_empty()
+            && is_var_named(lhs, v_var)
+            && is_var_named(rhs, mx_var)
+            && matches!(then_body.as_slice(), [Stmt::Let { name, value, .. }] if name == mx_var && is_var_named(value, v_var))
+    );
+    if !ok_if_mx {
+        return false;
+    }
+    // 2: se: f32 = 0.0
+    let Stmt::Let { name: se_var, value: se_init, .. } = &body[2] else {
+        return false;
+    };
+    if var_types.get(se_var).copied() != Some(Ty::F32) || as_f32_const(se_init) != Some(0.0) {
+        return false;
+    }
+    // 3: for j in range(0, cols): se += exp(x[i, j] - mx)
+    let Stmt::ForRange {
+        var: j2,
+        start: s2,
+        end: e2,
+        step: None,
+        parallel: false,
+        body: b2,
+        ..
+    } = &body[3]
+    else {
+        return false;
+    };
+    if !is_int_val(s2, 0) || b2.len() != 1 {
+        return false;
+    }
+    let ok_se = matches!(
+        &b2[0],
+        Stmt::AugAssign {
+            name,
+            op: BinOp::Add,
+            value: Expr::Call { name: cname, args, .. },
+            ..
+        } if name == se_var
+            && cname == "exp"
+            && args.len() == 1
+            && matches!(
+                &args[0],
+                Expr::BinOp {
+                    op: BinOp::Sub,
+                    lhs,
+                    rhs,
+                    ..
+                } if matches!(
+                    lhs.as_ref(),
+                    Expr::Index2D { buf, row, col, .. }
+                        if buf == x_buf && is_var_named(row, row_var) && is_var_named(col, j2)
+                ) && is_var_named(rhs, mx_var)
+            )
+    );
+    if !ok_se {
+        return false;
+    }
+    // 4: out_max[i] = mx
+    let Stmt::IndexAssign { buf: max_buf, index: mi, value: mv, .. } = &body[4] else {
+        return false;
+    };
+    if !matches!(var_types.get(max_buf).copied(), Some(Ty::MutSlice(ElemTy::F32)))
+        || !is_var_named(mi, row_var)
+        || !is_var_named(mv, mx_var)
+    {
+        return false;
+    }
+    // 5: out_lse[i] = mx + log(se) (optionally inside `if se > 0.0:`)
+    let assign_lse = match &body[5] {
+        Stmt::IndexAssign { buf, index, value, .. } => Some((buf, index, value)),
+        Stmt::If { then_body, else_body, .. } if else_body.is_empty() && then_body.len() == 1 => {
+            if let Stmt::IndexAssign { buf, index, value, .. } = &then_body[0] {
+                Some((buf, index, value))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some((lse_buf, li, lv)) = assign_lse else {
+        return false;
+    };
+    if !matches!(var_types.get(lse_buf).copied(), Some(Ty::MutSlice(ElemTy::F32)))
+        || !is_var_named(li, row_var)
+    {
+        return false;
+    }
+    let ok_lse = matches!(
+        lv,
+        Expr::BinOp { op: BinOp::Add, lhs, rhs, .. }
+            if (is_var_named(lhs, mx_var)
+                && matches!(rhs.as_ref(), Expr::Call { name, args, .. } if name == "log" && args.len() == 1 && is_var_named(&args[0], se_var)))
+                || (is_var_named(rhs, mx_var)
+                    && matches!(lhs.as_ref(), Expr::Call { name, args, .. } if name == "log" && args.len() == 1 && is_var_named(&args[0], se_var)))
+    );
+    if !ok_lse {
+        return false;
+    }
+
+    let c_end1 = emit_c_expr(e1, var_types);
+    let c_end2 = emit_c_expr(e2, var_types);
+    if c_end1 != c_end2 {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cx = c_ident(x_buf);
+    let cl = c_ident(lse_buf);
+    let cm = c_ident(max_buf);
+    let cr = c_ident(row_var);
+    let _ = writeln!(out, "{pad}/* Multi-arch SIMD (AVX-512F / AVX2+FMA / ARM64 NEON) row_logsumexp_max_f32 */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _r_lo = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _r_hi = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _cols = (int64_t)({c_end1});");
+    let _ = writeln!(out, "{pad}    for (int64_t {cr} = _r_lo; {cr} < _r_hi; {cr} += 1) {{");
+    let _ = writeln!(out, "{pad}        const float *_xr = _pyr_ptr_{cx} + (size_t){cr} * _pyr_cols_{cx};");
+    let _ = writeln!(out, "{pad}        float _mx = _xr[0];");
+    let _ = writeln!(out, "{pad}        int64_t _ci = 0;");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            __m512 _vm0 = _mm512_set1_ps(_mx), _vm1 = _vm0;");
+    let _ = writeln!(out, "{pad}            for (; _ci + 32 <= _cols; _ci += 32) {{");
+    let _ = writeln!(out, "{pad}                _vm0 = _mm512_max_ps(_vm0, _mm512_loadu_ps(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}                _vm1 = _mm512_max_ps(_vm1, _mm512_loadu_ps(_xr + (size_t)(_ci + 16)));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _mx = _mm512_reduce_max_ps(_mm512_max_ps(_vm0, _vm1));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            __m256 _vm0 = _mm256_set1_ps(_mx), _vm1 = _vm0;");
+    let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _cols; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                _vm0 = _mm256_max_ps(_vm0, _mm256_loadu_ps(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}                _vm1 = _mm256_max_ps(_vm1, _mm256_loadu_ps(_xr + (size_t)(_ci + 8)));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            __m256 _vm = _mm256_max_ps(_vm0, _vm1);");
+    let _ = writeln!(out, "{pad}            __m128 _mh = _mm_max_ps(_mm256_castps256_ps128(_vm), _mm256_extractf128_ps(_vm, 1));");
+    let _ = writeln!(out, "{pad}            _mh = _mm_max_ps(_mh, _mm_movehl_ps(_mh, _mh));");
+    let _ = writeln!(out, "{pad}            _mh = _mm_max_ss(_mh, _mm_shuffle_ps(_mh, _mh, 1));");
+    let _ = writeln!(out, "{pad}            _mx = _mm_cvtss_f32(_mh);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            float32x4_t _vm0 = vdupq_n_f32(_mx), _vm1 = _vm0, _vm2 = _vm0, _vm3 = _vm0;");
+    let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _cols; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                _vm0 = vmaxq_f32(_vm0, vld1q_f32(_xr + (size_t)_ci));");
+    let _ = writeln!(out, "{pad}                _vm1 = vmaxq_f32(_vm1, vld1q_f32(_xr + (size_t)(_ci + 4)));");
+    let _ = writeln!(out, "{pad}                _vm2 = vmaxq_f32(_vm2, vld1q_f32(_xr + (size_t)(_ci + 8)));");
+    let _ = writeln!(out, "{pad}                _vm3 = vmaxq_f32(_vm3, vld1q_f32(_xr + (size_t)(_ci + 12)));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _mx = vmaxvq_f32(vmaxq_f32(vmaxq_f32(_vm0, _vm1), vmaxq_f32(_vm2, _vm3)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}        for (; _ci < _cols; _ci += 1) {{ if (_xr[(size_t)_ci] > _mx) _mx = _xr[(size_t)_ci]; }}");
+    let _ = writeln!(out, "{pad}        double _se_d = 0.0;");
+    let _ = writeln!(out, "{pad}        _ci = 0;");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            const __m512 _vmx = _mm512_set1_ps(_mx);");
+    let _ = writeln!(out, "{pad}            __m512 _vs0 = _mm512_setzero_ps(), _vs1 = _mm512_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ci + 32 <= _cols; _ci += 32) {{");
+    let _ = writeln!(out, "{pad}                _vs0 = _mm512_add_ps(_vs0, pyr_avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(_xr + (size_t)_ci), _vmx)));");
+    let _ = writeln!(out, "{pad}                _vs1 = _mm512_add_ps(_vs1, pyr_avx512_expf(_mm512_sub_ps(_mm512_loadu_ps(_xr + (size_t)(_ci + 16)), _vmx)));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _se_d += (double)_mm512_reduce_add_ps(_mm512_add_ps(_vs0, _vs1));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            const __m256 _vmx = _mm256_set1_ps(_mx);");
+    let _ = writeln!(out, "{pad}            __m256 _vs0 = _mm256_setzero_ps(), _vs1 = _mm256_setzero_ps();");
+    let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _cols; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                _vs0 = _mm256_add_ps(_vs0, pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr + (size_t)_ci), _vmx)));");
+    let _ = writeln!(out, "{pad}                _vs1 = _mm256_add_ps(_vs1, pyr_avx2_expf(_mm256_sub_ps(_mm256_loadu_ps(_xr + (size_t)(_ci + 8)), _vmx)));");
+    let _ = writeln!(out, "{pad}            }}");
+    emit_avx2_hsum_f32_into_double(out, &pad, "_mm256_add_ps(_vs0, _vs1)", "_se_d");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}        {{");
+    let _ = writeln!(out, "{pad}            const float32x4_t _vmx = vdupq_n_f32(_mx);");
+    let _ = writeln!(out, "{pad}            float32x4_t _vs0 = vdupq_n_f32(0.0f), _vs1 = _vs0, _vs2 = _vs0, _vs3 = _vs0;");
+    let _ = writeln!(out, "{pad}            for (; _ci + 16 <= _cols; _ci += 16) {{");
+    let _ = writeln!(out, "{pad}                _vs0 = vaddq_f32(_vs0, pyr_neon_expf(vsubq_f32(vld1q_f32(_xr + (size_t)_ci), _vmx)));");
+    let _ = writeln!(out, "{pad}                _vs1 = vaddq_f32(_vs1, pyr_neon_expf(vsubq_f32(vld1q_f32(_xr + (size_t)(_ci + 4)), _vmx)));");
+    let _ = writeln!(out, "{pad}                _vs2 = vaddq_f32(_vs2, pyr_neon_expf(vsubq_f32(vld1q_f32(_xr + (size_t)(_ci + 8)), _vmx)));");
+    let _ = writeln!(out, "{pad}                _vs3 = vaddq_f32(_vs3, pyr_neon_expf(vsubq_f32(vld1q_f32(_xr + (size_t)(_ci + 12)), _vmx)));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            _se_d += (double)vaddvq_f32(vaddq_f32(vaddq_f32(_vs0, _vs1), vaddq_f32(_vs2, _vs3)));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "#if defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}        (void)_se_d;");
+    let _ = writeln!(out, "{pad}        float _se_f = 0.0f;");
+    let _ = writeln!(out, "{pad}        for (int64_t _j = 0; _j < _cols; _j += 1) {{ _se_f += expf(_xr[(size_t)_j] - _mx); }}");
+    let _ = writeln!(out, "{pad}        _pyr_ptr_{cm}[(size_t){cr}] = _mx;");
+    let _ = writeln!(out, "{pad}        if (_se_f > 0.0f) _pyr_ptr_{cl}[(size_t){cr}] = _mx + logf(_se_f);");
+    let _ = writeln!(out, "#else");
+    let _ = writeln!(out, "{pad}        for (; _ci < _cols; _ci += 1) {{ _se_d += (double)expf(_xr[(size_t)_ci] - _mx); }}");
+    let _ = writeln!(out, "{pad}        _pyr_ptr_{cm}[(size_t){cr}] = _mx;");
+    let _ = writeln!(out, "{pad}        if (_se_d > 0.0) _pyr_ptr_{cl}[(size_t){cr}] = _mx + (float)log(_se_d);");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
 /// Extracts `src` buffer name if `expr` is `src[loop_var]` or `i64(src[loop_var])`
 /// where `src` is a `Slice[u8]` or `MutSlice[u8]`.
 fn extract_u8_slice_load<'a>(
@@ -8728,6 +9697,348 @@ mod tests {
         };
         assert!(!try_emit_simd_f64_finite_count_loop(&mut fbad, "i", "0", "n", &fbad_body, &ftypes, 4));
         assert!(fbad.is_empty());
+    }
+
+    #[test]
+    fn emits_multi_arch_simd_for_all_5_f32_reduction_patterns() {
+        // 1. rel_l1_reduce_f32
+        let mut t1: HashMap<String, Ty> = HashMap::new();
+        t1.insert("cur".into(), Ty::Slice(ElemTy::F32));
+        t1.insert("prev".into(), Ty::Slice(ElemTy::F32));
+        t1.insert("c".into(), Ty::F32);
+        t1.insert("p".into(), Ty::F32);
+        t1.insert("s_diff".into(), Ty::F32);
+        t1.insert("s_prev".into(), Ty::F32);
+        let b1 = vec![
+            Stmt::Let {
+                name: "c".into(),
+                ty: Some(Ty::F32),
+                value: Expr::Index { buf: "cur".into(), index: Box::new(Expr::Var("i".into(), sp())), span: sp() },
+                span: sp(),
+            },
+            Stmt::Let {
+                name: "p".into(),
+                ty: Some(Ty::F32),
+                value: Expr::Index { buf: "prev".into(), index: Box::new(Expr::Var("i".into(), sp())), span: sp() },
+                span: sp(),
+            },
+            Stmt::AugAssign {
+                name: "s_diff".into(),
+                op: BinOp::Add,
+                value: Expr::Call {
+                    name: "abs".into(),
+                    args: vec![Expr::BinOp {
+                        op: BinOp::Sub,
+                        lhs: Box::new(Expr::Var("c".into(), sp())),
+                        rhs: Box::new(Expr::Var("p".into(), sp())),
+                        span: sp(),
+                    }],
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::AugAssign {
+                name: "s_prev".into(),
+                op: BinOp::Add,
+                value: Expr::Call {
+                    name: "abs".into(),
+                    args: vec![Expr::Var("p".into(), sp())],
+                    span: sp(),
+                },
+                span: sp(),
+            },
+        ];
+        let mut c1 = String::new();
+        assert!(try_emit_simd_f32_rel_l1_loop(&mut c1, "i", "0", "n", &b1, &t1, 4));
+        assert!(c1.contains("__AVX512F__") && c1.contains("__AVX2__") && c1.contains("vabdq_f32") && c1.contains("NYTRO_STRICT_FP"));
+
+        // 2. cosine_l2_reduce_f32
+        let mut t2: HashMap<String, Ty> = HashMap::new();
+        t2.insert("a".into(), Ty::Slice(ElemTy::F32));
+        t2.insert("b".into(), Ty::Slice(ElemTy::F32));
+        t2.insert("av".into(), Ty::F32);
+        t2.insert("bv".into(), Ty::F32);
+        t2.insert("s_ab".into(), Ty::F32);
+        t2.insert("s_aa".into(), Ty::F32);
+        t2.insert("s_bb".into(), Ty::F32);
+        let b2 = vec![
+            Stmt::Let {
+                name: "av".into(),
+                ty: Some(Ty::F32),
+                value: Expr::Index { buf: "a".into(), index: Box::new(Expr::Var("i".into(), sp())), span: sp() },
+                span: sp(),
+            },
+            Stmt::Let {
+                name: "bv".into(),
+                ty: Some(Ty::F32),
+                value: Expr::Index { buf: "b".into(), index: Box::new(Expr::Var("i".into(), sp())), span: sp() },
+                span: sp(),
+            },
+            Stmt::AugAssign {
+                name: "s_ab".into(),
+                op: BinOp::Add,
+                value: Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var("av".into(), sp())),
+                    rhs: Box::new(Expr::Var("bv".into(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::AugAssign {
+                name: "s_aa".into(),
+                op: BinOp::Add,
+                value: Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var("av".into(), sp())),
+                    rhs: Box::new(Expr::Var("av".into(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::AugAssign {
+                name: "s_bb".into(),
+                op: BinOp::Add,
+                value: Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var("bv".into(), sp())),
+                    rhs: Box::new(Expr::Var("bv".into(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+        ];
+        let mut c2 = String::new();
+        assert!(try_emit_simd_f32_cosine_l2_loop(&mut c2, "i", "0", "n", &b2, &t2, 4));
+        assert!(c2.contains("_mm512_fmadd_ps") && c2.contains("_mm256_fmadd_ps") && c2.contains("vfmaq_f32") && c2.contains("NYTRO_STRICT_FP"));
+
+        // 3. mean_var_reduce_f32
+        let mut t3: HashMap<String, Ty> = HashMap::new();
+        t3.insert("x".into(), Ty::Slice(ElemTy::F32));
+        t3.insert("v".into(), Ty::F32);
+        t3.insert("s1".into(), Ty::F32);
+        t3.insert("s2".into(), Ty::F32);
+        let b3 = vec![
+            Stmt::Let {
+                name: "v".into(),
+                ty: Some(Ty::F32),
+                value: Expr::Index { buf: "x".into(), index: Box::new(Expr::Var("i".into(), sp())), span: sp() },
+                span: sp(),
+            },
+            Stmt::AugAssign { name: "s1".into(), op: BinOp::Add, value: Expr::Var("v".into(), sp()), span: sp() },
+            Stmt::AugAssign {
+                name: "s2".into(),
+                op: BinOp::Add,
+                value: Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var("v".into(), sp())),
+                    rhs: Box::new(Expr::Var("v".into(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+        ];
+        let mut c3 = String::new();
+        assert!(try_emit_simd_f32_mean_var_loop(&mut c3, "i", "0", "n", &b3, &t3, 4));
+        assert!(c3.contains("_mm512_fmadd_ps") && c3.contains("_mm256_fmadd_ps") && c3.contains("vfmaq_f32"));
+
+        // 4. cfg_combine_rescale_f32 stats loop
+        let mut t4: HashMap<String, Ty> = HashMap::new();
+        t4.insert("cond".into(), Ty::Slice(ElemTy::F32));
+        t4.insert("uncond".into(), Ty::Slice(ElemTy::F32));
+        t4.insert("guidance_scale".into(), Ty::F32);
+        t4.insert("c".into(), Ty::F32);
+        t4.insert("u".into(), Ty::F32);
+        t4.insert("g".into(), Ty::F32);
+        t4.insert("sum_c".into(), Ty::F32);
+        t4.insert("sum_c2".into(), Ty::F32);
+        t4.insert("sum_g".into(), Ty::F32);
+        t4.insert("sum_g2".into(), Ty::F32);
+        let b4 = vec![
+            Stmt::Let {
+                name: "c".into(),
+                ty: Some(Ty::F32),
+                value: Expr::Index { buf: "cond".into(), index: Box::new(Expr::Var("i".into(), sp())), span: sp() },
+                span: sp(),
+            },
+            Stmt::Let {
+                name: "u".into(),
+                ty: Some(Ty::F32),
+                value: Expr::Index { buf: "uncond".into(), index: Box::new(Expr::Var("i".into(), sp())), span: sp() },
+                span: sp(),
+            },
+            Stmt::Let {
+                name: "g".into(),
+                ty: Some(Ty::F32),
+                value: Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Var("u".into(), sp())),
+                    rhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var("guidance_scale".into(), sp())),
+                        rhs: Box::new(Expr::BinOp {
+                            op: BinOp::Sub,
+                            lhs: Box::new(Expr::Var("c".into(), sp())),
+                            rhs: Box::new(Expr::Var("u".into(), sp())),
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    }),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::AugAssign { name: "sum_c".into(), op: BinOp::Add, value: Expr::Var("c".into(), sp()), span: sp() },
+            Stmt::AugAssign {
+                name: "sum_c2".into(),
+                op: BinOp::Add,
+                value: Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var("c".into(), sp())),
+                    rhs: Box::new(Expr::Var("c".into(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::AugAssign { name: "sum_g".into(), op: BinOp::Add, value: Expr::Var("g".into(), sp()), span: sp() },
+            Stmt::AugAssign {
+                name: "sum_g2".into(),
+                op: BinOp::Add,
+                value: Expr::BinOp {
+                    op: BinOp::Mul,
+                    lhs: Box::new(Expr::Var("g".into(), sp())),
+                    rhs: Box::new(Expr::Var("g".into(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+        ];
+        let mut c4 = String::new();
+        assert!(try_emit_simd_f32_cfg_stats_loop(&mut c4, "i", "0", "n", &b4, &t4, 4));
+        assert!(c4.contains("_mm512_fmadd_ps") && c4.contains("_mm256_fmadd_ps") && c4.contains("vfmaq_f32"));
+
+        // 5. row_logsumexp_max_f32
+        let mut t5: HashMap<String, Ty> = HashMap::new();
+        t5.insert("x".into(), Ty::Slice2D(ElemTy::F32));
+        t5.insert("out_lse".into(), Ty::MutSlice(ElemTy::F32));
+        t5.insert("out_max".into(), Ty::MutSlice(ElemTy::F32));
+        t5.insert("c".into(), Ty::I64);
+        t5.insert("mx".into(), Ty::F32);
+        t5.insert("v".into(), Ty::F32);
+        t5.insert("se".into(), Ty::F32);
+        let b5 = vec![
+            Stmt::Let {
+                name: "mx".into(),
+                ty: Some(Ty::F32),
+                value: Expr::Index2D {
+                    buf: "x".into(),
+                    row: Box::new(Expr::Var("i".into(), sp())),
+                    col: Box::new(Expr::Int(0, sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::ForRange {
+                var: "j".into(),
+                start: Expr::Int(1, sp()),
+                end: Expr::Var("c".into(), sp()),
+                step: None,
+                parallel: false,
+                body: vec![
+                    Stmt::Let {
+                        name: "v".into(),
+                        ty: Some(Ty::F32),
+                        value: Expr::Index2D {
+                            buf: "x".into(),
+                            row: Box::new(Expr::Var("i".into(), sp())),
+                            col: Box::new(Expr::Var("j".into(), sp())),
+                            span: sp(),
+                        },
+                        span: sp(),
+                    },
+                    Stmt::If {
+                        cond: Expr::BinOp {
+                            op: BinOp::Gt,
+                            lhs: Box::new(Expr::Var("v".into(), sp())),
+                            rhs: Box::new(Expr::Var("mx".into(), sp())),
+                            span: sp(),
+                        },
+                        then_body: vec![Stmt::Let {
+                            name: "mx".into(),
+                            ty: None,
+                            value: Expr::Var("v".into(), sp()),
+                            span: sp(),
+                        }],
+                        else_body: vec![],
+                        span: sp(),
+                    },
+                ],
+                span: sp(),
+            },
+            Stmt::Let { name: "se".into(), ty: Some(Ty::F32), value: Expr::Float(0.0, sp()), span: sp() },
+            Stmt::ForRange {
+                var: "j".into(),
+                start: Expr::Int(0, sp()),
+                end: Expr::Var("c".into(), sp()),
+                step: None,
+                parallel: false,
+                body: vec![Stmt::AugAssign {
+                    name: "se".into(),
+                    op: BinOp::Add,
+                    value: Expr::Call {
+                        name: "exp".into(),
+                        args: vec![Expr::BinOp {
+                            op: BinOp::Sub,
+                            lhs: Box::new(Expr::Index2D {
+                                buf: "x".into(),
+                                row: Box::new(Expr::Var("i".into(), sp())),
+                                col: Box::new(Expr::Var("j".into(), sp())),
+                                span: sp(),
+                            }),
+                            rhs: Box::new(Expr::Var("mx".into(), sp())),
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    },
+                    span: sp(),
+                }],
+                span: sp(),
+            },
+            Stmt::IndexAssign {
+                buf: "out_max".into(),
+                index: Expr::Var("i".into(), sp()),
+                value: Expr::Var("mx".into(), sp()),
+                span: sp(),
+            },
+            Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::Gt,
+                    lhs: Box::new(Expr::Var("se".into(), sp())),
+                    rhs: Box::new(Expr::Float(0.0, sp())),
+                    span: sp(),
+                },
+                then_body: vec![Stmt::IndexAssign {
+                    buf: "out_lse".into(),
+                    index: Expr::Var("i".into(), sp()),
+                    value: Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::Var("mx".into(), sp())),
+                        rhs: Box::new(Expr::Call {
+                            name: "log".into(),
+                            args: vec![Expr::Var("se".into(), sp())],
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    },
+                    span: sp(),
+                }],
+                else_body: vec![],
+                span: sp(),
+            },
+        ];
+        let mut c5 = String::new();
+        assert!(try_emit_simd_row_logsumexp_max_2d_f32(&mut c5, "i", "0", "r", &b5, &t5, 4));
+        assert!(c5.contains("pyr_avx512_expf") && c5.contains("pyr_avx2_expf") && c5.contains("pyr_neon_expf"));
     }
 
     #[test]
