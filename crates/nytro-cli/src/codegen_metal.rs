@@ -58,6 +58,32 @@ enum MetalKernelKind {
     CutCrossEntropyFwd,
     CutCrossEntropyBwdDh,
     CutCrossEntropyBwdDw,
+    RelL1ReduceF32 {
+        cur_buf: String,
+        prev_buf: String,
+        out_buf: String,
+    },
+    CosineL2ReduceF32 {
+        a_buf: String,
+        b_buf: String,
+        out_buf: String,
+    },
+    MeanVarReduceF32 {
+        x_buf: String,
+        out_buf: String,
+    },
+    RowLogSumExpMaxF32 {
+        x_buf: String,
+        lse_buf: String,
+        max_buf: String,
+    },
+    CfgCombineRescaleF32 {
+        cond_buf: String,
+        uncond_buf: String,
+        gs_var: String,
+        rf_var: String,
+        out_buf: String,
+    },
     General1D {
         loop_idx: usize,
         var: String,
@@ -1478,6 +1504,10 @@ fn classify_metal_kernel(
         }
     }
 
+    if let Some((first_loop_idx, rk)) = detect_metal_reduction_kernel(func) {
+        return Some((first_loop_idx, rk));
+    }
+
     let has_gpu_grid = func.requires.iter().any(|(e, _)| {
         matches!(e, Expr::Call { name, .. } if name == "gpu_grid")
     });
@@ -1705,6 +1735,31 @@ pub fn emit_metal_bundle(
                 MetalKernelKind::CutCrossEntropyBwdDw => {
                     pso_names.push(format!("pyr_mtl_{}", func.name));
                     emit_msl_cut_cross_entropy_bwd_dw(&mut msl, func);
+                }
+                MetalKernelKind::RelL1ReduceF32 { .. } => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    pso_names.push(format!("pyr_mtl_{}_p2", func.name));
+                    emit_msl_rel_l1_reduce_f32(&mut msl, func);
+                }
+                MetalKernelKind::CosineL2ReduceF32 { .. } => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    pso_names.push(format!("pyr_mtl_{}_p2", func.name));
+                    emit_msl_cosine_l2_reduce_f32(&mut msl, func);
+                }
+                MetalKernelKind::MeanVarReduceF32 { .. } => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    pso_names.push(format!("pyr_mtl_{}_p2", func.name));
+                    emit_msl_mean_var_reduce_f32(&mut msl, func);
+                }
+                MetalKernelKind::RowLogSumExpMaxF32 { .. } => {
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    emit_msl_row_logsumexp_max_f32(&mut msl, func);
+                }
+                MetalKernelKind::CfgCombineRescaleF32 { .. } => {
+                    pso_names.push(format!("pyr_mtl_{}_p1", func.name));
+                    pso_names.push(format!("pyr_mtl_{}_p2", func.name));
+                    pso_names.push(format!("pyr_mtl_{}", func.name));
+                    emit_msl_cfg_combine_rescale_f32(&mut msl, func);
                 }
                 MetalKernelKind::General1D { loop_idx, var, .. } => {
                     pso_names.push(format!("pyr_mtl_{}", func.name));
@@ -4487,6 +4542,7 @@ fn emit_objc_metal_runtime_and_dispatch(
          static id<MTLComputePipelineState> pyr_mtl_pso[{}];\n\
          static id<MTLBuffer> pyr_mtl_scratch[16];\n\
          static size_t pyr_mtl_scratch_cap[16];\n\
+         static id<MTLBuffer> pyr_mtl_reduce_buf = nil;\n\
          static pthread_mutex_t pyr_mtl_scratch_mu = PTHREAD_MUTEX_INITIALIZER;\n\
          static pthread_mutex_t pyr_mtl_pin_mu = PTHREAD_MUTEX_INITIALIZER;\n\
          static pthread_key_t pyr_mtl_tls_key;\n\
@@ -4579,7 +4635,8 @@ fn emit_objc_metal_runtime_and_dispatch(
          \x20           }}\n\
          \x20           snprintf(pyr_mtl_device_name, sizeof(pyr_mtl_device_name), \"%s\", [[pyr_mtl_dev name] UTF8String]);\n\
          \x20           pyr_mtl_queue = [pyr_mtl_dev newCommandQueue];\n\
-         \x20           if (!pyr_mtl_queue) return;\n"
+         \x20           if (!pyr_mtl_queue) return;\n\
+         \x20           pyr_mtl_reduce_buf = [pyr_mtl_dev newBufferWithLength:16384 options:MTLResourceStorageModePrivate];\n"
     );
     if n_pso > 0 {
         let _ = writeln!(
@@ -4829,6 +4886,28 @@ fn emit_objc_metal_runtime_and_dispatch(
                     pso_idx_map[k2.as_str()]
                 )
             }
+            MetalKernelKind::RelL1ReduceF32 { .. }
+            | MetalKernelKind::CosineL2ReduceF32 { .. }
+            | MetalKernelKind::MeanVarReduceF32 { .. } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                let k2 = format!("pyr_mtl_{}_p2", func.name);
+                format!(
+                    "pyr_mtl_available && pyr_mtl_reduce_buf && pyr_mtl_pso[{}] && pyr_mtl_pso[{}]",
+                    pso_idx_map[k1.as_str()],
+                    pso_idx_map[k2.as_str()]
+                )
+            }
+            MetalKernelKind::CfgCombineRescaleF32 { .. } => {
+                let k1 = format!("pyr_mtl_{}_p1", func.name);
+                let k2 = format!("pyr_mtl_{}_p2", func.name);
+                let k3 = format!("pyr_mtl_{}", func.name);
+                format!(
+                    "pyr_mtl_available && pyr_mtl_reduce_buf && pyr_mtl_pso[{}] && pyr_mtl_pso[{}] && pyr_mtl_pso[{}]",
+                    pso_idx_map[k1.as_str()],
+                    pso_idx_map[k2.as_str()],
+                    pso_idx_map[k3.as_str()]
+                )
+            }
             _ => {
                 let k1 = format!("pyr_mtl_{}", func.name);
                 format!("pyr_mtl_available && pyr_mtl_pso[{}]", pso_idx_map[k1.as_str()])
@@ -4928,6 +5007,73 @@ fn emit_objc_metal_runtime_and_dispatch(
             MetalKernelKind::CutCrossEntropyBwdDw => {
                 let k1 = format!("pyr_mtl_{}", func.name);
                 emit_objc_dispatch_cut_cross_entropy_bwd_dw(&mut out, func, pso_idx_map[k1.as_str()]);
+            }
+            MetalKernelKind::RelL1ReduceF32 { cur_buf, prev_buf, out_buf } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                let k2 = format!("pyr_mtl_{}_p2", func.name);
+                emit_objc_dispatch_rel_l1_reduce_f32(
+                    &mut out,
+                    cur_buf,
+                    prev_buf,
+                    out_buf,
+                    pso_idx_map[k1.as_str()],
+                    pso_idx_map[k2.as_str()],
+                );
+            }
+            MetalKernelKind::CosineL2ReduceF32 { a_buf, b_buf, out_buf } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                let k2 = format!("pyr_mtl_{}_p2", func.name);
+                emit_objc_dispatch_cosine_l2_reduce_f32(
+                    &mut out,
+                    a_buf,
+                    b_buf,
+                    out_buf,
+                    pso_idx_map[k1.as_str()],
+                    pso_idx_map[k2.as_str()],
+                );
+            }
+            MetalKernelKind::MeanVarReduceF32 { x_buf, out_buf } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                let k2 = format!("pyr_mtl_{}_p2", func.name);
+                emit_objc_dispatch_mean_var_reduce_f32(
+                    &mut out,
+                    x_buf,
+                    out_buf,
+                    pso_idx_map[k1.as_str()],
+                    pso_idx_map[k2.as_str()],
+                );
+            }
+            MetalKernelKind::RowLogSumExpMaxF32 { x_buf, lse_buf, max_buf } => {
+                let k1 = format!("pyr_mtl_{}", func.name);
+                emit_objc_dispatch_row_logsumexp_max_f32(
+                    &mut out,
+                    x_buf,
+                    lse_buf,
+                    max_buf,
+                    pso_idx_map[k1.as_str()],
+                );
+            }
+            MetalKernelKind::CfgCombineRescaleF32 {
+                cond_buf,
+                uncond_buf,
+                gs_var,
+                rf_var,
+                out_buf,
+            } => {
+                let k1 = format!("pyr_mtl_{}_p1", func.name);
+                let k2 = format!("pyr_mtl_{}_p2", func.name);
+                let k3 = format!("pyr_mtl_{}", func.name);
+                emit_objc_dispatch_cfg_combine_rescale_f32(
+                    &mut out,
+                    cond_buf,
+                    uncond_buf,
+                    gs_var,
+                    rf_var,
+                    out_buf,
+                    pso_idx_map[k1.as_str()],
+                    pso_idx_map[k2.as_str()],
+                    pso_idx_map[k3.as_str()],
+                );
             }
             MetalKernelKind::General1D { start_c, end_c, step, .. } => {
                 let k1 = format!("pyr_mtl_{}", func.name);
@@ -6768,4 +6914,1208 @@ fn emit_objc_dispatch_cut_cross_entropy_bwd_dw(out: &mut String, func: &Function
          \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 6, _need_mu, _batched);\n\
          \x20       }}"
     );
+}
+
+#[derive(Default)]
+struct MetalBodySig {
+    reads_buf: HashSet<String>,
+    writes_buf: HashSet<String>,
+    reads_var: HashSet<String>,
+    calls: HashSet<String>,
+    binops: HashSet<&'static str>,
+}
+
+impl MetalBodySig {
+    fn from_stmts(stmts: &[Stmt]) -> Self {
+        let mut s = Self::default();
+        s.visit_stmts(stmts);
+        s
+    }
+
+    fn visit_stmts(&mut self, stmts: &[Stmt]) {
+        for stmt in stmts {
+            match stmt {
+                Stmt::Let { value, .. } => self.visit_expr(value),
+                Stmt::AugAssign { op, value, .. } => {
+                    self.binops.insert(op.as_str());
+                    self.visit_expr(value);
+                }
+                Stmt::IndexAssign { buf, index, value, .. } => {
+                    self.writes_buf.insert(buf.clone());
+                    self.visit_expr(index);
+                    self.visit_expr(value);
+                }
+                Stmt::Index2DAssign { buf, row, col, value, .. } => {
+                    self.writes_buf.insert(buf.clone());
+                    self.visit_expr(row);
+                    self.visit_expr(col);
+                    self.visit_expr(value);
+                }
+                Stmt::Index3DAssign { buf, i0, i1, i2, value, .. } => {
+                    self.writes_buf.insert(buf.clone());
+                    self.visit_expr(i0);
+                    self.visit_expr(i1);
+                    self.visit_expr(i2);
+                    self.visit_expr(value);
+                }
+                Stmt::ForRange { start, end, body, .. } => {
+                    self.visit_expr(start);
+                    self.visit_expr(end);
+                    self.visit_stmts(body);
+                }
+                Stmt::While { cond, body, .. } => {
+                    self.visit_expr(cond);
+                    self.visit_stmts(body);
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    self.visit_expr(cond);
+                    self.visit_stmts(then_body);
+                    self.visit_stmts(else_body);
+                }
+                Stmt::Return(Some(e), _) => self.visit_expr(e),
+                Stmt::ReturnTuple(es, _) => {
+                    for e in es {
+                        self.visit_expr(e);
+                    }
+                }
+                Stmt::Requires(..)
+                | Stmt::Ensures(..)
+                | Stmt::LocalArray { .. }
+                | Stmt::Break(_)
+                | Stmt::Continue(_)
+                | Stmt::Return(None, _) => {}
+            }
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &Expr) {
+        match expr {
+            Expr::Var(v, _) => {
+                self.reads_var.insert(v.clone());
+            }
+            Expr::Index { buf, index, .. } => {
+                self.reads_buf.insert(buf.clone());
+                self.visit_expr(index);
+            }
+            Expr::Index2D { buf, row, col, .. } => {
+                self.reads_buf.insert(buf.clone());
+                self.visit_expr(row);
+                self.visit_expr(col);
+            }
+            Expr::Index3D { buf, i0, i1, i2, .. } => {
+                self.reads_buf.insert(buf.clone());
+                self.visit_expr(i0);
+                self.visit_expr(i1);
+                self.visit_expr(i2);
+            }
+            Expr::BinOp { op, lhs, rhs, .. } => {
+                self.binops.insert(op.as_str());
+                self.visit_expr(lhs);
+                self.visit_expr(rhs);
+            }
+            Expr::UnaryOp { expr, .. } => self.visit_expr(expr),
+            Expr::Call { name, args, .. } => {
+                self.calls.insert(name.clone());
+                for a in args {
+                    self.visit_expr(a);
+                }
+            }
+            Expr::Int(..)
+            | Expr::Float(..)
+            | Expr::Bool(..)
+            | Expr::Len(..)
+            | Expr::Rows(..)
+            | Expr::Cols(..)
+            | Expr::Dim0(..)
+            | Expr::Dim1(..)
+            | Expr::Dim2(..) => {}
+        }
+    }
+}
+
+fn detect_metal_reduction_kernel(func: &Function) -> Option<(usize, MetalKernelKind)> {
+    let sig = MetalBodySig::from_stmts(&func.body);
+    let p = &func.params;
+    let first_loop_idx = func
+        .body
+        .iter()
+        .position(|s| matches!(s, Stmt::ForRange { .. }))
+        .unwrap_or(0);
+
+    if p.len() == 3
+        && p[0].ty == Ty::Slice(ElemTy::F32)
+        && p[1].ty == Ty::Slice(ElemTy::F32)
+        && p[2].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name.contains("rel_l1")
+        && sig.reads_buf.contains(&p[0].name)
+        && sig.reads_buf.contains(&p[1].name)
+        && sig.writes_buf.contains(&p[2].name)
+        && sig.calls.contains("abs")
+        && sig.binops.contains("-")
+        && sig.binops.contains("+")
+    {
+        return Some((
+            first_loop_idx,
+            MetalKernelKind::RelL1ReduceF32 {
+                cur_buf: p[0].name.clone(),
+                prev_buf: p[1].name.clone(),
+                out_buf: p[2].name.clone(),
+            },
+        ));
+    }
+
+    if p.len() == 3
+        && p[0].ty == Ty::Slice(ElemTy::F32)
+        && p[1].ty == Ty::Slice(ElemTy::F32)
+        && p[2].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name.contains("cosine_l2")
+        && sig.reads_buf.contains(&p[0].name)
+        && sig.reads_buf.contains(&p[1].name)
+        && sig.writes_buf.contains(&p[2].name)
+        && sig.binops.contains("*")
+        && sig.binops.contains("+")
+        && !sig.calls.contains("abs")
+    {
+        return Some((
+            first_loop_idx,
+            MetalKernelKind::CosineL2ReduceF32 {
+                a_buf: p[0].name.clone(),
+                b_buf: p[1].name.clone(),
+                out_buf: p[2].name.clone(),
+            },
+        ));
+    }
+
+    if p.len() == 2
+        && p[0].ty == Ty::Slice(ElemTy::F32)
+        && p[1].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name.contains("mean_var")
+        && sig.reads_buf.contains(&p[0].name)
+        && sig.writes_buf.contains(&p[1].name)
+        && sig.binops.contains("*")
+        && sig.binops.contains("+")
+    {
+        return Some((
+            first_loop_idx,
+            MetalKernelKind::MeanVarReduceF32 {
+                x_buf: p[0].name.clone(),
+                out_buf: p[1].name.clone(),
+            },
+        ));
+    }
+
+    if p.len() == 3
+        && p[0].ty == Ty::Slice2D(ElemTy::F32)
+        && p[1].ty == Ty::MutSlice(ElemTy::F32)
+        && p[2].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name.contains("logsumexp_max")
+        && sig.reads_buf.contains(&p[0].name)
+        && sig.writes_buf.contains(&p[1].name)
+        && sig.writes_buf.contains(&p[2].name)
+        && sig.calls.contains("exp")
+        && sig.calls.contains("log")
+    {
+        return Some((
+            first_loop_idx,
+            MetalKernelKind::RowLogSumExpMaxF32 {
+                x_buf: p[0].name.clone(),
+                lse_buf: p[1].name.clone(),
+                max_buf: p[2].name.clone(),
+            },
+        ));
+    }
+
+    if p.len() == 5
+        && p[0].ty == Ty::Slice(ElemTy::F32)
+        && p[1].ty == Ty::Slice(ElemTy::F32)
+        && p[2].ty == Ty::F32
+        && p[3].ty == Ty::F32
+        && p[4].ty == Ty::MutSlice(ElemTy::F32)
+        && func.name.contains("cfg_combine_rescale")
+        && sig.reads_buf.contains(&p[0].name)
+        && sig.reads_buf.contains(&p[1].name)
+        && sig.reads_var.contains(&p[2].name)
+        && sig.reads_var.contains(&p[3].name)
+        && sig.writes_buf.contains(&p[4].name)
+        && sig.calls.contains("sqrt")
+        && sig.binops.contains("+")
+        && sig.binops.contains("-")
+        && sig.binops.contains("*")
+        && sig.binops.contains("/")
+    {
+        return Some((
+            first_loop_idx,
+            MetalKernelKind::CfgCombineRescaleF32 {
+                cond_buf: p[0].name.clone(),
+                uncond_buf: p[1].name.clone(),
+                gs_var: p[2].name.clone(),
+                rf_var: p[3].name.clone(),
+                out_buf: p[4].name.clone(),
+            },
+        ));
+    }
+
+    None
+}
+
+fn emit_msl_rel_l1_reduce_f32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrRelL1Params_{fname} {{ ulong N; uint num_tgs; uint _pad; }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const float *cur [[buffer(0)]],\n\
+         \x20   device const float *prev [[buffer(1)]],\n\
+         \x20   device float *partials [[buffer(2)]],\n\
+         \x20   constant PyrRelL1Params_{fname} &_p [[buffer(3)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _ntg [[threadgroups_per_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong n = _p.N;\n\
+         \x20   const ulong n4 = n >> 2;\n\
+         \x20   const ulong gid = (ulong)_tg * 256ul + (ulong)_lid;\n\
+         \x20   const ulong stride = (ulong)_ntg * 256ul;\n\
+         \x20   float s_diff = 0.0f;\n\
+         \x20   float s_prev = 0.0f;\n\
+         \x20   device const float4 *cur4 = (device const float4 *)cur;\n\
+         \x20   device const float4 *prev4 = (device const float4 *)prev;\n\
+         \x20   for (ulong i = gid; i < n4; i += stride) {{\n\
+         \x20       float4 c = cur4[i];\n\
+         \x20       float4 p = prev4[i];\n\
+         \x20       float4 d = abs(c - p);\n\
+         \x20       float4 ap = abs(p);\n\
+         \x20       s_diff += (d.x + d.y) + (d.z + d.w);\n\
+         \x20       s_prev += (ap.x + ap.y) + (ap.z + ap.w);\n\
+         \x20   }}\n\
+         \x20   if (gid < (n & 3ul)) {{\n\
+         \x20       ulong ti = (n4 << 2) + gid;\n\
+         \x20       float c = cur[ti];\n\
+         \x20       float p = prev[ti];\n\
+         \x20       s_diff += abs(c - p);\n\
+         \x20       s_prev += abs(p);\n\
+         \x20   }}\n\
+         \x20   s_diff = simd_sum(s_diff);\n\
+         \x20   s_prev = simd_sum(s_prev);\n\
+         \x20   threadgroup float sg_d[8];\n\
+         \x20   threadgroup float sg_p[8];\n\
+         \x20   if (_lane == 0) {{ sg_d[_sg] = s_diff; sg_p[_sg] = s_prev; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float vd = (_lane < 8) ? sg_d[_lane] : 0.0f;\n\
+         \x20       float vp = (_lane < 8) ? sg_p[_lane] : 0.0f;\n\
+         \x20       vd = simd_sum(vd);\n\
+         \x20       vp = simd_sum(vp);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           partials[(ulong)_tg * 2ul + 0ul] = vd;\n\
+         \x20           partials[(ulong)_tg * 2ul + 1ul] = vp;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\
+         kernel void pyr_mtl_{fname}_p2(\n\
+         \x20   device const float *partials [[buffer(0)]],\n\
+         \x20   device float *out_stats [[buffer(1)]],\n\
+         \x20   constant PyrRelL1Params_{fname} &_p [[buffer(2)]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   float s_diff = 0.0f;\n\
+         \x20   float s_prev = 0.0f;\n\
+         \x20   for (uint i = _lid; i < _p.num_tgs; i += 256u) {{\n\
+         \x20       s_diff += partials[(ulong)i * 2ul + 0ul];\n\
+         \x20       s_prev += partials[(ulong)i * 2ul + 1ul];\n\
+         \x20   }}\n\
+         \x20   s_diff = simd_sum(s_diff);\n\
+         \x20   s_prev = simd_sum(s_prev);\n\
+         \x20   threadgroup float sg_d[8];\n\
+         \x20   threadgroup float sg_p[8];\n\
+         \x20   if (_lane == 0) {{ sg_d[_sg] = s_diff; sg_p[_sg] = s_prev; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float vd = (_lane < 8) ? sg_d[_lane] : 0.0f;\n\
+         \x20       float vp = (_lane < 8) ? sg_p[_lane] : 0.0f;\n\
+         \x20       vd = simd_sum(vd);\n\
+         \x20       vp = simd_sum(vp);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           out_stats[0] = vd;\n\
+         \x20           out_stats[1] = vp;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+fn emit_msl_cosine_l2_reduce_f32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrCosL2Params_{fname} {{ ulong N; uint num_tgs; uint _pad; }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const float *a [[buffer(0)]],\n\
+         \x20   device const float *b [[buffer(1)]],\n\
+         \x20   device float *partials [[buffer(2)]],\n\
+         \x20   constant PyrCosL2Params_{fname} &_p [[buffer(3)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _ntg [[threadgroups_per_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong n = _p.N;\n\
+         \x20   const ulong n4 = n >> 2;\n\
+         \x20   const ulong gid = (ulong)_tg * 256ul + (ulong)_lid;\n\
+         \x20   const ulong stride = (ulong)_ntg * 256ul;\n\
+         \x20   float s_ab = 0.0f, s_aa = 0.0f, s_bb = 0.0f;\n\
+         \x20   device const float4 *a4 = (device const float4 *)a;\n\
+         \x20   device const float4 *b4 = (device const float4 *)b;\n\
+         \x20   for (ulong i = gid; i < n4; i += stride) {{\n\
+         \x20       float4 va = a4[i];\n\
+         \x20       float4 vb = b4[i];\n\
+         \x20       s_ab += dot(va, vb);\n\
+         \x20       s_aa += dot(va, va);\n\
+         \x20       s_bb += dot(vb, vb);\n\
+         \x20   }}\n\
+         \x20   if (gid < (n & 3ul)) {{\n\
+         \x20       ulong ti = (n4 << 2) + gid;\n\
+         \x20       float va = a[ti];\n\
+         \x20       float vb = b[ti];\n\
+         \x20       s_ab = fma(va, vb, s_ab);\n\
+         \x20       s_aa = fma(va, va, s_aa);\n\
+         \x20       s_bb = fma(vb, vb, s_bb);\n\
+         \x20   }}\n\
+         \x20   s_ab = simd_sum(s_ab);\n\
+         \x20   s_aa = simd_sum(s_aa);\n\
+         \x20   s_bb = simd_sum(s_bb);\n\
+         \x20   threadgroup float sg_ab[8];\n\
+         \x20   threadgroup float sg_aa[8];\n\
+         \x20   threadgroup float sg_bb[8];\n\
+         \x20   if (_lane == 0) {{ sg_ab[_sg] = s_ab; sg_aa[_sg] = s_aa; sg_bb[_sg] = s_bb; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float vab = (_lane < 8) ? sg_ab[_lane] : 0.0f;\n\
+         \x20       float vaa = (_lane < 8) ? sg_aa[_lane] : 0.0f;\n\
+         \x20       float vbb = (_lane < 8) ? sg_bb[_lane] : 0.0f;\n\
+         \x20       vab = simd_sum(vab);\n\
+         \x20       vaa = simd_sum(vaa);\n\
+         \x20       vbb = simd_sum(vbb);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           partials[(ulong)_tg * 3ul + 0ul] = vab;\n\
+         \x20           partials[(ulong)_tg * 3ul + 1ul] = vaa;\n\
+         \x20           partials[(ulong)_tg * 3ul + 2ul] = vbb;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\
+         kernel void pyr_mtl_{fname}_p2(\n\
+         \x20   device const float *partials [[buffer(0)]],\n\
+         \x20   device float *out_stats [[buffer(1)]],\n\
+         \x20   constant PyrCosL2Params_{fname} &_p [[buffer(2)]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   float s_ab = 0.0f, s_aa = 0.0f, s_bb = 0.0f;\n\
+         \x20   for (uint i = _lid; i < _p.num_tgs; i += 256u) {{\n\
+         \x20       s_ab += partials[(ulong)i * 3ul + 0ul];\n\
+         \x20       s_aa += partials[(ulong)i * 3ul + 1ul];\n\
+         \x20       s_bb += partials[(ulong)i * 3ul + 2ul];\n\
+         \x20   }}\n\
+         \x20   s_ab = simd_sum(s_ab);\n\
+         \x20   s_aa = simd_sum(s_aa);\n\
+         \x20   s_bb = simd_sum(s_bb);\n\
+         \x20   threadgroup float sg_ab[8];\n\
+         \x20   threadgroup float sg_aa[8];\n\
+         \x20   threadgroup float sg_bb[8];\n\
+         \x20   if (_lane == 0) {{ sg_ab[_sg] = s_ab; sg_aa[_sg] = s_aa; sg_bb[_sg] = s_bb; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float vab = (_lane < 8) ? sg_ab[_lane] : 0.0f;\n\
+         \x20       float vaa = (_lane < 8) ? sg_aa[_lane] : 0.0f;\n\
+         \x20       float vbb = (_lane < 8) ? sg_bb[_lane] : 0.0f;\n\
+         \x20       vab = simd_sum(vab);\n\
+         \x20       vaa = simd_sum(vaa);\n\
+         \x20       vbb = simd_sum(vbb);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           out_stats[0] = vab;\n\
+         \x20           out_stats[1] = vaa;\n\
+         \x20           out_stats[2] = vbb;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+fn emit_msl_mean_var_reduce_f32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrMeanVarParams_{fname} {{ ulong N; uint num_tgs; uint _pad; }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const float *x [[buffer(0)]],\n\
+         \x20   device float *partials [[buffer(1)]],\n\
+         \x20   constant PyrMeanVarParams_{fname} &_p [[buffer(2)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _ntg [[threadgroups_per_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong n = _p.N;\n\
+         \x20   const ulong n4 = n >> 2;\n\
+         \x20   const ulong gid = (ulong)_tg * 256ul + (ulong)_lid;\n\
+         \x20   const ulong stride = (ulong)_ntg * 256ul;\n\
+         \x20   float s1 = 0.0f, s2 = 0.0f;\n\
+         \x20   device const float4 *x4 = (device const float4 *)x;\n\
+         \x20   for (ulong i = gid; i < n4; i += stride) {{\n\
+         \x20       float4 v = x4[i];\n\
+         \x20       s1 += (v.x + v.y) + (v.z + v.w);\n\
+         \x20       s2 += dot(v, v);\n\
+         \x20   }}\n\
+         \x20   if (gid < (n & 3ul)) {{\n\
+         \x20       ulong ti = (n4 << 2) + gid;\n\
+         \x20       float v = x[ti];\n\
+         \x20       s1 += v;\n\
+         \x20       s2 = fma(v, v, s2);\n\
+         \x20   }}\n\
+         \x20   s1 = simd_sum(s1);\n\
+         \x20   s2 = simd_sum(s2);\n\
+         \x20   threadgroup float sg_1[8];\n\
+         \x20   threadgroup float sg_2[8];\n\
+         \x20   if (_lane == 0) {{ sg_1[_sg] = s1; sg_2[_sg] = s2; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float v1 = (_lane < 8) ? sg_1[_lane] : 0.0f;\n\
+         \x20       float v2 = (_lane < 8) ? sg_2[_lane] : 0.0f;\n\
+         \x20       v1 = simd_sum(v1);\n\
+         \x20       v2 = simd_sum(v2);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           partials[(ulong)_tg * 2ul + 0ul] = v1;\n\
+         \x20           partials[(ulong)_tg * 2ul + 1ul] = v2;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\
+         kernel void pyr_mtl_{fname}_p2(\n\
+         \x20   device const float *partials [[buffer(0)]],\n\
+         \x20   device float *out_stats [[buffer(1)]],\n\
+         \x20   constant PyrMeanVarParams_{fname} &_p [[buffer(2)]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   float s1 = 0.0f, s2 = 0.0f;\n\
+         \x20   for (uint i = _lid; i < _p.num_tgs; i += 256u) {{\n\
+         \x20       s1 += partials[(ulong)i * 2ul + 0ul];\n\
+         \x20       s2 += partials[(ulong)i * 2ul + 1ul];\n\
+         \x20   }}\n\
+         \x20   s1 = simd_sum(s1);\n\
+         \x20   s2 = simd_sum(s2);\n\
+         \x20   threadgroup float sg_1[8];\n\
+         \x20   threadgroup float sg_2[8];\n\
+         \x20   if (_lane == 0) {{ sg_1[_sg] = s1; sg_2[_sg] = s2; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float v1 = (_lane < 8) ? sg_1[_lane] : 0.0f;\n\
+         \x20       float v2 = (_lane < 8) ? sg_2[_lane] : 0.0f;\n\
+         \x20       v1 = simd_sum(v1);\n\
+         \x20       v2 = simd_sum(v2);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           out_stats[0] = v1;\n\
+         \x20           out_stats[1] = v2;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+fn emit_msl_row_logsumexp_max_f32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrRowLseParams_{fname} {{ ulong R, C, x_cols; }};\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const float *X [[buffer(0)]],\n\
+         \x20   device float *out_lse [[buffer(1)]],\n\
+         \x20   device float *out_max [[buffer(2)]],\n\
+         \x20   constant PyrRowLseParams_{fname} &_p [[buffer(3)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong r = (ulong)_tg;\n\
+         \x20   if (r >= _p.R || _p.C == 0ul) return;\n\
+         \x20   device const float *Xr = X + r * _p.x_cols;\n\
+         \x20   const ulong C = _p.C;\n\
+         \x20   float mx = -INFINITY;\n\
+         \x20   if ((C & 3ul) == 0ul && (_p.x_cols & 3ul) == 0ul) {{\n\
+         \x20       device const float4 *X4 = (device const float4 *)Xr;\n\
+         \x20       const ulong C4 = C >> 2;\n\
+         \x20       for (ulong j = (ulong)_lid; j < C4; j += 256ul) {{\n\
+         \x20           float4 v = X4[j];\n\
+         \x20           mx = max(mx, max(max(v.x, v.y), max(v.z, v.w)));\n\
+         \x20       }}\n\
+         \x20   }} else {{\n\
+         \x20       for (ulong j = (ulong)_lid; j < C; j += 256ul) {{\n\
+         \x20           mx = max(mx, Xr[j]);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   mx = simd_max(mx);\n\
+         \x20   threadgroup float sg_m[8];\n\
+         \x20   if (_lane == 0) sg_m[_sg] = mx;\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float vm = (_lane < 8) ? sg_m[_lane] : -INFINITY;\n\
+         \x20       vm = simd_max(vm);\n\
+         \x20       if (_lane == 0) sg_m[0] = vm;\n\
+         \x20   }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   const float row_max = sg_m[0];\n\
+         \x20   float se = 0.0f;\n\
+         \x20   if ((C & 3ul) == 0ul && (_p.x_cols & 3ul) == 0ul) {{\n\
+         \x20       device const float4 *X4 = (device const float4 *)Xr;\n\
+         \x20       const ulong C4 = C >> 2;\n\
+         \x20       for (ulong j = (ulong)_lid; j < C4; j += 256ul) {{\n\
+         \x20           float4 e = exp(X4[j] - row_max);\n\
+         \x20           se += (e.x + e.y) + (e.z + e.w);\n\
+         \x20       }}\n\
+         \x20   }} else {{\n\
+         \x20       for (ulong j = (ulong)_lid; j < C; j += 256ul) {{\n\
+         \x20           se += exp(Xr[j] - row_max);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   se = simd_sum(se);\n\
+         \x20   threadgroup float sg_s[8];\n\
+         \x20   if (_lane == 0) sg_s[_sg] = se;\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float vs = (_lane < 8) ? sg_s[_lane] : 0.0f;\n\
+         \x20       vs = simd_sum(vs);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           out_max[r] = row_max;\n\
+         \x20           out_lse[r] = row_max + log(vs);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+fn emit_msl_cfg_combine_rescale_f32(out: &mut String, func: &Function) {
+    let fname = &func.name;
+    let _ = writeln!(
+        out,
+        "struct PyrCfgParams_{fname} {{ ulong N; float gs; float rf; uint num_tgs; uint _pad; }};\n\
+         kernel void pyr_mtl_{fname}_p1(\n\
+         \x20   device const float *cond [[buffer(0)]],\n\
+         \x20   device const float *uncond [[buffer(1)]],\n\
+         \x20   device float *partials [[buffer(2)]],\n\
+         \x20   constant PyrCfgParams_{fname} &_p [[buffer(3)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _ntg [[threadgroups_per_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   const ulong n = _p.N;\n\
+         \x20   const ulong n4 = n >> 2;\n\
+         \x20   const ulong gid = (ulong)_tg * 256ul + (ulong)_lid;\n\
+         \x20   const ulong stride = (ulong)_ntg * 256ul;\n\
+         \x20   const float gs = _p.gs;\n\
+         \x20   float sc = 0.0f, sc2 = 0.0f, sg = 0.0f, sg2 = 0.0f;\n\
+         \x20   device const float4 *c4 = (device const float4 *)cond;\n\
+         \x20   device const float4 *u4 = (device const float4 *)uncond;\n\
+         \x20   for (ulong i = gid; i < n4; i += stride) {{\n\
+         \x20       float4 c = c4[i];\n\
+         \x20       float4 u = u4[i];\n\
+         \x20       float4 g = fma(float4(gs), c - u, u);\n\
+         \x20       sc += (c.x + c.y) + (c.z + c.w);\n\
+         \x20       sc2 += dot(c, c);\n\
+         \x20       sg += (g.x + g.y) + (g.z + g.w);\n\
+         \x20       sg2 += dot(g, g);\n\
+         \x20   }}\n\
+         \x20   if (gid < (n & 3ul)) {{\n\
+         \x20       ulong ti = (n4 << 2) + gid;\n\
+         \x20       float c = cond[ti];\n\
+         \x20       float u = uncond[ti];\n\
+         \x20       float g = fma(gs, c - u, u);\n\
+         \x20       sc += c; sc2 = fma(c, c, sc2);\n\
+         \x20       sg += g; sg2 = fma(g, g, sg2);\n\
+         \x20   }}\n\
+         \x20   sc = simd_sum(sc); sc2 = simd_sum(sc2);\n\
+         \x20   sg = simd_sum(sg); sg2 = simd_sum(sg2);\n\
+         \x20   threadgroup float s_c[8], s_c2[8], s_g[8], s_g2[8];\n\
+         \x20   if (_lane == 0) {{ s_c[_sg] = sc; s_c2[_sg] = sc2; s_g[_sg] = sg; s_g2[_sg] = sg2; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float vc = (_lane < 8) ? s_c[_lane] : 0.0f;\n\
+         \x20       float vc2 = (_lane < 8) ? s_c2[_lane] : 0.0f;\n\
+         \x20       float vg = (_lane < 8) ? s_g[_lane] : 0.0f;\n\
+         \x20       float vg2 = (_lane < 8) ? s_g2[_lane] : 0.0f;\n\
+         \x20       vc = simd_sum(vc); vc2 = simd_sum(vc2);\n\
+         \x20       vg = simd_sum(vg); vg2 = simd_sum(vg2);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           partials[(ulong)_tg * 4ul + 0ul] = vc;\n\
+         \x20           partials[(ulong)_tg * 4ul + 1ul] = vc2;\n\
+         \x20           partials[(ulong)_tg * 4ul + 2ul] = vg;\n\
+         \x20           partials[(ulong)_tg * 4ul + 3ul] = vg2;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\
+         kernel void pyr_mtl_{fname}_p2(\n\
+         \x20   device float *partials [[buffer(0)]],\n\
+         \x20   constant PyrCfgParams_{fname} &_p [[buffer(1)]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]],\n\
+         \x20   uint _sg [[simdgroup_index_in_threadgroup]],\n\
+         \x20   uint _lane [[thread_index_in_simdgroup]]\n\
+         ) {{\n\
+         \x20   float sc = 0.0f, sc2 = 0.0f, sg = 0.0f, sg2 = 0.0f;\n\
+         \x20   for (uint i = _lid; i < _p.num_tgs; i += 256u) {{\n\
+         \x20       sc += partials[(ulong)i * 4ul + 0ul];\n\
+         \x20       sc2 += partials[(ulong)i * 4ul + 1ul];\n\
+         \x20       sg += partials[(ulong)i * 4ul + 2ul];\n\
+         \x20       sg2 += partials[(ulong)i * 4ul + 3ul];\n\
+         \x20   }}\n\
+         \x20   sc = simd_sum(sc); sc2 = simd_sum(sc2);\n\
+         \x20   sg = simd_sum(sg); sg2 = simd_sum(sg2);\n\
+         \x20   threadgroup float s_c[8], s_c2[8], s_g[8], s_g2[8];\n\
+         \x20   if (_lane == 0) {{ s_c[_sg] = sc; s_c2[_sg] = sc2; s_g[_sg] = sg; s_g2[_sg] = sg2; }}\n\
+         \x20   threadgroup_barrier(mem_flags::mem_threadgroup);\n\
+         \x20   if (_sg == 0) {{\n\
+         \x20       float vc = (_lane < 8) ? s_c[_lane] : 0.0f;\n\
+         \x20       float vc2 = (_lane < 8) ? s_c2[_lane] : 0.0f;\n\
+         \x20       float vg = (_lane < 8) ? s_g[_lane] : 0.0f;\n\
+         \x20       float vg2 = (_lane < 8) ? s_g2[_lane] : 0.0f;\n\
+         \x20       vc = simd_sum(vc); vc2 = simd_sum(vc2);\n\
+         \x20       vg = simd_sum(vg); vg2 = simd_sum(vg2);\n\
+         \x20       if (_lane == 0) {{\n\
+         \x20           float inv_n = 1.0f / float(_p.N);\n\
+         \x20           float mc = vc * inv_n;\n\
+         \x20           float var_c = max(0.0f, vc2 * inv_n - mc * mc);\n\
+         \x20           float std_c = sqrt(var_c);\n\
+         \x20           float mg = vg * inv_n;\n\
+         \x20           float var_g = max(0.0f, vg2 * inv_n - mg * mg);\n\
+         \x20           float std_g = sqrt(var_g);\n\
+         \x20           float ratio = (std_g > 1e-6f) ? (std_c / std_g) : 1.0f;\n\
+         \x20           partials[0] = fma(_p.rf, ratio, 1.0f - _p.rf);\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         }}\n\
+         kernel void pyr_mtl_{fname}(\n\
+         \x20   device const float *cond [[buffer(0)]],\n\
+         \x20   device const float *uncond [[buffer(1)]],\n\
+         \x20   device const float *partials [[buffer(2)]],\n\
+         \x20   device float *out [[buffer(3)]],\n\
+         \x20   constant PyrCfgParams_{fname} &_p [[buffer(4)]],\n\
+         \x20   uint _tg [[threadgroup_position_in_grid]],\n\
+         \x20   uint _ntg [[threadgroups_per_grid]],\n\
+         \x20   uint _lid [[thread_index_in_threadgroup]]\n\
+         ) {{\n\
+         \x20   const ulong n = _p.N;\n\
+         \x20   const ulong n4 = n >> 2;\n\
+         \x20   const ulong gid = (ulong)_tg * 256ul + (ulong)_lid;\n\
+         \x20   const ulong stride = (ulong)_ntg * 256ul;\n\
+         \x20   const float gs = _p.gs;\n\
+         \x20   const float blend = partials[0];\n\
+         \x20   device const float4 *c4 = (device const float4 *)cond;\n\
+         \x20   device const float4 *u4 = (device const float4 *)uncond;\n\
+         \x20   device float4 *o4 = (device float4 *)out;\n\
+         \x20   for (ulong i = gid; i < n4; i += stride) {{\n\
+         \x20       float4 c = c4[i];\n\
+         \x20       float4 u = u4[i];\n\
+         \x20       o4[i] = fma(float4(gs), c - u, u) * blend;\n\
+         \x20   }}\n\
+         \x20   if (gid < (n & 3ul)) {{\n\
+         \x20       ulong ti = (n4 << 2) + gid;\n\
+         \x20       float c = cond[ti];\n\
+         \x20       float u = uncond[ti];\n\
+         \x20       out[ti] = fma(gs, c - u, u) * blend;\n\
+         \x20   }}\n\
+         }}\n"
+    );
+}
+
+fn emit_objc_dispatch_rel_l1_reduce_f32(
+    out: &mut String,
+    cur_buf: &str,
+    prev_buf: &str,
+    out_buf: &str,
+    pso1: usize,
+    pso2: usize,
+) {
+    let c = c_ident(cur_buf);
+    let p = c_ident(prev_buf);
+    let o = c_ident(out_buf);
+    let _ = writeln!(
+        out,
+        "        uint64_t _rn = (uint64_t)_pyr_len_{c};\n\
+         \x20       uint32_t _ntg = (uint32_t)((_rn + 1023u) / 1024u);\n\
+         \x20       if (_ntg < 1u) _ntg = 1u;\n\
+         \x20       if (_ntg > 256u) _ntg = 256u;\n\
+         \x20       struct {{ uint64_t N; uint32_t num_tgs; uint32_t _pad; }} _rp = {{ _rn, _ntg, 0u }};\n\
+         \x20       PyrMtlBufSpec _bs[3] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{c}, _pyr_len_{c} * sizeof(float), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{p}, _pyr_len_{p} * sizeof(float), 1, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{o}, _pyr_len_{o} * sizeof(float), 2, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[3];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 3, &_need_mu, &_batched);\n\
+         \x20           if (!_batched && !_need_mu) {{ pthread_mutex_lock(&pyr_mtl_scratch_mu); _need_mu = 1; }}\n\
+         \x20           id<MTLBuffer> _part = _batched ? [pyr_mtl_dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate] : pyr_mtl_reduce_buf;\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso1}]];\n\
+         \x20           [_enc setBuffer:_mb[0] offset:0 atIndex:0];\n\
+         \x20           [_enc setBuffer:_mb[1] offset:0 atIndex:1];\n\
+         \x20           [_enc setBuffer:(_ntg == 1u ? _mb[2] : _part) offset:0 atIndex:2];\n\
+         \x20           [_enc setBytes:&_rp length:sizeof(_rp) atIndex:3];\n\
+         \x20           [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           if (_ntg > 1u) {{\n\
+         \x20               [_enc setComputePipelineState:pyr_mtl_pso[{pso2}]];\n\
+         \x20               [_enc setBuffer:_part offset:0 atIndex:0];\n\
+         \x20               [_enc setBuffer:_mb[2] offset:0 atIndex:1];\n\
+         \x20               [_enc setBytes:&_rp length:sizeof(_rp) atIndex:2];\n\
+         \x20               [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           }}\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 3, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
+fn emit_objc_dispatch_cosine_l2_reduce_f32(
+    out: &mut String,
+    a_buf: &str,
+    b_buf: &str,
+    out_buf: &str,
+    pso1: usize,
+    pso2: usize,
+) {
+    let a = c_ident(a_buf);
+    let b = c_ident(b_buf);
+    let o = c_ident(out_buf);
+    let _ = writeln!(
+        out,
+        "        uint64_t _rn = (uint64_t)_pyr_len_{a};\n\
+         \x20       uint32_t _ntg = (uint32_t)((_rn + 1023u) / 1024u);\n\
+         \x20       if (_ntg < 1u) _ntg = 1u;\n\
+         \x20       if (_ntg > 256u) _ntg = 256u;\n\
+         \x20       struct {{ uint64_t N; uint32_t num_tgs; uint32_t _pad; }} _rp = {{ _rn, _ntg, 0u }};\n\
+         \x20       PyrMtlBufSpec _bs[3] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{a}, _pyr_len_{a} * sizeof(float), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{b}, _pyr_len_{b} * sizeof(float), 1, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{o}, _pyr_len_{o} * sizeof(float), 2, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[3];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 3, &_need_mu, &_batched);\n\
+         \x20           if (!_batched && !_need_mu) {{ pthread_mutex_lock(&pyr_mtl_scratch_mu); _need_mu = 1; }}\n\
+         \x20           id<MTLBuffer> _part = _batched ? [pyr_mtl_dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate] : pyr_mtl_reduce_buf;\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso1}]];\n\
+         \x20           [_enc setBuffer:_mb[0] offset:0 atIndex:0];\n\
+         \x20           [_enc setBuffer:_mb[1] offset:0 atIndex:1];\n\
+         \x20           [_enc setBuffer:(_ntg == 1u ? _mb[2] : _part) offset:0 atIndex:2];\n\
+         \x20           [_enc setBytes:&_rp length:sizeof(_rp) atIndex:3];\n\
+         \x20           [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           if (_ntg > 1u) {{\n\
+         \x20               [_enc setComputePipelineState:pyr_mtl_pso[{pso2}]];\n\
+         \x20               [_enc setBuffer:_part offset:0 atIndex:0];\n\
+         \x20               [_enc setBuffer:_mb[2] offset:0 atIndex:1];\n\
+         \x20               [_enc setBytes:&_rp length:sizeof(_rp) atIndex:2];\n\
+         \x20               [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           }}\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 3, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
+fn emit_objc_dispatch_mean_var_reduce_f32(
+    out: &mut String,
+    x_buf: &str,
+    out_buf: &str,
+    pso1: usize,
+    pso2: usize,
+) {
+    let x = c_ident(x_buf);
+    let o = c_ident(out_buf);
+    let _ = writeln!(
+        out,
+        "        uint64_t _rn = (uint64_t)_pyr_len_{x};\n\
+         \x20       uint32_t _ntg = (uint32_t)((_rn + 1023u) / 1024u);\n\
+         \x20       if (_ntg < 1u) _ntg = 1u;\n\
+         \x20       if (_ntg > 256u) _ntg = 256u;\n\
+         \x20       struct {{ uint64_t N; uint32_t num_tgs; uint32_t _pad; }} _rp = {{ _rn, _ntg, 0u }};\n\
+         \x20       PyrMtlBufSpec _bs[2] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{x}, _pyr_len_{x} * sizeof(float), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{o}, _pyr_len_{o} * sizeof(float), 1, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[2];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 2, &_need_mu, &_batched);\n\
+         \x20           if (!_batched && !_need_mu) {{ pthread_mutex_lock(&pyr_mtl_scratch_mu); _need_mu = 1; }}\n\
+         \x20           id<MTLBuffer> _part = _batched ? [pyr_mtl_dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate] : pyr_mtl_reduce_buf;\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso1}]];\n\
+         \x20           [_enc setBuffer:_mb[0] offset:0 atIndex:0];\n\
+         \x20           [_enc setBuffer:(_ntg == 1u ? _mb[1] : _part) offset:0 atIndex:1];\n\
+         \x20           [_enc setBytes:&_rp length:sizeof(_rp) atIndex:2];\n\
+         \x20           [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           if (_ntg > 1u) {{\n\
+         \x20               [_enc setComputePipelineState:pyr_mtl_pso[{pso2}]];\n\
+         \x20               [_enc setBuffer:_part offset:0 atIndex:0];\n\
+         \x20               [_enc setBuffer:_mb[1] offset:0 atIndex:1];\n\
+         \x20               [_enc setBytes:&_rp length:sizeof(_rp) atIndex:2];\n\
+         \x20               [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           }}\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 2, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
+fn emit_objc_dispatch_row_logsumexp_max_f32(
+    out: &mut String,
+    x_buf: &str,
+    lse_buf: &str,
+    max_buf: &str,
+    pso_idx: usize,
+) {
+    let x = c_ident(x_buf);
+    let l = c_ident(lse_buf);
+    let m = c_ident(max_buf);
+    let _ = writeln!(
+        out,
+        "        struct {{ uint64_t R, C, x_cols; }} _rp = {{\n\
+         \x20           (uint64_t)_pyr_rows_{x}, (uint64_t)_pyr_cols_{x}, (uint64_t)_pyr_cols_{x}\n\
+         \x20       }};\n\
+         \x20       PyrMtlBufSpec _bs[3] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{x}, _pyr_rows_{x} * _pyr_cols_{x} * sizeof(float), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{l}, _pyr_len_{l} * sizeof(float), 1, 1, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{m}, _pyr_len_{m} * sizeof(float), 2, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[3];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 3, &_need_mu, &_batched);\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso_idx}]];\n\
+         \x20           for (int _k = 0; _k < 3; _k++) [_enc setBuffer:_mb[_k] offset:0 atIndex:(NSUInteger)_k];\n\
+         \x20           [_enc setBytes:&_rp length:sizeof(_rp) atIndex:3];\n\
+         \x20           [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_rp.R, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 3, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_objc_dispatch_cfg_combine_rescale_f32(
+    out: &mut String,
+    cond_buf: &str,
+    uncond_buf: &str,
+    gs_var: &str,
+    rf_var: &str,
+    out_buf: &str,
+    pso1: usize,
+    pso2: usize,
+    pso3: usize,
+) {
+    let c = c_ident(cond_buf);
+    let u = c_ident(uncond_buf);
+    let o = c_ident(out_buf);
+    let gs = c_ident(gs_var);
+    let rf = c_ident(rf_var);
+    let _ = writeln!(
+        out,
+        "        uint64_t _rn = (uint64_t)_pyr_len_{c};\n\
+         \x20       uint32_t _ntg = (uint32_t)((_rn + 1023u) / 1024u);\n\
+         \x20       if (_ntg < 1u) _ntg = 1u;\n\
+         \x20       if (_ntg > 256u) _ntg = 256u;\n\
+         \x20       uint32_t _ntg_a = (uint32_t)(((_rn >> 2) + 255u) / 256u);\n\
+         \x20       if (_ntg_a < 1u) _ntg_a = 1u;\n\
+         \x20       if (_ntg_a > 4096u) _ntg_a = 4096u;\n\
+         \x20       struct {{ uint64_t N; float gs; float rf; uint32_t num_tgs; uint32_t _pad; }} _rp = {{ _rn, (float){gs}, (float){rf}, _ntg, 0u }};\n\
+         \x20       PyrMtlBufSpec _bs[3] = {{\n\
+         \x20           {{ (void *)_pyr_ptr_{c}, _pyr_len_{c} * sizeof(float), 0, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{u}, _pyr_len_{u} * sizeof(float), 1, 0, 0 }},\n\
+         \x20           {{ (void *)_pyr_ptr_{o}, _pyr_len_{o} * sizeof(float), 2, 1, 0 }}\n\
+         \x20       }};\n\
+         \x20       @autoreleasepool {{\n\
+         \x20           int _need_mu = 0, _batched = 0;\n\
+         \x20           id<MTLBuffer> _mb[3];\n\
+         \x20           id<MTLCommandBuffer> _cb = pyr_mtl_acquire_batch_or_imm(_bs, _mb, 3, &_need_mu, &_batched);\n\
+         \x20           if (!_batched && !_need_mu) {{ pthread_mutex_lock(&pyr_mtl_scratch_mu); _need_mu = 1; }}\n\
+         \x20           id<MTLBuffer> _part = _batched ? [pyr_mtl_dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate] : pyr_mtl_reduce_buf;\n\
+         \x20           id<MTLComputeCommandEncoder> _enc = [_cb computeCommandEncoder];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso1}]];\n\
+         \x20           [_enc setBuffer:_mb[0] offset:0 atIndex:0];\n\
+         \x20           [_enc setBuffer:_mb[1] offset:0 atIndex:1];\n\
+         \x20           [_enc setBuffer:_part offset:0 atIndex:2];\n\
+         \x20           [_enc setBytes:&_rp length:sizeof(_rp) atIndex:3];\n\
+         \x20           [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_ntg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso2}]];\n\
+         \x20           [_enc setBuffer:_part offset:0 atIndex:0];\n\
+         \x20           [_enc setBytes:&_rp length:sizeof(_rp) atIndex:1];\n\
+         \x20           [_enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           [_enc setComputePipelineState:pyr_mtl_pso[{pso3}]];\n\
+         \x20           [_enc setBuffer:_mb[0] offset:0 atIndex:0];\n\
+         \x20           [_enc setBuffer:_mb[1] offset:0 atIndex:1];\n\
+         \x20           [_enc setBuffer:_part offset:0 atIndex:2];\n\
+         \x20           [_enc setBuffer:_mb[2] offset:0 atIndex:3];\n\
+         \x20           [_enc setBytes:&_rp length:sizeof(_rp) atIndex:4];\n\
+         \x20           [_enc dispatchThreadgroups:MTLSizeMake((NSUInteger)_ntg_a, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];\n\
+         \x20           [_enc endEncoding];\n\
+         \x20           pyr_mtl_finish_batch_or_imm(_cb, _bs, _mb, 3, _need_mu, _batched);\n\
+         \x20       }}"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pyvir::{Param, Span};
+
+    fn sp() -> Span {
+        Span::new(1, 1)
+    }
+
+    fn param(name: &str, ty: Ty) -> Param {
+        Param {
+            name: name.to_string(),
+            ty,
+            is_secret: false,
+            span: sp(),
+        }
+    }
+
+    #[test]
+    fn emit_metal_bundle_emits_simdgroup_reductions_for_all_5_patterns() {
+        let mk_fn = |name: &str, params: Vec<Param>, body: Vec<Stmt>| Function {
+            name: name.to_string(),
+            params,
+            ret_ty: Ty::I64,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body,
+            span: sp(),
+        };
+
+        let f_rel_l1 = mk_fn(
+            "rel_l1_reduce_f32",
+            vec![
+                param("cur", Ty::Slice(ElemTy::F32)),
+                param("prev", Ty::Slice(ElemTy::F32)),
+                param("out_stats", Ty::MutSlice(ElemTy::F32)),
+            ],
+            vec![Stmt::IndexAssign {
+                buf: "out_stats".to_string(),
+                index: Expr::Int(0, sp()),
+                value: Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Call {
+                        name: "abs".to_string(),
+                        args: vec![Expr::BinOp {
+                            op: BinOp::Sub,
+                            lhs: Box::new(Expr::Index {
+                                buf: "cur".to_string(),
+                                index: Box::new(Expr::Int(0, sp())),
+                                span: sp(),
+                            }),
+                            rhs: Box::new(Expr::Index {
+                                buf: "prev".to_string(),
+                                index: Box::new(Expr::Int(0, sp())),
+                                span: sp(),
+                            }),
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    }),
+                    rhs: Box::new(Expr::Float(0.0, sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            }],
+        );
+        let f_cos = mk_fn(
+            "cosine_l2_reduce_f32",
+            vec![
+                param("a", Ty::Slice(ElemTy::F32)),
+                param("b", Ty::Slice(ElemTy::F32)),
+                param("out_stats", Ty::MutSlice(ElemTy::F32)),
+            ],
+            vec![Stmt::IndexAssign {
+                buf: "out_stats".to_string(),
+                index: Expr::Int(0, sp()),
+                value: Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Index {
+                            buf: "a".to_string(),
+                            index: Box::new(Expr::Int(0, sp())),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Index {
+                            buf: "b".to_string(),
+                            index: Box::new(Expr::Int(0, sp())),
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    }),
+                    rhs: Box::new(Expr::Float(0.0, sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            }],
+        );
+        let f_mv = mk_fn(
+            "mean_var_reduce_f32",
+            vec![
+                param("x", Ty::Slice(ElemTy::F32)),
+                param("out_stats", Ty::MutSlice(ElemTy::F32)),
+            ],
+            vec![Stmt::IndexAssign {
+                buf: "out_stats".to_string(),
+                index: Expr::Int(0, sp()),
+                value: Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Index {
+                            buf: "x".to_string(),
+                            index: Box::new(Expr::Int(0, sp())),
+                            span: sp(),
+                        }),
+                        rhs: Box::new(Expr::Index {
+                            buf: "x".to_string(),
+                            index: Box::new(Expr::Int(0, sp())),
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    }),
+                    rhs: Box::new(Expr::Float(0.0, sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            }],
+        );
+        let f_lse = mk_fn(
+            "row_logsumexp_max_f32",
+            vec![
+                param("x", Ty::Slice2D(ElemTy::F32)),
+                param("out_lse", Ty::MutSlice(ElemTy::F32)),
+                param("out_max", Ty::MutSlice(ElemTy::F32)),
+            ],
+            vec![
+                Stmt::IndexAssign {
+                    buf: "out_max".to_string(),
+                    index: Expr::Int(0, sp()),
+                    value: Expr::Index2D {
+                        buf: "x".to_string(),
+                        row: Box::new(Expr::Int(0, sp())),
+                        col: Box::new(Expr::Int(0, sp())),
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+                Stmt::IndexAssign {
+                    buf: "out_lse".to_string(),
+                    index: Expr::Int(0, sp()),
+                    value: Expr::Call {
+                        name: "log".to_string(),
+                        args: vec![Expr::Call {
+                            name: "exp".to_string(),
+                            args: vec![Expr::Float(0.0, sp())],
+                            span: sp(),
+                        }],
+                        span: sp(),
+                    },
+                    span: sp(),
+                },
+            ],
+        );
+        let f_cfg = mk_fn(
+            "cfg_combine_rescale_f32",
+            vec![
+                param("cond", Ty::Slice(ElemTy::F32)),
+                param("uncond", Ty::Slice(ElemTy::F32)),
+                param("guidance_scale", Ty::F32),
+                param("rescale_factor", Ty::F32),
+                param("out", Ty::MutSlice(ElemTy::F32)),
+            ],
+            vec![Stmt::IndexAssign {
+                buf: "out".to_string(),
+                index: Expr::Int(0, sp()),
+                value: Expr::BinOp {
+                    op: BinOp::Div,
+                    lhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var("rescale_factor".to_string(), sp())),
+                        rhs: Box::new(Expr::BinOp {
+                            op: BinOp::Add,
+                            lhs: Box::new(Expr::Index {
+                                buf: "uncond".to_string(),
+                                index: Box::new(Expr::Int(0, sp())),
+                                span: sp(),
+                            }),
+                            rhs: Box::new(Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: Box::new(Expr::Var("guidance_scale".to_string(), sp())),
+                                rhs: Box::new(Expr::BinOp {
+                                    op: BinOp::Sub,
+                                    lhs: Box::new(Expr::Index {
+                                        buf: "cond".to_string(),
+                                        index: Box::new(Expr::Int(0, sp())),
+                                        span: sp(),
+                                    }),
+                                    rhs: Box::new(Expr::Index {
+                                        buf: "uncond".to_string(),
+                                        index: Box::new(Expr::Int(0, sp())),
+                                        span: sp(),
+                                    }),
+                                    span: sp(),
+                                }),
+                                span: sp(),
+                            }),
+                            span: sp(),
+                        }),
+                        span: sp(),
+                    }),
+                    rhs: Box::new(Expr::Call {
+                        name: "sqrt".to_string(),
+                        args: vec![Expr::Float(1.0, sp())],
+                        span: sp(),
+                    }),
+                    span: sp(),
+                },
+                span: sp(),
+            }],
+        );
+
+        let module = Module {
+            name: "metal_reduce_suite".to_string(),
+            structs: vec![],
+            functions: vec![f_rel_l1, f_cos, f_mv, f_lse, f_cfg],
+        };
+        let bundle = emit_metal_bundle(&module, &HashMap::new(), "deadbeef");
+        assert_eq!(bundle.gpu_kernel_names.len(), 5);
+        assert!(bundle.metal_msl.contains("simd_sum"));
+        assert!(bundle.metal_msl.contains("simd_max"));
+        assert!(bundle.metal_msl.contains("threadgroup float"));
+        assert!(bundle.metal_msl.contains("pyr_mtl_rel_l1_reduce_f32_p2"));
+        assert!(bundle.metal_msl.contains("pyr_mtl_cosine_l2_reduce_f32_p2"));
+        assert!(bundle.metal_msl.contains("pyr_mtl_mean_var_reduce_f32_p2"));
+        assert!(bundle.metal_msl.contains("pyr_mtl_row_logsumexp_max_f32"));
+        assert!(bundle.metal_msl.contains("pyr_mtl_cfg_combine_rescale_f32_p1"));
+        assert!(bundle.metal_msl.contains("pyr_mtl_cfg_combine_rescale_f32_p2"));
+        assert!(bundle.objc_runtime_and_dispatch.contains("pyr_mtl_reduce_buf"));
+    }
 }
