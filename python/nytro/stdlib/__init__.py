@@ -54,6 +54,7 @@ def catalog() -> Dict[str, list[str]]:
             "hwc_u8_to_chw_norm_f32",
             "rgb_to_gray_u8",
             "rgba_to_rgb_u8",
+            "rgba_composite_rgb_u8",
             "bilinear_resize_rgb_u8",
             "log10_clamp_f32",
             "cosine_sim_f32",
@@ -115,6 +116,7 @@ def catalog() -> Dict[str, list[str]]:
         "data": ["nullable_sum_count", "nullable_zscore", "string_ascii_upper"],
         "stats": [
             "all_finite_f64",
+            "all_finite_f32",
             "percentiles_f64",
             "top_k_f32",
             "sort_f32",

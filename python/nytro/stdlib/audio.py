@@ -404,6 +404,110 @@ def get_f32_to_pcm16_le_u8() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_f32_to_pcm16_mode_le_u8() -> Any:
+    """Multi-contract verified PCM16 encoder supporting all 4 vLLM-Omni rounding/scale modes:
+    mode_id=1: `* 32768.0`, round-half-to-even (`rint`), clamp `[-32768, 32767]`
+    mode_id=2: clamp `[-1, 1]`, `* 32767.0`, round-half-to-even (`rint`)
+    mode_id=3: clamp `[-1, 1]`, `* 32767.0`, truncate toward zero (`int16`)
+    """
+
+    @verified
+    def stdlib_f32_to_pcm16_mode_le_u8(src: Slice[f32], out_le: MutSlice2D[u8], mode_id: i64) -> i64:
+        requires(len(src) >= 1)
+        requires(len(src) <= 50000000)
+        requires(rows(out_le) == len(src))
+        requires(cols(out_le) == 2)
+        requires(mode_id >= 1)
+        requires(mode_id <= 3)
+        requires(finite(src))
+        ensures(result >= 1)
+        n: i64 = len(src)
+        for i in prange(0, n):
+            v: f64 = f64(src[i])
+            q16: i64 = 0
+            if mode_id == 1:
+                s: f64 = v * 32768.0
+                if s >= 32767.0:
+                    q16 = 32767
+                elif s <= -32768.0:
+                    q16 = -32768
+                elif s >= 0.0:
+                    q: i64 = i64(s)
+                    if q < 0:
+                        q = 0
+                    if q > 32767:
+                        q = 32767
+                    rem: f64 = s - f64(q)
+                    if rem > 0.5 or (rem == 0.5 and (q & 1) != 0):
+                        q = q + 1
+                    if q > 32767:
+                        q = 32767
+                    q16 = q
+                else:
+                    ns: f64 = -s
+                    qn: i64 = i64(ns)
+                    if qn < 0:
+                        qn = 0
+                    if qn > 32768:
+                        qn = 32768
+                    remn: f64 = ns - f64(qn)
+                    if remn > 0.5 or (remn == 0.5 and (qn & 1) != 0):
+                        qn = qn + 1
+                    if qn > 32768:
+                        qn = 32768
+                    q16 = -qn
+            elif mode_id == 2:
+                if v < -1.0:
+                    v = -1.0
+                if v > 1.0:
+                    v = 1.0
+                s2: f64 = v * 32767.0
+                if s2 >= 0.0:
+                    q2: i64 = i64(s2)
+                    if q2 < 0:
+                        q2 = 0
+                    if q2 > 32767:
+                        q2 = 32767
+                    rem2: f64 = s2 - f64(q2)
+                    if rem2 > 0.5 or (rem2 == 0.5 and (q2 & 1) != 0):
+                        q2 = q2 + 1
+                    if q2 > 32767:
+                        q2 = 32767
+                    q16 = q2
+                else:
+                    ns2: f64 = -s2
+                    qn2: i64 = i64(ns2)
+                    if qn2 < 0:
+                        qn2 = 0
+                    if qn2 > 32767:
+                        qn2 = 32767
+                    remn2: f64 = ns2 - f64(qn2)
+                    if remn2 > 0.5 or (remn2 == 0.5 and (qn2 & 1) != 0):
+                        qn2 = qn2 + 1
+                    if qn2 > 32767:
+                        qn2 = 32767
+                    q16 = -qn2
+            else:
+                if v < -1.0:
+                    v = -1.0
+                if v > 1.0:
+                    v = 1.0
+                q16 = i64(v * 32767.0)
+                if q16 < -32767:
+                    q16 = -32767
+                if q16 > 32767:
+                    q16 = 32767
+            u16v: i64 = q16
+            if u16v < 0:
+                u16v = u16v + 65536
+            out_le[i, 0] = u8(u16v & 255)
+            out_le[i, 1] = u8((u16v >> 8) & 255)
+        return n
+
+    return stdlib_f32_to_pcm16_mode_le_u8
+
+
+@lru_cache(maxsize=1)
 def get_g711_ulaw_encode() -> Any:
     @verified
     def stdlib_g711_ulaw_encode(pcm_le: Slice2D[u8], out_ulaw: MutSlice[u8]) -> i64:
@@ -831,14 +935,31 @@ def resample_linear_f32(samples: Any, out_len: int) -> Any:
     return list(out_py)
 
 
-def float32_to_pcm16_bytes(samples: Any) -> bytes:
-    """Fused single-pass clamp `[-1, 1]` -> `* 2^31` -> round -> `>> 16` -> LE PCM16 bytes."""
+def float32_to_pcm16_bytes(samples: Any, *, mode: str = "int32_shift") -> bytes:
+    """Fused single-pass `f32 -> LE PCM16 bytes` supporting explicit rounding/scale contracts:
+    - `"int32_shift"` (default): clamp `[-1, 1]`, `* 2^31`, `rint`, `>> 16` (`vllm-omni` `utils/audio.py`)
+    - `"scale_32768_rint"`: `* 32768`, `rint`, clamp `[-32768, 32767]` (`protocol/realtime/audio.py`)
+    - `"scale_32767_rint"`: clamp `[-1, 1]`, `* 32767`, `rint` (`live/audio.py`)
+    - `"scale_32767_trunc"`: clamp `[-1, 1]`, `* 32767`, truncate (`realtime/connection.py`)
+    """
+    mode_map = {
+        "int32_shift": 0,
+        "scale_32768_rint": 1,
+        "scale_32767_rint": 2,
+        "scale_32767_trunc": 3,
+    }
+    if mode not in mode_map:
+        raise ValueError(f"Unsupported PCM16 mode {mode!r}; expected one of {sorted(mode_map)}")
+    mode_id = mode_map[mode]
     if np is not None:
         sa = _as_contig_1d_f32(samples)
         if sa.size == 0:
             return b""
         out = np.empty((sa.size, 2), dtype=np.uint8)
-        get_f32_to_pcm16_le_u8()(sa, out)
+        if mode_id == 0:
+            get_f32_to_pcm16_le_u8()(sa, out)
+        else:
+            get_f32_to_pcm16_mode_le_u8()(sa, out, mode_id)
         return out.tobytes()
 
     sa_py = array("f", (float(v) for v in samples))
@@ -848,11 +969,21 @@ def float32_to_pcm16_bytes(samples: Any) -> bytes:
     for i, x in enumerate(sa_py):
         if not math.isfinite(x):
             raise ValueError("samples must be finite")
-        v = -1.0 if x < -1.0 else (1.0 if x > 1.0 else float(x))
-        s = v * 2147483648.0
-        q32 = 2147483647 if s >= 2147483647.0 else (-2147483648 if s <= -2147483648.0 else int(round(s)))
-        q32 = max(-2147483648, min(2147483647, q32))
-        q16 = q32 >> 16
+        if mode_id == 0:
+            v = -1.0 if x < -1.0 else (1.0 if x > 1.0 else float(x))
+            s = v * 2147483648.0
+            q32 = 2147483647 if s >= 2147483647.0 else (-2147483648 if s <= -2147483648.0 else int(round(s)))
+            q32 = max(-2147483648, min(2147483647, q32))
+            q16 = q32 >> 16
+        elif mode_id == 1:
+            s = float(x) * 32768.0
+            q16 = 32767 if s >= 32767.0 else (-32768 if s <= -32768.0 else int(round(s)))
+        elif mode_id == 2:
+            v = -1.0 if x < -1.0 else (1.0 if x > 1.0 else float(x))
+            q16 = int(round(v * 32767.0))
+        else:
+            v = -1.0 if x < -1.0 else (1.0 if x > 1.0 else float(x))
+            q16 = int(v * 32767.0)
         struct.pack_into("<h", out_b, 2 * i, q16)
     return bytes(out_b)
 

@@ -96,6 +96,26 @@ def get_finite_count_f64() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_finite_count_f32() -> Any:
+    @verified
+    def stdlib_finite_count_f32(x: Slice[f32]) -> i64:
+        requires(len(x) >= 1)
+        requires(len(x) <= 50000000)
+        ensures(result >= 0)
+        ensures(result <= 50000000)
+        n: i64 = len(x)
+        cnt: i64 = 0
+        for i in range(0, n):
+            v: f32 = x[i]
+            d: f32 = v - v
+            if d == f32(0.0):
+                cnt += 1
+        return cnt
+
+    return stdlib_finite_count_f32
+
+
+@lru_cache(maxsize=1)
 def get_quantile_sorted_f64() -> Any:
     @verified
     def stdlib_quantile_sorted_f64(
@@ -227,6 +247,26 @@ def all_finite_f64(arr: Any) -> int:
     if n == 0:
         return 1
     cnt = int(get_finite_count_f64()(xa_py))
+    return 1 if cnt == n else 0
+
+
+def all_finite_f32(arr: Any) -> int:
+    """Return `1` if every `f32` element of `arr` is finite (zero-copy `f32` SIMD), else `0`."""
+    if np is not None:
+        if isinstance(arr, np.ndarray) and arr.dtype == np.float32 and arr.ndim == 1 and arr.flags.c_contiguous:
+            xa = arr
+        else:
+            xa = np.ascontiguousarray(arr, dtype=np.float32).ravel()
+        if xa.size == 0:
+            return 1
+        cnt = int(get_finite_count_f32()(xa))
+        return 1 if cnt == xa.size else 0
+
+    xa_py = array("f", (float(v) for v in arr))
+    n = len(xa_py)
+    if n == 0:
+        return 1
+    cnt = int(get_finite_count_f32()(xa_py))
     return 1 if cnt == n else 0
 
 

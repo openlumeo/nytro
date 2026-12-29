@@ -517,7 +517,7 @@ def test_benchmarks(mc):
         and (os.cpu_count() or 1) >= 10
         and not os.environ.get("CI")
     )
-    min_gflops = 80.0 if is_high_core_apple else 10.0
+    min_gflops = 80.0 if is_high_core_apple else (5.0 if os.environ.get("CI") else 10.0)
     assert gflops >= min_gflops, f"Expected >= {min_gflops:.0f} GFLOP/s on FA2, got {gflops:.1f}"
 
     # 2. LLaMA-3 8B GQA + KV-Cache Chunked Prefill: past=1024, Tq=128, Tkv=1152

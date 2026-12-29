@@ -57,6 +57,33 @@ def get_crc32() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_crc32_seeded() -> Any:
+    @verified
+    def stdlib_crc32_seeded(src: Slice[u8], init_crc: i64) -> i64:
+        requires(len(src) >= 1)
+        requires(len(src) <= 100000000)
+        requires(init_crc >= 0)
+        requires(init_crc <= 4294967295)
+        ensures(result >= 0)
+        tbl: LocalArray[i64, 256] = local_array(i64, 256)
+        for i in range(0, 256):
+            c: i64 = i
+            for _ in range(0, 8):
+                if (c & 1) != 0:
+                    c = ushr(c, 1) ^ 3988292384
+                else:
+                    c = ushr(c, 1)
+            tbl[i] = u32(c)
+        crc: i64 = u32(init_crc ^ 4294967295)
+        for i in range(0, len(src)):
+            idx: i64 = (crc ^ i64(src[i])) & 255
+            crc = u32(ushr(crc, 8) ^ tbl[idx])
+        return u32(crc ^ 4294967295)
+
+    return stdlib_crc32_seeded
+
+
+@lru_cache(maxsize=1)
 def get_adler32() -> Any:
     @verified
     def stdlib_adler32(src: Slice[u8]) -> i64:
@@ -71,6 +98,25 @@ def get_adler32() -> Any:
         return u32((s2 << 16) | s1)
 
     return stdlib_adler32
+
+
+@lru_cache(maxsize=1)
+def get_adler32_seeded() -> Any:
+    @verified
+    def stdlib_adler32_seeded(src: Slice[u8], init_adler: i64) -> i64:
+        requires(len(src) >= 1)
+        requires(len(src) <= 100000000)
+        requires(init_adler >= 0)
+        requires(init_adler <= 4294967295)
+        ensures(result >= 0)
+        s1: i64 = (init_adler & 65535) % 65521
+        s2: i64 = (ushr(init_adler, 16) & 65535) % 65521
+        for i in range(0, len(src)):
+            s1 = (s1 + i64(src[i])) % 65521
+            s2 = (s2 + s1) % 65521
+        return u32((s2 << 16) | s1)
+
+    return stdlib_adler32_seeded
 
 
 @lru_cache(maxsize=1)
@@ -225,7 +271,9 @@ def get_tokenize_json() -> Any:
     return stdlib_tokenize_json
 
 
-def crc32(data: Any) -> int:
+def crc32(data: Any, seed: int = 0) -> int:
+    """IEEE 802.3 CRC-32 with optional chaining `seed` (100% bit-exact with `zlib.crc32(data, seed)`)."""
+    seed_u32 = int(seed) & 0xFFFFFFFF
     if np is not None:
         buf = (
             np.frombuffer(data, dtype=np.uint8)
@@ -233,16 +281,21 @@ def crc32(data: Any) -> int:
             else np.ascontiguousarray(data, dtype=np.uint8).ravel()
         )
         if buf.size == 0:
-            return 0
-        return int(get_crc32()(buf))
+            return seed_u32
+        if seed_u32 == 0:
+            return int(get_crc32()(buf))
+        return int(get_crc32_seeded()(buf, seed_u32))
     mv = memoryview(data).cast("B")
     if len(mv) == 0:
-        return 0
-    return int(get_crc32()(mv))
+        return seed_u32
+    if seed_u32 == 0:
+        return int(get_crc32()(mv))
+    return int(get_crc32_seeded()(mv, seed_u32))
 
 
-def adler32(data: Any) -> int:
-    """RFC 1950 Adler-32 checksum (100% bit-exact with `zlib.adler32`, multi-arch SIMD lowered)."""
+def adler32(data: Any, seed: int = 1) -> int:
+    """RFC 1950 Adler-32 checksum with optional chaining `seed` (100% bit-exact with `zlib.adler32(data, seed)`)."""
+    seed_u32 = int(seed) & 0xFFFFFFFF
     if np is not None:
         buf = (
             np.frombuffer(data, dtype=np.uint8)
@@ -250,12 +303,16 @@ def adler32(data: Any) -> int:
             else np.ascontiguousarray(data, dtype=np.uint8).ravel()
         )
         if buf.size == 0:
-            return 1
-        return int(get_adler32()(buf))
+            return seed_u32
+        if seed_u32 == 1:
+            return int(get_adler32()(buf))
+        return int(get_adler32_seeded()(buf, seed_u32))
     mv = memoryview(data).cast("B")
     if len(mv) == 0:
-        return 1
-    return int(get_adler32()(mv))
+        return seed_u32
+    if seed_u32 == 1:
+        return int(get_adler32()(mv))
+    return int(get_adler32_seeded()(mv, seed_u32))
 
 
 def validate_utf8(data: bytes | np.ndarray) -> PyTuple[int, int]:

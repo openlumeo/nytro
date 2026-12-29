@@ -853,6 +853,14 @@ fn emit_c_stmts(
                         body,
                         var_types,
                         indent,
+                    ) || try_emit_simd_f32_finite_count_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
                     ) || try_emit_simd_f32_rel_l1_loop(
                         out,
                         var,
@@ -2007,6 +2015,7 @@ fn emit_par_for_c(
     }
 
     let mut avx2_emitted = false;
+    let mut is_2d_row_kernel = false;
     let mut par_align: i64 = 1;
     if step_val == 1 {
         avx2_emitted = try_emit_fused_avx2_log_loop(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4, false)
@@ -2020,6 +2029,7 @@ fn emit_par_for_c(
             || try_emit_simd_row_logsumexp_max_2d_f32(hoisted, var, "_c_lo", "_c_hi", body, var_types, 4)
         {
             avx2_emitted = true;
+            is_2d_row_kernel = true;
             par_align = 1;
         }
     }
@@ -2081,9 +2091,21 @@ fn emit_par_for_c(
         let _ = writeln!(out, "{pad}    _ctx._pyr_ptr_{ln} = _pyr_ptr_{ln};");
         let _ = writeln!(out, "{pad}    _ctx._pyr_len_{ln} = _pyr_len_{ln};");
     }
+    let small_2d_guard = if is_2d_row_kernel {
+        func.params
+            .iter()
+            .find(|p| matches!(p.ty, Ty::Slice2D(_) | Ty::MutSlice2D(_)))
+            .map(|p| {
+                let pn = c_ident(&p.name);
+                format!(" && ((_pe - _ps) * (int64_t)_pyr_cols_{pn}) >= 16384LL")
+            })
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "{pad}    if (_pe > _ps && (_pe - _ps) >= ({min_par_iters}LL * {step_val}LL)) {{\n\
+        "{pad}    if (_pe > _ps && (_pe - _ps) >= ({min_par_iters}LL * {step_val}LL){small_2d_guard}) {{\n\
          {pad}        nytro_parallel_for(_ps, _pe, {step_val}, {par_align}, _pyr_par_worker_{pid}, &_ctx);\n\
          {pad}    }} else if (_pe > _ps) {{\n\
          {pad}        _pyr_par_worker_{pid}(_ps, _pe, &_ctx);\n\
@@ -6107,28 +6129,30 @@ fn try_emit_simd_f64_finite_count_loop(
     let _ = writeln!(out, "{pad}        }}");
     let _ = writeln!(out, "{pad}        _fc += (_fi - _fs) - _bad;");
     let _ = writeln!(out, "{pad}    }}");
-    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
     let _ = writeln!(out, "{pad}    {{");
-    let _ = writeln!(out, "{pad}        const uint32x4_t _em = vdupq_n_u32(0x7FF00000U);");
+    let _ = writeln!(out, "{pad}        const uint64x2_t _em = vdupq_n_u64(UINT64_C(0x7FF0000000000000));");
     let _ = writeln!(out, "{pad}        int64_t _bad = 0;");
-    let _ = writeln!(out, "{pad}        while (_fi + 16 <= _fe) {{");
-    let _ = writeln!(out, "{pad}            int64_t _blk = _fe - _fi;");
-    let _ = writeln!(out, "{pad}            if (_blk > 65536) _blk = 65536;");
-    let _ = writeln!(out, "{pad}            int64_t _bend = _fi + (_blk & ~INT64_C(15));");
-    let _ = writeln!(out, "{pad}            uint32x4_t _nb0 = vdupq_n_u32(0U), _nb1 = vdupq_n_u32(0U);");
-    let _ = writeln!(out, "{pad}            for (; _fi < _bend; _fi += 16) {{");
-    let _ = writeln!(out, "{pad}                uint32x4x2_t _d0 = vld2q_u32((const uint32_t *)(const void *)(_pyr_ptr_{cx} + (size_t)_fi));");
-    let _ = writeln!(out, "{pad}                uint32x4x2_t _d1 = vld2q_u32((const uint32_t *)(const void *)(_pyr_ptr_{cx} + (size_t)(_fi + 4)));");
-    let _ = writeln!(out, "{pad}                uint32x4x2_t _d2 = vld2q_u32((const uint32_t *)(const void *)(_pyr_ptr_{cx} + (size_t)(_fi + 8)));");
-    let _ = writeln!(out, "{pad}                uint32x4x2_t _d3 = vld2q_u32((const uint32_t *)(const void *)(_pyr_ptr_{cx} + (size_t)(_fi + 12)));");
-    let _ = writeln!(out, "{pad}                uint32x4_t _c0 = vceqq_u32(vandq_u32(_d0.val[1], _em), _em);");
-    let _ = writeln!(out, "{pad}                uint32x4_t _c1 = vceqq_u32(vandq_u32(_d1.val[1], _em), _em);");
-    let _ = writeln!(out, "{pad}                uint32x4_t _c2 = vceqq_u32(vandq_u32(_d2.val[1], _em), _em);");
-    let _ = writeln!(out, "{pad}                uint32x4_t _c3 = vceqq_u32(vandq_u32(_d3.val[1], _em), _em);");
-    let _ = writeln!(out, "{pad}                _nb0 = vsubq_u32(_nb0, vaddq_u32(_c0, _c1));");
-    let _ = writeln!(out, "{pad}                _nb1 = vsubq_u32(_nb1, vaddq_u32(_c2, _c3));");
+    let _ = writeln!(out, "{pad}        while (_fi + 64 <= _fe) {{");
+    let _ = writeln!(out, "{pad}            const int64_t _bs = _fi;");
+    let _ = writeln!(out, "{pad}            uint64x2_t _any0 = vdupq_n_u64(0ULL), _any1 = vdupq_n_u64(0ULL);");
+    let _ = writeln!(out, "{pad}            for (int _k = 0; _k < 8; _k++, _fi += 8) {{");
+    let _ = writeln!(out, "{pad}                float64x2_t _a0 = vld1q_f64(_pyr_ptr_{cx} + (size_t)_fi);");
+    let _ = writeln!(out, "{pad}                float64x2_t _a1 = vld1q_f64(_pyr_ptr_{cx} + (size_t)(_fi + 2));");
+    let _ = writeln!(out, "{pad}                float64x2_t _a2 = vld1q_f64(_pyr_ptr_{cx} + (size_t)(_fi + 4));");
+    let _ = writeln!(out, "{pad}                float64x2_t _a3 = vld1q_f64(_pyr_ptr_{cx} + (size_t)(_fi + 6));");
+    let _ = writeln!(out, "{pad}                _any0 = vorrq_u64(_any0, vorrq_u64(vreinterpretq_u64_f64(vsubq_f64(_a0, _a0)), vreinterpretq_u64_f64(vsubq_f64(_a1, _a1))));");
+    let _ = writeln!(out, "{pad}                _any1 = vorrq_u64(_any1, vorrq_u64(vreinterpretq_u64_f64(vsubq_f64(_a2, _a2)), vreinterpretq_u64_f64(vsubq_f64(_a3, _a3))));");
     let _ = writeln!(out, "{pad}            }}");
-    let _ = writeln!(out, "{pad}            _bad += (int64_t)vaddvq_u32(vaddq_u32(_nb0, _nb1));");
+    let _ = writeln!(out, "{pad}            uint64x2_t _any = vorrq_u64(_any0, _any1);");
+    let _ = writeln!(out, "{pad}            if ((vgetq_lane_u64(_any, 0) | vgetq_lane_u64(_any, 1)) != 0ULL) {{");
+    let _ = writeln!(out, "{pad}                uint64x2_t _nb = vdupq_n_u64(0ULL);");
+    let _ = writeln!(out, "{pad}                for (int64_t _j = _bs; _j < _fi; _j += 2) {{");
+    let _ = writeln!(out, "{pad}                    uint64x2_t _b = vld1q_u64((const uint64_t *)(const void *)(_pyr_ptr_{cx} + (size_t)_j));");
+    let _ = writeln!(out, "{pad}                    _nb = vsubq_u64(_nb, vceqq_u64(vandq_u64(_b, _em), _em));");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                _bad += (int64_t)(vgetq_lane_u64(_nb, 0) + vgetq_lane_u64(_nb, 1));");
+    let _ = writeln!(out, "{pad}            }}");
     let _ = writeln!(out, "{pad}        }}");
     let _ = writeln!(out, "{pad}        _fc += (_fi - _fs) - _bad;");
     let _ = writeln!(out, "{pad}    }}");
@@ -6137,6 +6161,187 @@ fn try_emit_simd_f64_finite_count_loop(
     let _ = writeln!(out, "{pad}        uint64_t _fb = 0;");
     let _ = writeln!(out, "{pad}        memcpy(&_fb, _pyr_ptr_{cx} + (size_t)_fi, sizeof(_fb));");
     let _ = writeln!(out, "{pad}        _fc += (int64_t)((_fb & UINT64_C(0x7FF0000000000000)) != UINT64_C(0x7FF0000000000000));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}    {ccnt} += _fc;");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Branchless IEEE-754 bit-exact SIMD `f32` finite counter (AVX-512F / AVX2 / ARM64 NEON + scalar tail).
+/// Matches:
+/// ```python
+/// v: f32 = x[i]
+/// d: f32 = v - v
+/// if d == f32(0.0):
+///     cnt += 1
+/// ```
+fn try_emit_simd_f32_finite_count_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 3 {
+        return false;
+    }
+    let Stmt::Let {
+        name: v_name,
+        ty: v_ty,
+        value: Expr::Index { buf: x_buf, index: x_idx, .. },
+        ..
+    } = &body[0]
+    else {
+        return false;
+    };
+    if v_ty.or_else(|| var_types.get(v_name).copied()) != Some(Ty::F32)
+        || v_name == loop_var
+        || v_name == x_buf
+        || !is_var_named(x_idx, loop_var)
+        || !matches!(
+            var_types.get(x_buf).copied(),
+            Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32))
+        )
+    {
+        return false;
+    }
+    let Stmt::Let {
+        name: d_name,
+        ty: d_ty,
+        value: Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. },
+        ..
+    } = &body[1]
+    else {
+        return false;
+    };
+    if d_ty.or_else(|| var_types.get(d_name).copied()) != Some(Ty::F32)
+        || !is_var_named(lhs, v_name)
+        || !is_var_named(rhs, v_name)
+    {
+        return false;
+    }
+    let Stmt::If {
+        cond: Expr::BinOp { op: BinOp::Eq, lhs: cl, rhs: cr, .. },
+        then_body,
+        else_body,
+        ..
+    } = &body[2]
+    else {
+        return false;
+    };
+    if !else_body.is_empty() || then_body.len() != 1 {
+        return false;
+    }
+    let is_zero_f32 = |e: &Expr| -> bool {
+        match e {
+            Expr::Float(z, _) => *z == 0.0,
+            Expr::Call { name, args, .. } if name == "f32" && args.len() == 1 => {
+                matches!(&args[0], Expr::Float(z, _) if *z == 0.0)
+            }
+            _ => false,
+        }
+    };
+    let cond_ok = (is_var_named(cl, d_name) && is_zero_f32(cr))
+        || (is_var_named(cr, d_name) && is_zero_f32(cl));
+    if !cond_ok {
+        return false;
+    }
+    let Stmt::AugAssign {
+        name: cnt_name,
+        op: BinOp::Add,
+        value: Expr::Int(1, _),
+        ..
+    } = &then_body[0]
+    else {
+        return false;
+    };
+    if var_types.get(cnt_name).copied() != Some(Ty::I64)
+        || cnt_name == loop_var
+        || cnt_name == v_name
+        || cnt_name == d_name
+        || cnt_name == x_buf
+    {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cx = c_ident(x_buf);
+    let ccnt = c_ident(cnt_name);
+
+    let _ = writeln!(out, "{pad}/* Branchless IEEE-754 bit-exact SIMD f32 finite counter (AVX-512F / AVX2 / ARM64 NEON + exact scalar tail) */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _fs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _fe = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _fi = _fs;");
+    let _ = writeln!(out, "{pad}    int64_t _fc = 0;");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m512i _em = _mm512_set1_epi32(0x7F800000);");
+    let _ = writeln!(out, "{pad}        for (; _fi + 32 <= _fe; _fi += 32) {{");
+    let _ = writeln!(out, "{pad}            __m512i _b0 = _mm512_castps_si512(_mm512_loadu_ps(_pyr_ptr_{cx} + (size_t)_fi));");
+    let _ = writeln!(out, "{pad}            __m512i _b1 = _mm512_castps_si512(_mm512_loadu_ps(_pyr_ptr_{cx} + (size_t)(_fi + 16)));");
+    let _ = writeln!(out, "{pad}            __mmask16 _m0 = _mm512_cmpneq_epi32_mask(_mm512_and_si512(_b0, _em), _em);");
+    let _ = writeln!(out, "{pad}            __mmask16 _m1 = _mm512_cmpneq_epi32_mask(_mm512_and_si512(_b1, _em), _em);");
+    let _ = writeln!(out, "{pad}            _fc += pyr_popcount_i64(((uint64_t)_m0) | (((uint64_t)_m1) << 16));");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const __m256i _em = _mm256_set1_epi32(0x7F800000);");
+    let _ = writeln!(out, "{pad}        int64_t _bad = 0;");
+    let _ = writeln!(out, "{pad}        for (; _fi + 32 <= _fe; _fi += 32) {{");
+    let _ = writeln!(out, "{pad}            __m256i _b0 = _mm256_castps_si256(_mm256_loadu_ps(_pyr_ptr_{cx} + (size_t)_fi));");
+    let _ = writeln!(out, "{pad}            __m256i _b1 = _mm256_castps_si256(_mm256_loadu_ps(_pyr_ptr_{cx} + (size_t)(_fi + 8)));");
+    let _ = writeln!(out, "{pad}            __m256i _b2 = _mm256_castps_si256(_mm256_loadu_ps(_pyr_ptr_{cx} + (size_t)(_fi + 16)));");
+    let _ = writeln!(out, "{pad}            __m256i _b3 = _mm256_castps_si256(_mm256_loadu_ps(_pyr_ptr_{cx} + (size_t)(_fi + 24)));");
+    let _ = writeln!(out, "{pad}            __m256i _c0 = _mm256_cmpeq_epi32(_mm256_and_si256(_b0, _em), _em);");
+    let _ = writeln!(out, "{pad}            __m256i _c1 = _mm256_cmpeq_epi32(_mm256_and_si256(_b1, _em), _em);");
+    let _ = writeln!(out, "{pad}            __m256i _c2 = _mm256_cmpeq_epi32(_mm256_and_si256(_b2, _em), _em);");
+    let _ = writeln!(out, "{pad}            __m256i _c3 = _mm256_cmpeq_epi32(_mm256_and_si256(_b3, _em), _em);");
+    let _ = writeln!(out, "{pad}            __m256i _any = _mm256_or_si256(_mm256_or_si256(_c0, _c1), _mm256_or_si256(_c2, _c3));");
+    let _ = writeln!(out, "{pad}            if (!_mm256_testz_si256(_any, _any)) {{");
+    let _ = writeln!(out, "{pad}                uint64_t _mk = (uint64_t)(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_c0))");
+    let _ = writeln!(out, "{pad}                             | ((uint64_t)(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_c1)) << 8)");
+    let _ = writeln!(out, "{pad}                             | ((uint64_t)(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_c2)) << 16)");
+    let _ = writeln!(out, "{pad}                             | ((uint64_t)(unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_c3)) << 24);");
+    let _ = writeln!(out, "{pad}                _bad += pyr_popcount_i64(_mk);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        _fc += (_fi - _fs) - _bad;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        const uint32x4_t _em = vdupq_n_u32(0x7F800000U);");
+    let _ = writeln!(out, "{pad}        int64_t _bad = 0;");
+    let _ = writeln!(out, "{pad}        while (_fi + 128 <= _fe) {{");
+    let _ = writeln!(out, "{pad}            const int64_t _bs = _fi;");
+    let _ = writeln!(out, "{pad}            uint32x4_t _any0 = vdupq_n_u32(0U), _any1 = vdupq_n_u32(0U);");
+    let _ = writeln!(out, "{pad}            for (int _k = 0; _k < 8; _k++, _fi += 16) {{");
+    let _ = writeln!(out, "{pad}                float32x4_t _a0 = vld1q_f32(_pyr_ptr_{cx} + (size_t)_fi);");
+    let _ = writeln!(out, "{pad}                float32x4_t _a1 = vld1q_f32(_pyr_ptr_{cx} + (size_t)(_fi + 4));");
+    let _ = writeln!(out, "{pad}                float32x4_t _a2 = vld1q_f32(_pyr_ptr_{cx} + (size_t)(_fi + 8));");
+    let _ = writeln!(out, "{pad}                float32x4_t _a3 = vld1q_f32(_pyr_ptr_{cx} + (size_t)(_fi + 12));");
+    let _ = writeln!(out, "{pad}                _any0 = vorrq_u32(_any0, vorrq_u32(vreinterpretq_u32_f32(vsubq_f32(_a0, _a0)), vreinterpretq_u32_f32(vsubq_f32(_a1, _a1))));");
+    let _ = writeln!(out, "{pad}                _any1 = vorrq_u32(_any1, vorrq_u32(vreinterpretq_u32_f32(vsubq_f32(_a2, _a2)), vreinterpretq_u32_f32(vsubq_f32(_a3, _a3))));");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}            if (vmaxvq_u32(vorrq_u32(_any0, _any1)) != 0U) {{");
+    let _ = writeln!(out, "{pad}                uint32x4_t _nb = vdupq_n_u32(0U);");
+    let _ = writeln!(out, "{pad}                for (int64_t _j = _bs; _j < _fi; _j += 4) {{");
+    let _ = writeln!(out, "{pad}                    uint32x4_t _b = vld1q_u32((const uint32_t *)(const void *)(_pyr_ptr_{cx} + (size_t)_j));");
+    let _ = writeln!(out, "{pad}                    _nb = vsubq_u32(_nb, vceqq_u32(vandq_u32(_b, _em), _em));");
+    let _ = writeln!(out, "{pad}                }}");
+    let _ = writeln!(out, "{pad}                _bad += (int64_t)vaddvq_u32(_nb);");
+    let _ = writeln!(out, "{pad}            }}");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        _fc += (_fi - _fs) - _bad;");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (; _fi < _fe; _fi += 1) {{");
+    let _ = writeln!(out, "{pad}        uint32_t _fb = 0;");
+    let _ = writeln!(out, "{pad}        memcpy(&_fb, _pyr_ptr_{cx} + (size_t)_fi, sizeof(_fb));");
+    let _ = writeln!(out, "{pad}        _fc += (int64_t)((_fb & UINT32_C(0x7F800000)) != UINT32_C(0x7F800000));");
     let _ = writeln!(out, "{pad}    }}");
     let _ = writeln!(out, "{pad}    {ccnt} += _fc;");
     let _ = writeln!(out, "{pad}}}");
@@ -10178,6 +10383,7 @@ mod tests {
         assert!(c.contains("_mm512_reduce_add_ps(_vsum512)"));
         assert!(c.contains("_mm512_mul_ps(_v0, _vinv512)"));
         assert!(c.contains("!defined(NYTRO_STRICT_FP)"));
+        assert!(c.contains("((_pe - _ps) * (int64_t)_pyr_cols_x) >= 16384LL"));
         assert!(c.contains("nytro_parallel_for(_ps, _pe, 1, 1,"));
     }
 
@@ -11056,7 +11262,7 @@ mod tests {
         ];
         let mut fc = String::new();
         assert!(try_emit_simd_f64_finite_count_loop(&mut fc, "i", "0", "n", &fbody, &ftypes, 4));
-        assert!(fc.contains("0x7FF0000000000000"));
+        assert!(fc.contains("0x7FF0000000000000") && fc.contains("vld1q_u64") && !fc.contains("vld2q_u32"));
         let mut fbad = String::new();
         let mut fbad_body = fbody.clone();
         fbad_body[1] = Stmt::Let {
@@ -11072,6 +11278,62 @@ mod tests {
         };
         assert!(!try_emit_simd_f64_finite_count_loop(&mut fbad, "i", "0", "n", &fbad_body, &ftypes, 4));
         assert!(fbad.is_empty());
+
+        // Positive + Negative for `try_emit_simd_f32_finite_count_loop`
+        let mut f32_types = HashMap::new();
+        f32_types.insert("x".to_string(), Ty::Slice(ElemTy::F32));
+        f32_types.insert("v".to_string(), Ty::F32);
+        f32_types.insert("d".to_string(), Ty::F32);
+        f32_types.insert("cnt".to_string(), Ty::I64);
+        let f32_body = vec![
+            Stmt::Let {
+                name: "v".to_string(),
+                ty: Some(Ty::F32),
+                value: Expr::Index {
+                    buf: "x".to_string(),
+                    index: Box::new(Expr::Var("i".to_string(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::Let {
+                name: "d".to_string(),
+                ty: Some(Ty::F32),
+                value: Expr::BinOp {
+                    op: BinOp::Sub,
+                    lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                    rhs: Box::new(Expr::Var("v".to_string(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(Expr::Var("d".to_string(), sp())),
+                    rhs: Box::new(Expr::Call {
+                        name: "f32".to_string(),
+                        args: vec![Expr::Float(0.0, sp())],
+                        span: sp(),
+                    }),
+                    span: sp(),
+                },
+                then_body: vec![Stmt::AugAssign {
+                    name: "cnt".to_string(),
+                    op: BinOp::Add,
+                    value: Expr::Int(1, sp()),
+                    span: sp(),
+                }],
+                else_body: vec![],
+                span: sp(),
+            },
+        ];
+        let mut fc32 = String::new();
+        assert!(try_emit_simd_f32_finite_count_loop(&mut fc32, "i", "0", "n", &f32_body, &f32_types, 4));
+        assert!(fc32.contains("0x7F800000") && fc32.contains("vld1q_u32") && fc32.contains("_mm512_cmpneq_epi32_mask"));
+        let mut f32_bad = String::new();
+        assert!(!try_emit_simd_f32_finite_count_loop(&mut f32_bad, "i", "0", "n", &fbad_body, &f32_types, 4));
+        assert!(f32_bad.is_empty());
     }
 
     #[test]

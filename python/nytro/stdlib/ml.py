@@ -435,6 +435,45 @@ def get_rgba_to_rgb_u8() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_rgba_composite_rgb_u8() -> Any:
+    @verified
+    def stdlib_rgba_composite_rgb_u8(
+        src: Slice3D[u8],
+        out: MutSlice3D[u8],
+        bg_r: i64,
+        bg_g: i64,
+        bg_b: i64,
+    ) -> i64:
+        requires(dim2(src) == 4)
+        requires(dim2(out) == 3)
+        requires(dim0(out) == dim0(src))
+        requires(dim1(out) == dim1(src))
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim0(src) <= 65536)
+        requires(dim1(src) <= 65536)
+        requires(bg_r >= 0)
+        requires(bg_r <= 255)
+        requires(bg_g >= 0)
+        requires(bg_g <= 255)
+        requires(bg_b >= 0)
+        requires(bg_b <= 255)
+        ensures(result >= 1)
+        h: i64 = dim0(src)
+        w: i64 = dim1(src)
+        for r in prange(0, h):
+            for c in range(0, w):
+                a: i64 = i64(src[r, c, 3])
+                inv_a: i64 = 255 - a
+                out[r, c, 0] = u8((i64(src[r, c, 0]) * a + bg_r * inv_a + 127) // 255)
+                out[r, c, 1] = u8((i64(src[r, c, 1]) * a + bg_g * inv_a + 127) // 255)
+                out[r, c, 2] = u8((i64(src[r, c, 2]) * a + bg_b * inv_a + 127) // 255)
+        return h * w
+
+    return stdlib_rgba_composite_rgb_u8
+
+
+@lru_cache(maxsize=1)
 def get_bilinear_resize_rgb_u8() -> Any:
     @verified
     def stdlib_bilinear_resize_rgb_u8(src: Slice3D[u8], out: MutSlice3D[u8]) -> i64:
@@ -574,12 +613,30 @@ def rgb_to_gray_u8(img_hwc: np.ndarray) -> np.ndarray:
 
 
 def rgba_to_rgb_u8(img_hwca: np.ndarray) -> np.ndarray:
+    """Drop the alpha channel (`RGBA -> RGB`, no compositing). Use `rgba_composite_rgb_u8` for alpha-over-background flattening."""
     src = np.ascontiguousarray(img_hwca, dtype=np.uint8)
     if src.ndim != 3 or src.shape[2] != 4:
         raise ValueError(f"rgba_to_rgb_u8 expects shape (H, W, 4), got {src.shape}")
     h, w, _ = src.shape
     out = np.empty((h, w, 3), dtype=np.uint8)
     get_rgba_to_rgb_u8()(src, out)
+    return out
+
+
+def rgba_composite_rgb_u8(
+    img_hwca: np.ndarray,
+    bg: tuple[int, int, int] = (255, 255, 255),
+) -> np.ndarray:
+    """Alpha-composite RGBA over a solid RGB background `(c * a + bg * (255 - a) + 127) // 255` (JPEG/white flattening)."""
+    src = np.ascontiguousarray(img_hwca, dtype=np.uint8)
+    if src.ndim != 3 or src.shape[2] != 4:
+        raise ValueError(f"rgba_composite_rgb_u8 expects shape (H, W, 4), got {src.shape}")
+    br, bg_g, bb = int(bg[0]), int(bg[1]), int(bg[2])
+    if not (0 <= br <= 255 and 0 <= bg_g <= 255 and 0 <= bb <= 255):
+        raise ValueError(f"bg channels must be in [0, 255], got {bg!r}")
+    h, w, _ = src.shape
+    out = np.empty((h, w, 3), dtype=np.uint8)
+    get_rgba_composite_rgb_u8()(src, out, br, bg_g, bb)
     return out
 
 
