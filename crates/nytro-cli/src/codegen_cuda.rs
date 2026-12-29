@@ -2065,10 +2065,13 @@ fn emit_ptx_cut_cross_entropy_bwd_dh(out: &mut String, func: &Function) {
          \x20   ld.global.f32 %f4, [%rd17];\n\
          \x20   add.u64 %rd17, %rd5, %rd16;\n\
          \x20   ld.global.f32 %f5, [%rd17];\n\
+         \x20   mov.f32 %f12, 0f00000000;\n\
          \x20   mov.u64 %rd19, 0;\n\
          L_CCE_DH_V:\n\
          \x20   setp.ge.u64 %p6, %rd19, %rd10;\n\
-         \x20   @%p6 bra L_CCE_DH_DONE;\n\
+         \x20   @%p6 bra L_CCE_DH_TGT;\n\
+         \x20   setp.eq.s64 %p8, %rd19, %rd18;\n\
+         \x20   @%p8 bra L_CCE_DH_VNEXT;\n\
          \x20   mul.lo.u64 %rd20, %rd19, %rd9;\n\
          \x20   shl.b64 %rd20, %rd20, 2;\n\
          \x20   add.u64 %rd20, %rd2, %rd20;\n\
@@ -2095,9 +2098,7 @@ fn emit_ptx_cut_cross_entropy_bwd_dh(out: &mut String, func: &Function) {
          \x20   min.f32 %f7, %f7, %f0;\n\
          \x20   mul.f32 %f7, %f7, 0f3FB8AA3B;\n\
          \x20   ex2.approx.f32 %f7, %f7;\n\
-         \x20   setp.eq.s64 %p8, %rd19, %rd18;\n\
-         \x20   sub.f32 %f8, %f7, 0f3F800000;\n\
-         \x20   selp.f32 %f7, %f8, %f7, %p8;\n\
+         \x20   add.f32 %f12, %f12, %f7;\n\
          \x20   mul.f32 %f9, %f5, %f7;\n\
          \x20   cvt.u64.u32 %rd15, %r2;\n\
          L_CCE_DH_ACC:\n\
@@ -2115,7 +2116,26 @@ fn emit_ptx_cut_cross_entropy_bwd_dh(out: &mut String, func: &Function) {
          L_CCE_DH_VNEXT:\n\
          \x20   add.u64 %rd19, %rd19, 1;\n\
          \x20   bra L_CCE_DH_V;\n\
-         L_CCE_DH_DONE:\n\
+         L_CCE_DH_TGT:\n\
+         \x20   neg.f32 %f8, %f5;\n\
+         \x20   mul.f32 %f9, %f8, %f12;\n\
+         \x20   mul.lo.u64 %rd20, %rd18, %rd9;\n\
+         \x20   shl.b64 %rd20, %rd20, 2;\n\
+         \x20   add.u64 %rd20, %rd2, %rd20;\n\
+         \x20   cvt.u64.u32 %rd15, %r2;\n\
+         L_CCE_DH_TGT_ACC:\n\
+         \x20   setp.ge.u64 %p7, %rd15, %rd9;\n\
+         \x20   @%p7 bra L_CCE_DH_DONE;\n\
+         \x20   shl.b64 %rd21, %rd15, 2;\n\
+         \x20   add.u64 %rd22, %rd14, %rd21;\n\
+         \x20   ld.global.f32 %f10, [%rd22];\n\
+         \x20   add.u64 %rd23, %rd20, %rd21;\n\
+         \x20   ld.global.f32 %f11, [%rd23];\n\
+         \x20   fma.rn.f32 %f10, %f9, %f11, %f10;\n\
+         \x20   st.global.f32 [%rd22], %f10;\n\
+         \x20   add.u64 %rd15, %rd15, 32;\n\
+         \x20   bra L_CCE_DH_TGT_ACC;\n\
+         L_CCE_DH_DONE:\n\\
          \x20   ret;\n\
          }}\n"
     );
