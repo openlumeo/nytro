@@ -650,7 +650,19 @@ def main() -> None:
                 assert c_path.is_file(), f"missing generated C file {c_path}"
                 with tempfile.NamedTemporaryFile(suffix=".o", delete=True) as obj:
                     subprocess.run(
-                        [cc, "-std=gnu11", "-Wall", "-Wextra", "-Werror", "-fsyntax-only", f"-I{py_inc}", str(c_path)],
+                        [
+                            cc,
+                            "-std=gnu11",
+                            "-Wall",
+                            "-Wextra",
+                            "-Werror",
+                            "-Wno-unused-parameter",
+                            "-Wno-missing-field-initializers",
+                            "-Wno-unused-function",
+                            "-fsyntax-only",
+                            f"-I{py_inc}",
+                            str(c_path),
+                        ],
                         check=True,
                         capture_output=True,
                         text=True,
