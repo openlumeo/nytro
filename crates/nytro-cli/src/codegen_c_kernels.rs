@@ -7677,11 +7677,13 @@ fn try_emit_simd_adler32_loop(
     let _ = writeln!(out, "{pad}        {{");
     let _ = writeln!(out, "{pad}            const __m512i _zero = _mm512_setzero_si512();");
     let _ = writeln!(out, "{pad}            const __m512i _ones16 = _mm512_set1_epi16(1);");
-    let _ = writeln!(out, "{pad}            const __m512i _w64 = _mm512_setr_epi8(");
+    let _ = writeln!(out, "{pad}            static const int8_t _w64_arr[64] = {{");
     let _ = writeln!(out, "{pad}                64,63,62,61,60,59,58,57,56,55,54,53,52,51,50,49,");
     let _ = writeln!(out, "{pad}                48,47,46,45,44,43,42,41,40,39,38,37,36,35,34,33,");
     let _ = writeln!(out, "{pad}                32,31,30,29,28,27,26,25,24,23,22,21,20,19,18,17,");
-    let _ = writeln!(out, "{pad}                16,15,14,13,12,11,10, 9, 8, 7, 6, 5, 4, 3, 2, 1);");
+    let _ = writeln!(out, "{pad}                16,15,14,13,12,11,10, 9, 8, 7, 6, 5, 4, 3, 2, 1");
+    let _ = writeln!(out, "{pad}            }};");
+    let _ = writeln!(out, "{pad}            const __m512i _w64 = _mm512_loadu_si512((const void *)_w64_arr);");
     let _ = writeln!(out, "{pad}            while (_ai + 64 <= _ae) {{");
     let _ = writeln!(out, "{pad}                int64_t _blk = _ae - _ai;");
     let _ = writeln!(out, "{pad}                if (_blk > 5504) _blk = 5504;");

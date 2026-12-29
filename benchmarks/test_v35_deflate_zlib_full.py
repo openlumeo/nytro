@@ -54,12 +54,13 @@ def main() -> None:
 
         # Gate 1: Build + TCB + Live Z3 unsat
         print("[Gate 1/5] Compile, `nytro-check` & live Z3 `unsat` on `verified_deflate_full.py`...")
-        subprocess.run(
+        bld = subprocess.run(
             [cli, "build", str(src), "--out-dir", str(out_dir), "--backend", "c"],
-            check=True,
             capture_output=True,
             text=True,
         )
+        if bld.returncode != 0:
+            raise RuntimeError(f"verified_deflate_full build failed:\nSTDOUT:\n{bld.stdout}\nSTDERR:\n{bld.stderr}")
         chk_cmd = [
             checker,
             str(out_dir / "verified_deflate_full.pyrcert"),
