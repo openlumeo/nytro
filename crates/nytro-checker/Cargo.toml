@@ -8,6 +8,7 @@ description = "Minimal independent Proof-Certificate Checker TCB for Nytro (.pyr
 [lib]
 name = "nytro_checker"
 path = "src/lib.rs"
+crate-type = ["rlib", "cdylib"]
 
 [[bin]]
 name = "nytro-check"

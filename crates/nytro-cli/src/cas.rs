@@ -8,12 +8,22 @@
 
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use nytro_checker::sha256::sha256_hex;
 use nytro_checker::{CheckReport, verify_certificate};
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static THREAD_NUM: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn current_tid() -> u64 {
+    THREAD_NUM.with(|t| *t)
+}
 
 #[derive(Clone, Debug)]
 pub struct CasHit {
@@ -71,13 +81,19 @@ pub fn binary_cache_key(key: &BinaryCasKey<'_>) -> String {
     sha256_hex(&preimage)
 }
 
-fn write_file_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
+/// Atomically writes `bytes` to `dst` via a per-process/per-thread temp file
+/// (`{name}.tmp.<pid>.<tid>.<seq>`) followed by `fs::rename`.
+pub fn write_file_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let file_name = dst
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("artifact");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dst.with_file_name(format!("{file_name}.bin.tmp.{}.{seq}", std::process::id()));
+    let tid = current_tid();
+    let tmp = dst.with_file_name(format!(
+        "{file_name}.tmp.{}.{tid}.{seq}",
+        std::process::id()
+    ));
     if let Err(err) = fs::write(&tmp, bytes) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
@@ -174,7 +190,7 @@ pub fn lookup_verified(cache_dir: &Path, pyvir_sha256: &str, pyvir_text: &str) -
     })
 }
 
-/// Stores a newly verified `.pyrcert` + `.smt2` bundle in the content-addressed store.
+/// Atomically stores a newly verified `.pyrcert` + `.smt2` bundle in the content-addressed store.
 pub fn store_artifacts(
     cache_dir: &Path,
     pyvir_sha256: &str,
@@ -182,8 +198,14 @@ pub fn store_artifacts(
     smt2_text: &str,
 ) -> std::io::Result<()> {
     fs::create_dir_all(cache_dir)?;
-    fs::write(cache_dir.join(format!("{pyvir_sha256}.pyrcert")), cert_text)?;
-    fs::write(cache_dir.join(format!("{pyvir_sha256}.smt2")), smt2_text)?;
+    write_file_atomic(
+        &cache_dir.join(format!("{pyvir_sha256}.pyrcert")),
+        cert_text.as_bytes(),
+    )?;
+    write_file_atomic(
+        &cache_dir.join(format!("{pyvir_sha256}.smt2")),
+        smt2_text.as_bytes(),
+    )?;
     Ok(())
 }
 
@@ -271,6 +293,38 @@ mod tests {
 
         // Zero-TCB SHA-256 verification MUST reject the 1-bit-flipped binary!
         assert!(lookup_verified_binary(&dir, &bin_key, pyvir).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_atomic_writes_never_observe_torn_reads() {
+        let dir = std::env::temp_dir().join(format!("nytro_atomic_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("shared.pyrcert");
+        let payload_a = "A".repeat(16384);
+        let payload_b = "B".repeat(16384);
+        write_file_atomic(&target, payload_a.as_bytes()).unwrap();
+
+        let pa_ref = payload_a.as_str();
+        let pb_ref = payload_b.as_str();
+        std::thread::scope(|s| {
+            for t in 0..8 {
+                let p = target.clone();
+                let body = if t % 2 == 0 { pa_ref } else { pb_ref };
+                s.spawn(move || {
+                    for _ in 0..32 {
+                        write_file_atomic(&p, body.as_bytes()).unwrap();
+                        let read_back = fs::read_to_string(&p).unwrap();
+                        assert!(
+                            read_back == pa_ref || read_back == pb_ref,
+                            "observed torn write of length {}",
+                            read_back.len()
+                        );
+                    }
+                });
+            }
+        });
         let _ = fs::remove_dir_all(&dir);
     }
 }

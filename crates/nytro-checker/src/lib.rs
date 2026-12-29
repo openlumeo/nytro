@@ -23,6 +23,7 @@
 //! - `GPU_RACE_FREE`: injective per-thread GPU write safety verified directly on `PyVIR`
 //! - `AEGRAPH_REWRITE`: exact-identity rewrite rule table check
 
+pub mod ffi;
 pub mod pyvir_audit;
 pub mod sha256;
 

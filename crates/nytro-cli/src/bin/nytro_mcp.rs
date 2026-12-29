@@ -941,7 +941,7 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                     );
                 }
             }
-            if let Err(e) = fs::write(&py_tmp, &src) {
+            if let Err(e) = nytro_cli::cas::write_file_atomic(&py_tmp, src.as_bytes()) {
                 return (true, format!("{{\"status\":\"IO_ERROR\",\"message\":\"{}\"}}", json_esc(&e.to_string())));
             }
             if emit_c_lib || emit_rust_crate || emit_header_only {

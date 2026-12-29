@@ -12,6 +12,8 @@ Provides the `@nytro.verified` JIT/AOT decorator that:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import ctypes
 from dataclasses import dataclass
 import functools
 import hashlib
@@ -21,13 +23,16 @@ import inspect
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import subprocess
 import sys
 import sysconfig
 import textwrap
-from typing import Any, Dict, Generic, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
+import threading
+import time
+from typing import Any, Dict, Generic, Iterator, List, Optional, Sequence, Set, Tuple, TypeVar, get_args, get_origin
 
 __version__ = "3.1.0"
 
@@ -266,6 +271,17 @@ class VerificationError(Exception):
 # Metadata registry keyed by the returned native C function object (avoids Python wrapper overhead!)
 _REGISTRY: Dict[Any, Dict[str, Any]] = {}
 
+# Process-wide shared runtime (`libnytro_runtime`) & in-process verifier (`libnytro_checker`) handles
+_SHARED_RUNTIME_LIB: Any = None
+_SHARED_RUNTIME_LOADED: bool = False
+_SHARED_RUNTIME_LOCK = threading.Lock()
+_CHECKER_FFI_LOCK = threading.Lock()
+_CHECKER_FFI_INITIALIZED: bool = False
+_CHECKER_FFI_LIB: Any = None
+_CHECKER_FFI_FN: Any = None
+_CACHE_THREAD_LOCKS_GUARD = threading.Lock()
+_CACHE_THREAD_LOCKS: Dict[str, threading.Lock] = {}
+
 
 def _pkg_dir() -> str:
     return os.path.dirname(os.path.abspath(__file__))
@@ -273,6 +289,106 @@ def _pkg_dir() -> str:
 
 def _repo_root() -> str:
     return os.path.dirname(os.path.dirname(_pkg_dir()))
+
+
+def _shared_lib_candidates(base_name: str) -> Tuple[str, ...]:
+    if sys.platform == "darwin":
+        return (f"lib{base_name}.dylib",)
+    if sys.platform == "win32":
+        return (f"{base_name}.dll", f"lib{base_name}.dll")
+    return (f"lib{base_name}.so",)
+
+
+def _shared_runtime_lib_path() -> Optional[str]:
+    if os.name == "nt":
+        return None
+    env_p = os.environ.get("NYTRO_SHARED_RUNTIME_LIB")
+    if env_p and os.path.isfile(env_p):
+        return os.path.realpath(env_p)
+    for lib_name in _shared_lib_candidates("nytro_runtime"):
+        for cand in (
+            os.path.join(_pkg_dir(), "_bin", lib_name),
+            os.path.join(_repo_root(), "target", "release", lib_name),
+            os.path.join(_repo_root(), "target", "debug", lib_name),
+        ):
+            if os.path.isfile(cand):
+                return os.path.realpath(cand)
+    return None
+
+
+def _ensure_shared_runtime_loaded() -> bool:
+    """Load `libnytro_runtime.{dylib,so}` once with `RTLD_GLOBAL` so all `.abi3.so`
+    modules share one Active Borrow Registry and one fork-safe `prange` thread pool."""
+    global _SHARED_RUNTIME_LIB, _SHARED_RUNTIME_LOADED
+    if _SHARED_RUNTIME_LOADED:
+        return _SHARED_RUNTIME_LIB is not None
+    with _SHARED_RUNTIME_LOCK:
+        if _SHARED_RUNTIME_LOADED:
+            return _SHARED_RUNTIME_LIB is not None
+        _SHARED_RUNTIME_LOADED = True
+        if os.name == "nt":
+            return False
+        path = _shared_runtime_lib_path()
+        if not path:
+            return False
+        try:
+            rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+            _SHARED_RUNTIME_LIB = ctypes.CDLL(path, mode=rtld_global)
+            return True
+        except OSError:
+            _SHARED_RUNTIME_LIB = None
+            return False
+
+
+def _checker_lib_path() -> Optional[str]:
+    env_p = os.environ.get("NYTRO_CHECKER_LIB")
+    if env_p and os.path.isfile(env_p):
+        return os.path.realpath(env_p)
+    for lib_name in _shared_lib_candidates("nytro_checker"):
+        for cand in (
+            os.path.join(_pkg_dir(), "_bin", lib_name),
+            os.path.join(_repo_root(), "target", "release", lib_name),
+            os.path.join(_repo_root(), "target", "debug", lib_name),
+        ):
+            if os.path.isfile(cand):
+                return os.path.realpath(cand)
+    return None
+
+
+def _get_checker_ffi() -> Any:
+    """Load `libnytro_checker` once and return its bound `nytro_check_verify_cert_c` callable, or None."""
+    global _CHECKER_FFI_INITIALIZED, _CHECKER_FFI_LIB, _CHECKER_FFI_FN
+    if _CHECKER_FFI_INITIALIZED:
+        return _CHECKER_FFI_FN
+    with _CHECKER_FFI_LOCK:
+        if _CHECKER_FFI_INITIALIZED:
+            return _CHECKER_FFI_FN
+        _CHECKER_FFI_INITIALIZED = True
+        path = _checker_lib_path()
+        if not path:
+            return None
+        try:
+            lib = ctypes.CDLL(path)
+            fn = lib.nytro_check_verify_cert_c
+            fn.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            fn.restype = ctypes.c_int32
+            _CHECKER_FFI_LIB = lib
+            _CHECKER_FFI_FN = fn
+            return fn
+        except (OSError, AttributeError):
+            _CHECKER_FFI_LIB = None
+            _CHECKER_FFI_FN = None
+            return None
+
+
+# Eagerly load shared process-wide runtime on POSIX (zero heavy deps, ~50 KiB DSO).
+_ensure_shared_runtime_loaded()
 
 
 def _is_native_executable(path: str) -> bool:
@@ -660,6 +776,143 @@ def _collect_helper_sources(
     return ordered_srcs
 
 
+def _darwin_sysctl_int(name: str) -> Optional[int]:
+    """Query an integer sysctl on macOS in-process via libSystem (works even with empty PATH)."""
+    try:
+        libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        fn = libc.sysctlbyname
+        fn.argtypes = [
+            ctypes.c_char_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_size_t),
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+        ]
+        fn.restype = ctypes.c_int
+        val = ctypes.c_int32(0)
+        sz = ctypes.c_size_t(ctypes.sizeof(val))
+        if fn(name.encode("ascii"), ctypes.byref(val), ctypes.byref(sz), None, 0) == 0:
+            return int(val.value)
+    except (OSError, AttributeError):
+        pass
+    return None
+
+
+@functools.lru_cache(maxsize=16)
+def _probe_host_cpu_isa(mach: str) -> str:
+    """Detect native CPU SIMD ISA fingerprint using zero external dependencies."""
+    m = mach.lower()
+    if m in ("arm64", "aarch64"):
+        if sys.platform == "darwin":
+            tags = ["neon"]
+            if _darwin_sysctl_int("hw.optional.arm.FEAT_DotProd") == 1:
+                tags.append("dotprod")
+            if _darwin_sysctl_int("hw.optional.arm.FEAT_BF16") == 1:
+                tags.append("bf16")
+            if _darwin_sysctl_int("hw.optional.arm.FEAT_I8MM") == 1:
+                tags.append("i8mm")
+            return "_".join(tags)
+        if sys.platform.startswith("linux"):
+            try:
+                with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if line.lower().startswith("features"):
+                            feats = set(line.split(":", 1)[-1].lower().split())
+                            if "sve" in feats:
+                                return "neon_sve"
+                            tags = ["neon"]
+                            if "asimddp" in feats:
+                                tags.append("dotprod")
+                            if "i8mm" in feats:
+                                tags.append("i8mm")
+                            return "_".join(tags)
+            except OSError:
+                pass
+            return "neon"
+        return "neon"
+
+    if m in ("x86_64", "amd64"):
+        if sys.platform.startswith("linux"):
+            try:
+                with open("/proc/cpuinfo", "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        if line.lower().startswith("flags"):
+                            flags = set(line.split(":", 1)[-1].lower().split())
+                            if "avx512f" in flags:
+                                return "avx512f"
+                            if "avx2" in flags:
+                                return "avx2"
+                            if "avx" in flags:
+                                return "avx"
+                            if "sse4_2" in flags:
+                                return "sse4_2"
+                            return "x86_64"
+            except OSError:
+                pass
+            return "portable"
+        if sys.platform == "darwin":
+            if _darwin_sysctl_int("hw.optional.avx512f") == 1:
+                return "avx512f"
+            if _darwin_sysctl_int("hw.optional.avx2_0") == 1:
+                return "avx2"
+            if _darwin_sysctl_int("hw.optional.avx1_0") == 1:
+                return "avx"
+            if _darwin_sysctl_int("hw.optional.sse4_2") == 1:
+                return "sse4_2"
+            try:
+                sysctl_bin = "/usr/sbin/sysctl" if os.path.isfile("/usr/sbin/sysctl") else "sysctl"
+                proc = subprocess.run(
+                    [sysctl_bin, "-n", "machdep.cpu.features", "machdep.cpu.leaf7_features"],
+                    capture_output=True,
+                    text=True,
+                    timeout=2,
+                )
+                if proc.returncode == 0:
+                    flags = set(proc.stdout.lower().split())
+                    if "avx512f" in flags:
+                        return "avx512f"
+                    if "avx2" in flags:
+                        return "avx2"
+                    if "avx1.0" in flags or "avx" in flags:
+                        return "avx"
+                    if "sse4.2" in flags:
+                        return "sse4_2"
+                    return "x86_64"
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return "portable"
+        if sys.platform == "win32":
+            try:
+                k32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+                if k32.IsProcessorFeaturePresent(41):
+                    return "avx512f"
+                if k32.IsProcessorFeaturePresent(40):
+                    return "avx2"
+                if k32.IsProcessorFeaturePresent(39):
+                    return "avx"
+                if k32.IsProcessorFeaturePresent(38):
+                    return "sse4_2"
+            except (OSError, AttributeError):
+                pass
+            return "portable"
+    return "portable"
+
+
+def detect_cpu_isa(*, arch: Optional[str] = None, portable: Optional[str] = None) -> str:
+    """Return CPU ISA fingerprint (`avx512f` / `avx2` / `neon*` / `portable`) for cache keying."""
+    port = portable if portable is not None else os.environ.get("NYTRO_PORTABLE", "0")
+    if str(port).strip().lower() in ("1", "true", "yes"):
+        return "portable"
+    mach = (arch if arch is not None else platform.machine()) or "unknown"
+    return _probe_host_cpu_isa(mach.lower())
+
+
+def _prebuilt_cache_tag(*, portable: Optional[str] = None, isa: Optional[str] = None) -> str:
+    mach = (platform.machine() or "unknown").lower()
+    isa_fp = isa if isa is not None else detect_cpu_isa(arch=mach, portable=portable)
+    return f"{sys.platform}_{mach}_{isa_fp}"
+
+
 def compute_jit_cache_key(
     bundle_src: str,
     backend: str,
@@ -667,15 +920,68 @@ def compute_jit_cache_key(
     version: Optional[str] = None,
     arch: Optional[str] = None,
     portable: Optional[str] = None,
+    isa: Optional[str] = None,
 ) -> str:
-    """Compute a staleness-proof JIT cache key over `(version, backend, platform, arch, flags, source)`."""
-    import platform as _plat
-
+    """Compute a staleness-proof, ISA-aware JIT cache key over `(version, backend, platform, arch, isa, flags, source)`."""
     ver = version if version is not None else __version__
-    mach = arch if arch is not None else _plat.machine()
+    mach = arch if arch is not None else platform.machine()
     port = portable if portable is not None else os.environ.get("NYTRO_PORTABLE", "0")
-    payload = f"v={ver}\nbe={backend}\nos={sys.platform}\narch={mach}\nportable={port}\n{bundle_src}"
+    isa_fp = isa if isa is not None else detect_cpu_isa(arch=mach, portable=port)
+    payload = f"v={ver}\nbe={backend}\nos={sys.platform}\narch={mach}\nisa={isa_fp}\nportable={port}\n{bundle_src}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+@contextmanager
+def _cache_file_lock(lock_path: str) -> Iterator[None]:
+    """Cross-process + intra-process exclusive lock (`fcntl.flock` on POSIX, `msvcrt.locking` on Windows)."""
+    with _CACHE_THREAD_LOCKS_GUARD:
+        tlock = _CACHE_THREAD_LOCKS.get(lock_path)
+        if tlock is None:
+            tlock = threading.Lock()
+            _CACHE_THREAD_LOCKS[lock_path] = tlock
+
+    with tlock:
+        os.makedirs(os.path.dirname(lock_path) or ".", mode=0o700, exist_ok=True)
+        if os.name == "nt":
+            import msvcrt
+
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            locked = False
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"\x00")
+                deadline = time.monotonic() + 120.0
+                while True:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    try:
+                        msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                        locked = True
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.02)
+                yield
+            finally:
+                if locked:
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                os.close(fd)
+        else:
+            import fcntl
+
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                yield
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
 
 
 def _sha256_file(path: str) -> str:
@@ -689,6 +995,46 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _verify_cert_before_load(
+    cert_path: str,
+    pyvir_path: str,
+    smt2_path: Optional[str] = None,
+    *,
+    fn_name: str = "",
+) -> str:
+    """Independently replay `.pyrcert` against canonical `.pyvir` using in-process `libnytro_checker`
+    C-FFI (`<0.2 ms`), falling back seamlessly to `nytro-check` subprocess if the shared library is absent."""
+    label = fn_name or os.path.basename(cert_path)
+    if os.environ.get("NYTRO_DISABLE_FFI_CHECKER", "0") != "1":
+        ffi_fn = _get_checker_ffi()
+        if ffi_fn is not None:
+            err_buf = ctypes.create_string_buffer(4096)
+            cert_b = os.fsencode(cert_path)
+            pyvir_b = os.fsencode(pyvir_path) if pyvir_path else None
+            smt2_b = os.fsencode(smt2_path) if (smt2_path and os.path.isfile(smt2_path)) else None
+            rc = int(ffi_fn(cert_b, pyvir_b, smt2_b, err_buf, len(err_buf)))
+            msg = err_buf.value.decode("utf-8", errors="replace").strip()
+            if rc != 0:
+                raise VerificationError(
+                    f"Independent nytro-check rejected certificate for `{label}`: {msg}",
+                    code="CERT_CHECK_FAILED",
+                )
+            return msg
+
+    checker = _bin_path("nytro-check")
+    chk = subprocess.run(
+        [checker, cert_path, "--pyvir", pyvir_path],
+        capture_output=True,
+        text=True,
+    )
+    if chk.returncode != 0:
+        raise VerificationError(
+            f"Independent nytro-check rejected certificate for `{label}`: {chk.stderr.strip()}",
+            code="CERT_CHECK_FAILED",
+        )
+    return chk.stdout.strip()
+
+
 def _load_and_verify_so(
     mod_key: str,
     fn_name: str,
@@ -698,19 +1044,16 @@ def _load_and_verify_so(
     pyvir_path: str,
     smt2_path: str,
     cache_hit: bool,
+    prebuilt_hit: bool = False,
 ) -> Any:
-    # ZERO CACHE TCB: Always replay `.pyrcert` through the standalone foundational `nytro-check`!
-    checker = _bin_path("nytro-check")
-    chk = subprocess.run(
-        [checker, cert_path, "--pyvir", pyvir_path],
-        capture_output=True,
-        text=True,
+    _ensure_shared_runtime_loaded()
+    # ZERO CACHE TCB: Always replay `.pyrcert` through the standalone foundational checker!
+    checker_output = _verify_cert_before_load(
+        cert_path,
+        pyvir_path,
+        smt2_path,
+        fn_name=fn_name,
     )
-    if chk.returncode != 0:
-        raise VerificationError(
-            f"Independent nytro-check rejected certificate for `{fn_name}`: {chk.stderr.strip()}",
-            code="CERT_CHECK_FAILED",
-        )
 
     # Verify cached `.abi3.so` SHA-256 BEFORE dlopen to prevent local cache-binary tampering!
     so_sha_path = f"{so_path}.sha256"
@@ -729,10 +1072,18 @@ def _load_and_verify_so(
                 code="BINARY_TAMPERED",
             )
     else:
-        tmp_sha = f"{so_sha_path}.tmp.{os.getpid()}"
-        with open(tmp_sha, "w", encoding="utf-8") as f:
-            f.write(actual_so_sha + "\n")
-        os.replace(tmp_sha, so_sha_path)
+        tmp_sha = f"{so_sha_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+        try:
+            with open(tmp_sha, "w", encoding="utf-8") as f:
+                f.write(actual_so_sha + "\n")
+            os.replace(tmp_sha, so_sha_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_sha):
+                    os.remove(tmp_sha)
+            except OSError:
+                pass
+            raise
 
     spec = importlib.util.spec_from_file_location(mod_key, so_path)
     if spec is None or spec.loader is None:
@@ -766,13 +1117,52 @@ def _load_and_verify_so(
         "source": fn_source,
         "pyvir_sha256": mf["pyvir_sha256"],
         "cache_hit": cache_hit,
+        "prebuilt_hit": prebuilt_hit,
         "so_path": so_path,
         "cert_path": cert_path,
         "pyvir_path": pyvir_path,
         "smt2_path": smt2_path,
-        "checker_output": chk.stdout.strip(),
+        "checker_output": checker_output,
     }
     return native_fn
+
+
+def _find_prebuilt_artifacts(
+    fn_name: str,
+    bundle_src: str,
+    key_backend: str,
+    mod_key: str,
+    ext_suffix: str,
+) -> Optional[Tuple[str, str, str, str, str]]:
+    """Look up AOT prebuilt verified kernels in `nytro/_prebuilt/<cache_tag>/` (zero `cc` needed!)."""
+    prebuilt_root = os.environ.get("NYTRO_PREBUILT_DIR") or os.path.join(_pkg_dir(), "_prebuilt")
+    if not os.path.isdir(prebuilt_root):
+        return None
+
+    candidates: List[Tuple[str, str]] = [(_prebuilt_cache_tag(), mod_key)]
+    port_env = os.environ.get("NYTRO_PORTABLE", "0").strip().lower()
+    if port_env not in ("1", "true", "yes"):
+        portable_hash = compute_jit_cache_key(
+            bundle_src,
+            key_backend,
+            portable="1",
+            isa="portable",
+        )
+        portable_mod_key = f"pyr_{fn_name}_{portable_hash}"
+        candidates.append((_prebuilt_cache_tag(portable="1", isa="portable"), portable_mod_key))
+
+    for tag, mkey in candidates:
+        pdir = os.path.join(prebuilt_root, tag)
+        if not os.path.isdir(pdir):
+            continue
+        so_p = os.path.join(pdir, f"{mkey}.{ext_suffix}")
+        sha_p = f"{so_p}.sha256"
+        cert_p = os.path.join(pdir, f"{mkey}.pyrcert")
+        pyvir_p = os.path.join(pdir, f"{mkey}.pyvir")
+        smt2_p = os.path.join(pdir, f"{mkey}.smt2")
+        if os.path.isfile(so_p) and os.path.isfile(sha_p) and os.path.isfile(cert_p) and os.path.isfile(pyvir_p):
+            return (mkey, so_p, cert_p, pyvir_p, smt2_p)
+    return None
 
 
 def verified(
@@ -830,12 +1220,46 @@ def verified(
         os.makedirs(cdir, mode=0o700, exist_ok=True)
         ext_suffix = "pyd" if sys.platform == "win32" else "abi3.so"
         so_path = os.path.join(cdir, f"{mod_key}.{ext_suffix}")
+        so_sha_path = f"{so_path}.sha256"
         cert_path = os.path.join(cdir, f"{mod_key}.pyrcert")
         pyvir_path = os.path.join(cdir, f"{mod_key}.pyvir")
         smt2_path = os.path.join(cdir, f"{mod_key}.smt2")
 
-        # Fast zero-TCB cache hit: replay cert via foundational `nytro-check` and load `.abi3.so`!
-        if os.path.exists(so_path) and os.path.exists(cert_path) and os.path.exists(pyvir_path):
+        def _finalize(loaded_fn: Any) -> Any:
+            if inferred_preds:
+                _REGISTRY[loaded_fn]["inferred_contracts"] = list(inferred_preds)
+            if bwd_name is not None:
+                _REGISTRY[loaded_fn]["backward"] = getattr(_REGISTRY[loaded_fn]["mod"], bwd_name)
+                _REGISTRY[loaded_fn]["backward_source"] = bwd_src
+            return _wrap_struct_abi(target_fn, loaded_fn)
+
+        # 1. Fast AOT prebuilt wheel lookup (`nytro/_prebuilt/<cache_tag>/`) — zero `cc` / `Python.h` needed!
+        prebuilt = _find_prebuilt_artifacts(fn_name, bundle_src, key_backend, mod_key, ext_suffix)
+        if prebuilt is not None:
+            pb_mod_key, pb_so, pb_cert, pb_pyvir, pb_smt2 = prebuilt
+            try:
+                loaded = _load_and_verify_so(
+                    pb_mod_key,
+                    fn_name,
+                    single_src,
+                    pb_so,
+                    pb_cert,
+                    pb_pyvir,
+                    pb_smt2,
+                    cache_hit=True,
+                    prebuilt_hit=True,
+                )
+                return _finalize(loaded)
+            except (VerificationError, OSError):
+                pass
+
+        # 2. Fast zero-TCB cache hit: replay cert via in-process `libnytro_checker` and load `.abi3.so`!
+        if (
+            os.path.exists(so_path)
+            and os.path.exists(so_sha_path)
+            and os.path.exists(cert_path)
+            and os.path.exists(pyvir_path)
+        ):
             try:
                 loaded = _load_and_verify_so(
                     mod_key,
@@ -847,131 +1271,147 @@ def verified(
                     smt2_path,
                     cache_hit=True,
                 )
-                if inferred_preds:
-                    _REGISTRY[loaded]["inferred_contracts"] = list(inferred_preds)
-                if bwd_name is not None:
-                    _REGISTRY[loaded]["backward"] = getattr(_REGISTRY[loaded]["mod"], bwd_name)
-                    _REGISTRY[loaded]["backward_source"] = bwd_src
-                return _wrap_struct_abi(target_fn, loaded)
-            except VerificationError:
+                return _finalize(loaded)
+            except (VerificationError, OSError):
                 pass
 
-        rt_lib = ""
-        if be_norm == "rust":
-            rt_lib = _runtime_lib_path()
-        else:
-            try:
-                rt_lib = _runtime_lib_path()
-            except FileNotFoundError:
-                rt_lib = ""
-
-        if audit:
-            mcp_bin = _bin_path("nytro-mcp")
-            req_args: Dict[str, Any] = {
-                "module_name": mod_key,
-                "source": bundle_src,
-                "out_dir": cdir,
-                "backend": be_norm,
-                "python_include": _python_include_dir(),
-            }
-            if rt_lib:
-                req_args["runtime_lib"] = rt_lib
-            req = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "tools/call",
-                "params": {
-                    "name": "nytro_build",
-                    "arguments": req_args,
-                },
-            }
-            mcp_env = dict(os.environ)
-            mcp_env["NYTRO_MCP_ALLOW_CUSTOM_TOOLCHAIN"] = "1"
-            mcp_env["NYTRO_PYTHON"] = sys.executable
-            if strict_fp:
-                mcp_env["NYTRO_STRICT_FP"] = "1"
-            proc = subprocess.run(
-                [mcp_bin],
-                input=json.dumps(req) + "\n",
-                capture_output=True,
-                text=True,
-                env=mcp_env,
-            )
-            if proc.returncode != 0 or not proc.stdout.strip():
-                raise VerificationError(f"nytro-mcp failed: {proc.stderr.strip()}")
-            resp = json.loads(proc.stdout.strip())["result"]
-            payload = json.loads(resp["content"][0]["text"])
-            if resp["isError"]:
-                findings = payload.get("findings") or []
-                first = findings[0] if findings else {}
-                ve = payload.get("verify_error") or {}
-                raise VerificationError(
-                    first.get("message") or ve.get("message") or payload.get("message") or str(payload),
-                    code=first.get("code") or ve.get("code") or payload.get("status", "VERIFY_FAIL"),
-                    line=ve.get("line") or payload.get("line"),
-                    col=ve.get("col") or payload.get("col"),
-                    counterexample=ve.get("counterexample") or payload.get("counterexample"),
-                    z3_model=ve.get("z3_model") or payload.get("z3_model"),
-                    suggestion=ve.get("suggestion") or payload.get("suggestion"),
-                    caret_diagnostic=payload.get("caret_diagnostic"),
-                    raw_json=payload,
-                )
-        else:
-            py_tmp = os.path.join(cdir, f"{mod_key}.py")
-            with open(py_tmp, "w", encoding="utf-8") as f:
-                f.write(bundle_src)
-            cli = _bin_path("nytro")
-            cmd = [cli, "build", py_tmp, "--out-dir", cdir, "--backend", be_norm]
-            if strict_fp:
-                cmd.append("--strict-fp")
-            if rt_lib:
-                cmd.extend(["--runtime-lib", rt_lib])
-            py_inc = _python_include_dir()
-            if py_inc:
-                cmd.extend(["--python-include", py_inc])
-            cli_env = dict(os.environ)
-            cli_env["NYTRO_PYTHON"] = sys.executable
-            res = subprocess.run(cmd, capture_output=True, text=True, env=cli_env)
-            if res.returncode != 0:
-                err_txt = res.stderr.strip()
-                parsed = None
-                for ln in reversed(err_txt.splitlines()):
-                    if ln.startswith("{") and ln.endswith("}"):
-                        try:
-                            parsed = json.loads(ln)
-                            break
-                        except json.JSONDecodeError:
-                            pass
-                if parsed:
-                    raise VerificationError(
-                        parsed.get("message", err_txt),
-                        code=parsed.get("code", "VERIFY_FAIL"),
-                        line=parsed.get("line"),
-                        col=parsed.get("col"),
-                        counterexample=parsed.get("counterexample"),
-                        z3_model=parsed.get("z3_model"),
-                        suggestion=parsed.get("suggestion"),
-                        caret_diagnostic=err_txt,
-                        raw_json=parsed,
+        # 3. Cross-process lock-safe JIT compile (`{mod_key}.lock`) + double-checked cache lookup!
+        lock_path = os.path.join(cdir, f"{mod_key}.lock")
+        with _cache_file_lock(lock_path):
+            if (
+                os.path.exists(so_path)
+                and os.path.exists(so_sha_path)
+                and os.path.exists(cert_path)
+                and os.path.exists(pyvir_path)
+            ):
+                try:
+                    loaded = _load_and_verify_so(
+                        mod_key,
+                        fn_name,
+                        single_src,
+                        so_path,
+                        cert_path,
+                        pyvir_path,
+                        smt2_path,
+                        cache_hit=True,
                     )
-                raise VerificationError(err_txt)
+                    return _finalize(loaded)
+                except (VerificationError, OSError):
+                    pass
 
-        loaded = _load_and_verify_so(
-            mod_key,
-            fn_name,
-            single_src,
-            so_path,
-            cert_path,
-            pyvir_path,
-            smt2_path,
-            cache_hit=False,
-        )
-        if inferred_preds:
-            _REGISTRY[loaded]["inferred_contracts"] = list(inferred_preds)
-        if bwd_name is not None:
-            _REGISTRY[loaded]["backward"] = getattr(_REGISTRY[loaded]["mod"], bwd_name)
-            _REGISTRY[loaded]["backward_source"] = bwd_src
-        return _wrap_struct_abi(target_fn, loaded)
+            rt_lib = ""
+            if be_norm == "rust":
+                rt_lib = _runtime_lib_path()
+            else:
+                try:
+                    rt_lib = _runtime_lib_path()
+                except FileNotFoundError:
+                    rt_lib = ""
+
+            if audit:
+                mcp_bin = _bin_path("nytro-mcp")
+                req_args: Dict[str, Any] = {
+                    "module_name": mod_key,
+                    "source": bundle_src,
+                    "out_dir": cdir,
+                    "backend": be_norm,
+                    "python_include": _python_include_dir(),
+                }
+                if rt_lib:
+                    req_args["runtime_lib"] = rt_lib
+                req = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "nytro_build",
+                        "arguments": req_args,
+                    },
+                }
+                mcp_env = dict(os.environ)
+                mcp_env["NYTRO_MCP_ALLOW_CUSTOM_TOOLCHAIN"] = "1"
+                mcp_env["NYTRO_PYTHON"] = sys.executable
+                if strict_fp:
+                    mcp_env["NYTRO_STRICT_FP"] = "1"
+                proc = subprocess.run(
+                    [mcp_bin],
+                    input=json.dumps(req) + "\n",
+                    capture_output=True,
+                    text=True,
+                    env=mcp_env,
+                )
+                if proc.returncode != 0 or not proc.stdout.strip():
+                    raise VerificationError(f"nytro-mcp failed: {proc.stderr.strip()}")
+                resp = json.loads(proc.stdout.strip())["result"]
+                payload = json.loads(resp["content"][0]["text"])
+                if resp["isError"]:
+                    findings = payload.get("findings") or []
+                    first = findings[0] if findings else {}
+                    ve = payload.get("verify_error") or {}
+                    raise VerificationError(
+                        first.get("message") or ve.get("message") or payload.get("message") or str(payload),
+                        code=first.get("code") or ve.get("code") or payload.get("status", "VERIFY_FAIL"),
+                        line=ve.get("line") or payload.get("line"),
+                        col=ve.get("col") or payload.get("col"),
+                        counterexample=ve.get("counterexample") or payload.get("counterexample"),
+                        z3_model=ve.get("z3_model") or payload.get("z3_model"),
+                        suggestion=ve.get("suggestion") or payload.get("suggestion"),
+                        caret_diagnostic=payload.get("caret_diagnostic"),
+                        raw_json=payload,
+                    )
+            else:
+                py_tmp = os.path.join(cdir, f"{mod_key}.py")
+                py_stage = f"{py_tmp}.tmp.{os.getpid()}.{threading.get_ident()}"
+                with open(py_stage, "w", encoding="utf-8") as f:
+                    f.write(bundle_src)
+                os.replace(py_stage, py_tmp)
+                cli = _bin_path("nytro")
+                cmd = [cli, "build", py_tmp, "--out-dir", cdir, "--backend", be_norm]
+                if strict_fp:
+                    cmd.append("--strict-fp")
+                if rt_lib:
+                    cmd.extend(["--runtime-lib", rt_lib])
+                py_inc = _python_include_dir()
+                if py_inc:
+                    cmd.extend(["--python-include", py_inc])
+                cli_env = dict(os.environ)
+                cli_env["NYTRO_PYTHON"] = sys.executable
+                res = subprocess.run(cmd, capture_output=True, text=True, env=cli_env)
+                if res.returncode != 0:
+                    err_txt = res.stderr.strip()
+                    parsed = None
+                    for ln in reversed(err_txt.splitlines()):
+                        if ln.startswith("{") and ln.endswith("}"):
+                            try:
+                                parsed = json.loads(ln)
+                                break
+                            except json.JSONDecodeError:
+                                pass
+                    if parsed:
+                        raise VerificationError(
+                            parsed.get("message", err_txt),
+                            code=parsed.get("code", "VERIFY_FAIL"),
+                            line=parsed.get("line"),
+                            col=parsed.get("col"),
+                            counterexample=parsed.get("counterexample"),
+                            z3_model=parsed.get("z3_model"),
+                            suggestion=parsed.get("suggestion"),
+                            caret_diagnostic=err_txt,
+                            raw_json=parsed,
+                        )
+                    raise VerificationError(err_txt)
+
+            loaded = _load_and_verify_so(
+                mod_key,
+                fn_name,
+                single_src,
+                so_path,
+                cert_path,
+                pyvir_path,
+                smt2_path,
+                cache_hit=False,
+            )
+            return _finalize(loaded)
 
     if fn is not None:
         return decorator(fn)
@@ -993,15 +1433,14 @@ def backward(fn: Any) -> Any:
 
 
 def verify_certificate(fn: Any) -> str:
-    """Re-run standalone zero-compiler-trust `nytro-check` on a `@verified` function."""
+    """Re-run independent zero-compiler-trust certificate verification on a `@verified` function."""
     m = manifest(fn)
-    chk = subprocess.run(
-        [_bin_path("nytro-check"), m["cert_path"], "--pyvir", m["pyvir_path"]],
-        capture_output=True,
-        text=True,
-        check=True,
+    return _verify_cert_before_load(
+        m["cert_path"],
+        m["pyvir_path"],
+        m.get("smt2_path"),
+        fn_name=m.get("function", ""),
     )
-    return chk.stdout.strip()
 
 
 def read_certificate(fn: Any) -> str:

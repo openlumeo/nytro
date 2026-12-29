@@ -14,6 +14,10 @@
  * linkage directly inside a single-TU `.abi3.so` extension (zero `.a` file needed!).
  */
 
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -27,14 +31,23 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #else
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
+#endif
+
+#if defined(__GNUC__) || defined(__clang__)
+#define PYR_UNUSED __attribute__((unused))
+#else
+#define PYR_UNUSED
 #endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -43,44 +56,44 @@ typedef volatile char pyr_atomic_u8_t;
 typedef volatile long pyr_atomic_i32_t;
 typedef volatile long long pyr_atomic_i64_t;
 typedef volatile long long pyr_atomic_u64_t;
-static inline void pyr_atomic_init_i64(pyr_atomic_i64_t *p, int64_t v) { *p = (long long)v; }
-static inline void pyr_atomic_init_i32(pyr_atomic_i32_t *p, int v) { *p = (long)v; }
-static inline uint64_t pyr_atomic_load_u64_acq(pyr_atomic_u64_t *p) {
+static inline PYR_UNUSED void pyr_atomic_init_i64(pyr_atomic_i64_t *p, int64_t v) { *p = (long long)v; }
+static inline PYR_UNUSED void pyr_atomic_init_i32(pyr_atomic_i32_t *p, int v) { *p = (long)v; }
+static inline PYR_UNUSED uint64_t pyr_atomic_load_u64_acq(pyr_atomic_u64_t *p) {
     return (uint64_t)InterlockedOr64(p, 0);
 }
-static inline void pyr_atomic_store_u64_rel(pyr_atomic_u64_t *p, uint64_t v) {
+static inline PYR_UNUSED void pyr_atomic_store_u64_rel(pyr_atomic_u64_t *p, uint64_t v) {
     InterlockedExchange64(p, (long long)v);
 }
-static inline int pyr_atomic_cas_u8_acq(pyr_atomic_u8_t *p, uint8_t *expected, uint8_t desired) {
+static inline PYR_UNUSED int pyr_atomic_cas_u8_acq(pyr_atomic_u8_t *p, uint8_t *expected, uint8_t desired) {
     char prev = _InterlockedCompareExchange8(p, (char)desired, (char)(*expected));
     if ((uint8_t)prev == *expected) return 1;
     *expected = (uint8_t)prev;
     return 0;
 }
-static inline void pyr_atomic_store_u8_rel(pyr_atomic_u8_t *p, uint8_t v) {
+static inline PYR_UNUSED void pyr_atomic_store_u8_rel(pyr_atomic_u8_t *p, uint8_t v) {
     _InterlockedExchange8(p, (char)v);
 }
-static inline int64_t pyr_atomic_fetch_add_i64_rlx(pyr_atomic_i64_t *p, int64_t v) {
+static inline PYR_UNUSED int64_t pyr_atomic_fetch_add_i64_rlx(pyr_atomic_i64_t *p, int64_t v) {
     return (int64_t)InterlockedExchangeAdd64(p, (long long)v);
 }
-static inline void pyr_atomic_store_i64_rel(pyr_atomic_i64_t *p, int64_t v) {
+static inline PYR_UNUSED void pyr_atomic_store_i64_rel(pyr_atomic_i64_t *p, int64_t v) {
     InterlockedExchange64(p, (long long)v);
 }
-static inline int pyr_atomic_load_i32_acq(pyr_atomic_i32_t *p) {
+static inline PYR_UNUSED int pyr_atomic_load_i32_acq(pyr_atomic_i32_t *p) {
     return (int)InterlockedOr(p, 0);
 }
-static inline void pyr_atomic_store_i32_rel(pyr_atomic_i32_t *p, int v) {
+static inline PYR_UNUSED void pyr_atomic_store_i32_rel(pyr_atomic_i32_t *p, int v) {
     InterlockedExchange(p, (long)v);
 }
-static inline int pyr_atomic_fetch_add_i32_rel(pyr_atomic_i32_t *p, int v) {
+static inline PYR_UNUSED int pyr_atomic_fetch_add_i32_rel(pyr_atomic_i32_t *p, int v) {
     return (int)InterlockedExchangeAdd(p, (long)v);
 }
-static inline int pyr_atomic_fetch_sub_i32_acq_rel(pyr_atomic_i32_t *p, int v) {
+static inline PYR_UNUSED int pyr_atomic_fetch_sub_i32_acq_rel(pyr_atomic_i32_t *p, int v) {
     return (int)InterlockedExchangeAdd(p, -(long)v);
 }
-static inline void pyr_atomic_init_u64(pyr_atomic_u64_t *p, uint64_t v) { *p = (long long)v; }
-static inline void pyr_atomic_fence_seq_cst(void) { MemoryBarrier(); }
-static inline unsigned pyr_ctz64(uint64_t mask) {
+static inline PYR_UNUSED void pyr_atomic_init_u64(pyr_atomic_u64_t *p, uint64_t v) { *p = (long long)v; }
+static inline PYR_UNUSED void pyr_atomic_fence_seq_cst(void) { MemoryBarrier(); }
+static inline PYR_UNUSED unsigned pyr_ctz64(uint64_t mask) {
     unsigned long idx = 0;
     _BitScanForward64(&idx, mask);
     return (unsigned)idx;
@@ -91,44 +104,44 @@ typedef atomic_uint_fast8_t pyr_atomic_u8_t;
 typedef atomic_int pyr_atomic_i32_t;
 typedef atomic_int_least64_t pyr_atomic_i64_t;
 typedef atomic_uint_least64_t pyr_atomic_u64_t;
-static inline void pyr_atomic_init_i64(pyr_atomic_i64_t *p, int64_t v) { atomic_init(p, v); }
-static inline void pyr_atomic_init_i32(pyr_atomic_i32_t *p, int v) { atomic_init(p, v); }
-static inline uint64_t pyr_atomic_load_u64_acq(pyr_atomic_u64_t *p) {
+static inline PYR_UNUSED void pyr_atomic_init_i64(pyr_atomic_i64_t *p, int64_t v) { atomic_init(p, v); }
+static inline PYR_UNUSED void pyr_atomic_init_i32(pyr_atomic_i32_t *p, int v) { atomic_init(p, v); }
+static inline PYR_UNUSED uint64_t pyr_atomic_load_u64_acq(pyr_atomic_u64_t *p) {
     return (uint64_t)atomic_load_explicit(p, memory_order_acquire);
 }
-static inline void pyr_atomic_store_u64_rel(pyr_atomic_u64_t *p, uint64_t v) {
+static inline PYR_UNUSED void pyr_atomic_store_u64_rel(pyr_atomic_u64_t *p, uint64_t v) {
     atomic_store_explicit(p, (uint_least64_t)v, memory_order_release);
 }
-static inline int pyr_atomic_cas_u8_acq(pyr_atomic_u8_t *p, uint8_t *expected, uint8_t desired) {
+static inline PYR_UNUSED int pyr_atomic_cas_u8_acq(pyr_atomic_u8_t *p, uint8_t *expected, uint8_t desired) {
     uint_fast8_t exp = (uint_fast8_t)(*expected);
     int ok = atomic_compare_exchange_weak_explicit(p, &exp, (uint_fast8_t)desired, memory_order_acquire, memory_order_relaxed);
     *expected = (uint8_t)exp;
     return ok;
 }
-static inline void pyr_atomic_store_u8_rel(pyr_atomic_u8_t *p, uint8_t v) {
+static inline PYR_UNUSED void pyr_atomic_store_u8_rel(pyr_atomic_u8_t *p, uint8_t v) {
     atomic_store_explicit(p, (uint_fast8_t)v, memory_order_release);
 }
-static inline int64_t pyr_atomic_fetch_add_i64_rlx(pyr_atomic_i64_t *p, int64_t v) {
+static inline PYR_UNUSED int64_t pyr_atomic_fetch_add_i64_rlx(pyr_atomic_i64_t *p, int64_t v) {
     return (int64_t)atomic_fetch_add_explicit(p, v, memory_order_relaxed);
 }
-static inline void pyr_atomic_store_i64_rel(pyr_atomic_i64_t *p, int64_t v) {
+static inline PYR_UNUSED void pyr_atomic_store_i64_rel(pyr_atomic_i64_t *p, int64_t v) {
     atomic_store_explicit(p, v, memory_order_release);
 }
-static inline int pyr_atomic_load_i32_acq(pyr_atomic_i32_t *p) {
+static inline PYR_UNUSED int pyr_atomic_load_i32_acq(pyr_atomic_i32_t *p) {
     return atomic_load_explicit(p, memory_order_acquire);
 }
-static inline void pyr_atomic_store_i32_rel(pyr_atomic_i32_t *p, int v) {
+static inline PYR_UNUSED void pyr_atomic_store_i32_rel(pyr_atomic_i32_t *p, int v) {
     atomic_store_explicit(p, v, memory_order_release);
 }
-static inline int pyr_atomic_fetch_add_i32_rel(pyr_atomic_i32_t *p, int v) {
+static inline PYR_UNUSED int pyr_atomic_fetch_add_i32_rel(pyr_atomic_i32_t *p, int v) {
     return atomic_fetch_add_explicit(p, v, memory_order_release);
 }
-static inline int pyr_atomic_fetch_sub_i32_acq_rel(pyr_atomic_i32_t *p, int v) {
+static inline PYR_UNUSED int pyr_atomic_fetch_sub_i32_acq_rel(pyr_atomic_i32_t *p, int v) {
     return atomic_fetch_sub_explicit(p, v, memory_order_acq_rel);
 }
-static inline void pyr_atomic_init_u64(pyr_atomic_u64_t *p, uint64_t v) { atomic_init(p, (uint_least64_t)v); }
-static inline void pyr_atomic_fence_seq_cst(void) { atomic_thread_fence(memory_order_seq_cst); }
-static inline unsigned pyr_ctz64(uint64_t mask) {
+static inline PYR_UNUSED void pyr_atomic_init_u64(pyr_atomic_u64_t *p, uint64_t v) { atomic_init(p, (uint_least64_t)v); }
+static inline PYR_UNUSED void pyr_atomic_fence_seq_cst(void) { atomic_thread_fence(memory_order_seq_cst); }
+static inline PYR_UNUSED unsigned pyr_ctz64(uint64_t mask) {
     return (unsigned)__builtin_ctzll(mask);
 }
 #endif
@@ -140,7 +153,7 @@ static inline int pyr_add_overflow_uintptr(uintptr_t a, uintptr_t b, uintptr_t *
 }
 
 #ifdef NYTRO_EMBEDDED_RUNTIME
-#define PYR_RT_API static
+#define PYR_RT_API static PYR_UNUSED
 #ifdef NYTRO_NATIVE_NO_PYTHON
 typedef ptrdiff_t pyr_ssize_t;
 #else
@@ -153,6 +166,51 @@ typedef ptrdiff_t pyr_ssize_t;
 #include <sys/types.h>
 #define PYR_RT_API
 typedef ssize_t pyr_ssize_t;
+#endif
+
+typedef void (*PyrParFn)(int64_t chunk_start, int64_t chunk_end, void *ctx);
+
+/* Process-wide shared runtime dispatch table (`PyrSharedRuntimeV1`).
+ * Loaded once via `RTLD_GLOBAL` on `import nytro` so every `.abi3.so` shares a single
+ * Active Borrow Registry (`pyr_registry`) and single `prange` worker pool (`pyr_pool`). */
+typedef struct {
+    uint32_t version;
+    uint32_t size;
+    int32_t (*borrow_acquire)(uintptr_t ptr, size_t byte_len, uint8_t is_mut);
+    void (*borrow_release)(uintptr_t ptr, size_t byte_len, uint8_t is_mut);
+    void (*parallel_for)(int64_t start, int64_t end, int64_t step, int64_t align, PyrParFn fn, void *ctx);
+    void (*pool_warmup)(void);
+} PyrSharedRuntimeV1;
+
+#if !defined(_WIN32) && !defined(NYTRO_BUILD_SHARED_RUNTIME) && !defined(NYTRO_HARD_REALTIME) && !defined(NYTRO_NATIVE_NO_PYTHON)
+#define PYR_USE_SHARED_RUNTIME_BRIDGE 1
+static pyr_atomic_u64_t pyr_shared_rt_ptr; /* 0 = unprobed, 1 = standalone, else const PyrSharedRuntimeV1* */
+
+static inline const PyrSharedRuntimeV1 *pyr_get_shared_runtime_cached(void) {
+    uint64_t v = pyr_atomic_load_u64_acq(&pyr_shared_rt_ptr);
+    if (v == UINT64_C(0)) {
+        const PyrSharedRuntimeV1 *rt = NULL;
+#ifdef RTLD_DEFAULT
+        typedef const PyrSharedRuntimeV1 *(*PyrGetSharedRtFn)(void);
+        void *sym = dlsym(RTLD_DEFAULT, "nytro_get_shared_runtime_v1");
+        if (sym != NULL) {
+            PyrGetSharedRtFn fn = NULL;
+            memcpy(&fn, &sym, sizeof(fn));
+            const PyrSharedRuntimeV1 *cand = fn();
+            if (cand != NULL && cand->version == 1u && cand->size >= (uint32_t)sizeof(PyrSharedRuntimeV1)) {
+                rt = cand;
+            }
+        }
+#endif
+        uint64_t store_val = rt != NULL ? (uint64_t)(uintptr_t)rt : UINT64_C(1);
+        pyr_atomic_store_u64_rel(&pyr_shared_rt_ptr, store_val);
+        return rt;
+    }
+    if (v == UINT64_C(1)) return NULL;
+    return (const PyrSharedRuntimeV1 *)(uintptr_t)v;
+}
+#else
+#define PYR_USE_SHARED_RUNTIME_BRIDGE 0
 #endif
 
 #define PYR_NUM_SHARDS 64u
@@ -188,6 +246,12 @@ typedef struct {
 static PyrShard pyr_registry[PYR_NUM_SHARDS];
 
 static inline void pyr_cpu_relax(void) {
+#if defined(__GNUC__) || defined(__clang__)
+#define PYR_UNUSED __attribute__((unused))
+#else
+#define PYR_UNUSED
+#endif
+
 #if defined(_MSC_VER) && !defined(__clang__)
 #  if defined(_M_X64) || defined(_M_IX86)
     _mm_pause();
@@ -337,7 +401,7 @@ static inline uint64_t pyr_touched_shard_mask(uintptr_t lo, uintptr_t hi) {
     return mask;
 }
 
-PYR_RT_API int32_t nytro_borrow_acquire(uintptr_t ptr, size_t byte_len, uint8_t is_mut) {
+static int32_t pyr_local_borrow_acquire(uintptr_t ptr, size_t byte_len, uint8_t is_mut) {
     if (byte_len == 0) return 0;
     uintptr_t hi = 0;
     if (pyr_add_overflow_uintptr(ptr, (uintptr_t)byte_len, &hi)) return -1;
@@ -408,7 +472,7 @@ PYR_RT_API int32_t nytro_borrow_acquire(uintptr_t ptr, size_t byte_len, uint8_t 
     return ok ? 0 : -1;
 }
 
-PYR_RT_API void nytro_borrow_release(uintptr_t ptr, size_t byte_len, uint8_t is_mut) {
+static void pyr_local_borrow_release(uintptr_t ptr, size_t byte_len, uint8_t is_mut) {
     if (byte_len == 0) return;
     uintptr_t hi = 0;
     if (pyr_add_overflow_uintptr(ptr, (uintptr_t)byte_len, &hi)) return;
@@ -432,6 +496,27 @@ PYR_RT_API void nytro_borrow_release(uintptr_t ptr, size_t byte_len, uint8_t is_
         pyr_shard_unlock(s);
         m &= m - 1u;
     }
+}
+
+PYR_RT_API int32_t nytro_borrow_acquire(uintptr_t ptr, size_t byte_len, uint8_t is_mut) {
+#if PYR_USE_SHARED_RUNTIME_BRIDGE
+    const PyrSharedRuntimeV1 *srt = pyr_get_shared_runtime_cached();
+    if (srt != NULL && srt->borrow_acquire != NULL) {
+        return srt->borrow_acquire(ptr, byte_len, is_mut);
+    }
+#endif
+    return pyr_local_borrow_acquire(ptr, byte_len, is_mut);
+}
+
+PYR_RT_API void nytro_borrow_release(uintptr_t ptr, size_t byte_len, uint8_t is_mut) {
+#if PYR_USE_SHARED_RUNTIME_BRIDGE
+    const PyrSharedRuntimeV1 *srt = pyr_get_shared_runtime_cached();
+    if (srt != NULL && srt->borrow_release != NULL) {
+        srt->borrow_release(ptr, byte_len, is_mut);
+        return;
+    }
+#endif
+    pyr_local_borrow_release(ptr, byte_len, is_mut);
 }
 
 #if !defined(__SIZEOF_INT128__)
@@ -634,8 +719,6 @@ PYR_RT_API int32_t nytro_strided_guard(
 
 /* --- Zero-Dependency Persistent POSIX `pthread` Work-Stealing Pool for Verified `prange` --- */
 
-typedef void (*PyrParFn)(int64_t chunk_start, int64_t chunk_end, void *ctx);
-
 #ifndef NYTRO_HARD_REALTIME
 #define PYR_MAX_THREADS 32
 #define PYR_MIN_UNITS_PER_THREAD 4
@@ -670,6 +753,7 @@ typedef struct {
     SRWLOCK dispatch_mu;
     SRWLOCK done_mu;
     CONDITION_VARIABLE cv_done;
+    int initialized;
     int n_threads;
     uint64_t dispatch_gen;
     PYR_ALIGN64 pyr_atomic_i32_t caller_sleeping;
@@ -759,6 +843,7 @@ static BOOL CALLBACK pyr_pool_init_win(PINIT_ONCE once, PVOID param, PVOID *ctx)
             break;
         }
     }
+    pyr_pool.initialized = 1;
     return TRUE;
 }
 #else
@@ -766,6 +851,7 @@ typedef struct {
     pthread_mutex_t dispatch_mu;
     pthread_mutex_t done_mu;
     pthread_cond_t cv_done;
+    int initialized;
     int n_threads;
     uint64_t dispatch_gen;
     PYR_ALIGN64 pyr_atomic_i32_t caller_sleeping;
@@ -776,6 +862,7 @@ typedef struct {
 
 static PyrThreadPool pyr_pool;
 static pthread_once_t pyr_pool_once = PTHREAD_ONCE_INIT;
+static int pyr_atfork_registered = 0;
 #endif
 
 static inline void pyr_run_stealing_loop(const PyrParJob *job) {
@@ -840,7 +927,37 @@ static void *pyr_worker_main(void *arg) {
     return NULL;
 }
 
-static void pyr_pool_init(void) {
+static void pyr_pool_reset_after_fork(void) {
+    /* In a forked child process, all parent worker pthreads no longer exist.
+     * Reset `pyr_pool_once`, pool state, mutexes, condvars, and shard spinlocks
+     * so the first `prange` in the child cleanly spawns fresh worker threads. */
+    static const pthread_once_t once_init = PTHREAD_ONCE_INIT;
+    pyr_pool_once = once_init;
+    pyr_pool.initialized = 0;
+    pyr_pool.n_threads = 0;
+    pyr_pool.dispatch_gen = 0;
+    pyr_atomic_init_i32(&pyr_pool.caller_sleeping, 0);
+    pyr_atomic_init_i64(&pyr_pool.next_unit, 0);
+    pthread_mutex_init(&pyr_pool.dispatch_mu, NULL);
+    pthread_mutex_init(&pyr_pool.done_mu, NULL);
+    pthread_cond_init(&pyr_pool.cv_done, NULL);
+    for (int t = 0; t < PYR_MAX_THREADS; t++) {
+        pyr_atomic_init_u64(&pyr_pool.workers[t].start_gen, 0);
+        pyr_atomic_init_u64(&pyr_pool.workers[t].done_gen, 0);
+        pyr_atomic_init_i32(&pyr_pool.workers[t].sleeping, 0);
+        pthread_mutex_init(&pyr_pool.workers[t].mu, NULL);
+        pthread_cond_init(&pyr_pool.workers[t].cv_start, NULL);
+    }
+    for (unsigned s = 0; s < PYR_NUM_SHARDS; s++) {
+        pyr_atomic_store_u8_rel(&pyr_registry[s].lock, 0);
+    }
+}
+
+static void pyr_pool_init_once(void) {
+    if (!pyr_atfork_registered) {
+        pyr_atfork_registered = 1;
+        pthread_atfork(NULL, NULL, pyr_pool_reset_after_fork);
+    }
     pthread_mutex_init(&pyr_pool.dispatch_mu, NULL);
     pthread_mutex_init(&pyr_pool.done_mu, NULL);
     pthread_cond_init(&pyr_pool.cv_done, NULL);
@@ -876,14 +993,15 @@ static void pyr_pool_init(void) {
             break;
         }
     }
+    pyr_pool.initialized = 1;
 }
 #endif
 #endif /* !NYTRO_HARD_REALTIME */
 
 #ifdef NYTRO_HARD_REALTIME
-PYR_RT_API void nytro_runtime_pool_warmup(void) {}
+static PYR_UNUSED void pyr_local_pool_warmup(void) {}
 
-PYR_RT_API void nytro_parallel_for(
+static PYR_UNUSED void pyr_local_parallel_for(
     int64_t start,
     int64_t end,
     int64_t step,
@@ -896,12 +1014,27 @@ PYR_RT_API void nytro_parallel_for(
     /* Hard real-time mode: deterministic zero-jitter inline execution on caller's pinned core (0 thread spawns!) */
     fn(start, end, ctx);
 }
-#else
+
 PYR_RT_API void nytro_runtime_pool_warmup(void) {
+    pyr_local_pool_warmup();
+}
+
+PYR_RT_API void nytro_parallel_for(
+    int64_t start,
+    int64_t end,
+    int64_t step,
+    int64_t align,
+    PyrParFn fn,
+    void *ctx
+) {
+    pyr_local_parallel_for(start, end, step, align, fn, ctx);
+}
+#else
+static PYR_UNUSED void pyr_local_pool_warmup(void) {
 #ifdef _WIN32
     InitOnceExecuteOnce(&pyr_pool_once, pyr_pool_init_win, NULL, NULL);
 #else
-    pthread_once(&pyr_pool_once, pyr_pool_init);
+    pthread_once(&pyr_pool_once, pyr_pool_init_once);
 #endif
 }
 
@@ -914,7 +1047,7 @@ static inline int pyr_all_done(int active, uint64_t gen) {
     return 1;
 }
 
-PYR_RT_API void nytro_parallel_for(
+static PYR_UNUSED void pyr_local_parallel_for(
     int64_t start,
     int64_t end,
     int64_t step,
@@ -930,7 +1063,7 @@ PYR_RT_API void nytro_parallel_for(
         return;
     }
 
-    nytro_runtime_pool_warmup();
+    pyr_local_pool_warmup();
     int nt = pyr_pool.n_threads;
     int64_t total_units = (total_iters + align - 1) / align;
     if (nt <= 1 || total_units <= 1) {
@@ -1034,4 +1167,53 @@ PYR_RT_API void nytro_parallel_for(
     pthread_mutex_unlock(&pyr_pool.dispatch_mu);
 #endif
 }
+
+PYR_RT_API void nytro_runtime_pool_warmup(void) {
+#if PYR_USE_SHARED_RUNTIME_BRIDGE
+    const PyrSharedRuntimeV1 *srt = pyr_get_shared_runtime_cached();
+    if (srt != NULL && srt->pool_warmup != NULL) {
+        srt->pool_warmup();
+        return;
+    }
+#endif
+    pyr_local_pool_warmup();
+}
+
+PYR_RT_API void nytro_parallel_for(
+    int64_t start,
+    int64_t end,
+    int64_t step,
+    int64_t align,
+    PyrParFn fn,
+    void *ctx
+) {
+#if PYR_USE_SHARED_RUNTIME_BRIDGE
+    const PyrSharedRuntimeV1 *srt = pyr_get_shared_runtime_cached();
+    if (srt != NULL && srt->parallel_for != NULL) {
+        srt->parallel_for(start, end, step, align, fn, ctx);
+        return;
+    }
+#endif
+    pyr_local_parallel_for(start, end, step, align, fn, ctx);
+}
 #endif /* NYTRO_HARD_REALTIME */
+
+#ifdef NYTRO_BUILD_SHARED_RUNTIME
+static const PyrSharedRuntimeV1 pyr_shared_runtime_v1_table = {
+    1u,
+    (uint32_t)sizeof(PyrSharedRuntimeV1),
+    pyr_local_borrow_acquire,
+    pyr_local_borrow_release,
+    pyr_local_parallel_for,
+    pyr_local_pool_warmup
+};
+
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+const PyrSharedRuntimeV1 *nytro_get_shared_runtime_v1(void) {
+    return &pyr_shared_runtime_v1_table;
+}
+#endif /* NYTRO_BUILD_SHARED_RUNTIME */

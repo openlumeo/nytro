@@ -96,12 +96,137 @@ def build_tiny_c11_runtime_archive(work_dir: Path, *, portable: bool = False) ->
     return arc
 
 
+def build_tiny_c11_shared_runtime(work_dir: Path, *, portable: bool = False) -> Path | None:
+    """Compile pure-C11 process-wide shared runtime DSO (`libnytro_runtime.{dylib,so}`, ~50 KiB) on POSIX."""
+    if sys.platform == "win32":
+        return None
+    csrc = ROOT / "crates" / "nytro-runtime" / "csrc" / "nytro_runtime.c"
+    if not csrc.is_file():
+        raise FileNotFoundError(f"Missing C11 runtime source: {csrc}")
+    cc = os.environ.get("CC") or ("clang" if shutil.which("clang") else "cc")
+    is_macos = sys.platform == "darwin"
+    lib_name = "libnytro_runtime.dylib" if is_macos else "libnytro_runtime.so"
+    out_path = work_dir / lib_name
+    cmd = [cc, "-std=gnu11", "-O3", "-fPIC", "-shared", "-DNYTRO_BUILD_SHARED_RUNTIME"]
+    if not portable and os.environ.get("NYTRO_PORTABLE", "0") != "1":
+        pass  # Keep shared runtime DSO maximally portable across CPUs
+    if is_macos:
+        cmd.extend(["-install_name", "@rpath/libnytro_runtime.dylib"])
+    cmd.append(str(csrc))
+    if not is_macos:
+        cmd.extend(["-lpthread", "-ldl"])
+    cmd.extend(["-o", str(out_path)])
+    subprocess.run(cmd, check=True)
+    return out_path
+
+
+def _checker_lib_filename() -> str:
+    if sys.platform == "darwin":
+        return "libnytro_checker.dylib"
+    if sys.platform == "win32":
+        return "nytro_checker.dll"
+    return "libnytro_checker.so"
+
+
+def prebuild_stdlib_kernels(
+    work_dir: Path,
+    release_dir: Path,
+    *,
+    portable: bool = False,
+) -> Tuple[str, List[Tuple[str, bytes, int]]]:
+    """AOT-compile `nytro.stdlib` `@verified` kernels for bundling into `nytro/_prebuilt/<cache_tag>/`."""
+    pb_cache = work_dir / "stdlib_prebuilt_cache"
+    pb_cache.mkdir(parents=True, exist_ok=True)
+    ext_suffix = "pyd" if sys.platform == "win32" else "abi3.so"
+    bin_ext = ".exe" if sys.platform == "win32" else ""
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(ROOT / "python")
+    env["NYTRO_CACHE_DIR"] = str(pb_cache)
+    env["NYTRO_NYTRO_BIN"] = str(release_dir / f"nytro{bin_ext}")
+    env["NYTRO_NYTRO_CHECK_BIN"] = str(release_dir / f"nytro-check{bin_ext}")
+    env["NYTRO_NYTRO_MCP_BIN"] = str(release_dir / f"nytro-mcp{bin_ext}")
+    checker_lib = release_dir / _checker_lib_filename()
+    if checker_lib.is_file():
+        env["NYTRO_CHECKER_LIB"] = str(checker_lib)
+    if portable:
+        env["NYTRO_PORTABLE"] = "1"
+    else:
+        env.pop("NYTRO_PORTABLE", None)
+
+    driver = (
+        "import inspect, nytro\n"
+        "from nytro import stdlib\n"
+        "mods = [stdlib.ml, stdlib.finance, stdlib.codecs, stdlib.data, stdlib.stats, stdlib.audio]\n"
+        "built = 0\n"
+        "for m in mods:\n"
+        "    for name, obj in sorted(vars(m).items()):\n"
+        "        if not name.startswith('get_') or name == 'get_quant_module' or not callable(obj):\n"
+        "            continue\n"
+        "        try:\n"
+        "            sig = inspect.signature(obj)\n"
+        "            if len(sig.parameters) == 0:\n"
+        "                obj()\n"
+        "                built += 1\n"
+        "        except Exception as e:\n"
+        "            print(f'[prebuild-stdlib] WARN {m.__name__}.{name}: {e}', flush=True)\n"
+        "try:\n"
+        "    from nytro.stdlib import crypto as _crypto\n"
+        "    if hasattr(_crypto, '_load_kernels'):\n"
+        "        _crypto._load_kernels()\n"
+        "        built += 4\n"
+        "except Exception as e:\n"
+        "    print(f'[prebuild-stdlib] WARN crypto: {e}', flush=True)\n"
+        "print('PREBUILT_TAG=' + nytro._prebuilt_cache_tag())\n"
+        "print(f'PREBUILT_COUNT={built}')\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", driver],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Prebuild stdlib driver failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    cache_tag = ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("PREBUILT_TAG="):
+            cache_tag = line.split("=", 1)[1].strip()
+    if not cache_tag:
+        raise RuntimeError(f"Failed to determine prebuilt cache tag:\n{proc.stdout}\n{proc.stderr}")
+
+    artifacts: List[Tuple[str, bytes, int]] = []
+    so_pattern = f"*.{ext_suffix}"
+    for so_file in sorted(pb_cache.glob(so_pattern)):
+        stem = so_file.name[: -(len(ext_suffix) + 1)]
+        sha_file = pb_cache / f"{so_file.name}.sha256"
+        cert_file = pb_cache / f"{stem}.pyrcert"
+        pyvir_file = pb_cache / f"{stem}.pyvir"
+        smt2_file = pb_cache / f"{stem}.smt2"
+        if not (sha_file.is_file() and cert_file.is_file() and pyvir_file.is_file()):
+            continue
+        for fpath, mode in (
+            (so_file, 0o100755),
+            (sha_file, 0o100644),
+            (cert_file, 0o100644),
+            (pyvir_file, 0o100644),
+        ):
+            artifacts.append((f"nytro/_prebuilt/{cache_tag}/{fpath.name}", fpath.read_bytes(), mode))
+        if smt2_file.is_file():
+            artifacts.append((f"nytro/_prebuilt/{cache_tag}/{smt2_file.name}", smt2_file.read_bytes(), 0o100644))
+    return cache_tag, artifacts
+
+
 def build_wheel(
     out_dir: Path,
     skip_cargo: bool = False,
     plat_tag: str | None = None,
     manylinux: bool = False,
     portable: bool = False,
+    prebuild_stdlib: bool = False,
 ) -> Path:
     version = read_version()
     tag = plat_tag or detect_platform_tag(manylinux=manylinux)
@@ -206,9 +331,28 @@ def build_wheel(
         "nytro-serve = nytro.serve:main\n"
     ).encode("utf-8")
 
+    checker_lib_name = _checker_lib_filename()
+    checker_lib_path = release_dir / checker_lib_name
+    if not checker_lib_path.is_file():
+        raise FileNotFoundError(
+            f"Missing release artifact: {checker_lib_path}. Run without --skip-cargo or run `cargo build --release`."
+        )
+    checker_lib_bytes = checker_lib_path.read_bytes()
+
     with tempfile.TemporaryDirectory(prefix="nytro_rt_build_") as td:
-        rt_arc = build_tiny_c11_runtime_archive(Path(td), portable=portable)
+        td_path = Path(td)
+        rt_arc = build_tiny_c11_runtime_archive(td_path, portable=portable)
         rt_bytes = rt_arc.read_bytes()
+        shared_rt_path = build_tiny_c11_shared_runtime(td_path, portable=portable)
+        shared_rt_name = shared_rt_path.name if shared_rt_path is not None else None
+        shared_rt_bytes = shared_rt_path.read_bytes() if shared_rt_path is not None else None
+        prebuilt_tag = ""
+        prebuilt_artifacts: List[Tuple[str, bytes, int]] = []
+        if prebuild_stdlib:
+            print("[build-wheel] Prebuilding verified `nytro.stdlib` AOT kernels...")
+            prebuilt_tag, prebuilt_artifacts = prebuild_stdlib_kernels(
+                td_path, release_dir, portable=portable
+            )
 
     records: List[Tuple[str, str, str]] = []
     with zipfile.ZipFile(wheel_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -225,7 +369,13 @@ def build_wheel(
             data = (release_dir / bin_name).read_bytes()
             add_bytes(zf, records, f"nytro/_bin/{bin_name}", data, mode=mode)
 
+        add_bytes(zf, records, f"nytro/_bin/{checker_lib_name}", checker_lib_bytes, mode=0o100755)
         add_bytes(zf, records, "nytro/_bin/libnytro_runtime.a", rt_bytes, mode=0o100644)
+        if shared_rt_name is not None and shared_rt_bytes is not None:
+            add_bytes(zf, records, f"nytro/_bin/{shared_rt_name}", shared_rt_bytes, mode=0o100755)
+
+        for arcname, data, mode in prebuilt_artifacts:
+            add_bytes(zf, records, arcname, data, mode=mode)
 
         add_bytes(zf, records, f"{dist_info}/METADATA", metadata, mode=0o100644)
         add_bytes(zf, records, f"{dist_info}/WHEEL", wheel_meta, mode=0o100644)
@@ -252,10 +402,11 @@ def build_wheel(
     sums_path = out_dir / "SHA256SUMS.txt"
     sums_path.write_text(f"{wheel_sha256}  {wheel_name}\n", encoding="utf-8")
 
+    pb_summary = f", prebuilt={len(prebuilt_artifacts)} files ({prebuilt_tag})" if prebuilt_artifacts else ""
     print(
         f"[PASS] Built self-contained wheel: {wheel_path} "
         f"({len(wheel_bytes) / (1024 * 1024):.2f} MiB, {len(records) + 1} files, "
-        f"runtime={len(rt_bytes) / 1024:.1f} KiB)"
+        f"runtime={len(rt_bytes) / 1024:.1f} KiB, checker_ffi={len(checker_lib_bytes) / 1024:.1f} KiB{pb_summary})"
     )
     print(f"       SHA-256: {wheel_sha256}")
     print(f"       Manifest: {sums_path}")
@@ -269,6 +420,11 @@ def main() -> None:
     parser.add_argument("--plat-tag", type=str, default=None, help="Override PEP 427 platform tag")
     parser.add_argument("--manylinux", action="store_true", help="Use manylinux_2_28_* tag on Linux hosts")
     parser.add_argument("--portable", action="store_true", help="Enable NYTRO_PORTABLE=1 during Cargo/runtime build")
+    parser.add_argument(
+        "--prebuild-stdlib",
+        action="store_true",
+        help="AOT-precompile `nytro.stdlib` verified kernels into `nytro/_prebuilt/<cache_tag>/`",
+    )
     args = parser.parse_args()
     build_wheel(
         out_dir=args.out_dir,
@@ -276,6 +432,7 @@ def main() -> None:
         plat_tag=args.plat_tag,
         manylinux=args.manylinux,
         portable=args.portable,
+        prebuild_stdlib=args.prebuild_stdlib,
     )
 
 

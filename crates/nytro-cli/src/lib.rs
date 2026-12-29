@@ -396,7 +396,11 @@ pub fn compile_python_file_with_options(
     let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
     let smt2_path = out_dir.join(format!("{module_name}.smt2"));
     let so_path = out_dir.join(format!("{module_name}.{ext_suffix}"));
-    let so_tmp = out_dir.join(format!("{module_name}.{ext_suffix}.tmp.{}", std::process::id()));
+    let so_tmp = out_dir.join(format!(
+        "{module_name}.{ext_suffix}.tmp.{}.{}",
+        std::process::id(),
+        cas::current_tid()
+    ));
 
     // Check zero-TCB content-addressed binary cache (replays proof cert & checks SHA-256)
     if let Some(ref key) = bin_cache_key {
@@ -409,15 +413,17 @@ pub fn compile_python_file_with_options(
             }
             fs::create_dir_all(out_dir)
                 .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
-            fs::write(&pyvir_path, &pyvir_text).map_err(|e| e.to_string())?;
-            fs::write(&cert_path, &hit.cert_text).map_err(|e| e.to_string())?;
-            fs::write(&smt2_path, &hit.smt2_text).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&pyvir_path, pyvir_text.as_bytes())
+                .map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&cert_path, hit.cert_text.as_bytes())
+                .map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&smt2_path, hit.smt2_text.as_bytes())
+                .map_err(|e| e.to_string())?;
             let lean_path = out_dir.join(format!("{module_name}.lean"));
             let lean_text =
                 codegen_lean4::emit_lean4_theorems(&module, &pyvir_sha256, &hit.cert_text);
-            fs::write(&lean_path, &lean_text).map_err(|e| e.to_string())?;
-            fs::write(&so_tmp, &hit.binary_bytes).map_err(|e| e.to_string())?;
-            replace_file_atomic(&so_tmp, &so_path)?;
+            cas::write_file_atomic(&lean_path, lean_text.as_bytes()).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&so_path, &hit.binary_bytes).map_err(|e| e.to_string())?;
             return Ok(BuildReport {
                 module_name,
                 backend,
@@ -483,12 +489,12 @@ pub fn compile_python_file_with_options(
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("failed to create `{}`: {e}", out_dir.display()))?;
 
-    fs::write(&pyvir_path, &pyvir_text).map_err(|e| e.to_string())?;
-    fs::write(&cert_path, &pyrcert_text).map_err(|e| e.to_string())?;
-    fs::write(&smt2_path, &smt2_text).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&pyvir_path, pyvir_text.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&cert_path, pyrcert_text.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&smt2_path, smt2_text.as_bytes()).map_err(|e| e.to_string())?;
     let lean_path = out_dir.join(format!("{module_name}.lean"));
     let lean_text = codegen_lean4::emit_lean4_theorems(&module, &pyvir_sha256, &pyrcert_text);
-    fs::write(&lean_path, &lean_text).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&lean_path, lean_text.as_bytes()).map_err(|e| e.to_string())?;
 
     let simd_loops_certified = verified_opt
         .as_ref()
@@ -535,7 +541,7 @@ pub fn compile_python_file_with_options(
                 &cert_fname,
                 Some(&c_kernels),
             );
-            fs::write(&c_path, &c_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&c_path, c_src.as_bytes()).map_err(|e| e.to_string())?;
 
             if is_msvc_compiler(&cc_bin) {
                 invoke_msvc_shared_build(
@@ -574,7 +580,7 @@ pub fn compile_python_file_with_options(
                 }
                 cc_cmd.arg("-I").arg(python_include).arg(&c_path).arg("-lm");
                 if !cfg!(target_os = "macos") {
-                    cc_cmd.args(["-lpthread"]);
+                    cc_cmd.args(["-lpthread", "-ldl"]);
                 }
                 let cc_out = cc_cmd
                     .arg("-o")
@@ -607,8 +613,8 @@ pub fn compile_python_file_with_options(
 
             let rs_path = out_dir.join(format!("{module_name}_kernels.rs"));
             let lib_path = out_dir.join(format!("lib{module_name}_kernels.a"));
-            fs::write(&rs_path, &rust_src).map_err(|e| e.to_string())?;
-            fs::write(&c_path, &c_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&rs_path, rust_src.as_bytes()).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&c_path, c_src.as_bytes()).map_err(|e| e.to_string())?;
 
             let mut rustc_cmd = Command::new("rustc");
             rustc_cmd.args([
@@ -706,7 +712,8 @@ pub fn compile_python_file_with_options(
                 &verified.pyvir_sha256,
             );
             let msl_path = out_dir.join(format!("{module_name}.metal"));
-            fs::write(&msl_path, &metal_bundle.metal_msl).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&msl_path, metal_bundle.metal_msl.as_bytes())
+                .map_err(|e| e.to_string())?;
 
             let shim_src = codegen_c_abi3::emit_c_abi3_shim_full(
                 &module,
@@ -720,7 +727,7 @@ pub fn compile_python_file_with_options(
             } else {
                 c_path.clone()
             };
-            fs::write(&src_path, &shim_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&src_path, shim_src.as_bytes()).map_err(|e| e.to_string())?;
 
             if is_msvc_compiler(&cc_bin) {
                 invoke_msvc_shared_build(
@@ -766,7 +773,7 @@ pub fn compile_python_file_with_options(
                 }
                 cc_cmd.arg("-I").arg(python_include).arg(&src_path).arg("-lm");
                 if !cfg!(target_os = "macos") {
-                    cc_cmd.args(["-lpthread"]);
+                    cc_cmd.args(["-lpthread", "-ldl"]);
                 }
                 let cc_out = cc_cmd
                     .arg("-o")
@@ -797,7 +804,8 @@ pub fn compile_python_file_with_options(
                 &verified.pyvir_sha256,
             );
             let ptx_path = out_dir.join(format!("{module_name}.ptx"));
-            fs::write(&ptx_path, &cuda_bundle.ptx_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&ptx_path, cuda_bundle.ptx_src.as_bytes())
+                .map_err(|e| e.to_string())?;
 
             let shim_src = codegen_c_abi3::emit_c_abi3_shim_with_cuda(
                 &module,
@@ -806,7 +814,7 @@ pub fn compile_python_file_with_options(
                 &c_kernels,
                 &cuda_bundle.c_runtime_and_dispatch,
             );
-            fs::write(&c_path, &shim_src).map_err(|e| e.to_string())?;
+            cas::write_file_atomic(&c_path, shim_src.as_bytes()).map_err(|e| e.to_string())?;
 
             if is_msvc_compiler(&cc_bin) {
                 invoke_msvc_shared_build(
@@ -1016,12 +1024,15 @@ pub fn compile_native_library_with_options(
     let cert_path = out_dir.join(format!("{module_name}.pyrcert"));
     let smt2_path = out_dir.join(format!("{module_name}.smt2"));
     let lean_path = out_dir.join(format!("{module_name}.lean"));
-    fs::write(&pyvir_path, &verified.pyvir_text).map_err(|e| e.to_string())?;
-    fs::write(&cert_path, &verified.pyrcert_text).map_err(|e| e.to_string())?;
-    fs::write(&smt2_path, &verified.smt2_text).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&pyvir_path, verified.pyvir_text.as_bytes())
+        .map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&cert_path, verified.pyrcert_text.as_bytes())
+        .map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&smt2_path, verified.smt2_text.as_bytes())
+        .map_err(|e| e.to_string())?;
     let lean_text =
         codegen_lean4::emit_lean4_theorems(&module, &verified.pyvir_sha256, &verified.pyrcert_text);
-    fs::write(&lean_path, &lean_text).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&lean_path, lean_text.as_bytes()).map_err(|e| e.to_string())?;
 
     let empty_simd_loops = std::collections::HashSet::new();
     let effective_simd_loops = if strict_fp {
@@ -1136,10 +1147,10 @@ pub fn compile_native_library_with_options(
     let pkgconfig_path = out_dir.join(format!("nytro-{module_name}.pc"));
     let manifest_path = out_dir.join(format!("{module_name}.native-manifest.json"));
 
-    fs::write(&header_path, &header_src).map_err(|e| e.to_string())?;
-    fs::write(&c_source_path, &c_src).map_err(|e| e.to_string())?;
-    fs::write(&cmake_path, &cmake_src).map_err(|e| e.to_string())?;
-    fs::write(&pkgconfig_path, &pc_src).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&header_path, header_src.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&c_source_path, c_src.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&cmake_path, cmake_src.as_bytes()).map_err(|e| e.to_string())?;
+    cas::write_file_atomic(&pkgconfig_path, pc_src.as_bytes()).map_err(|e| e.to_string())?;
 
     let portable_mode = env::var("NYTRO_PORTABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
