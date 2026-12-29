@@ -768,6 +768,22 @@ fn emit_c_stmts(
                         body,
                         var_types,
                         indent,
+                    ) || try_emit_simd_f32_sumsq_f64_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
+                    ) || try_emit_simd_f64_finite_count_loop(
+                        out,
+                        var,
+                        &s,
+                        &e,
+                        body,
+                        var_types,
+                        indent,
                     ) {
                         continue;
                     }
@@ -5538,6 +5554,261 @@ fn try_emit_avx2_f64_sum_sq_diff_loop(
     true
 }
 
+/// Matches the 2-statement `f32 -> f64` sum-of-squares reduction loop:
+/// ```python
+/// v: f64 = f64(x[i])
+/// acc = acc + v * v   # or `acc += v * v`
+/// ```
+/// Emits 16-wide AVX-512F / 8-wide AVX2+FMA / 8-wide ARM64 NEON multi-accumulator
+/// `f64` FMAs with exact scalar tail and `NYTRO_STRICT_FP` fallback.
+fn try_emit_simd_f32_sumsq_f64_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 2 {
+        return false;
+    }
+    let Stmt::Let {
+        name: v_name,
+        ty: v_ty,
+        value: Expr::Call { name: cast_fn, args, .. },
+        ..
+    } = &body[0]
+    else {
+        return false;
+    };
+    if cast_fn != "f64" || args.len() != 1 || v_ty.or_else(|| var_types.get(v_name).copied()) != Some(Ty::F64) {
+        return false;
+    }
+    let Expr::Index { buf: x_buf, index: x_idx, .. } = &args[0] else {
+        return false;
+    };
+    if v_name == loop_var || v_name == x_buf || !is_var_named(x_idx, loop_var) {
+        return false;
+    }
+    if !matches!(
+        var_types.get(x_buf).copied(),
+        Some(Ty::Slice(ElemTy::F32)) | Some(Ty::MutSlice(ElemTy::F32))
+    ) {
+        return false;
+    }
+
+    let is_v_sq = |e: &Expr| -> bool {
+        matches!(
+            e,
+            Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. }
+            if is_var_named(lhs, v_name) && is_var_named(rhs, v_name)
+        )
+    };
+    let acc_name = match &body[1] {
+        Stmt::AugAssign { name, op: BinOp::Add, value, .. } if is_v_sq(value) => name.as_str(),
+        Stmt::Let {
+            name,
+            value: Expr::BinOp { op: BinOp::Add, lhs, rhs, .. },
+            ..
+        } if (is_var_named(lhs, name) && is_v_sq(rhs)) || (is_v_sq(lhs) && is_var_named(rhs, name)) => {
+            name.as_str()
+        }
+        _ => return false,
+    };
+    if var_types.get(acc_name).copied() != Some(Ty::F64)
+        || acc_name == loop_var
+        || acc_name == v_name
+        || acc_name == x_buf
+    {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cvar = c_ident(loop_var);
+    let cv = c_ident(v_name);
+    let cx = c_ident(x_buf);
+    let cacc = c_ident(acc_name);
+
+    let _ = writeln!(out, "{pad}/* Multi-accumulator AVX-512F / AVX2+FMA / ARM64 NEON f32->f64 sum-of-squares with exact scalar tail */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _ss = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _se = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _si = _ss;");
+    let _ = writeln!(out, "#if defined(__AVX512F__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        __m512d _a0 = _mm512_setzero_pd(), _a1 = _mm512_setzero_pd();");
+    let _ = writeln!(out, "{pad}        for (; _si + 16 <= _se; _si += 16) {{");
+    let _ = writeln!(out, "{pad}            __m512d _v0 = _mm512_cvtps_pd(_mm256_loadu_ps(_pyr_ptr_{cx} + (size_t)_si));");
+    let _ = writeln!(out, "{pad}            __m512d _v1 = _mm512_cvtps_pd(_mm256_loadu_ps(_pyr_ptr_{cx} + (size_t)(_si + 8)));");
+    let _ = writeln!(out, "{pad}            _a0 = _mm512_fmadd_pd(_v0, _v0, _a0);");
+    let _ = writeln!(out, "{pad}            _a1 = _mm512_fmadd_pd(_v1, _v1, _a1);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _si + 8 <= _se; _si += 8) {{");
+    let _ = writeln!(out, "{pad}            __m512d _v0 = _mm512_cvtps_pd(_mm256_loadu_ps(_pyr_ptr_{cx} + (size_t)_si));");
+    let _ = writeln!(out, "{pad}            _a0 = _mm512_fmadd_pd(_v0, _v0, _a0);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        {cacc} += _mm512_reduce_add_pd(_mm512_add_pd(_a0, _a1));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER)) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        __m256d _a0 = _mm256_setzero_pd(), _a1 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        __m256d _a2 = _mm256_setzero_pd(), _a3 = _mm256_setzero_pd();");
+    let _ = writeln!(out, "{pad}        for (; _si + 16 <= _se; _si += 16) {{");
+    let _ = writeln!(out, "{pad}            __m256d _v0 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{cx} + (size_t)_si));");
+    let _ = writeln!(out, "{pad}            __m256d _v1 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{cx} + (size_t)(_si + 4)));");
+    let _ = writeln!(out, "{pad}            __m256d _v2 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{cx} + (size_t)(_si + 8)));");
+    let _ = writeln!(out, "{pad}            __m256d _v3 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{cx} + (size_t)(_si + 12)));");
+    let _ = writeln!(out, "{pad}            _a0 = _mm256_fmadd_pd(_v0, _v0, _a0);");
+    let _ = writeln!(out, "{pad}            _a1 = _mm256_fmadd_pd(_v1, _v1, _a1);");
+    let _ = writeln!(out, "{pad}            _a2 = _mm256_fmadd_pd(_v2, _v2, _a2);");
+    let _ = writeln!(out, "{pad}            _a3 = _mm256_fmadd_pd(_v3, _v3, _a3);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        for (; _si + 4 <= _se; _si += 4) {{");
+    let _ = writeln!(out, "{pad}            __m256d _v0 = _mm256_cvtps_pd(_mm_loadu_ps(_pyr_ptr_{cx} + (size_t)_si));");
+    let _ = writeln!(out, "{pad}            _a0 = _mm256_fmadd_pd(_v0, _v0, _a0);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        __m256d _sum = _mm256_add_pd(_mm256_add_pd(_a0, _a1), _mm256_add_pd(_a2, _a3));");
+    let _ = writeln!(out, "{pad}        __m128d _sh = _mm_add_pd(_mm256_castpd256_pd128(_sum), _mm256_extractf128_pd(_sum, 1));");
+    let _ = writeln!(out, "{pad}        {cacc} += _mm_cvtsd_f64(_mm_add_sd(_sh, _mm_unpackhi_pd(_sh, _sh)));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#elif defined(__aarch64__) && !defined(NYTRO_STRICT_FP)");
+    let _ = writeln!(out, "{pad}    {{");
+    let _ = writeln!(out, "{pad}        float64x2_t _a0 = vdupq_n_f64(0.0), _a1 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        float64x2_t _a2 = vdupq_n_f64(0.0), _a3 = vdupq_n_f64(0.0);");
+    let _ = writeln!(out, "{pad}        for (; _si + 8 <= _se; _si += 8) {{");
+    let _ = writeln!(out, "{pad}            float32x4_t _f0 = vld1q_f32(_pyr_ptr_{cx} + (size_t)_si);");
+    let _ = writeln!(out, "{pad}            float32x4_t _f1 = vld1q_f32(_pyr_ptr_{cx} + (size_t)(_si + 4));");
+    let _ = writeln!(out, "{pad}            float64x2_t _v0 = vcvt_f64_f32(vget_low_f32(_f0));");
+    let _ = writeln!(out, "{pad}            float64x2_t _v1 = vcvt_high_f64_f32(_f0);");
+    let _ = writeln!(out, "{pad}            float64x2_t _v2 = vcvt_f64_f32(vget_low_f32(_f1));");
+    let _ = writeln!(out, "{pad}            float64x2_t _v3 = vcvt_high_f64_f32(_f1);");
+    let _ = writeln!(out, "{pad}            _a0 = vfmaq_f64(_a0, _v0, _v0);");
+    let _ = writeln!(out, "{pad}            _a1 = vfmaq_f64(_a1, _v1, _v1);");
+    let _ = writeln!(out, "{pad}            _a2 = vfmaq_f64(_a2, _v2, _v2);");
+    let _ = writeln!(out, "{pad}            _a3 = vfmaq_f64(_a3, _v3, _v3);");
+    let _ = writeln!(out, "{pad}        }}");
+    let _ = writeln!(out, "{pad}        {cacc} += vaddvq_f64(vaddq_f64(vaddq_f64(_a0, _a1), vaddq_f64(_a2, _a3)));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "#endif");
+    let _ = writeln!(out, "{pad}    for (int64_t {cvar} = _si; {cvar} < _se; {cvar} += 1) {{");
+    let _ = writeln!(out, "{pad}        {cv} = (double)(_pyr_ptr_{cx}[(size_t)({cvar})]);");
+    let _ = writeln!(out, "{pad}        {cacc} = {cacc} + ({cv} * {cv});");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
+/// Matches the IEEE-754 finite-element counting loop:
+/// ```python
+/// v: f64 = x[i]
+/// d: f64 = v - v
+/// if d == 0.0:
+///     cnt += 1
+/// ```
+/// Emits a zero-UB (`memcpy`), branchless bitwise exponent-mask scan that is
+/// 100% bit-exact for all 2^64 IEEE-754 `f64` patterns (even under `NYTRO_STRICT_FP`).
+fn try_emit_simd_f64_finite_count_loop(
+    out: &mut String,
+    loop_var: &str,
+    start_s: &str,
+    end_s: &str,
+    body: &[Stmt],
+    var_types: &HashMap<String, Ty>,
+    indent: usize,
+) -> bool {
+    if body.len() != 3 {
+        return false;
+    }
+    let Stmt::Let {
+        name: v_name,
+        ty: v_ty,
+        value: Expr::Index { buf: x_buf, index: x_idx, .. },
+        ..
+    } = &body[0]
+    else {
+        return false;
+    };
+    if v_ty.or_else(|| var_types.get(v_name).copied()) != Some(Ty::F64)
+        || v_name == loop_var
+        || v_name == x_buf
+        || !is_var_named(x_idx, loop_var)
+        || !matches!(
+            var_types.get(x_buf).copied(),
+            Some(Ty::Slice(ElemTy::F64)) | Some(Ty::MutSlice(ElemTy::F64))
+        )
+    {
+        return false;
+    }
+    let Stmt::Let {
+        name: d_name,
+        ty: d_ty,
+        value: Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. },
+        ..
+    } = &body[1]
+    else {
+        return false;
+    };
+    if d_ty.or_else(|| var_types.get(d_name).copied()) != Some(Ty::F64)
+        || !is_var_named(lhs, v_name)
+        || !is_var_named(rhs, v_name)
+    {
+        return false;
+    }
+    let Stmt::If {
+        cond: Expr::BinOp { op: BinOp::Eq, lhs: cl, rhs: cr, .. },
+        then_body,
+        else_body,
+        ..
+    } = &body[2]
+    else {
+        return false;
+    };
+    if !else_body.is_empty() || then_body.len() != 1 {
+        return false;
+    }
+    let cond_ok = (is_var_named(cl, d_name) && matches!(cr.as_ref(), Expr::Float(z, _) if *z == 0.0))
+        || (is_var_named(cr, d_name) && matches!(cl.as_ref(), Expr::Float(z, _) if *z == 0.0));
+    if !cond_ok {
+        return false;
+    }
+    let Stmt::AugAssign {
+        name: cnt_name,
+        op: BinOp::Add,
+        value: Expr::Int(1, _),
+        ..
+    } = &then_body[0]
+    else {
+        return false;
+    };
+    if var_types.get(cnt_name).copied() != Some(Ty::I64)
+        || cnt_name == loop_var
+        || cnt_name == v_name
+        || cnt_name == d_name
+        || cnt_name == x_buf
+    {
+        return false;
+    }
+
+    let pad = " ".repeat(indent);
+    let cx = c_ident(x_buf);
+    let ccnt = c_ident(cnt_name);
+
+    let _ = writeln!(out, "{pad}/* Branchless IEEE-754 bit-exact f64 finite counter (zero-UB memcpy, auto-vectorizes on NEON/AVX2/AVX-512) */");
+    let _ = writeln!(out, "{pad}{{");
+    let _ = writeln!(out, "{pad}    const int64_t _fs = (int64_t)({start_s});");
+    let _ = writeln!(out, "{pad}    const int64_t _fe = (int64_t)({end_s});");
+    let _ = writeln!(out, "{pad}    int64_t _fc = 0;");
+    let _ = writeln!(out, "{pad}    for (int64_t _fi = _fs; _fi < _fe; _fi += 1) {{");
+    let _ = writeln!(out, "{pad}        uint64_t _fb = 0;");
+    let _ = writeln!(out, "{pad}        memcpy(&_fb, _pyr_ptr_{cx} + (size_t)_fi, sizeof(_fb));");
+    let _ = writeln!(out, "{pad}        _fc += (int64_t)((_fb & UINT64_C(0x7FF0000000000000)) != UINT64_C(0x7FF0000000000000));");
+    let _ = writeln!(out, "{pad}    }}");
+    let _ = writeln!(out, "{pad}    {ccnt} += _fc;");
+    let _ = writeln!(out, "{pad}}}");
+    true
+}
+
 struct BilinearResizeRgbU8Pattern {
     src_buf: String,
     out_buf: String,
@@ -7359,5 +7630,133 @@ mod tests {
         let bad_mask_mod = Module { name: "test_bilin_bad_mask".to_string(), structs: vec![], functions: vec![make_fn(8388608, 4094)] };
         let c_bad_mask = emit_c_kernels_module(&bad_mask_mod, &types, &HashSet::new());
         assert!(!c_bad_mask.contains("_pyr_bilin2x_worker_"));
+    }
+
+    #[test]
+    fn emits_simd_f32_sumsq_and_f64_finite_count_and_rejects_perturbed() {
+        let mut types = HashMap::new();
+        types.insert("x".to_string(), Ty::Slice(ElemTy::F32));
+        types.insert("v".to_string(), Ty::F64);
+        types.insert("acc".to_string(), Ty::F64);
+        types.insert("i".to_string(), Ty::I64);
+        let body = vec![
+            Stmt::Let {
+                name: "v".to_string(),
+                ty: Some(Ty::F64),
+                value: Expr::Call {
+                    name: "f64".to_string(),
+                    args: vec![Expr::Index {
+                        buf: "x".to_string(),
+                        index: Box::new(Expr::Var("i".to_string(), sp())),
+                        span: sp(),
+                    }],
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::Let {
+                name: "acc".to_string(),
+                ty: None,
+                value: Expr::BinOp {
+                    op: BinOp::Add,
+                    lhs: Box::new(Expr::Var("acc".to_string(), sp())),
+                    rhs: Box::new(Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                        rhs: Box::new(Expr::Var("v".to_string(), sp())),
+                        span: sp(),
+                    }),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+        ];
+        let mut c = String::new();
+        assert!(try_emit_simd_f32_sumsq_f64_loop(&mut c, "i", "0", "n", &body, &types, 4));
+        assert!(c.contains("_mm512_fmadd_pd"));
+        assert!(c.contains("_mm256_fmadd_pd"));
+        assert!(c.contains("vfmaq_f64"));
+
+        // Negative: subtraction instead of addition must be rejected.
+        let mut bad = String::new();
+        let mut bad_body = body.clone();
+        bad_body[1] = Stmt::AugAssign {
+            name: "acc".to_string(),
+            op: BinOp::Sub,
+            value: Expr::BinOp {
+                op: BinOp::Mul,
+                lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                rhs: Box::new(Expr::Var("v".to_string(), sp())),
+                span: sp(),
+            },
+            span: sp(),
+        };
+        assert!(!try_emit_simd_f32_sumsq_f64_loop(&mut bad, "i", "0", "n", &bad_body, &types, 4));
+        assert!(bad.is_empty());
+
+        // Positive + negative for branchless f64 finite counter.
+        let mut ftypes = HashMap::new();
+        ftypes.insert("x".to_string(), Ty::Slice(ElemTy::F64));
+        ftypes.insert("v".to_string(), Ty::F64);
+        ftypes.insert("d".to_string(), Ty::F64);
+        ftypes.insert("cnt".to_string(), Ty::I64);
+        ftypes.insert("i".to_string(), Ty::I64);
+        let fbody = vec![
+            Stmt::Let {
+                name: "v".to_string(),
+                ty: Some(Ty::F64),
+                value: Expr::Index {
+                    buf: "x".to_string(),
+                    index: Box::new(Expr::Var("i".to_string(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::Let {
+                name: "d".to_string(),
+                ty: Some(Ty::F64),
+                value: Expr::BinOp {
+                    op: BinOp::Sub,
+                    lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                    rhs: Box::new(Expr::Var("v".to_string(), sp())),
+                    span: sp(),
+                },
+                span: sp(),
+            },
+            Stmt::If {
+                cond: Expr::BinOp {
+                    op: BinOp::Eq,
+                    lhs: Box::new(Expr::Var("d".to_string(), sp())),
+                    rhs: Box::new(Expr::Float(0.0, sp())),
+                    span: sp(),
+                },
+                then_body: vec![Stmt::AugAssign {
+                    name: "cnt".to_string(),
+                    op: BinOp::Add,
+                    value: Expr::Int(1, sp()),
+                    span: sp(),
+                }],
+                else_body: vec![],
+                span: sp(),
+            },
+        ];
+        let mut fc = String::new();
+        assert!(try_emit_simd_f64_finite_count_loop(&mut fc, "i", "0", "n", &fbody, &ftypes, 4));
+        assert!(fc.contains("0x7FF0000000000000"));
+        let mut fbad = String::new();
+        let mut fbad_body = fbody.clone();
+        fbad_body[1] = Stmt::Let {
+            name: "d".to_string(),
+            ty: Some(Ty::F64),
+            value: Expr::BinOp {
+                op: BinOp::Add,
+                lhs: Box::new(Expr::Var("v".to_string(), sp())),
+                rhs: Box::new(Expr::Var("v".to_string(), sp())),
+                span: sp(),
+            },
+            span: sp(),
+        };
+        assert!(!try_emit_simd_f64_finite_count_loop(&mut fbad, "i", "0", "n", &fbad_body, &ftypes, 4));
+        assert!(fbad.is_empty());
     }
 }
