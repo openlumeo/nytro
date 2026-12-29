@@ -36,11 +36,14 @@ use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Stmt, Ty, UnaryOp};
 
 #[path = "codegen_cuda_general.rs"]
 mod general;
+#[path = "codegen_cuda_tensorcore.rs"]
+mod tensorcore;
 
 #[derive(Clone, Debug)]
 enum CudaKernelKind {
     Kernel1D,
     GeneralStructured(general::GeneralCudaPlan),
+    TensorCoreGemm(tensorcore::TensorCoreGemmPlan),
     RmsNorm2D {
         x_buf: String,
         w_buf: String,
@@ -483,10 +486,16 @@ pub fn emit_cuda_bundle(
                 CudaKernelKind::ScatterMinI32 { .. } => {
                     emit_ptx_scatter_min_i32(&mut ptx, func)
                 }
-                CudaKernelKind::Kernel1D | CudaKernelKind::GeneralStructured(_) => {}
+                CudaKernelKind::Kernel1D
+                | CudaKernelKind::GeneralStructured(_)
+                | CudaKernelKind::TensorCoreGemm(_) => {}
             }
             gpu_kernel_names.push(func.name.clone());
             gpu_kinds.insert(func.name.clone(), kind);
+        } else if let Some(plan) = tensorcore::detect_cuda_tensorcore_gemm(func, vt) {
+            tensorcore::emit_ptx_tensorcore_gemm(&mut ptx, func, &plan, compute_ptx_reg_decls);
+            gpu_kernel_names.push(func.name.clone());
+            gpu_kinds.insert(func.name.clone(), CudaKernelKind::TensorCoreGemm(plan));
         } else if let Some((pre_lets, tid_var, body, elem_ty)) = detect_cuda_1d_kernel(func, vt) {
             emit_ptx_1d_kernel(&mut ptx, func, &pre_lets, tid_var, body, elem_ty, vt);
             gpu_kernel_names.push(func.name.clone());
@@ -8852,6 +8861,16 @@ fn emit_cuda_c_runtime(
                 let _ = writeln!(&mut out, "        }}");
                 let _ = writeln!(&mut out, "    }}");
             }
+            Some(CudaKernelKind::TensorCoreGemm(plan)) => {
+                tensorcore::emit_c_dispatch_tensorcore_gemm(
+                    &mut out,
+                    func,
+                    plan,
+                    &fn_cache,
+                    ret,
+                    is_void_ret,
+                );
+            }
             Some(CudaKernelKind::GeneralStructured(plan)) => {
                 general::emit_c_dispatch_general_kernel(
                     &mut out,
@@ -10888,5 +10907,139 @@ mod tests {
         assert!(bundle.ptx_src.contains("cvt.rn.bf16x2.f32"));
         assert!(bundle.ptx_src.contains("cvt.rn.f16x2.f32"));
         assert!(bundle.ptx_src.contains("ld.global.v4.f32"));
+    }
+
+    #[test]
+    fn emit_cuda_bundle_tensorcore_gemm_emits_mma_sync_ldmatrix_cp_async_and_rejects_perturbed() {
+        let mk_gemm = |name: &str, in_e: ElemTy, out_e: ElemTy, is_nn: bool, op: BinOp| Function {
+            name: name.to_string(),
+            params: vec![
+                param("a", Ty::Slice2D(in_e)),
+                param("b", Ty::Slice2D(in_e)),
+                param("out", Ty::MutSlice2D(out_e)),
+            ],
+            ret_ty: Ty::I64,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![
+                Stmt::ForRange {
+                    var: "r".into(),
+                    start: Expr::Int(0, sp()),
+                    end: Expr::Rows("a".into(), sp()),
+                    step: None,
+                    parallel: true,
+                    body: vec![Stmt::ForRange {
+                        var: "c".into(),
+                        start: Expr::Int(0, sp()),
+                        end: Expr::Cols("out".into(), sp()),
+                        step: None,
+                        parallel: false,
+                        body: vec![
+                            Stmt::Let {
+                                name: "acc".into(),
+                                ty: Some(Ty::F32),
+                                value: Expr::Float(0.0, sp()),
+                                span: sp(),
+                            },
+                            Stmt::ForRange {
+                                var: "k".into(),
+                                start: Expr::Int(0, sp()),
+                                end: Expr::Cols("a".into(), sp()),
+                                step: None,
+                                parallel: false,
+                                body: vec![Stmt::AugAssign {
+                                    name: "acc".into(),
+                                    op,
+                                    value: Expr::BinOp {
+                                        op: BinOp::Mul,
+                                        lhs: Box::new(Expr::Call {
+                                            name: "f32".into(),
+                                            args: vec![Expr::Index2D {
+                                                buf: "a".into(),
+                                                row: Box::new(Expr::Var("r".into(), sp())),
+                                                col: Box::new(Expr::Var("k".into(), sp())),
+                                                span: sp(),
+                                            }],
+                                            span: sp(),
+                                        }),
+                                        rhs: Box::new(Expr::Call {
+                                            name: "f32".into(),
+                                            args: vec![Expr::Index2D {
+                                                buf: "b".into(),
+                                                row: Box::new(Expr::Var(
+                                                    if is_nn { "k" } else { "c" }.into(),
+                                                    sp(),
+                                                )),
+                                                col: Box::new(Expr::Var(
+                                                    if is_nn { "c" } else { "k" }.into(),
+                                                    sp(),
+                                                )),
+                                                span: sp(),
+                                            }],
+                                            span: sp(),
+                                        }),
+                                        span: sp(),
+                                    },
+                                    span: sp(),
+                                }],
+                                span: sp(),
+                            },
+                            Stmt::Index2DAssign {
+                                buf: "out".into(),
+                                row: Expr::Var("r".into(), sp()),
+                                col: Expr::Var("c".into(), sp()),
+                                value: if out_e == ElemTy::BF16 {
+                                    Expr::Call {
+                                        name: "bf16".into(),
+                                        args: vec![Expr::Var("acc".into(), sp())],
+                                        span: sp(),
+                                    }
+                                } else {
+                                    Expr::Var("acc".into(), sp())
+                                },
+                                span: sp(),
+                            },
+                        ],
+                        span: sp(),
+                    }],
+                    span: sp(),
+                },
+                Stmt::Return(Some(Expr::Rows("a".into(), sp())), sp()),
+            ],
+            span: sp(),
+        };
+
+        let f_bf16_nt = mk_gemm("tc_gemm_bf16_nt", ElemTy::BF16, ElemTy::BF16, false, BinOp::Add);
+        let f_f16_nn = mk_gemm("tc_gemm_f16_nn", ElemTy::F16, ElemTy::F32, true, BinOp::Add);
+        let f_bad = mk_gemm("tc_gemm_perturbed", ElemTy::BF16, ElemTy::F32, false, BinOp::Sub);
+
+        let vt = HashMap::new();
+        assert!(tensorcore::detect_cuda_tensorcore_gemm(&f_bf16_nt, &vt).is_some());
+        assert!(tensorcore::detect_cuda_tensorcore_gemm(&f_f16_nn, &vt).is_some());
+        assert!(
+            tensorcore::detect_cuda_tensorcore_gemm(&f_bad, &vt).is_none(),
+            "perturbed `-=` body must NOT match Tensor Core GEMM!"
+        );
+
+        let module = Module {
+            name: "tc_suite".into(),
+            structs: vec![],
+            functions: vec![f_bf16_nt, f_f16_nn],
+        };
+        let bundle = emit_cuda_bundle(&module, &HashMap::new(), "deadbeef");
+        assert!(bundle.ptx_src.is_ascii(), "Tensor Core PTX must be strict 7-bit ASCII");
+        assert!(bundle.ptx_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
+        assert!(bundle.ptx_src.contains("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"));
+        assert!(bundle.ptx_src.contains("ldmatrix.sync.aligned.m8n8.x4.shared.b16"));
+        assert!(bundle.ptx_src.contains("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"));
+        assert!(bundle.ptx_src.contains("cp.async.cg.shared.global"));
+        assert!(bundle.ptx_src.contains("cp.async.wait_group 1;"));
+        assert!(bundle.ptx_src.contains(".shared .align 128 .b8 tc_smem[49152];"));
+        assert!(bundle.ptx_src.contains("Phase2 LinearLayout A: SMEM_SWIZZLE"));
+        assert!(bundle.ptx_src.contains("ldmatrix_bc=1"));
+        assert!(bundle.ptx_src.contains(".visible .entry tc_gemm_bf16_nt_tc_fb("));
     }
 }

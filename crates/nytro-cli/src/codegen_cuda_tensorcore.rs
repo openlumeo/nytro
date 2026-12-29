@@ -1,0 +1,1297 @@
+//! Verified Ampere/Ada/Hopper Tensor Core PTX 8.0 Code Generator (`v3.8.0` Phase 3).
+//!
+//! Lowers formally-verified `PyVIR` BF16 / F16 2D matrix multiplications (`NT` = `A[M,K] @ B[N,K]^T`
+//! for `nn.Linear` / LoRA / MLP, and `NN` = `A[M,K] @ B[K,N]`, with `f32` / `bf16` / `f16` output
+//! and optional 1D column bias) into strictly 7-bit ASCII PTX 8.0 (`sm_80`+):
+//! - **Tile geometry**: `BM = 128, BN = 128, BK = 32`, `256` threads (`8` warps arranged `2x4`,
+//!   each warp owning `64 x 32` output = `16` `mma.sync.aligned.m16n8k16` ops per `k_sub`,
+//!   `32` MMA ops per K-tile, `64` FP32 accumulators/thread).
+//! - **3-Stage `cp.async.cg.shared.global` Software Pipeline** (`48 KiB` static `.shared`,
+//!   hardware zero-fill via `src_size` for non-multiple `M`/`N`/`K` boundaries).
+//! - **Phase 2 Verified Passes Enforced at Compile Time**:
+//!   - `gpu_passes::linear_layout::synthesize_smem_swizzle` proves GF(2) bijectivity and
+//!     `ldmatrix_x4_max_conflicts == 1` (zero bank conflicts!) for both `A` (`128x32`) and
+//!     `B` (`128x32` NT or `32x128` NN).
+//!   - `gpu_passes::alloc_membar::allocate_shared_memory` proves non-overlapping `49152 B`
+//!     128-byte aligned layout across all 3 pipeline stages.
+//!   - `gpu_passes::alloc_membar::solve_minimal_membars` + `verify_membars_race_free` proves
+//!     zero shared-memory RAW/WAR/WAW hazards across pipeline stages and loop back-edges.
+//! - **L2 CTA Rasterization Swizzle** (`GROUP_M = 8`) to maximize L2 reuse on large GEMMs.
+//! - **Strict Proof-to-Dispatch Body Matching**: rejects any perturbed kernel body and pairs
+//!   every Tensor Core kernel with a verified GPU fallback for odd unaligned `K % 8 != 0` shapes.
+
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use crate::codegen_c_kernels::{c_elem, c_ident};
+use crate::gpu_passes::alloc_membar::{
+    SmemAccessOp, SmemBufferSpec, allocate_shared_memory, solve_minimal_membars,
+    verify_membars_race_free,
+};
+use crate::gpu_passes::linear_layout::synthesize_smem_swizzle;
+use crate::pyvir::{BinOp, ElemTy, Expr, Function, Stmt, Ty};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TcLayout {
+    /// `C[r, c] = sum_k A[r, k] * B[c, k]` (`A[M, K] @ B[N, K]^T`, `nn.Linear` / LoRA).
+    NT,
+    /// `C[r, c] = sum_k A[r, k] * B[k, c]` (`A[M, K] @ B[K, N]`).
+    NN,
+}
+
+#[derive(Clone, Debug)]
+pub struct TensorCoreGemmPlan {
+    pub a_buf: String,
+    pub b_buf: String,
+    pub out_buf: String,
+    pub bias_buf: Option<String>,
+    pub in_elem: ElemTy,  // BF16 or F16
+    pub out_elem: ElemTy, // F32, BF16, or F16
+    pub layout: TcLayout,
+    pub ret_is_rows: bool,
+}
+
+fn unwrap_f32_cast(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Call { name, args, .. } if name == "f32" && args.len() == 1 => &args[0],
+        other => other,
+    }
+}
+
+fn unwrap_out_cast(expr: &Expr, out_elem: ElemTy) -> &Expr {
+    match (out_elem, expr) {
+        (ElemTy::BF16, Expr::Call { name, args, .. }) if name == "bf16" && args.len() == 1 => {
+            &args[0]
+        }
+        (ElemTy::F16, Expr::Call { name, args, .. }) if name == "f16" && args.len() == 1 => {
+            &args[0]
+        }
+        _ => expr,
+    }
+}
+
+fn is_zero_float_expr(expr: &Expr) -> bool {
+    match unwrap_f32_cast(expr) {
+        Expr::Float(v, _) => *v == 0.0,
+        Expr::Int(0, _) => true,
+        _ => false,
+    }
+}
+
+fn is_dim_expr(expr: &Expr, buf: &str, want_rows: bool, aliases: &HashMap<String, (String, bool)>) -> bool {
+    match expr {
+        Expr::Rows(b, _) if want_rows && b == buf => true,
+        Expr::Cols(b, _) if !want_rows && b == buf => true,
+        Expr::Var(v, _) => aliases
+            .get(v)
+            .is_some_and(|(ab, ar)| ab == buf && *ar == want_rows),
+        _ => false,
+    }
+}
+
+/// Strictly matches verified 2D BF16 / F16 GEMM (`NT` or `NN`, optional 1D column bias):
+/// ```python
+/// for r in prange(0, M):
+///     for c in range(0, N):
+///         acc: f32 = f32(0.0)
+///         for k in range(0, K):
+///             acc = acc + f32(a[r, k]) * f32(b[c, k])   # or b[k, c] for NN
+///         out[r, c] = acc  # or bf16(acc) / f16(acc) / acc + f32(bias[c])
+/// ```
+/// Rejects ANY perturbed body, mismatched accumulation op, wrong index order, or extra side effects.
+pub fn detect_cuda_tensorcore_gemm(
+    func: &Function,
+    _vt: &HashMap<String, Ty>,
+) -> Option<TensorCoreGemmPlan> {
+    if !func.ret_tuple.is_empty() || !func.struct_params.is_empty() || func.ret_struct.is_some() {
+        return None;
+    }
+
+    // Collect 2D read slices, 2D mut slice, and optional 1D read bias slice
+    let mut ro_2d: Vec<(String, ElemTy)> = Vec::new();
+    let mut wo_2d: Vec<(String, ElemTy)> = Vec::new();
+    let mut ro_1d: Vec<(String, ElemTy)> = Vec::new();
+    for p in &func.params {
+        match p.ty {
+            Ty::Slice2D(e) if matches!(e, ElemTy::BF16 | ElemTy::F16) => {
+                ro_2d.push((p.name.clone(), e));
+            }
+            Ty::MutSlice2D(e) if matches!(e, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16) => {
+                wo_2d.push((p.name.clone(), e));
+            }
+            Ty::Slice(e) if matches!(e, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16) => {
+                ro_1d.push((p.name.clone(), e));
+            }
+            _ => return None,
+        }
+    }
+    if ro_2d.len() != 2 || wo_2d.len() != 1 || ro_1d.len() > 1 {
+        return None;
+    }
+    if ro_2d[0].1 != ro_2d[1].1 {
+        return None;
+    }
+    let in_elem = ro_2d[0].1;
+    let (out_buf, out_elem) = wo_2d[0].clone();
+    // Output half precision must match input half precision if non-f32
+    if out_elem != ElemTy::F32 && out_elem != in_elem {
+        return None;
+    }
+
+    // Parse pre-loop dimension aliases (`m = rows(a)`, `n = rows(b)`, `k = cols(a)`, ...)
+    let mut aliases: HashMap<String, (String, bool)> = HashMap::new();
+    let mut par_idx: Option<usize> = None;
+    let mut ret_is_rows = false;
+    for (idx, stmt) in func.body.iter().enumerate() {
+        match stmt {
+            Stmt::Requires(_, _) | Stmt::Ensures(_, _) => {}
+            Stmt::Let { name, value, .. } if par_idx.is_none() => match value {
+                Expr::Rows(b, _) => {
+                    aliases.insert(name.clone(), (b.clone(), true));
+                }
+                Expr::Cols(b, _) => {
+                    aliases.insert(name.clone(), (b.clone(), false));
+                }
+                _ => return None,
+            },
+            Stmt::ForRange { parallel: true, step, .. } if par_idx.is_none() => {
+                if step.is_some_and(|s| s != 1) {
+                    return None;
+                }
+                par_idx = Some(idx);
+            }
+            Stmt::Return(re, _) if par_idx.is_some() && idx + 1 == func.body.len() => {
+                if let Some(e) = re {
+                    if matches!(e, Expr::Int(0, _)) {
+                        ret_is_rows = false;
+                    } else if is_dim_expr(e, &ro_2d[0].0, true, &aliases)
+                        || is_dim_expr(e, &out_buf, true, &aliases)
+                    {
+                        ret_is_rows = true;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    let loop_idx = par_idx?;
+    let Stmt::ForRange {
+        var: r_var,
+        start: r_start,
+        end: r_end,
+        body: r_body,
+        ..
+    } = &func.body[loop_idx]
+    else {
+        return None;
+    };
+    if !matches!(r_start, Expr::Int(0, _)) {
+        return None;
+    }
+
+    // Outer prange body must contain a single `for c in range(0, N)` loop
+    let r_stmts: Vec<&Stmt> = r_body
+        .iter()
+        .filter(|s| !matches!(s, Stmt::Requires(_, _) | Stmt::Ensures(_, _)))
+        .collect();
+    if r_stmts.len() != 1 {
+        return None;
+    }
+    let Stmt::ForRange {
+        var: c_var,
+        start: c_start,
+        end: c_end,
+        step: c_step,
+        parallel: false,
+        body: c_body,
+        ..
+    } = r_stmts[0]
+    else {
+        return None;
+    };
+    if !matches!(c_start, Expr::Int(0, _)) || c_step.is_some_and(|s| s != 1) {
+        return None;
+    }
+
+    // Inner `c` body must be strictly:
+    //   1. `acc = f32(0.0)`
+    //   2. `for k in range(0, K): acc = acc + f32(a[r, k]) * f32(b[c, k] | b[k, c])`
+    //   3. `out[r, c] = acc` (or `bf16(acc)` / `f16(acc)` / `acc + f32(bias[c])`)
+    let c_stmts: Vec<&Stmt> = c_body
+        .iter()
+        .filter(|s| !matches!(s, Stmt::Requires(_, _) | Stmt::Ensures(_, _)))
+        .collect();
+    if c_stmts.len() != 3 {
+        return None;
+    }
+    let Stmt::Let { name: acc_name, value: acc_init, .. } = c_stmts[0] else {
+        return None;
+    };
+    if !is_zero_float_expr(acc_init) {
+        return None;
+    }
+    let Stmt::ForRange {
+        var: k_var,
+        start: k_start,
+        end: k_end,
+        step: k_step,
+        parallel: false,
+        body: k_body,
+        ..
+    } = c_stmts[1]
+    else {
+        return None;
+    };
+    if !matches!(k_start, Expr::Int(0, _)) || k_step.is_some_and(|s| s != 1) {
+        return None;
+    }
+
+    // Validate K-loop body: strictly 1 accumulation statement `acc += prod` or `acc = acc + prod`
+    let k_stmts: Vec<&Stmt> = k_body
+        .iter()
+        .filter(|s| !matches!(s, Stmt::Requires(_, _) | Stmt::Ensures(_, _)))
+        .collect();
+    if k_stmts.len() != 1 {
+        return None;
+    }
+    let prod_expr: &Expr = match k_stmts[0] {
+        Stmt::AugAssign { name, op: BinOp::Add, value, .. } if name == acc_name => value,
+        Stmt::Let { name, value, .. } if name == acc_name => {
+            if let Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } = value {
+                if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                    rhs.as_ref()
+                } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+                    lhs.as_ref()
+                } else {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+
+    // Match `f32(a[r, k]) * f32(b[c, k])` (NT) or `f32(a[r, k]) * f32(b[k, c])` (NN)
+    let Expr::BinOp { op: BinOp::Mul, lhs: ml, rhs: mr, .. } = prod_expr else {
+        return None;
+    };
+    let lhs_idx = unwrap_f32_cast(ml);
+    let rhs_idx = unwrap_f32_cast(mr);
+
+    fn extract_2d(e: &Expr) -> Option<(&str, &str, &str)> {
+        if let Expr::Index2D { buf, row, col, .. } = e {
+            if let (Expr::Var(rv, _), Expr::Var(cv, _)) = (row.as_ref(), col.as_ref()) {
+                return Some((buf.as_str(), rv.as_str(), cv.as_str()));
+            }
+        }
+        None
+    }
+    let (b1, r1, c1) = extract_2d(lhs_idx)?;
+    let (b2, r2, c2) = extract_2d(rhs_idx)?;
+    if b1 == b2 {
+        return None;
+    }
+
+    let (a_buf, b_buf, layout) = if r1 == r_var && c1 == k_var && r2 == c_var && c2 == k_var {
+        (b1.to_string(), b2.to_string(), TcLayout::NT)
+    } else if r2 == r_var && c2 == k_var && r1 == c_var && c1 == k_var {
+        (b2.to_string(), b1.to_string(), TcLayout::NT)
+    } else if r1 == r_var && c1 == k_var && r2 == k_var && c2 == c_var {
+        (b1.to_string(), b2.to_string(), TcLayout::NN)
+    } else if r2 == r_var && c2 == k_var && r1 == k_var && c1 == c_var {
+        (b2.to_string(), b1.to_string(), TcLayout::NN)
+    } else {
+        return None;
+    };
+
+    // Confirm both `a_buf` and `b_buf` are our 2D read-only slices
+    if !ro_2d.iter().any(|(n, _)| n == &a_buf) || !ro_2d.iter().any(|(n, _)| n == &b_buf) {
+        return None;
+    }
+
+    // Confirm loop bounds match `(M, N, K)`
+    let m_ok = is_dim_expr(r_end, &a_buf, true, &aliases)
+        || is_dim_expr(r_end, &out_buf, true, &aliases);
+    let n_ok = is_dim_expr(c_end, &out_buf, false, &aliases)
+        || match layout {
+            TcLayout::NT => is_dim_expr(c_end, &b_buf, true, &aliases),
+            TcLayout::NN => is_dim_expr(c_end, &b_buf, false, &aliases),
+        };
+    let k_ok = is_dim_expr(k_end, &a_buf, false, &aliases)
+        || match layout {
+            TcLayout::NT => is_dim_expr(k_end, &b_buf, false, &aliases),
+            TcLayout::NN => is_dim_expr(k_end, &b_buf, true, &aliases),
+        };
+    if !(m_ok && n_ok && k_ok) {
+        return None;
+    }
+
+    // Validate output store: `out[r, c] = acc` or `out[r, c] = cast(acc)` or `acc + f32(bias[c])`
+    let Stmt::Index2DAssign { buf: ob, row: orow, col: ocol, value: oval, .. } = c_stmts[2] else {
+        return None;
+    };
+    if ob != &out_buf
+        || !matches!(orow, Expr::Var(v, _) if v == r_var)
+        || !matches!(ocol, Expr::Var(v, _) if v == c_var)
+    {
+        return None;
+    }
+    let inner_val = unwrap_out_cast(oval, out_elem);
+    let bias_buf = if matches!(inner_val, Expr::Var(v, _) if v == acc_name) {
+        if !ro_1d.is_empty() {
+            return None;
+        }
+        None
+    } else if let Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } = inner_val {
+        let bias_expr = if matches!(lhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+            unwrap_f32_cast(rhs)
+        } else if matches!(rhs.as_ref(), Expr::Var(v, _) if v == acc_name) {
+            unwrap_f32_cast(lhs)
+        } else {
+            return None;
+        };
+        if let Expr::Index { buf: bb, index, .. } = bias_expr {
+            if matches!(index.as_ref(), Expr::Var(v, _) if v == c_var)
+                && ro_1d.iter().any(|(n, _)| n == bb)
+            {
+                Some(bb.clone())
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    Some(TensorCoreGemmPlan {
+        a_buf,
+        b_buf,
+        out_buf,
+        bias_buf,
+        in_elem,
+        out_elem,
+        layout,
+        ret_is_rows,
+    })
+}
+
+/// Emits the verified 3-stage `cp.async` + GF(2)-swizzled + `ldmatrix.x4` + `mma.sync.aligned.m16n8k16`
+/// PTX 8.0 kernel (`{fname}`) AND its companion scalar GPU fallback (`{fname}_tc_fb`) for unaligned/odd
+/// `K % 8 != 0` shapes.
+pub fn emit_ptx_tensorcore_gemm(
+    out: &mut String,
+    func: &Function,
+    plan: &TensorCoreGemmPlan,
+    compute_regs_fn: fn(&str) -> String,
+) {
+    // 1. Formally verify shared-memory XOR swizzle, 48 KiB 3-stage allocation, and pipeline membars
+    //    via Phase 2 compiler passes before emitting a single PTX instruction!
+    let swz_a = synthesize_smem_swizzle(128, 32, 2, 8).expect("128x32 half swizzle must synthesize");
+    let swz_b = match plan.layout {
+        TcLayout::NT => {
+            synthesize_smem_swizzle(128, 32, 2, 8).expect("128x32 NT B swizzle must synthesize")
+        }
+        TcLayout::NN => {
+            synthesize_smem_swizzle(32, 128, 2, 8).expect("32x128 NN B swizzle must synthesize")
+        }
+    };
+    assert!(swz_a.layout.is_bijective() && swz_a.ldmatrix_x4_max_conflicts == 1);
+    assert!(swz_b.layout.is_bijective() && swz_b.ldmatrix_x4_max_conflicts == 1);
+
+    let tile_b = 128 * 32 * 2; // 8192 bytes per tile
+    let smem_specs = vec![
+        SmemBufferSpec { id: 0, name: "A_s0".into(), size_bytes: tile_b, align_bytes: 128, start_op: 0, end_op: 5 },
+        SmemBufferSpec { id: 1, name: "B_s0".into(), size_bytes: tile_b, align_bytes: 128, start_op: 0, end_op: 5 },
+        SmemBufferSpec { id: 2, name: "A_s1".into(), size_bytes: tile_b, align_bytes: 128, start_op: 0, end_op: 5 },
+        SmemBufferSpec { id: 3, name: "B_s1".into(), size_bytes: tile_b, align_bytes: 128, start_op: 0, end_op: 5 },
+        SmemBufferSpec { id: 4, name: "A_s2".into(), size_bytes: tile_b, align_bytes: 128, start_op: 0, end_op: 5 },
+        SmemBufferSpec { id: 5, name: "B_s2".into(), size_bytes: tile_b, align_bytes: 128, start_op: 0, end_op: 5 },
+    ];
+    let smem_alloc = allocate_shared_memory(&smem_specs);
+    assert!(smem_alloc.verify_non_overlapping(&smem_specs).is_ok());
+    assert_eq!(smem_alloc.total_bytes, 49152);
+
+    let mb_ops = vec![
+        SmemAccessOp { op_idx: 0, reads: vec![], writes: vec![0, 1], loop_back_to: None },
+        SmemAccessOp { op_idx: 1, reads: vec![0, 1], writes: vec![], loop_back_to: None },
+        SmemAccessOp { op_idx: 2, reads: vec![], writes: vec![2, 3], loop_back_to: None },
+        SmemAccessOp { op_idx: 3, reads: vec![2, 3], writes: vec![], loop_back_to: Some(0) },
+    ];
+    let mb_plan = solve_minimal_membars(&mb_ops);
+    assert!(verify_membars_race_free(&mb_ops, &mb_plan).is_ok());
+
+    let fname = &func.name;
+    let mma_in_ty = if plan.in_elem == ElemTy::BF16 {
+        "bf16.bf16"
+    } else {
+        "f16.f16"
+    };
+    let layout_tag = if plan.layout == TcLayout::NT { "NT" } else { "NN" };
+    let bias_elem = plan.bias_buf.as_ref().and_then(|bn| {
+        func.params
+            .iter()
+            .find(|p| &p.name == bn)
+            .and_then(|p| p.ty.elem_ty())
+    });
+
+    // Build parameter list matching C dispatch
+    let mut ptx_params = vec![
+        ".param .u64 p_a".to_string(),
+        ".param .u64 p_b".to_string(),
+        ".param .u64 p_out".to_string(),
+    ];
+    if plan.bias_buf.is_some() {
+        ptx_params.push(".param .u64 p_bias".to_string());
+    }
+    ptx_params.push(".param .u64 p_m".to_string());
+    ptx_params.push(".param .u64 p_n".to_string());
+    ptx_params.push(".param .u64 p_k".to_string());
+
+    // Emit main Tensor Core PTX body (`%f0..%f63` = 64 FP32 accumulators!)
+    let mut body = String::with_capacity(16384);
+    let _ = writeln!(
+        &mut body,
+        "    // Phase3 TensorCore: mma.sync.aligned.m16n8k16.row.col.f32.{mma_in_ty}.f32 layout={layout_tag} BM=128 BN=128 BK=32 stages=3"
+    );
+    let _ = writeln!(&mut body, "    // Phase2 LinearLayout A: {}", swz_a.certificate_witness());
+    let _ = writeln!(&mut body, "    // Phase2 LinearLayout B: {}", swz_b.certificate_witness());
+    let _ = writeln!(
+        &mut body,
+        "    // Phase2 Alloc: {} | Membar: barriers={:?} race_free=true",
+        smem_alloc.certificate_witness(&smem_specs),
+        mb_plan.barriers_before
+    );
+
+    // Load kernel arguments
+    let _ = writeln!(&mut body, "    ld.param.u64 %rd0, [p_a];");
+    let _ = writeln!(&mut body, "    ld.param.u64 %rd1, [p_b];");
+    let _ = writeln!(&mut body, "    ld.param.u64 %rd2, [p_out];");
+    if plan.bias_buf.is_some() {
+        let _ = writeln!(&mut body, "    ld.param.u64 %rd3, [p_bias];");
+    }
+    let _ = writeln!(&mut body, "    ld.param.u64 %rd4, [p_m];");
+    let _ = writeln!(&mut body, "    ld.param.u64 %rd5, [p_n];");
+    let _ = writeln!(&mut body, "    ld.param.u64 %rd6, [p_k];");
+
+    // Thread, warp, lane, and L2-swizzled CTA coordinates (GROUP_M = 8)
+    // Grid launched as `(grid_m * grid_n, 1, 1)` where `grid_m = (M+127)/128`, `grid_n = (N+127)/128`
+    let _ = writeln!(
+        &mut body,
+        "    mov.u32 %r0, %tid.x;\n\
+         \x20   and.b32 %r1, %r0, 31;            // lane (0..31)\n\
+         \x20   shr.u32 %r2, %r0, 5;             // warp_id (0..7)\n\
+         \x20   shr.u32 %r3, %r2, 2;             // warp_m_idx (0..1)\n\
+         \x20   and.b32 %r4, %r2, 3;             // warp_n_idx (0..3)\n\
+         \x20   mov.u32 %r5, %ctaid.x;           // linear CTA pid\n\
+         \x20   // Compute grid_m = (M + 127) >> 7, grid_n = (N + 127) >> 7\n\
+         \x20   add.u64 %rd7, %rd4, 127;\n\
+         \x20   shr.u64 %rd7, %rd7, 7;\n\
+         \x20   cvt.u32.u64 %r6, %rd7;           // grid_m\n\
+         \x20   add.u64 %rd8, %rd5, 127;\n\
+         \x20   shr.u64 %rd8, %rd8, 7;\n\
+         \x20   cvt.u32.u64 %r7, %rd8;           // grid_n\n\
+         \x20   // L2 Swizzle: GROUP_M = 8\n\
+         \x20   shl.b32 %r8, %r7, 3;             // group_size = 8 * grid_n\n\
+         \x20   div.u32 %r9, %r5, %r8;           // group_id\n\
+         \x20   shl.b32 %r10, %r9, 3;            // first_pid_m = group_id * 8\n\
+         \x20   sub.u32 %r11, %r6, %r10;\n\
+         \x20   min.u32 %r12, %r11, 8;           // group_m = min(grid_m - first_pid_m, 8)\n\
+         \x20   rem.u32 %r13, %r5, %r8;          // in_group\n\
+         \x20   rem.u32 %r14, %r13, %r12;        // m_off\n\
+         \x20   add.u32 %r15, %r10, %r14;        // pid_m\n\
+         \x20   div.u32 %r16, %r13, %r12;        // pid_n\n\
+         \x20   shl.b32 %r17, %r15, 7;           // block_m = pid_m * 128\n\
+         \x20   shl.b32 %r18, %r16, 7;           // block_n = pid_n * 128\n\
+         \x20   cvt.u64.u32 %rd9, %r17;          // block_m64\n\
+         \x20   cvt.u64.u32 %rd10, %r18;         // block_n64\n\
+         \x20   // Shared memory base pointer\n\
+         \x20   mov.u64 %rd11, tc_smem;\n\
+         \x20   // Zero all 64 FP32 accumulators (%f0..%f63)"
+    );
+    for i in 0..64 {
+        let _ = writeln!(&mut body, "    mov.f32 %f{i}, 0f00000000;");
+    }
+
+    // Precompute cp.async thread source & swizzled shared offsets for A (`128x32`) and B (`128x32` NT or `32x128` NN)
+    // Register allocation:
+    //   %rd12 = smem_a_cp0 (stage 0 offset + tc_smem), %rd13 = smem_a_cp1 (= %rd12 + 4096)
+    //   %rd14 = gmem_a_row0 (global base addr at k=0), %rd15 = gmem_a_row1 (at k=0)
+    //   %r20 = a_col_elems (= (tid & 3) * 8)
+    //   %p0 = row_a0 < M, %p1 = row_a1 < M
+    let _ = writeln!(
+        &mut body,
+        "    // Precompute A cp.async geometry (128x32 half, 256 threads x 2 chunks of 16B)\n\
+         \x20   shr.u32 %r19, %r0, 2;            // row_a0 (0..63)\n\
+         \x20   and.b32 %r20, %r0, 3;            // col_vec_a (0..3)\n\
+         \x20   shr.u32 %r21, %r19, 1;\n\
+         \x20   and.b32 %r21, %r21, 3;\n\
+         \x20   xor.b32 %r22, %r20, %r21;        // phys_col_vec_a\n\
+         \x20   shl.b32 %r23, %r19, 6;\n\
+         \x20   shl.b32 %r24, %r22, 4;\n\
+         \x20   or.b32 %r23, %r23, %r24;         // smem_a0_off\n\
+         \x20   cvt.u64.u32 %rd12, %r23;\n\
+         \x20   add.u64 %rd12, %rd11, %rd12;     // smem_a_cp0 (stage 0)\n\
+         \x20   add.u64 %rd13, %rd12, 4096;      // smem_a_cp1 (stage 0, +64 rows)\n\
+         \x20   shl.b32 %r20, %r20, 3;           // a_col_elems (0, 8, 16, 24)\n\
+         \x20   cvt.u64.u32 %rd16, %r19;\n\
+         \x20   add.u64 %rd17, %rd9, %rd16;      // g_row_a0 = block_m + row_a0\n\
+         \x20   add.u64 %rd18, %rd17, 64;        // g_row_a1 = block_m + row_a0 + 64\n\
+         \x20   setp.lt.u64 %p0, %rd17, %rd4;    // a0_row_ok\n\
+         \x20   setp.lt.u64 %p1, %rd18, %rd4;    // a1_row_ok\n\
+         \x20   mul.lo.u64 %rd14, %rd17, %rd6;\n\
+         \x20   cvt.u64.u32 %rd19, %r20;\n\
+         \x20   add.u64 %rd14, %rd14, %rd19;\n\
+         \x20   shl.b64 %rd14, %rd14, 1;\n\
+         \x20   add.u64 %rd14, %rd0, %rd14;      // gmem_a0 at k_tile=0\n\
+         \x20   mul.lo.u64 %rd15, %rd18, %rd6;\n\
+         \x20   add.u64 %rd15, %rd15, %rd19;\n\
+         \x20   shl.b64 %rd15, %rd15, 1;\n\
+         \x20   add.u64 %rd15, %rd0, %rd15;      // gmem_a1 at k_tile=0"
+    );
+
+    // Precompute B cp.async geometry (stage 0 B starts at `tc_smem + 8192`)
+    // %rd20 = smem_b_cp0 (stage 0), %rd21 = smem_b_cp1 (stage 0)
+    // %rd22 = gmem_b0 (at k_tile=0), %rd23 = gmem_b1 (at k_tile=0)
+    // %rd24 = gmem_b_kstride_bytes (64 for NT, `32 * N * 2` for NN)
+    // %p2 = b0_fixed_ok, %p3 = b1_fixed_ok
+    match plan.layout {
+        TcLayout::NT => {
+            let _ = writeln!(
+                &mut body,
+                "    // Precompute B cp.async geometry (NT: B[N,K], 128x32 half, same swizzle as A)\n\
+                 \x20   add.u64 %rd20, %rd12, 8192;      // smem_b_cp0 (stage 0)\n\
+                 \x20   add.u64 %rd21, %rd13, 8192;      // smem_b_cp1 (stage 0)\n\
+                 \x20   add.u64 %rd25, %rd10, %rd16;     // g_row_b0 = block_n + row_b0\n\
+                 \x20   add.u64 %rd26, %rd25, 64;        // g_row_b1 = block_n + row_b0 + 64\n\
+                 \x20   setp.lt.u64 %p2, %rd25, %rd5;    // b0_n_ok\n\
+                 \x20   setp.lt.u64 %p3, %rd26, %rd5;    // b1_n_ok\n\
+                 \x20   mul.lo.u64 %rd22, %rd25, %rd6;\n\
+                 \x20   add.u64 %rd22, %rd22, %rd19;\n\
+                 \x20   shl.b64 %rd22, %rd22, 1;\n\
+                 \x20   add.u64 %rd22, %rd1, %rd22;      // gmem_b0 at k_tile=0\n\
+                 \x20   mul.lo.u64 %rd23, %rd26, %rd6;\n\
+                 \x20   add.u64 %rd23, %rd23, %rd19;\n\
+                 \x20   shl.b64 %rd23, %rd23, 1;\n\
+                 \x20   add.u64 %rd23, %rd1, %rd23;      // gmem_b1 at k_tile=0\n\
+                 \x20   mov.u64 %rd24, 64;               // B k-tile byte stride = 32 * 2B"
+            );
+        }
+        TcLayout::NN => {
+            // B[K, N]: 32 rows of K x 16 col_vecs of N (each col_vec = 8 halfs = 16B)
+            // k_b0 = tid >> 4 (0..15), n_vec_b = tid & 15 (0..15), k_b1 = k_b0 + 16
+            // phys_n_vec = n_vec_b ^ (k_b0 & 7)
+            let _ = writeln!(
+                &mut body,
+                "    // Precompute B cp.async geometry (NN: B[K,N], 32x128 half, swizzle n_vec ^ (k & 7))\n\
+                 \x20   shr.u32 %r25, %r0, 4;            // k_b0 (0..15)\n\
+                 \x20   and.b32 %r26, %r0, 15;           // n_vec_b (0..15)\n\
+                 \x20   and.b32 %r27, %r25, 7;\n\
+                 \x20   xor.b32 %r28, %r26, %r27;        // phys_n_vec_b\n\
+                 \x20   shl.b32 %r29, %r25, 8;\n\
+                 \x20   shl.b32 %r30, %r28, 4;\n\
+                 \x20   or.b32 %r29, %r29, %r30;         // smem_b0_off\n\
+                 \x20   cvt.u64.u32 %rd20, %r29;\n\
+                 \x20   add.u64 %rd20, %rd11, %rd20;\n\
+                 \x20   add.u64 %rd20, %rd20, 8192;      // smem_b_cp0 (stage 0)\n\
+                 \x20   add.u64 %rd21, %rd20, 4096;      // smem_b_cp1 (stage 0, +16 k-rows)\n\
+                 \x20   shl.b32 %r31, %r26, 3;           // b_n_elems (0..120 step 8)\n\
+                 \x20   cvt.u64.u32 %rd25, %r31;\n\
+                 \x20   add.u64 %rd25, %rd10, %rd25;     // g_col_b = block_n + b_n_elems\n\
+                 \x20   setp.lt.u64 %p2, %rd25, %rd5;    // b_n_ok\n\
+                 \x20   setp.lt.u64 %p3, %rd25, %rd5;    // b_n_ok (same for b1)\n\
+                 \x20   cvt.u64.u32 %rd26, %r25;         // k_b0_64\n\
+                 \x20   mul.lo.u64 %rd22, %rd26, %rd5;\n\
+                 \x20   add.u64 %rd22, %rd22, %rd25;\n\
+                 \x20   shl.b64 %rd22, %rd22, 1;\n\
+                 \x20   add.u64 %rd22, %rd1, %rd22;      // gmem_b0 at k_tile=0\n\
+                 \x20   shl.b64 %rd27, %rd5, 5;          // 16 * N * 2B = 32 * N\n\
+                 \x20   add.u64 %rd23, %rd22, %rd27;     // gmem_b1 = gmem_b0 + 16*N*2B\n\
+                 \x20   shl.b64 %rd24, %rd5, 6;          // B k-tile byte stride = 32 * N * 2B"
+            );
+        }
+    }
+
+    // Precompute warp `ldmatrix` stage-0 base addresses (`%rd28` for A mi=0 ks=0, `%rd29` for B np=0 ks=0)
+    // A `ldmatrix.x4`: row = warp_m_idx*64 + (lane & 15), col_vec = (lane >> 4) & 1
+    let _ = writeln!(
+        &mut body,
+        "    // Precompute warp ldmatrix stage-0 base addresses (zero swizzle math inside K-loop!)\n\
+         \x20   shl.b32 %r32, %r3, 6;            // warp_m_base = warp_m_idx * 64\n\
+         \x20   and.b32 %r33, %r1, 15;           // lane & 15 (0..15)\n\
+         \x20   add.u32 %r32, %r32, %r33;        // ld_a_row (mi=0)\n\
+         \x20   shr.u32 %r34, %r1, 4;\n\
+         \x20   and.b32 %r34, %r34, 1;           // ld_a_cvec (0 or 1)\n\
+         \x20   shr.u32 %r35, %r32, 1;\n\
+         \x20   and.b32 %r35, %r35, 3;\n\
+         \x20   xor.b32 %r36, %r34, %r35;        // phys_cvec_a\n\
+         \x20   shl.b32 %r37, %r32, 6;\n\
+         \x20   shl.b32 %r38, %r36, 4;\n\
+         \x20   or.b32 %r37, %r37, %r38;\n\
+         \x20   cvt.u64.u32 %rd28, %r37;\n\
+         \x20   add.u64 %rd28, %rd11, %rd28;     // smem_a_ld0 (stage 0, mi=0, ks=0)"
+    );
+
+    match plan.layout {
+        TcLayout::NT => {
+            // B NT `ldmatrix.x4`: loads 2 8x16 N-tiles (16 N-rows):
+            // n_off = warp_n_idx*32 + (lane & 7) + ((lane >> 1) & 8)
+            // k_vec = (lane >> 3) & 1
+            let _ = writeln!(
+                &mut body,
+                "    shl.b32 %r39, %r4, 5;            // warp_n_base = warp_n_idx * 32\n\
+                 \x20   and.b32 %r40, %r1, 7;\n\
+                 \x20   shr.u32 %r41, %r1, 1;\n\
+                 \x20   and.b32 %r41, %r41, 8;\n\
+                 \x20   add.u32 %r40, %r40, %r41;\n\
+                 \x20   add.u32 %r39, %r39, %r40;        // ld_b_row (np=0)\n\
+                 \x20   shr.u32 %r42, %r1, 3;\n\
+                 \x20   and.b32 %r42, %r42, 1;           // ld_b_kvec (0 or 1)\n\
+                 \x20   shr.u32 %r43, %r39, 1;\n\
+                 \x20   and.b32 %r43, %r43, 3;\n\
+                 \x20   xor.b32 %r44, %r42, %r43;        // phys_kvec_b\n\
+                 \x20   shl.b32 %r45, %r39, 6;\n\
+                 \x20   shl.b32 %r46, %r44, 4;\n\
+                 \x20   or.b32 %r45, %r45, %r46;\n\
+                 \x20   cvt.u64.u32 %rd29, %r45;\n\
+                 \x20   add.u64 %rd29, %rd11, %rd29;\n\
+                 \x20   add.u64 %rd29, %rd29, 8192;      // smem_b_ld0 (stage 0, np=0, ks=0)"
+            );
+        }
+        TcLayout::NN => {
+            // B NN `ldmatrix.x4.trans`: loads 2 16x8 tiles (k=0..15, n=0..15):
+            // k_off = lane & 15, n_vec = warp_n_idx*4 + ((lane >> 4) & 1)
+            // phys_n_vec = n_vec ^ (k_off & 7)
+            let _ = writeln!(
+                &mut body,
+                "    and.b32 %r39, %r1, 15;           // ld_b_k (0..15)\n\
+                 \x20   shl.b32 %r40, %r4, 2;            // warp_n_vec = warp_n_idx * 4\n\
+                 \x20   shr.u32 %r41, %r1, 4;\n\
+                 \x20   and.b32 %r41, %r41, 1;\n\
+                 \x20   add.u32 %r40, %r40, %r41;        // ld_b_nvec (np=0)\n\
+                 \x20   and.b32 %r42, %r39, 7;\n\
+                 \x20   xor.b32 %r43, %r40, %r42;        // phys_nvec_b\n\
+                 \x20   shl.b32 %r44, %r39, 8;\n\
+                 \x20   shl.b32 %r45, %r43, 4;\n\
+                 \x20   or.b32 %r44, %r44, %r45;\n\
+                 \x20   cvt.u64.u32 %rd29, %r44;\n\
+                 \x20   add.u64 %rd29, %rd11, %rd29;\n\
+                 \x20   add.u64 %rd29, %rd29, 8192;      // smem_b_ld0 (stage 0, np=0, ks=0)"
+            );
+        }
+    }
+
+    // Helper closure to emit ONE 3-stage `cp.async` tile load into `stage_off_reg` (`0`, `16384`, or `32768`)
+    // for K-tile index `ktile_reg` (0, 1, 2, ...), using `%rd30..%rd39` and `%r47..%r51`, `%p4..%p9`.
+    let emit_cp_async_tile = |body: &mut String, ktile_reg: &str, stage_off_reg: &str, lbl_skip: &str| {
+        // k_base = ktile * 32
+        let _ = writeln!(body, "    shl.b64 %rd30, {ktile_reg}, 5;      // k_base = ktile * 32");
+        let _ = writeln!(body, "    setp.ge.u64 %p4, %rd30, %rd6;");
+        let _ = writeln!(body, "    @%p4 bra {lbl_skip};");
+        // A cp.async: k_a = k_base + a_col_elems < K
+        let _ = writeln!(
+            body,
+            "    add.u64 %rd31, %rd30, %rd19;     // k_a = k_base + a_col_elems\n\
+             \x20   setp.lt.u64 %p5, %rd31, %rd6;\n\
+             \x20   and.pred %p6, %p0, %p5;\n\
+             \x20   and.pred %p7, %p1, %p5;\n\
+             \x20   selp.u32 %r47, 16, 0, %p6;\n\
+             \x20   selp.u32 %r48, 16, 0, %p7;\n\
+             \x20   shl.b64 %rd32, %rd30, 1;         // k_base * 2B\n\
+             \x20   add.u64 %rd33, %rd14, %rd32;\n\
+             \x20   add.u64 %rd34, %rd15, %rd32;\n\
+             \x20   selp.u64 %rd33, %rd33, %rd0, %p6;\n\
+             \x20   selp.u64 %rd34, %rd34, %rd0, %p7;\n\
+             \x20   add.u64 %rd35, %rd12, {stage_off_reg};\n\
+             \x20   add.u64 %rd36, %rd13, {stage_off_reg};\n\
+             \x20   cp.async.cg.shared.global [%rd35], [%rd33], 16, %r47;\n\
+             \x20   cp.async.cg.shared.global [%rd36], [%rd34], 16, %r48;"
+        );
+        // B cp.async
+        match plan.layout {
+            TcLayout::NT => {
+                // Same k_a check (%p5) and k_base * 2B (%rd32)
+                let _ = writeln!(
+                    body,
+                    "    and.pred %p8, %p2, %p5;\n\
+                     \x20   and.pred %p9, %p3, %p5;\n\
+                     \x20   selp.u32 %r49, 16, 0, %p8;\n\
+                     \x20   selp.u32 %r50, 16, 0, %p9;\n\
+                     \x20   add.u64 %rd37, %rd22, %rd32;\n\
+                     \x20   add.u64 %rd38, %rd23, %rd32;\n\
+                     \x20   selp.u64 %rd37, %rd37, %rd1, %p8;\n\
+                     \x20   selp.u64 %rd38, %rd38, %rd1, %p9;\n\
+                     \x20   add.u64 %rd35, %rd20, {stage_off_reg};\n\
+                     \x20   add.u64 %rd36, %rd21, {stage_off_reg};\n\
+                     \x20   cp.async.cg.shared.global [%rd35], [%rd37], 16, %r49;\n\
+                     \x20   cp.async.cg.shared.global [%rd36], [%rd38], 16, %r50;"
+                );
+            }
+            TcLayout::NN => {
+                // B[K, N]: k_b0 = k_base + k_b0_64 < K, k_b1 = k_b0 + 16 < K
+                let _ = writeln!(
+                    body,
+                    "    add.u64 %rd31, %rd30, %rd26;     // g_k_b0\n\
+                     \x20   add.u64 %rd39, %rd31, 16;        // g_k_b1\n\
+                     \x20   setp.lt.u64 %p5, %rd31, %rd6;\n\
+                     \x20   setp.lt.u64 %p10, %rd39, %rd6;\n\
+                     \x20   and.pred %p8, %p2, %p5;\n\
+                     \x20   and.pred %p9, %p3, %p10;\n\
+                     \x20   selp.u32 %r49, 16, 0, %p8;\n\
+                     \x20   selp.u32 %r50, 16, 0, %p9;\n\
+                     \x20   mul.lo.u64 %rd32, {ktile_reg}, %rd24;\n\
+                     \x20   add.u64 %rd37, %rd22, %rd32;\n\
+                     \x20   add.u64 %rd38, %rd23, %rd32;\n\
+                     \x20   selp.u64 %rd37, %rd37, %rd1, %p8;\n\
+                     \x20   selp.u64 %rd38, %rd38, %rd1, %p9;\n\
+                     \x20   add.u64 %rd35, %rd20, {stage_off_reg};\n\
+                     \x20   add.u64 %rd36, %rd21, {stage_off_reg};\n\
+                     \x20   cp.async.cg.shared.global [%rd35], [%rd37], 16, %r49;\n\
+                     \x20   cp.async.cg.shared.global [%rd36], [%rd38], 16, %r50;"
+                );
+            }
+        }
+        let _ = writeln!(body, "{lbl_skip}:\n    cp.async.commit_group;");
+    };
+
+    // Total K-tiles = (K + 31) >> 5 -> `%rd40`
+    let _ = writeln!(
+        &mut body,
+        "    add.u64 %rd40, %rd6, 31;\n\
+         \x20   shr.u64 %rd40, %rd40, 5;         // n_tiles\n\
+         \x20   // === 3-Stage cp.async Prologue: prefetch tiles 0 and 1 ===\n\
+         \x20   mov.u64 %rd41, 0;\n\
+         \x20   mov.u64 %rd42, 0;"
+    );
+    emit_cp_async_tile(&mut body, "%rd41", "%rd42", "L_TC_PRO0");
+    let _ = writeln!(
+        &mut body,
+        "    mov.u64 %rd41, 1;\n\
+         \x20   mov.u64 %rd42, 16384;"
+    );
+    emit_cp_async_tile(&mut body, "%rd41", "%rd42", "L_TC_PRO1");
+    let _ = writeln!(
+        &mut body,
+        "    cp.async.wait_group 1;\n\
+         \x20   bar.sync 0;\n\
+         \x20   // === Main Pipelined Tensor Core K-Loop ===\n\
+         \x20   mov.u64 %rd43, 0;                // t = 0..n_tiles\n\
+         \x20   mov.u64 %rd44, 0;                // stage_read_off (0, 16384, 32768)\n\
+         \x20   mov.u64 %rd45, 32768;            // stage_write_off (32768, 0, 16384)\n\
+         L_TC_KLOOP:\n\
+         \x20   setp.ge.u64 %p11, %rd43, %rd40;\n\
+         \x20   @%p11 bra L_TC_KDONE;\n\
+         \x20   // Prefetch tile t + 2 into stage_write_off (overlaps with MMA below!)\n\
+         \x20   add.u64 %rd41, %rd43, 2;"
+    );
+    emit_cp_async_tile(&mut body, "%rd41", "%rd45", "L_TC_KPF");
+
+    // Consume `stage_read_off` (`%rd44`): 2 `k_sub` steps (`ks = 0`, `ks = 1`) x 16 `mma.sync` each!
+    // Fragment registers:
+    //   A frags for 4 M-tiles: %r52..%r67 (16 regs: mi=0 -> 52..55, mi=1 -> 56..59, mi=2 -> 60..63, mi=3 -> 64..67)
+    //   B frags for 4 N-tiles: %r68..%r75 (8 regs: ni=0 -> 68..69, ni=1 -> 70..71, ni=2 -> 72..73, ni=3 -> 74..75)
+    let _ = writeln!(
+        &mut body,
+        "    add.u64 %rd46, %rd28, %rd44;     // cur_a_ld0 (ks=0, mi=0)\n\
+         \x20   add.u64 %rd47, %rd29, %rd44;     // cur_b_ld0 (ks=0, np=0)"
+    );
+    let b_ld_inst = if plan.layout == TcLayout::NT {
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16"
+    } else {
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16"
+    };
+
+    for ks in 0..2 {
+        // Compute ks-adjusted base addresses `%rd48` (A) and `%rd49` (B)
+        if ks == 0 {
+            let _ = writeln!(&mut body, "    mov.u64 %rd48, %rd46;");
+            let _ = writeln!(&mut body, "    mov.u64 %rd49, %rd47;");
+        } else {
+            // A (`128x32` swizzle): `ks=1` flips col_vec bit 1 -> `^ 32` bytes!
+            let _ = writeln!(&mut body, "    xor.b64 %rd48, %rd46, 32;");
+            if plan.layout == TcLayout::NT {
+                // B NT (`128x32` swizzle): `ks=1` -> `^ 32` bytes!
+                let _ = writeln!(&mut body, "    xor.b64 %rd49, %rd47, 32;");
+            } else {
+                // B NN (`32x128` swizzle): `ks=1` -> `+16` k-rows = `+4096` bytes!
+                let _ = writeln!(&mut body, "    add.u64 %rd49, %rd47, 4096;");
+            }
+        }
+
+        // Load 4 A fragments (mi = 0..4, +1024 B per 16 rows)
+        for mi in 0..4 {
+            let r0 = 52 + mi * 4;
+            let r1 = r0 + 1;
+            let r2 = r0 + 2;
+            let r3 = r0 + 3;
+            if mi == 0 {
+                let _ = writeln!(
+                    &mut body,
+                    "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r{r0}, %r{r1}, %r{r2}, %r{r3}}}, [%rd48];"
+                );
+            } else {
+                let off = mi * 1024;
+                let _ = writeln!(
+                    &mut body,
+                    "    add.u64 %rd50, %rd48, {off};\n\
+                     \x20   ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{%r{r0}, %r{r1}, %r{r2}, %r{r3}}}, [%rd50];"
+                );
+            }
+        }
+
+        // Load 4 B fragments via 2 `ldmatrix.x4` calls (np = 0 covers ni=0,1; np = 1 covers ni=2,3)
+        let _ = writeln!(
+            &mut body,
+            "    {b_ld_inst} {{%r68, %r69, %r70, %r71}}, [%rd49];"
+        );
+        if plan.layout == TcLayout::NT {
+            let _ = writeln!(
+                &mut body,
+                "    add.u64 %rd50, %rd49, 1024;\n\
+                 \x20   {b_ld_inst} {{%r72, %r73, %r74, %r75}}, [%rd50];"
+            );
+        } else {
+            // NN: np=1 shifts n_vec by +2 -> `^ 32` bytes!
+            let _ = writeln!(
+                &mut body,
+                "    xor.b64 %rd50, %rd49, 32;\n\
+                 \x20   {b_ld_inst} {{%r72, %r73, %r74, %r75}}, [%rd50];"
+            );
+        }
+
+        // Issue 16 Tensor Core `mma.sync.aligned.m16n8k16` instructions!
+        for mi in 0..4 {
+            let a0 = 52 + mi * 4;
+            let a1 = a0 + 1;
+            let a2 = a0 + 2;
+            let a3 = a0 + 3;
+            for ni in 0..4 {
+                let b0 = 68 + ni * 2;
+                let b1 = b0 + 1;
+                let d0 = (mi * 4 + ni) * 4;
+                let d1 = d0 + 1;
+                let d2 = d0 + 2;
+                let d3 = d0 + 3;
+                let _ = writeln!(
+                    &mut body,
+                    "    mma.sync.aligned.m16n8k16.row.col.f32.{mma_in_ty}.f32 {{%f{d0}, %f{d1}, %f{d2}, %f{d3}}}, {{%r{a0}, %r{a1}, %r{a2}, %r{a3}}}, {{%r{b0}, %r{b1}}}, {{%f{d0}, %f{d1}, %f{d2}, %f{d3}}};"
+                );
+            }
+        }
+    }
+
+    // Advance circular 3-stage offsets (`0 -> 16384 -> 32768 -> 0`) and synchronize next tile!
+    let _ = writeln!(
+        &mut body,
+        "    add.u64 %rd44, %rd44, 16384;\n\
+         \x20   setp.eq.u64 %p12, %rd44, 49152;\n\
+         \x20   selp.u64 %rd44, 0, %rd44, %p12;\n\
+         \x20   add.u64 %rd45, %rd45, 16384;\n\
+         \x20   setp.eq.u64 %p13, %rd45, 49152;\n\
+         \x20   selp.u64 %rd45, 0, %rd45, %p13;\n\
+         \x20   add.u64 %rd43, %rd43, 1;\n\
+         \x20   cp.async.wait_group 1;\n\
+         \x20   bar.sync 0;\n\
+         \x20   bra L_TC_KLOOP;\n\
+         L_TC_KDONE:\n\
+         \x20   cp.async.wait_group 0;\n\
+         \x20   bar.sync 0;"
+    );
+
+    // === Epilogue: Write 64 FP32 accumulators (with optional bias + BF16/F16 cast) to global C[M, N] ===
+    // groupID = lane >> 2 (0..7), tid_in_group = lane & 3 (0..3)
+    // m_base = block_m + warp_m_idx * 64 + groupID
+    // n_base = block_n + warp_n_idx * 32 + tid_in_group * 2
+    let _ = writeln!(
+        &mut body,
+        "    // === Epilogue Store (bounds-guarded for arbitrary M, N) ===\n\
+         \x20   shr.u32 %r76, %r1, 2;            // groupID (0..7)\n\
+         \x20   and.b32 %r77, %r1, 3;\n\
+         \x20   shl.b32 %r77, %r77, 1;           // tid_in_group * 2 (0, 2, 4, 6)\n\
+         \x20   shl.b32 %r78, %r3, 6;\n\
+         \x20   add.u32 %r78, %r78, %r76;\n\
+         \x20   cvt.u64.u32 %rd51, %r78;\n\
+         \x20   add.u64 %rd51, %rd9, %rd51;      // m_base = block_m + warp_m + groupID\n\
+         \x20   shl.b32 %r79, %r4, 5;\n\
+         \x20   add.u32 %r79, %r79, %r77;\n\
+         \x20   cvt.u64.u32 %rd52, %r79;\n\
+         \x20   add.u64 %rd52, %rd10, %rd52;     // n_base = block_n + warp_n + tid_in_group*2"
+    );
+
+    let out_shift = if plan.out_elem == ElemTy::F32 { 2 } else { 1 };
+    for ni in 0..4 {
+        let n_off = ni * 8;
+        let _ = writeln!(
+            &mut body,
+            "    add.u64 %rd53, %rd52, {n_off};\n\
+             \x20   add.u64 %rd54, %rd53, 1;\n\
+             \x20   setp.lt.u64 %p14, %rd53, %rd5;\n\
+             \x20   setp.lt.u64 %p15, %rd54, %rd5;"
+        );
+        // Optional 1D bias load for col `n0` (`%f64`) and `n1` (`%f65`)
+        if let Some(be) = bias_elem {
+            let b_shift = if be == ElemTy::F32 { 2 } else { 1 };
+            let _ = writeln!(
+                &mut body,
+                "    mov.f32 %f64, 0f00000000;\n\
+                 \x20   mov.f32 %f65, 0f00000000;\n\
+                 \x20   shl.b64 %rd55, %rd53, {b_shift};\n\
+                 \x20   add.u64 %rd55, %rd3, %rd55;\n\
+                 \x20   shl.b64 %rd56, %rd54, {b_shift};\n\
+                 \x20   add.u64 %rd56, %rd3, %rd56;"
+            );
+            match be {
+                ElemTy::F32 => {
+                    let _ = writeln!(&mut body, "    @%p14 ld.global.f32 %f64, [%rd55];");
+                    let _ = writeln!(&mut body, "    @%p15 ld.global.f32 %f65, [%rd56];");
+                }
+                ElemTy::BF16 => {
+                    let _ = writeln!(
+                        &mut body,
+                        "    mov.u32 %r80, 0;\n\
+                         \x20   mov.u32 %r81, 0;\n\
+                         \x20   @%p14 ld.global.u16 %r80, [%rd55];\n\
+                         \x20   @%p15 ld.global.u16 %r81, [%rd56];\n\
+                         \x20   shl.b32 %r80, %r80, 16; mov.b32 %f64, %r80;\n\
+                         \x20   shl.b32 %r81, %r81, 16; mov.b32 %f65, %r81;"
+                    );
+                }
+                ElemTy::F16 => {
+                    let _ = writeln!(
+                        &mut body,
+                        "    mov.b16 %rs0, 0;\n\
+                         \x20   mov.b16 %rs1, 0;\n\
+                         \x20   @%p14 ld.global.b16 %rs0, [%rd55];\n\
+                         \x20   @%p15 ld.global.b16 %rs1, [%rd56];\n\
+                         \x20   cvt.f32.f16 %f64, %rs0;\n\
+                         \x20   cvt.f32.f16 %f65, %rs1;"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        for mi in 0..4 {
+            let d0 = (mi * 4 + ni) * 4;
+            let d1 = d0 + 1;
+            let d2 = d0 + 2;
+            let d3 = d0 + 3;
+            let m0_off = mi * 16;
+            let m1_off = m0_off + 8;
+
+            if bias_elem.is_some() {
+                let _ = writeln!(&mut body, "    add.f32 %f{d0}, %f{d0}, %f64;");
+                let _ = writeln!(&mut body, "    add.f32 %f{d1}, %f{d1}, %f65;");
+                let _ = writeln!(&mut body, "    add.f32 %f{d2}, %f{d2}, %f64;");
+                let _ = writeln!(&mut body, "    add.f32 %f{d3}, %f{d3}, %f65;");
+            }
+
+            let emit_store_pair = |body: &mut String, m_off: usize, f_lo: usize, f_hi: usize| {
+                let _ = writeln!(
+                    body,
+                    "    add.u64 %rd57, %rd51, {m_off};\n\
+                     \x20   setp.lt.u64 %p16, %rd57, %rd4;\n\
+                     \x20   and.pred %p17, %p16, %p14;\n\
+                     \x20   and.pred %p18, %p16, %p15;\n\
+                     \x20   mad.lo.u64 %rd58, %rd57, %rd5, %rd53;\n\
+                     \x20   shl.b64 %rd58, %rd58, {out_shift};\n\
+                     \x20   add.u64 %rd58, %rd2, %rd58;\n\
+                     \x20   add.u64 %rd59, %rd58, {};",
+                    1 << out_shift
+                );
+                match plan.out_elem {
+                    ElemTy::F32 => {
+                        let _ = writeln!(body, "    @%p17 st.global.f32 [%rd58], %f{f_lo};");
+                        let _ = writeln!(body, "    @%p18 st.global.f32 [%rd59], %f{f_hi};");
+                    }
+                    ElemTy::BF16 => {
+                        let _ = writeln!(
+                            body,
+                            "    cvt.rn.bf16.f32 %rs2, %f{f_lo};\n\
+                             \x20   cvt.rn.bf16.f32 %rs3, %f{f_hi};\n\
+                             \x20   @%p17 st.global.b16 [%rd58], %rs2;\n\
+                             \x20   @%p18 st.global.b16 [%rd59], %rs3;"
+                        );
+                    }
+                    ElemTy::F16 => {
+                        let _ = writeln!(
+                            body,
+                            "    cvt.rn.f16.f32 %rs2, %f{f_lo};\n\
+                             \x20   cvt.rn.f16.f32 %rs3, %f{f_hi};\n\
+                             \x20   @%p17 st.global.b16 [%rd58], %rs2;\n\
+                             \x20   @%p18 st.global.b16 [%rd59], %rs3;"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            };
+            emit_store_pair(&mut body, m0_off, d0, d1);
+            emit_store_pair(&mut body, m1_off, d2, d3);
+        }
+    }
+    let _ = writeln!(&mut body, "    ret;");
+
+    let regs = compute_regs_fn(&body);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}(\n    {}\n) {{",
+        ptx_params.join(",\n    ")
+    );
+    let _ = writeln!(out, "    .shared .align 128 .b8 tc_smem[49152];");
+    out.push_str(&regs);
+    out.push_str(&body);
+    let _ = writeln!(out, "}}\n");
+
+    // 2. Emit companion GPU fallback `{fname}_tc_fb` for unaligned / odd `K % 8 != 0` shapes
+    let mut fb = String::with_capacity(2048);
+    let _ = writeln!(
+        &mut fb,
+        "    ld.param.u64 %rd0, [p_a];\n\
+         \x20   ld.param.u64 %rd1, [p_b];\n\
+         \x20   ld.param.u64 %rd2, [p_out];"
+    );
+    if plan.bias_buf.is_some() {
+        let _ = writeln!(&mut fb, "    ld.param.u64 %rd3, [p_bias];");
+    }
+    let _ = writeln!(
+        &mut fb,
+        "    ld.param.u64 %rd4, [p_m];\n\
+         \x20   ld.param.u64 %rd5, [p_n];\n\
+         \x20   ld.param.u64 %rd6, [p_k];\n\
+         \x20   mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x;\n\
+         \x20   mad.lo.u32 %r3, %r0, %r1, %r2;   // col\n\
+         \x20   mov.u32 %r4, %ctaid.y; mov.u32 %r5, %ntid.y; mov.u32 %r6, %tid.y;\n\
+         \x20   mad.lo.u32 %r7, %r4, %r5, %r6;   // row\n\
+         \x20   cvt.u64.u32 %rd7, %r7;           // r\n\
+         \x20   cvt.u64.u32 %rd8, %r3;           // c\n\
+         \x20   setp.ge.u64 %p0, %rd7, %rd4;\n\
+         \x20   setp.ge.u64 %p1, %rd8, %rd5;\n\
+         \x20   or.pred %p0, %p0, %p1;\n\
+         \x20   @%p0 bra L_TCFB_DONE;\n\
+         \x20   mov.f32 %f0, 0f00000000;\n\
+         \x20   mov.u64 %rd9, 0;\n\
+         L_TCFB_K:\n\
+         \x20   setp.ge.u64 %p2, %rd9, %rd6;\n\
+         \x20   @%p2 bra L_TCFB_ST;\n\
+         \x20   mad.lo.u64 %rd10, %rd7, %rd6, %rd9;\n\
+         \x20   shl.b64 %rd10, %rd10, 1; add.u64 %rd10, %rd0, %rd10;"
+    );
+    if plan.layout == TcLayout::NT {
+        let _ = writeln!(
+            &mut fb,
+            "    mad.lo.u64 %rd11, %rd8, %rd6, %rd9;\n\
+             \x20   shl.b64 %rd11, %rd11, 1; add.u64 %rd11, %rd1, %rd11;"
+        );
+    } else {
+        let _ = writeln!(
+            &mut fb,
+            "    mad.lo.u64 %rd11, %rd9, %rd5, %rd8;\n\
+             \x20   shl.b64 %rd11, %rd11, 1; add.u64 %rd11, %rd1, %rd11;"
+        );
+    }
+    if plan.in_elem == ElemTy::BF16 {
+        let _ = writeln!(
+            &mut fb,
+            "    ld.global.u16 %r8, [%rd10]; shl.b32 %r8, %r8, 16; mov.b32 %f1, %r8;\n\
+             \x20   ld.global.u16 %r9, [%rd11]; shl.b32 %r9, %r9, 16; mov.b32 %f2, %r9;"
+        );
+    } else {
+        let _ = writeln!(
+            &mut fb,
+            "    ld.global.b16 %rs0, [%rd10]; cvt.f32.f16 %f1, %rs0;\n\
+             \x20   ld.global.b16 %rs1, [%rd11]; cvt.f32.f16 %f2, %rs1;"
+        );
+    }
+    let _ = writeln!(
+        &mut fb,
+        "    fma.rn.f32 %f0, %f1, %f2, %f0;\n\
+         \x20   add.u64 %rd9, %rd9, 1;\n\
+         \x20   bra L_TCFB_K;\n\
+         L_TCFB_ST:"
+    );
+    if let Some(be) = bias_elem {
+        let b_shift = if be == ElemTy::F32 { 2 } else { 1 };
+        let _ = writeln!(
+            &mut fb,
+            "    shl.b64 %rd12, %rd8, {b_shift}; add.u64 %rd12, %rd3, %rd12;"
+        );
+        match be {
+            ElemTy::F32 => {
+                let _ = writeln!(&mut fb, "    ld.global.f32 %f3, [%rd12]; add.f32 %f0, %f0, %f3;");
+            }
+            ElemTy::BF16 => {
+                let _ = writeln!(
+                    &mut fb,
+                    "    ld.global.u16 %r10, [%rd12]; shl.b32 %r10, %r10, 16; mov.b32 %f3, %r10; add.f32 %f0, %f0, %f3;"
+                );
+            }
+            ElemTy::F16 => {
+                let _ = writeln!(
+                    &mut fb,
+                    "    ld.global.b16 %rs2, [%rd12]; cvt.f32.f16 %f3, %rs2; add.f32 %f0, %f0, %f3;"
+                );
+            }
+            _ => {}
+        }
+    }
+    let _ = writeln!(
+        &mut fb,
+        "    mad.lo.u64 %rd13, %rd7, %rd5, %rd8;\n\
+         \x20   shl.b64 %rd13, %rd13, {out_shift}; add.u64 %rd13, %rd2, %rd13;"
+    );
+    match plan.out_elem {
+        ElemTy::F32 => {
+            let _ = writeln!(&mut fb, "    st.global.f32 [%rd13], %f0;");
+        }
+        ElemTy::BF16 => {
+            let _ = writeln!(&mut fb, "    cvt.rn.bf16.f32 %rs3, %f0; st.global.b16 [%rd13], %rs3;");
+        }
+        ElemTy::F16 => {
+            let _ = writeln!(&mut fb, "    cvt.rn.f16.f32 %rs3, %f0; st.global.b16 [%rd13], %rs3;");
+        }
+        _ => unreachable!(),
+    }
+    let _ = writeln!(&mut fb, "L_TCFB_DONE:\n    ret;");
+
+    let fb_regs = compute_regs_fn(&fb);
+    let _ = writeln!(
+        out,
+        ".visible .entry {fname}_tc_fb(\n    {}\n) {{",
+        ptx_params.join(",\n    ")
+    );
+    out.push_str(&fb_regs);
+    out.push_str(&fb);
+    let _ = writeln!(out, "}}\n");
+}
+
+/// Emits host C11 CUDA dispatch selecting the verified 3-stage Tensor Core kernel whenever
+/// 16B `cp.async` alignment holds (`K >= 16 && (K & 7) == 0 && (NT || (N & 7) == 0)` and
+/// `((_d_a | _d_b) & 15) == 0`), and seamlessly falling back to `{fname}_tc_fb` on GPU for odd sizes.
+pub fn emit_c_dispatch_tensorcore_gemm(
+    out: &mut String,
+    func: &Function,
+    plan: &TensorCoreGemmPlan,
+    fn_cache: &str,
+    ret: &str,
+    is_void_ret: bool,
+) {
+    let fname = &func.name;
+    let fn_fb = format!("{fn_cache}_fb");
+    let a = c_ident(&plan.a_buf);
+    let b = c_ident(&plan.b_buf);
+    let o = c_ident(&plan.out_buf);
+    let in_cty = c_elem(plan.in_elem);
+    let out_cty = c_elem(plan.out_elem);
+
+    let _ = writeln!(out, "    static PyrCUfunction {fn_fb} = NULL;");
+    let _ = writeln!(out, "    if (pyr_cuda_init()) {{");
+    let _ = writeln!(
+        out,
+        "        if (!{fn_cache}) p_cuModuleGetFunction(&{fn_cache}, g_cuda_mod, \"{fname}\");\n\
+         \x20       if (!{fn_fb}) p_cuModuleGetFunction(&{fn_fb}, g_cuda_mod, \"{fname}_tc_fb\");"
+    );
+    let _ = writeln!(out, "        if ({fn_cache} && {fn_fb}) {{");
+    let _ = writeln!(
+        out,
+        "            uint64_t _tc_m = (uint64_t){a}_rows;\n\
+         \x20           uint64_t _tc_n = (uint64_t){o}_cols;\n\
+         \x20           uint64_t _tc_k = (uint64_t){a}_cols;\n\
+         \x20           if (_tc_m > 0 && _tc_n > 0 && _tc_k > 0) {{"
+    );
+    let _ = writeln!(
+        out,
+        "                int _pa = 0, _pb = 0, _po = 0;\n\
+         \x20               size_t _bsz_a = (size_t){a}_rows * (size_t){a}_cols * sizeof({in_cty});\n\
+         \x20               size_t _bsz_b = (size_t){b}_rows * (size_t){b}_cols * sizeof({in_cty});\n\
+         \x20               size_t _bsz_o = (size_t){o}_rows * (size_t){o}_cols * sizeof({out_cty});\n\
+         \x20               PyrCUdeviceptr _da = pyr_cuda_acquire_ro({a}, _bsz_a, &_pa);\n\
+         \x20               PyrCUdeviceptr _db = pyr_cuda_acquire_ro({b}, _bsz_b, &_pb);\n\
+         \x20               PyrCUdeviceptr _do = pyr_cuda_acquire_wo({o}, _bsz_o, 1, &_po);"
+    );
+
+    let mut ok_cond = "_da && _db && _do".to_string();
+    let mut args_list = vec!["&_da", "&_db", "&_do"];
+    if let Some(ref bname) = plan.bias_buf {
+        let bn = c_ident(bname);
+        let b_cty = func
+            .params
+            .iter()
+            .find(|p| &p.name == bname)
+            .and_then(|p| p.ty.elem_ty())
+            .map(c_elem)
+            .unwrap_or("float");
+        let _ = writeln!(
+            out,
+            "                int _pbias = 0;\n\
+             \x20               size_t _bsz_bias = (size_t){bn}_len * sizeof({b_cty});\n\
+             \x20               PyrCUdeviceptr _dbias = pyr_cuda_acquire_ro({bn}, _bsz_bias, &_pbias);"
+        );
+        ok_cond.push_str(" && _dbias");
+        args_list.push("&_dbias");
+    }
+    args_list.push("&_tc_m");
+    args_list.push("&_tc_n");
+    args_list.push("&_tc_k");
+    let _ = writeln!(
+        out,
+        "                void *_cu_args[] = {{ {} }};",
+        args_list.join(", ")
+    );
+
+    let align_cond = match plan.layout {
+        TcLayout::NT => "(((_da | _db) & 15ULL) == 0ULL) && ((_tc_k & 7ULL) == 0ULL)",
+        TcLayout::NN => "(((_da | _db) & 15ULL) == 0ULL) && ((_tc_k & 7ULL) == 0ULL) && ((_tc_n & 7ULL) == 0ULL)",
+    };
+    let _ = writeln!(
+        out,
+        "                PyrCUresult _lr = 1;\n\
+         \x20               if ({ok_cond}) {{\n\
+         \x20                   if ({align_cond}) {{\n\
+         \x20                       unsigned int _gm = (unsigned int)((_tc_m + 127ULL) >> 7);\n\
+         \x20                       unsigned int _gn = (unsigned int)((_tc_n + 127ULL) >> 7);\n\
+         \x20                       _lr = p_cuLaunchKernel({fn_cache}, _gm * _gn, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+         \x20                   }} else {{\n\
+         \x20                       unsigned int _gx = (unsigned int)((_tc_n + 15ULL) >> 4);\n\
+         \x20                       unsigned int _gy = (unsigned int)((_tc_m + 15ULL) >> 4);\n\
+         \x20                       _lr = p_cuLaunchKernel({fn_fb}, _gx, _gy, 1, 16, 16, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+         \x20                   }}\n\
+         \x20               }}\n\
+         \x20               PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);"
+    );
+    let _ = writeln!(
+        out,
+        "                pyr_cuda_release_wo({o}, _do, _bsz_o, _po, _sr == 0);\n\
+         \x20               pyr_cuda_release_ro(_db, _pb);\n\
+         \x20               pyr_cuda_release_ro(_da, _pa);"
+    );
+    if plan.bias_buf.is_some() {
+        let _ = writeln!(out, "                pyr_cuda_release_ro(_dbias, _pbias);");
+    }
+    let ret_expr = if plan.ret_is_rows {
+        format!("({ret})_tc_m")
+    } else {
+        format!("({ret})0")
+    };
+    let _ = writeln!(out, "                if (_sr == 0) {{");
+    let _ = writeln!(out, "                    g_cuda_dispatches++;");
+    if is_void_ret {
+        let _ = writeln!(out, "                    return;");
+    } else {
+        let _ = writeln!(out, "                    return {ret_expr};");
+    }
+    let _ = writeln!(out, "                }}");
+    let _ = writeln!(out, "            }} else {{");
+    if is_void_ret {
+        let _ = writeln!(out, "                return;");
+    } else {
+        let _ = writeln!(out, "                return {ret_expr};");
+    }
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+}
