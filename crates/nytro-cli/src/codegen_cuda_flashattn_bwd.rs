@@ -780,9 +780,9 @@ fn emit_ptx_bwd_dq_tc(
         }
         // dP += dO_ks @ V_ks^T
         if ks == 0 {
-            let _ = writeln!(&mut body, "    add.u64 %rd31, %rd17, {kv_bytes}; add.u64 %rd32, %rd22, {q_bytes};");
+            let _ = writeln!(&mut body, "    mov.u64 %rd31, %rd18; mov.u64 %rd32, %rd23;");
         } else {
-            let _ = writeln!(&mut body, "    add.u64 %rd31, %rd17, {kv_bytes}; xor.b64 %rd31, %rd31, {xoff}; add.u64 %rd32, %rd22, {q_bytes}; xor.b64 %rd32, %rd32, {xoff};");
+            let _ = writeln!(&mut body, "    xor.b64 %rd31, %rd18, {xoff}; xor.b64 %rd32, %rd23, {xoff};");
         }
         let _ = writeln!(
             &mut body,
