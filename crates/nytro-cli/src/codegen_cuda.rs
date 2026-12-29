@@ -3499,11 +3499,10 @@ fn emit_ptx_cfg_combine_rescale_f32(out: &mut String, func: &Function) {
     );
 }
 
-/// Emits PTX 8.0 1-Pass 2048-elem/CTA Coalesced `2 x v4.s32` Epoch-Tagged Decoupled Lookback
-/// inclusive prefix scan (256 threads x 8 elems = two 100%-coalesced 1024-elem sub-tiles per CTA,
-/// monotonic epoch tags eliminate per-call `cuMemsetD32Async` overhead, `atom.global.add.u32`
-/// dynamic tile assignment, `st.release.gpu.global.u64` / `ld.acquire.gpu.global.u64` packed
-/// `{(gen<<2)|status, val}`, 1 single launch + minimum 2xN DRAM traffic).
+/// Emits PTX 8.0 1-Pass 1024-elem/CTA Coalesced `v4.s32` Epoch-Tagged Warp-Parallel 32-Lane
+/// Decoupled Lookback inclusive prefix scan (256 threads x 4 elems = 1024 elems/CTA for peak
+/// occupancy, monotonic epoch tags eliminate per-call `cuMemsetD32Async`, `vote.sync.ballot.b32`
+/// + `brev`/`clz` scans up to 32 predecessor tiles in 1 L2 round-trip, 1 single launch).
 fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
     let fname = &func.name;
 
@@ -3524,37 +3523,32 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   @%p8 bra L_DL_SYNC0;\n\
          \x20   atom.global.add.u32 %r0, [%rd2], 1;\n\
          \x20   sub.u32 %r0, %r0, %r25;\n\
-         \x20   st.shared.u32 [smem_w+64], %r0;\n\
+         \x20   st.shared.u32 [smem_w+32], %r0;\n\
          L_DL_SYNC0:\n\
          \x20   bar.sync 0;\n\
-         \x20   ld.shared.u32 %r0, [smem_w+64];\n\
+         \x20   ld.shared.u32 %r0, [smem_w+32];\n\
          L_DL_GOT_TILE:\n\
          \x20   cvt.u64.u32 %rd4, %r0;\n\
-         \x20   shl.b64 %rd4, %rd4, 11;\n\
+         \x20   shl.b64 %rd4, %rd4, 10;\n\
          \x20   cvt.u64.u32 %rd5, %r1;\n\
          \x20   shl.b64 %rd5, %rd5, 2;\n\
          \x20   add.u64 %rd6, %rd4, %rd5;\n\
          \x20   shl.b64 %rd7, %rd6, 2;\n\
          \x20   add.u64 %rd8, %rd0, %rd7;\n\
          \x20   add.u64 %rd9, %rd1, %rd7;\n\
-         \x20   add.u64 %rd10, %rd4, 2048;\n\
+         \x20   add.u64 %rd10, %rd4, 1024;\n\
          \x20   setp.le.u64 %p0, %rd10, %rd3;\n\
          \x20   and.b64 %rd11, %rd0, 15;\n\
          \x20   setp.eq.u64 %p1, %rd11, 0;\n\
          \x20   and.pred %p2, %p0, %p1;\n\
          \x20   @!%p2 bra L_DL_LOAD_SCALAR;\n\
          \x20   ld.global.v4.s32 {{%r10, %r11, %r12, %r13}}, [%rd8];\n\
-         \x20   ld.global.v4.s32 {{%r30, %r31, %r32, %r33}}, [%rd8+4096];\n\
          \x20   bra L_DL_LOAD_DONE;\n\
          L_DL_LOAD_SCALAR:\n\
          \x20   mov.s32 %r10, 0;\n\
          \x20   mov.s32 %r11, 0;\n\
          \x20   mov.s32 %r12, 0;\n\
          \x20   mov.s32 %r13, 0;\n\
-         \x20   mov.s32 %r30, 0;\n\
-         \x20   mov.s32 %r31, 0;\n\
-         \x20   mov.s32 %r32, 0;\n\
-         \x20   mov.s32 %r33, 0;\n\
          \x20   setp.lt.u64 %p3, %rd6, %rd3;\n\
          \x20   @%p3 ld.global.s32 %r10, [%rd8];\n\
          \x20   add.u64 %rd12, %rd6, 1;\n\
@@ -3566,27 +3560,11 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   add.u64 %rd12, %rd6, 3;\n\
          \x20   setp.lt.u64 %p3, %rd12, %rd3;\n\
          \x20   @%p3 ld.global.s32 %r13, [%rd8+12];\n\
-         \x20   add.u64 %rd25, %rd6, 1024;\n\
-         \x20   setp.lt.u64 %p3, %rd25, %rd3;\n\
-         \x20   @%p3 ld.global.s32 %r30, [%rd8+4096];\n\
-         \x20   add.u64 %rd12, %rd25, 1;\n\
-         \x20   setp.lt.u64 %p3, %rd12, %rd3;\n\
-         \x20   @%p3 ld.global.s32 %r31, [%rd8+4100];\n\
-         \x20   add.u64 %rd12, %rd25, 2;\n\
-         \x20   setp.lt.u64 %p3, %rd12, %rd3;\n\
-         \x20   @%p3 ld.global.s32 %r32, [%rd8+4104];\n\
-         \x20   add.u64 %rd12, %rd25, 3;\n\
-         \x20   setp.lt.u64 %p3, %rd12, %rd3;\n\
-         \x20   @%p3 ld.global.s32 %r33, [%rd8+4108];\n\
          L_DL_LOAD_DONE:\n\
          \x20   add.s32 %r11, %r11, %r10;\n\
          \x20   add.s32 %r12, %r12, %r11;\n\
          \x20   add.s32 %r13, %r13, %r12;\n\
-         \x20   add.s32 %r31, %r31, %r30;\n\
-         \x20   add.s32 %r32, %r32, %r31;\n\
-         \x20   add.s32 %r33, %r33, %r32;\n\
          \x20   mov.s32 %r3, %r13;\n\
-         \x20   mov.s32 %r34, %r33;\n\
          \x20   shfl.sync.up.b32 %r4|%p1, %r3, 1, 0x0, 0xffffffff;\n\
          \x20   @%p1 add.s32 %r3, %r3, %r4;\n\
          \x20   shfl.sync.up.b32 %r4|%p1, %r3, 2, 0x0, 0xffffffff;\n\
@@ -3598,17 +3576,6 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   shfl.sync.up.b32 %r4|%p1, %r3, 16, 0x0, 0xffffffff;\n\
          \x20   @%p1 add.s32 %r3, %r3, %r4;\n\
          \x20   sub.s32 %r14, %r3, %r13;\n\
-         \x20   shfl.sync.up.b32 %r4|%p1, %r34, 1, 0x0, 0xffffffff;\n\
-         \x20   @%p1 add.s32 %r34, %r34, %r4;\n\
-         \x20   shfl.sync.up.b32 %r4|%p1, %r34, 2, 0x0, 0xffffffff;\n\
-         \x20   @%p1 add.s32 %r34, %r34, %r4;\n\
-         \x20   shfl.sync.up.b32 %r4|%p1, %r34, 4, 0x0, 0xffffffff;\n\
-         \x20   @%p1 add.s32 %r34, %r34, %r4;\n\
-         \x20   shfl.sync.up.b32 %r4|%p1, %r34, 8, 0x0, 0xffffffff;\n\
-         \x20   @%p1 add.s32 %r34, %r34, %r4;\n\
-         \x20   shfl.sync.up.b32 %r4|%p1, %r34, 16, 0x0, 0xffffffff;\n\
-         \x20   @%p1 add.s32 %r34, %r34, %r4;\n\
-         \x20   sub.s32 %r35, %r34, %r33;\n\
          \x20   and.b32 %r5, %r1, 31;\n\
          \x20   shr.u32 %r6, %r1, 5;\n\
          \x20   setp.ne.u32 %p2, %r5, 31;\n\
@@ -3618,12 +3585,11 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   mov.u64 %rd14, smem_w;\n\
          \x20   add.u64 %rd14, %rd14, %rd13;\n\
          \x20   st.shared.s32 [%rd14], %r3;\n\
-         \x20   st.shared.s32 [%rd14+32], %r34;\n\
          L_DL_SYNC1:\n\
          \x20   bar.sync 0;\n\
          \x20   setp.ge.u32 %p3, %r1, 32;\n\
          \x20   @%p3 bra L_DL_SYNC2;\n\
-         \x20   setp.lt.u32 %p4, %r1, 16;\n\
+         \x20   setp.lt.u32 %p4, %r1, 8;\n\
          \x20   mov.s32 %r7, 0;\n\
          \x20   cvt.u64.u32 %rd13, %r1;\n\
          \x20   shl.b64 %rd13, %rd13, 2;\n\
@@ -3636,14 +3602,13 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   @%p1 add.s32 %r7, %r7, %r8;\n\
          \x20   shfl.sync.up.b32 %r8|%p1, %r7, 4, 0x0, 0xffffffff;\n\
          \x20   @%p1 add.s32 %r7, %r7, %r8;\n\
-         \x20   shfl.sync.up.b32 %r8|%p1, %r7, 8, 0x0, 0xffffffff;\n\
-         \x20   @%p1 add.s32 %r7, %r7, %r8;\n\
          \x20   @%p4 st.shared.s32 [%rd14], %r7;\n\
-         \x20   shfl.sync.idx.b32 %r15, %r7, 15, 31, 0xffffffff;\n\
-         \x20   setp.ne.u32 %p5, %r1, 0;\n\
-         \x20   @%p5 bra L_DL_SYNC2;\n\
-         \x20   @%p9 st.shared.s32 [smem_w+68], 0;\n\
-         \x20   @%p9 bra L_DL_SYNC2;\n\
+         \x20   shfl.sync.idx.b32 %r15, %r7, 7, 31, 0xffffffff;\n\
+         \x20   @!%p9 bra L_DL_MULTI;\n\
+         \x20   setp.eq.u32 %p5, %r1, 0;\n\
+         \x20   @%p5 st.shared.s32 [smem_w+36], 0;\n\
+         \x20   bra L_DL_SYNC2;\n\
+         L_DL_MULTI:\n\
          \x20   shl.b32 %r27, %r26, 2;\n\
          \x20   or.b32 %r28, %r27, 2;\n\
          \x20   or.b32 %r27, %r27, 1;\n\
@@ -3655,47 +3620,81 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   cvt.u64.u32 %rd16, %r0;\n\
          \x20   shl.b64 %rd16, %rd16, 3;\n\
          \x20   add.u64 %rd17, %rd15, %rd16;\n\
+         \x20   setp.eq.u32 %p5, %r1, 0;\n\
          \x20   setp.ne.u32 %p6, %r0, 0;\n\
          \x20   @%p6 bra L_DL_PUB_AGG;\n\
+         \x20   @!%p5 bra L_DL_SYNC2;\n\
          \x20   cvt.u64.u32 %rd20, %r15;\n\
          \x20   or.b64 %rd20, %rd20, %rd27;\n\
          \x20   st.release.gpu.global.u64 [%rd17], %rd20;\n\
-         \x20   st.shared.s32 [smem_w+68], 0;\n\
+         \x20   st.shared.s32 [smem_w+36], 0;\n\
          \x20   bra L_DL_SYNC2;\n\
          L_DL_PUB_AGG:\n\
+         \x20   @!%p5 bra L_DL_LB_INIT;\n\
          \x20   cvt.u64.u32 %rd20, %r15;\n\
          \x20   or.b64 %rd20, %rd20, %rd26;\n\
          \x20   st.release.gpu.global.u64 [%rd17], %rd20;\n\
+         L_DL_LB_INIT:\n\
          \x20   mov.s32 %r16, 0;\n\
-         \x20   sub.u32 %r17, %r0, 1;\n\
+         \x20   mov.s32 %r17, %r0;\n\
          L_DL_LB:\n\
-         \x20   cvt.u64.u32 %rd21, %r17;\n\
+         \x20   sub.s32 %r29, %r17, 1;\n\
+         \x20   sub.s32 %r29, %r29, %r1;\n\
+         \x20   setp.ge.s32 %p11, %r29, 0;\n\
+         \x20   mov.u32 %r18, %r28;\n\
+         \x20   mov.s32 %r19, 0;\n\
+         \x20   @!%p11 bra L_DL_VOTE;\n\
+         \x20   cvt.u64.u32 %rd21, %r29;\n\
          \x20   shl.b64 %rd21, %rd21, 3;\n\
          \x20   add.u64 %rd21, %rd15, %rd21;\n\
          \x20   ld.acquire.gpu.global.u64 %rd22, [%rd21];\n\
          \x20   shr.u64 %rd23, %rd22, 32;\n\
          \x20   cvt.u32.u64 %r18, %rd23;\n\
+         \x20   cvt.u32.u64 %r19, %rd22;\n\
+         L_DL_VOTE:\n\
          \x20   setp.eq.u32 %p6, %r18, %r27;\n\
          \x20   setp.eq.u32 %p7, %r18, %r28;\n\
          \x20   or.pred %p10, %p6, %p7;\n\
-         \x20   @!%p10 bra L_DL_LB;\n\
-         \x20   cvt.u32.u64 %r19, %rd22;\n\
-         \x20   add.s32 %r16, %r16, %r19;\n\
-         \x20   @%p7 bra L_DL_LB_DONE;\n\
-         \x20   sub.u32 %r17, %r17, 1;\n\
+         \x20   vote.sync.ballot.b32 %r30, %p10, 0xffffffff;\n\
+         \x20   vote.sync.ballot.b32 %r31, %p7, 0xffffffff;\n\
+         \x20   not.b32 %r32, %r30;\n\
+         \x20   brev.b32 %r32, %r32;\n\
+         \x20   clz.b32 %r32, %r32;\n\
+         \x20   brev.b32 %r33, %r31;\n\
+         \x20   clz.b32 %r33, %r33;\n\
+         \x20   setp.le.u32 %p12, %r32, %r33;\n\
+         \x20   setp.lt.u32 %p13, %r32, 32;\n\
+         \x20   and.pred %p12, %p12, %p13;\n\
+         \x20   @%p12 bra L_DL_LB;\n\
+         \x20   setp.le.u32 %p14, %r1, %r33;\n\
+         \x20   selp.s32 %r34, %r19, 0, %p14;\n\
+         \x20   shfl.sync.bfly.b32 %r35, %r34, 16, 31, 0xffffffff;\n\
+         \x20   add.s32 %r34, %r34, %r35;\n\
+         \x20   shfl.sync.bfly.b32 %r35, %r34, 8, 31, 0xffffffff;\n\
+         \x20   add.s32 %r34, %r34, %r35;\n\
+         \x20   shfl.sync.bfly.b32 %r35, %r34, 4, 31, 0xffffffff;\n\
+         \x20   add.s32 %r34, %r34, %r35;\n\
+         \x20   shfl.sync.bfly.b32 %r35, %r34, 2, 31, 0xffffffff;\n\
+         \x20   add.s32 %r34, %r34, %r35;\n\
+         \x20   shfl.sync.bfly.b32 %r35, %r34, 1, 31, 0xffffffff;\n\
+         \x20   add.s32 %r34, %r34, %r35;\n\
+         \x20   add.s32 %r16, %r16, %r34;\n\
+         \x20   setp.lt.u32 %p15, %r33, 32;\n\
+         \x20   @%p15 bra L_DL_LB_DONE;\n\
+         \x20   sub.s32 %r17, %r17, 32;\n\
          \x20   bra L_DL_LB;\n\
          L_DL_LB_DONE:\n\
+         \x20   @!%p5 bra L_DL_SYNC2;\n\
          \x20   add.s32 %r20, %r16, %r15;\n\
          \x20   cvt.u64.u32 %rd20, %r20;\n\
          \x20   or.b64 %rd20, %rd20, %rd27;\n\
          \x20   st.release.gpu.global.u64 [%rd17], %rd20;\n\
-         \x20   st.shared.s32 [smem_w+68], %r16;\n\
+         \x20   st.shared.s32 [smem_w+36], %r16;\n\
          L_DL_SYNC2:\n\
          \x20   bar.sync 0;\n\
-         \x20   ld.shared.s32 %r21, [smem_w+68];\n\
-         \x20   mov.s32 %r36, %r21;\n\
+         \x20   ld.shared.s32 %r21, [smem_w+36];\n\
          \x20   setp.eq.u32 %p5, %r6, 0;\n\
-         \x20   @%p5 bra L_DL_ADD_A;\n\
+         \x20   @%p5 bra L_DL_ADD_W;\n\
          \x20   sub.u32 %r9, %r6, 1;\n\
          \x20   cvt.u64.u32 %rd13, %r9;\n\
          \x20   shl.b64 %rd13, %rd13, 2;\n\
@@ -3703,30 +3702,17 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   add.u64 %rd14, %rd14, %rd13;\n\
          \x20   ld.shared.s32 %r22, [%rd14];\n\
          \x20   add.s32 %r21, %r21, %r22;\n\
-         L_DL_ADD_A:\n\
+         L_DL_ADD_W:\n\
          \x20   add.s32 %r21, %r21, %r14;\n\
-         \x20   add.u32 %r37, %r6, 7;\n\
-         \x20   cvt.u64.u32 %rd13, %r37;\n\
-         \x20   shl.b64 %rd13, %rd13, 2;\n\
-         \x20   mov.u64 %rd14, smem_w;\n\
-         \x20   add.u64 %rd14, %rd14, %rd13;\n\
-         \x20   ld.shared.s32 %r38, [%rd14];\n\
-         \x20   add.s32 %r36, %r36, %r38;\n\
-         \x20   add.s32 %r36, %r36, %r35;\n\
          \x20   add.s32 %r10, %r10, %r21;\n\
          \x20   add.s32 %r11, %r11, %r21;\n\
          \x20   add.s32 %r12, %r12, %r21;\n\
          \x20   add.s32 %r13, %r13, %r21;\n\
-         \x20   add.s32 %r30, %r30, %r36;\n\
-         \x20   add.s32 %r31, %r31, %r36;\n\
-         \x20   add.s32 %r32, %r32, %r36;\n\
-         \x20   add.s32 %r33, %r33, %r36;\n\
          \x20   and.b64 %rd11, %rd1, 15;\n\
          \x20   setp.eq.u64 %p1, %rd11, 0;\n\
          \x20   and.pred %p2, %p0, %p1;\n\
          \x20   @!%p2 bra L_DL_STORE_SCALAR;\n\
          \x20   st.global.v4.s32 [%rd9], {{%r10, %r11, %r12, %r13}};\n\
-         \x20   st.global.v4.s32 [%rd9+4096], {{%r30, %r31, %r32, %r33}};\n\
          \x20   ret;\n\
          L_DL_STORE_SCALAR:\n\
          \x20   setp.lt.u64 %p3, %rd6, %rd3;\n\
@@ -3740,18 +3726,6 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   add.u64 %rd12, %rd6, 3;\n\
          \x20   setp.lt.u64 %p3, %rd12, %rd3;\n\
          \x20   @%p3 st.global.s32 [%rd9+12], %r13;\n\
-         \x20   add.u64 %rd25, %rd6, 1024;\n\
-         \x20   setp.lt.u64 %p3, %rd25, %rd3;\n\
-         \x20   @%p3 st.global.s32 [%rd9+4096], %r30;\n\
-         \x20   add.u64 %rd12, %rd25, 1;\n\
-         \x20   setp.lt.u64 %p3, %rd12, %rd3;\n\
-         \x20   @%p3 st.global.s32 [%rd9+4100], %r31;\n\
-         \x20   add.u64 %rd12, %rd25, 2;\n\
-         \x20   setp.lt.u64 %p3, %rd12, %rd3;\n\
-         \x20   @%p3 st.global.s32 [%rd9+4104], %r32;\n\
-         \x20   add.u64 %rd12, %rd25, 3;\n\
-         \x20   setp.lt.u64 %p3, %rd12, %rd3;\n\
-         \x20   @%p3 st.global.s32 [%rd9+4108], %r33;\n\
          \x20   ret;"
     );
     let regs = compute_ptx_reg_decls(&body);
@@ -9310,7 +9284,7 @@ fn emit_cuda_c_runtime(
                      \x20           PyrCUstream _st = pyr_cuda_active_stream();\n\
                      \x20           PyrCUresult _lr = (_dx && _do) ? 0 : 1;\n\
                      \x20           if (_lr == 0) {{\n\
-                     \x20               uint64_t _ntiles = (_n64 + 2047u) / 2048u;\n\
+                     \x20               uint64_t _ntiles = (_n64 + 1023u) / 1024u;\n\
                      \x20               PyrCUdeviceptr _desc = 0;\n\
                      \x20               uint32_t _base_id = 0u;\n\
                      \x20               uint32_t _gen = 1u;\n\
