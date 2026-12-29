@@ -290,6 +290,7 @@ class _VerifiedFA2Fn:
             @staticmethod
             def backward(ctx, dout):
                 qd, kd, vd, out, lse = ctx.saved_tensors
+                qd, kd, vd, out, lse = qd.detach(), kd.detach(), vd.detach(), out.detach(), lse.detach()
                 dout_c = dout.detach().contiguous()
                 dq = torch.empty_like(qd)
                 dk = torch.empty_like(kd)
