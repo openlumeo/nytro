@@ -1,0 +1,14 @@
+[package]
+name = "verified-startup-runtime"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[dependencies]
+nytro-checker = { path = "../../../../crates/nytro-checker" }
+
+[build-dependencies]
+nytro-checker = { path = "../../../../crates/nytro-checker" }
+
+[workspace]
+resolver = "2"

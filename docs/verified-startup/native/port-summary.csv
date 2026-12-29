@@ -1,0 +1,7 @@
+file,arm,batch,n,distinct_pids,min_us,median_us,p95_us,p99_us,max_us,under_1ms_count,under_1ms_wilson_lb,pass
+port-free.csv,verified-startup-runtime,0,1000,1000,707.124,932.4665,1259.6755,1620.91794,10351.223,720,0.69137,false
+port-free.csv,verified-startup-runtime,1,1000,1000,747.68,919.486,1224.55755,1601.58896,1860.594,775,0.748094,false
+port-free.csv,verified-startup-runtime,2,1000,1000,743.943,891.594,1113.7507,1408.634,1721.1,860,0.837113,false
+port-cpu6.csv,verified-startup-runtime,0,1000,1000,616,704.1125,1028.18255,1367.97656,1775.022,944,0.927977,false
+port-cpu6.csv,verified-startup-runtime,1,1000,1000,665.304,698.607,905.568,1126.99311,1576.605,970,0.957497,true
+port-cpu6.csv,verified-startup-runtime,2,1000,1000,651.828,710.61,946.8025,1183.52385,2388.708,961,0.947131,true

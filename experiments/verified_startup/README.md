@@ -1,5 +1,7 @@
 # Native startup experiments
 
+For the standalone Linux x86-64 receipt scanner without CPython at runtime, see the [native ABI experiment](native/README.md) and [benchmark results](../../docs/verified-startup/native/README.md).
+
 These tools build a private Linux stage for comparing fresh Nytro bundle
 verification paths. They do not modify the Nytro checkout. The stage builder
 accepts the exact checker binary and proof directory explicitly, verifies both
