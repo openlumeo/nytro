@@ -3500,9 +3500,10 @@ fn emit_ptx_cfg_combine_rescale_f32(out: &mut String, func: &Function) {
 }
 
 /// Emits PTX 8.0 1-Pass 1024-elem/CTA Coalesced `v4.s32` Epoch-Tagged Warp-Parallel 32-Lane
-/// Decoupled Lookback inclusive prefix scan (256 threads x 4 elems = 1024 elems/CTA for peak
-/// occupancy, monotonic epoch tags eliminate per-call `cuMemsetD32Async`, `vote.sync.ballot.b32`
-/// + `brev`/`clz` scans up to 32 predecessor tiles in 1 L2 round-trip, 1 single launch).
+/// Decoupled Lookback inclusive prefix scan (256 threads x 4 elems = 1024 elems/CTA, cycle-1
+/// `ld.global.v4.s32` using `%ctaid.x` matching CUB `AgentScan` with zero atomic counter
+/// serialization, monotonic epoch tags eliminating per-call `cuMemsetD32Async`, and
+/// `vote.sync.ballot.b32` + `brev`/`clz` scanning up to 32 predecessor tiles in 1 L2 round-trip).
 fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
     let fname = &func.name;
 
@@ -3513,21 +3514,10 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   ld.param.u64 %rd1, [p_out];\n\
          \x20   ld.param.u64 %rd2, [p_desc];\n\
          \x20   ld.param.u64 %rd3, [p_n];\n\
-         \x20   ld.param.u32 %r25, [p_base_id];\n\
          \x20   ld.param.u32 %r26, [p_gen];\n\
+         \x20   mov.u32 %r0, %ctaid.x;\n\
          \x20   mov.u32 %r1, %tid.x;\n\
          \x20   setp.eq.u64 %p9, %rd2, 0;\n\
-         \x20   @%p9 mov.u32 %r0, 0;\n\
-         \x20   @%p9 bra L_DL_GOT_TILE;\n\
-         \x20   setp.ne.u32 %p8, %r1, 0;\n\
-         \x20   @%p8 bra L_DL_SYNC0;\n\
-         \x20   atom.global.add.u32 %r0, [%rd2], 1;\n\
-         \x20   sub.u32 %r0, %r0, %r25;\n\
-         \x20   st.shared.u32 [smem_w+32], %r0;\n\
-         L_DL_SYNC0:\n\
-         \x20   bar.sync 0;\n\
-         \x20   ld.shared.u32 %r0, [smem_w+32];\n\
-         L_DL_GOT_TILE:\n\
          \x20   cvt.u64.u32 %rd4, %r0;\n\
          \x20   shl.b64 %rd4, %rd4, 10;\n\
          \x20   cvt.u64.u32 %rd5, %r1;\n\
@@ -3616,10 +3606,9 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   shl.b64 %rd26, %rd26, 32;\n\
          \x20   cvt.u64.u32 %rd27, %r28;\n\
          \x20   shl.b64 %rd27, %rd27, 32;\n\
-         \x20   add.u64 %rd15, %rd2, 64;\n\
          \x20   cvt.u64.u32 %rd16, %r0;\n\
          \x20   shl.b64 %rd16, %rd16, 3;\n\
-         \x20   add.u64 %rd17, %rd15, %rd16;\n\
+         \x20   add.u64 %rd17, %rd2, %rd16;\n\
          \x20   setp.eq.u32 %p5, %r1, 0;\n\
          \x20   setp.ne.u32 %p6, %r0, 0;\n\
          \x20   @%p6 bra L_DL_PUB_AGG;\n\
@@ -3646,7 +3635,7 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   @!%p11 bra L_DL_VOTE;\n\
          \x20   cvt.u64.u32 %rd21, %r29;\n\
          \x20   shl.b64 %rd21, %rd21, 3;\n\
-         \x20   add.u64 %rd21, %rd15, %rd21;\n\
+         \x20   add.u64 %rd21, %rd2, %rd21;\n\
          \x20   ld.acquire.gpu.global.u64 %rd22, [%rd21];\n\
          \x20   shr.u64 %rd23, %rd22, 32;\n\
          \x20   cvt.u32.u64 %r18, %rd23;\n\
@@ -3736,7 +3725,6 @@ fn emit_ptx_prefix_scan_i32(out: &mut String, func: &Function) {
          \x20   .param .u64 p_out,\n\
          \x20   .param .u64 p_desc,\n\
          \x20   .param .u64 p_n,\n\
-         \x20   .param .u32 p_base_id,\n\
          \x20   .param .u32 p_gen\n\
          ) {{\n\
          \x20   .shared .align 4 .s32 smem_w[32];\n\
@@ -7584,7 +7572,6 @@ fn emit_cuda_c_runtime(
          static PYR_CUDA_TLS PyrCUdeviceptr g_cuda_scan_scratch = 0;\n\
          static PYR_CUDA_TLS size_t g_cuda_scan_scratch_cap = 0;\n\
          static PYR_CUDA_TLS uint32_t g_cuda_scan_gen = 0;\n\
-         static PYR_CUDA_TLS uint32_t g_cuda_scan_base_id = 0;\n\
          static pyr_cuLaunchKernel_t p_cuLaunchKernel = NULL;\n\
          static pyr_cuCtxSynchronize_t p_cuCtxSynchronize = NULL;\n\
          static pyr_cuMemFree_t p_cuMemFree = NULL;\n\n\
@@ -7715,7 +7702,6 @@ fn emit_cuda_c_runtime(
                  g_cuda_scan_scratch = d;\n\
                  g_cuda_scan_scratch_cap = bytes;\n\
                  g_cuda_scan_gen = 0;\n\
-                 g_cuda_scan_base_id = 0;\n\
              }}\n\
              return g_cuda_scan_scratch;\n\
          }}\n\n\
@@ -9193,7 +9179,6 @@ fn emit_cuda_c_runtime(
                      \x20                   PyrCUdeviceptr _sc = pyr_cuda_get_scan_scratch(_pbytes * 2u);\n\
                      \x20                   if (_sc) {{\n\
                      \x20                       g_cuda_scan_gen = 0;\n\
-                     \x20                       g_cuda_scan_base_id = 0;\n\
                      \x20                       PyrCUdeviceptr _dpm = _sc;\n\
                      \x20                       PyrCUdeviceptr _dpd = _sc + _pbytes;\n\
                      \x20                       void *_sk_args[] = {{ &_dx, &_dpm, &_dpd, &_r64, &_c64, &_splits }};\n\
@@ -9286,35 +9271,24 @@ fn emit_cuda_c_runtime(
                      \x20           if (_lr == 0) {{\n\
                      \x20               uint64_t _ntiles = (_n64 + 1023u) / 1024u;\n\
                      \x20               PyrCUdeviceptr _desc = 0;\n\
-                     \x20               uint32_t _base_id = 0u;\n\
                      \x20               uint32_t _gen = 1u;\n\
                      \x20               if (_ntiles > 1u) {{\n\
-                     \x20                   size_t _dbytes = 64u + (size_t)_ntiles * 8u;\n\
+                     \x20                   size_t _dbytes = (size_t)_ntiles * 8u;\n\
                      \x20                   _desc = pyr_cuda_get_scan_scratch(_dbytes);\n\
                      \x20                   if (!_desc) {{\n\
                      \x20                       _lr = 1;\n\
-                     \x20                   }} else if (g_cuda_scan_gen == 0u || g_cuda_capturing || g_cuda_scan_gen >= 0x1FFFFFFFu || (uint64_t)g_cuda_scan_base_id + _ntiles >= 0x7FFFFFFFu) {{\n\
+                     \x20                   }} else if (g_cuda_scan_gen == 0u || g_cuda_capturing || g_cuda_scan_gen >= 0x1FFFFFFFu) {{\n\
                      \x20                       _lr = pyr_cuda_zero_f32_async(_desc, g_cuda_scan_scratch_cap / 4u, _st);\n\
-                     \x20                       _base_id = 0u;\n\
                      \x20                       _gen = 1u;\n\
-                     \x20                       if (_lr == 0 && !g_cuda_capturing) {{\n\
-                     \x20                           g_cuda_scan_gen = 2u;\n\
-                     \x20                           g_cuda_scan_base_id = (uint32_t)_ntiles;\n\
-                     \x20                       }} else {{\n\
-                     \x20                           g_cuda_scan_gen = 0u;\n\
-                     \x20                           g_cuda_scan_base_id = 0u;\n\
-                     \x20                       }}\n\
+                     \x20                       g_cuda_scan_gen = (_lr == 0 && !g_cuda_capturing) ? 2u : 0u;\n\
                      \x20                   }} else {{\n\
-                     \x20                       _base_id = g_cuda_scan_base_id;\n\
-                     \x20                       _gen = g_cuda_scan_gen;\n\
-                     \x20                       g_cuda_scan_gen++;\n\
-                     \x20                       g_cuda_scan_base_id += (uint32_t)_ntiles;\n\
+                     \x20                       _gen = g_cuda_scan_gen++;\n\
                      \x20                   }}\n\
                      \x20               }}\n\
                      \x20               if (_lr == 0) {{\n\
-                     \x20                   void *_a1[] = {{ &_dx, &_do, &_desc, &_n64, &_base_id, &_gen }};\n\
+                     \x20                   void *_a1[] = {{ &_dx, &_do, &_desc, &_n64, &_gen }};\n\
                      \x20                   _lr = p_cuLaunchKernel({fn_cache}, (unsigned int)_ntiles, 1, 1, 256, 1, 1, 0, _st, _a1, NULL);\n\
-                     \x20                   if (_lr != 0) {{ g_cuda_scan_gen = 0u; g_cuda_scan_base_id = 0u; }}\n\
+                     \x20                   if (_lr != 0) g_cuda_scan_gen = 0u;\n\
                      \x20               }}\n\
                      \x20           }}\n\
                      \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
@@ -10543,7 +10517,7 @@ mod tests {
         assert!(bundle.ptx_src.contains("shfl.sync.up.b32"));
         assert!(bundle.ptx_src.contains("ld.global.v4.s32"));
         assert!(bundle.ptx_src.contains("st.global.v4.s32"));
-        assert!(bundle.ptx_src.contains("atom.global.add.u32"));
+        assert!(bundle.ptx_src.contains("vote.sync.ballot.b32"));
         assert!(bundle.ptx_src.contains("st.release.gpu.global.u64"));
         assert!(bundle.ptx_src.contains("ld.acquire.gpu.global.u64"));
         assert!(bundle.ptx_src.contains(".shared .align 4 .s32 smem_w[32];"));
