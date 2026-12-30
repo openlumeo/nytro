@@ -304,8 +304,12 @@ def main() -> None:
         c_gpu_us = None
         c_cold_ms = None
         if not args.skip_compile:
-            cfn = _try_compile(_vllm_omni_snake_eager)
-            if cfn is not None and dtype == torch.float32:
+            cfn = _try_compile(
+                _vllm_omni_snake_eager
+                if dtype == torch.float32
+                else (lambda tx, ta: _vllm_omni_snake_eager(tx.float(), ta).to(dtype))
+            )
+            if cfn is not None:
                 t0 = time.perf_counter()
                 _ = cfn(x, alpha)
                 torch.cuda.synchronize()
