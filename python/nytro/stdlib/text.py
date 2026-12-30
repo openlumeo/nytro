@@ -204,9 +204,14 @@ def has_supplementary(text: str) -> bool:
     if _SUPPLEMENTARY_RE.search(text, 0, _SUPPLEMENTARY_PREFIX) is not None:
         return True
 
+    return _has_supplementary_tail(text, _SUPPLEMENTARY_PREFIX)
+
+
+def _has_supplementary_tail(text: str, start: int) -> bool:
+    """Check an exact string tail with bounded strict UTF-16 conversions."""
+    text_len = len(text)
     # UTF-16 uses two bytes per BMP code point and four per supplementary one.
     # Strict encoding rejects explicit surrogates; regex then checks the tail.
-    start = _SUPPLEMENTARY_PREFIX
     block = 1024
     while start < text_len:
         end = min(start + block, text_len)
@@ -219,6 +224,38 @@ def has_supplementary(text: str) -> bool:
         start = end
         block = min(block * 4, _SUPPLEMENTARY_CHUNK)
     return False
+
+
+def has_supplementary_or(text: str, forbidden: str) -> bool:
+    """Return whether ``text`` contains ``forbidden`` or a supplementary code point.
+
+    ``forbidden`` must be exactly one character (an exact ``str``). String
+    subclasses retain the ordinary containment-then-iteration behavior. Exact
+    strings check a short supplementary prefix before searching for the
+    forbidden character, then use bounded checks for the remaining tail.
+    """
+    if not isinstance(text, str):
+        raise TypeError("text must be a str")
+    if type(forbidden) is not str:
+        raise TypeError("forbidden must be an exact str")
+    if len(forbidden) != 1:
+        raise ValueError("forbidden must contain exactly one character")
+    if type(text) is not str:
+        return forbidden in text or any(ord(char) > 0xFFFF for char in text)
+
+    if text.isascii():
+        return forbidden in text
+    if text and ord(text[0]) > 0xFFFF:
+        return True
+    if text and text[0] == forbidden:
+        return True
+    text_len = len(text)
+    prefix_end = min(text_len, _SUPPLEMENTARY_PREFIX)
+    if _SUPPLEMENTARY_RE.search(text, 0, prefix_end) is not None:
+        return True
+    if text.find(forbidden, 1) >= 0:
+        return True
+    return _has_supplementary_tail(text, prefix_end)
 
 
 @lru_cache(maxsize=1)
@@ -813,6 +850,7 @@ def stem_english(word: str) -> str:
 __all__ = [
     "get_porter2_batch_u8",
     "has_supplementary",
+    "has_supplementary_or",
     "stem_english",
     "stem_english_batch",
 ]

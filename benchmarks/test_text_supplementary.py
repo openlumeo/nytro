@@ -8,11 +8,120 @@ import sys
 import tracemalloc
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
+sys.path.insert(0, str(ROOT / "benchmarks"))
 
-from nytro.stdlib.text import has_supplementary
+from nytro.stdlib.text import has_supplementary, has_supplementary_or
+from receipt_legacy import make_legacy_receipt
+
+
+class ReceiptNode:
+    def __init__(
+        self,
+        original: str = "abc",
+        caret: int = 1,
+        selection: tuple[int, int] | None = None,
+        *,
+        label: str = "entry field",
+        fail_label: str | None = None,
+        protected_at: int | None = None,
+        noneditable_at: int | None = None,
+        reported_count: int | None = None,
+    ) -> None:
+        self.original = original
+        self.caret = caret
+        self.selection = selection
+        self.label = label
+        self.fail_label = fail_label
+        self.protected_at = protected_at
+        self.noneditable_at = noneditable_at
+        self.reported_count = len(original) if reported_count is None else reported_count
+        self.state_reads = 0
+        self.text_iface_reads = 0
+        self.text_reads = 0
+
+    def get_state_set(self):
+        self.state_reads += 1
+        return self
+
+    def contains(self, state):
+        if state == 1:  # Focused, checked on the first state read.
+            return self.state_reads == 1
+        if state == 2:  # Protected.
+            return self.state_reads == self.protected_at
+        if state == 3:  # Editable.
+            return self.state_reads != self.noneditable_at
+        return False
+
+    def _label(self, name: str, value: str) -> str:
+        if self.fail_label == name:
+            raise RuntimeError(f"{name} unavailable")
+        return value
+
+    def get_role_name(self):
+        return self._label("role", "entry")
+
+    def get_name(self):
+        return self._label("name", self.label)
+
+    def get_accessible_id(self):
+        return self._label("id", "field-1")
+
+    def get_text_iface(self):
+        self.text_iface_reads += 1
+        return self
+
+
+def _legacy_fixture(
+    node: ReceiptNode,
+    *,
+    document: object | None = None,
+    dynamic_document: bool = False,
+):
+    class TextApi:
+        @staticmethod
+        def get_caret_offset(text):
+            return text.caret
+
+        @staticmethod
+        def get_n_selections(text):
+            return int(text.selection is not None)
+
+        @staticmethod
+        def get_selection(text, _index):
+            return SimpleNamespace(
+                start_offset=text.selection[0], end_offset=text.selection[1]
+            )
+
+        @staticmethod
+        def get_character_count(text):
+            return text.reported_count
+
+        @staticmethod
+        def get_text(text, _start, _end):
+            text.text_reads += 1
+            return text.original
+
+    if dynamic_document:
+        TextApi.get_text_selections = staticmethod(lambda _text: [])
+
+    atspi = SimpleNamespace(
+        StateType=SimpleNamespace(FOCUSED=1, PROTECTED=2, EDITABLE=3),
+        Text=TextApi,
+        Document=document,
+    )
+    literal = lambda value: all(ord(char) >= 32 and ord(char) != 127 for char in value)
+    receipt = make_legacy_receipt(
+        atspi,
+        literal,
+        lambda _window, _predicate: None,
+        lambda candidate, state: candidate.get_state_set().contains(state),
+        lambda _window, _value: "source fallback",
+    )
+    return receipt, atspi
 
 
 class TextSupplementaryTests(unittest.TestCase):
@@ -151,6 +260,187 @@ class TextSupplementaryTests(unittest.TestCase):
             # only a small amount of temporary storage.
             with self.subTest(index=index):
                 self.assertLess(peak, 1_000_000)
+
+
+class TextSupplementaryOrTests(unittest.TestCase):
+    def test_combined_predicate_matches_reference_at_boundaries(self) -> None:
+        forbidden = "\ufffc"
+        scalar = "\U00010000"
+        lengths = (1, 256, 257, 511, 512, 513, 1023, 1024, 1025, 65536)
+        positions = (0, 255, 256, 257, 511, 512, 513, 767, 1022, 1023, 1024)
+        for length in lengths:
+            for index in sorted({min(position, length - 1) for position in positions} | {length - 1}):
+                for marker in (forbidden, scalar):
+                    text = "x" * index + marker + "y" * (length - index - 1)
+                    expected = forbidden in text or any(ord(char) > 0xFFFF for char in text)
+                    with self.subTest(length=length, index=index, marker=hex(ord(marker))):
+                        self.assertIs(has_supplementary_or(text, forbidden), expected)
+
+    def test_absent_sentinel_and_surrogate_semantics(self) -> None:
+        forbidden = "\ufffc"
+        for text, expected in (
+            ("", False),
+            ("a" * 65536, False),
+            ("\ud800", False),
+            ("\udfff", False),
+            ("\ud83d\ude00", False),
+            ("\ud800" + "a" * 1024 + "\U00010000", True),
+            ("\U0010ffff", True),
+            ("\ud800", True),  # A surrogate can itself be the exact forbidden character.
+        ):
+            needle = "\ud800" if text == "\ud800" and expected else forbidden
+            with self.subTest(text=repr(text), needle=repr(needle)):
+                self.assertIs(has_supplementary_or(text, needle), expected)
+
+    def test_long_deterministic_random_inputs(self) -> None:
+        rng = random.Random(0xC0FFEE)
+        alphabet = "abΩ\ufffc\ud800\udfff\U0001f600\U0010ffff"
+        for case in range(100):
+            text = "".join(rng.choices(alphabet, k=rng.randrange(1025, 5000)))
+            forbidden = rng.choice(("\ufffc", "Ω", "\ud800"))
+            expected = forbidden in text or any(ord(char) > 0xFFFF for char in text)
+            with self.subTest(case=case, length=len(text), forbidden=hex(ord(forbidden))):
+                self.assertIs(has_supplementary_or(text, forbidden), expected)
+
+    def test_forbidden_must_be_one_exact_str_character(self) -> None:
+        for forbidden in (None, 1, b"x", ["x"], str):
+            with self.subTest(forbidden=type(forbidden).__name__):
+                with self.assertRaises(TypeError):
+                    has_supplementary_or("text", forbidden)  # type: ignore[arg-type]
+        for forbidden in ("", "ab", "😀x"):
+            with self.subTest(forbidden=repr(forbidden)):
+                with self.assertRaises(ValueError):
+                    has_supplementary_or("text", forbidden)
+
+        class StringSubclass(str):
+            pass
+
+        with self.assertRaises(TypeError):
+            has_supplementary_or("text", StringSubclass("x"))
+
+    def test_subclass_contains_then_iteration_order(self) -> None:
+        events: list[str] = []
+
+        class ObservableString(str):
+            def __contains__(self, item: object) -> bool:
+                events.append("contains")
+                return item == "!"
+
+            def __iter__(self):
+                events.append("iter")
+                yield "\U0001f642"
+
+        value = ObservableString("ignored")
+        self.assertIs(has_supplementary_or(value, "!"), True)
+        self.assertEqual(events, ["contains"])
+        events.clear()
+        self.assertIs(has_supplementary_or(value, "?"), True)
+        self.assertEqual(events, ["contains", "iter"])
+
+    def test_subclass_exception_propagation_and_short_circuit(self) -> None:
+        class ContainsError(str):
+            def __contains__(self, item: object) -> bool:
+                raise LookupError("contains failed")
+
+            def __iter__(self):
+                raise AssertionError("iteration must not run")
+
+        with self.assertRaisesRegex(LookupError, "contains failed"):
+            has_supplementary_or(ContainsError("x"), "!")
+
+        class IterError(str):
+            def __contains__(self, item: object) -> bool:
+                return False
+
+            def __iter__(self):
+                raise RuntimeError("iteration failed")
+
+        with self.assertRaisesRegex(RuntimeError, "iteration failed"):
+            has_supplementary_or(IterError("x"), "!")
+
+        class InvalidText:
+            pass
+
+        with self.assertRaises(TypeError):
+            has_supplementary_or(InvalidText(), "!")  # type: ignore[arg-type]
+
+
+class LegacyReceiptGuardTests(unittest.TestCase):
+    def test_state_changes_fail_closed_before_text_reads(self) -> None:
+        for node in (
+            ReceiptNode(protected_at=2),
+            ReceiptNode(noneditable_at=3),
+        ):
+            receipt, _ = _legacy_fixture(node)
+            self.assertIsNone(receipt(node, "!"))
+            self.assertEqual(node.state_reads, 2 if node.protected_at else 3)
+            self.assertEqual(node.text_iface_reads, 0)
+            self.assertEqual(node.text_reads, 0)
+
+    def test_sensitive_or_failed_labels_never_read_text(self) -> None:
+        cases = [ReceiptNode(label=label) for label in (
+            "password", "passcode", "secret", "one-time code", "verification code", "PIN"
+        )]
+        cases.extend(ReceiptNode(fail_label=field) for field in ("role", "name", "id"))
+        for node in cases:
+            with self.subTest(label=node.label, failure=node.fail_label):
+                receipt, _ = _legacy_fixture(node)
+                self.assertIsNone(receipt(node, "!"))
+                self.assertEqual(node.text_iface_reads, 0)
+                self.assertEqual(node.text_reads, 0)
+
+    def test_selected_emoji_rejects_but_caret_emoji_is_allowed(self) -> None:
+        selected = ReceiptNode("a\U0001f600b", caret=1, selection=(1, 2))
+        receipt, _ = _legacy_fixture(selected)
+        self.assertIsNone(receipt(selected, "!"))
+
+        caret = ReceiptNode("a\U0001f600b", caret=2)
+        receipt, _ = _legacy_fixture(caret)
+        self.assertEqual(
+            receipt(caret, "!"),
+            (caret, caret, "a\U0001f600!b", 3),
+        )
+
+    def test_object_replacement_and_invalid_count_reject(self) -> None:
+        for node in (
+            ReceiptNode("a\ufffcb", caret=1),
+            ReceiptNode("abc", caret=1, reported_count=4),
+        ):
+            with self.subTest(original=repr(node.original), count=node.reported_count):
+                receipt, _ = _legacy_fixture(node)
+                self.assertIsNone(receipt(node, "!"))
+
+    def test_document_capability_delegates_before_node_reads(self) -> None:
+        for document, dynamic in ((object(), False), (None, True)):
+            node = ReceiptNode()
+            receipt, _ = _legacy_fixture(
+                node, document=document, dynamic_document=dynamic
+            )
+            self.assertEqual(receipt(node, "!"), "source fallback")
+            self.assertEqual(node.state_reads, 0)
+            self.assertEqual(node.text_iface_reads, 0)
+            self.assertEqual(node.text_reads, 0)
+
+    def test_literal_verifier_exception_propagates(self) -> None:
+        node = ReceiptNode()
+
+        def broken_literal(_value):
+            raise ArithmeticError("verification failed")
+
+        atspi = SimpleNamespace(
+            StateType=SimpleNamespace(FOCUSED=1, PROTECTED=2, EDITABLE=3),
+            Text=SimpleNamespace(),
+        )
+        receipt = make_legacy_receipt(
+            atspi,
+            broken_literal,
+            lambda _window, _predicate: None,
+            lambda candidate, state: candidate.get_state_set().contains(state),
+            lambda _window, _value: None,
+        )
+        with self.assertRaisesRegex(ArithmeticError, "verification failed"):
+            receipt(node, "!")
+        self.assertEqual(node.state_reads, 0)
 
 
 if __name__ == "__main__":

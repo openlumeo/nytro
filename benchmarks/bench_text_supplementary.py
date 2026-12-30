@@ -20,7 +20,7 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 
-from nytro.stdlib.text import has_supplementary  # noqa: E402
+from nytro.stdlib.text import has_supplementary, has_supplementary_or  # noqa: E402
 
 
 Detector = Callable[[str], bool]
@@ -101,28 +101,13 @@ def _calibrate_batch_size(
     return max(1, int(round(target_ns / ns_per_call)))
 
 
-def run(blocks: int, seconds: float, bundle_path: Path | None) -> dict[str, object]:
-    if blocks < 1:
-        raise ValueError("blocks must be positive")
-    if not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError("seconds must be finite and positive")
-    detectors = _detectors(bundle_path)
-    cases = _cases()
-    reference: Detector = lambda text: any(ord(ch) > 0xFFFF for ch in text)
-
-    # Check every implementation against the original expression before timing.
-    for case_name, text in cases.items():
-        expected = reference(text)
-        for detector_name, detector in detectors.items():
-            actual = detector(text)
-            if actual != expected:
-                raise AssertionError(
-                    f"{detector_name} disagrees with Python any() on {case_name}: "
-                    f"expected {expected}, got {actual}"
-                )
-
-    raw: list[dict[str, object]] = []
-    method_names = list(detectors)
+def _measure(
+    cases: dict[str, str],
+    detectors: dict[str, Detector],
+    blocks: int,
+    seconds: float,
+    metadata: dict[str, object],
+) -> dict[str, object]:
     target_ns = int(seconds * 1_000_000_000)
     calibration_ns = max(1, min(target_ns // 10, 1_000_000))
     fixed_calls = {
@@ -132,25 +117,25 @@ def run(blocks: int, seconds: float, bundle_path: Path | None) -> dict[str, obje
         for case_name, text in cases.items()
         for detector_name, detector in detectors.items()
     }
+    method_names = list(detectors)
+    raw: list[dict[str, object]] = []
     for case_index, (case_name, text) in enumerate(cases.items()):
         for block in range(blocks):
             shift = (block + case_index) % len(method_names)
-            rotated_names = method_names[shift:] + method_names[:shift]
-            for detector_name in rotated_names:
+            for detector_name in method_names[shift:] + method_names[:shift]:
                 calls = fixed_calls[(case_name, detector_name)]
                 detector = detectors[detector_name]
                 start = time.perf_counter_ns()
                 for _ in range(calls):
                     detector(text)
                 elapsed = time.perf_counter_ns() - start
-                ns_per_call = elapsed / calls
                 raw.append(
                     {
                         "case": case_name,
                         "block": block,
                         "method": detector_name,
                         "calls": calls,
-                        "ns_per_call": ns_per_call,
+                        "ns_per_call": elapsed / calls,
                     }
                 )
 
@@ -175,6 +160,39 @@ def run(blocks: int, seconds: float, bundle_path: Path | None) -> dict[str, obje
             "target_seconds_per_block": seconds,
             "target_ns_per_block": target_ns,
             "calibration_target_ns": calibration_ns,
+            **metadata,
+        },
+        "medians_ns_per_call": medians,
+        "raw_blocks": raw,
+    }
+
+
+def run(blocks: int, seconds: float, bundle_path: Path | None) -> dict[str, object]:
+    if blocks < 1:
+        raise ValueError("blocks must be positive")
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("seconds must be finite and positive")
+    detectors = _detectors(bundle_path)
+    cases = _cases()
+    reference: Detector = lambda text: any(ord(ch) > 0xFFFF for ch in text)
+
+    # Check every implementation against the original expression before timing.
+    for case_name, text in cases.items():
+        expected = reference(text)
+        for detector_name, detector in detectors.items():
+            actual = detector(text)
+            if actual != expected:
+                raise AssertionError(
+                    f"{detector_name} disagrees with Python any() on {case_name}: "
+                    f"expected {expected}, got {actual}"
+                )
+
+    return _measure(
+        cases,
+        detectors,
+        blocks,
+        seconds,
+        {
             "bundle": str(bundle_path.resolve()) if bundle_path is not None else None,
             "parity_checked": True,
             "utf16_semantics": (
@@ -182,9 +200,60 @@ def run(blocks: int, seconds: float, bundle_path: Path | None) -> dict[str, obje
                 "including adjacent pairs, are not treated as scalar supplementary code points"
             ),
         },
-        "medians_ns_per_call": medians,
-        "raw_blocks": raw,
+    )
+
+
+def run_combined(blocks: int, seconds: float) -> dict[str, object]:
+    """Compare the full forbidden-character-or-supplementary predicate."""
+    if blocks < 1:
+        raise ValueError("blocks must be positive")
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("seconds must be finite and positive")
+
+    forbidden = "\ufffc"
+    base = "a" * 65536
+    greek = ("αβγδεζηθικλμνξοπρστυφχψω" * 2731)[:65535]
+    cases = {
+        "small_plain": "plain text",
+        "small_forbidden": "plain\ufffctext",
+        "forbidden_first64k": forbidden + base[1:],
+        "forbidden_middle64k": base[:32768] + forbidden + base[32769:],
+        "forbidden_last64k": base[:-1] + forbidden,
+        "plain64k": base,
+        "first_emoji64k": "\U0001f600" + base[1:],
+        "first_emoji64k_greek": "\U0001f600" + greek,
+        "long_no_match_greek": ("αβγδεζηθικλμνξοπρστυφχψω" * 43691)[:1_048_576],
+        "last_emoji64k_greek": greek + "\U0001f600",
     }
+    detectors: dict[str, Detector] = {
+        "python_combined": lambda text: forbidden in text or any(
+            ord(char) > 0xFFFF for char in text
+        ),
+        "pr45_combined": lambda text: forbidden in text or has_supplementary(text),
+        "nytro_combined": lambda text: has_supplementary_or(text, forbidden),
+    }
+
+    for case_name, text in cases.items():
+        expected = forbidden in text or any(ord(char) > 0xFFFF for char in text)
+        for detector_name, detector in detectors.items():
+            actual = detector(text)
+            if actual != expected:
+                raise AssertionError(
+                    f"{detector_name} disagrees with combined reference on {case_name}: "
+                    f"expected {expected}, got {actual}"
+                )
+
+    return _measure(
+        cases,
+        detectors,
+        blocks,
+        seconds,
+        {
+            "mode": "combined_forbidden_or_supplementary",
+            "parity_checked": True,
+            "semantics": "forbidden in text or any(ord(char) > 0xFFFF for char in text)",
+        },
+    )
 
 
 def main() -> int:
@@ -197,6 +266,11 @@ def main() -> int:
         type=Path,
         help="optional verified bundle containing the legacy supplementary(bytes) function",
     )
+    parser.add_argument(
+        "--combined",
+        action="store_true",
+        help="benchmark forbidden-character-or-supplementary receipt detection",
+    )
     args = parser.parse_args()
     if args.blocks < 1:
         parser.error("--blocks must be positive")
@@ -204,8 +278,14 @@ def main() -> int:
         parser.error("--seconds must be finite and positive")
     if args.bundle is not None and not args.bundle.is_file():
         parser.error(f"bundle does not exist or is not a file: {args.bundle}")
+    if args.combined and args.bundle is not None:
+        parser.error("--bundle is only used by the default supplementary-only benchmark")
 
-    result = run(args.blocks, args.seconds, args.bundle)
+    result = (
+        run_combined(args.blocks, args.seconds)
+        if args.combined
+        else run(args.blocks, args.seconds, args.bundle)
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(f"wrote {args.output} ({len(result['raw_blocks'])} raw blocks)")
