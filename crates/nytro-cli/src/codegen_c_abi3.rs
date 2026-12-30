@@ -128,6 +128,7 @@ fn emit_c_abi3_shim_all(
     let _ = writeln!(&mut out, "#include <Python.h>");
     let _ = writeln!(&mut out, "#include <stdint.h>");
     let _ = writeln!(&mut out, "#include <stddef.h>");
+    let _ = writeln!(&mut out, "#include <stdlib.h>");
     let _ = writeln!(&mut out, "#include <stdbool.h>");
     let _ = writeln!(&mut out, "#include <string.h>");
     let _ = writeln!(&mut out, "#include <math.h>");
