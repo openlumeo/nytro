@@ -1,24 +1,22 @@
 """Pre-verified GPU Warp & Multi-Arch SIMD Reductions (`nytro.stdlib.reduce`).
 
 Production verified reduction kernels targeting `vllm-omni` DiT Cache / Rescaled CFG
-(`TeaCache`, `SeaCache`, `MagCache`, `StepCache`, `cfg_parallel`, `SLG`, `LTX-2`, `MAGI-2`)
-and `sglang-omni` Whisper / Speculative Decode (`row_logsumexp_max_f32`):
+and `sglang-omni` Whisper / Speculative Decode:
 
-  - `rel_l1_stats_f32` / `get_rel_l1_reduce_f32` — single-pass fused `sum(|cur - prev|)`
-    and `sum(|prev|)` relative-L1 distance (`TeaCache` / `SeaCache`)
-  - `cosine_l2_stats_f32` / `get_cosine_l2_reduce_f32` — single-pass fused
-    `(dot(a, b), ||a||_2, ||b||_2, cosine)` (`MagCache` / `StepCache`)
-  - `mean_var_f32` / `get_mean_var_reduce_f32` — single-pass fused `(mean, var, std)`
-    (`SLG` / `LTX-2` / `MAGI-2`)
-  - `row_logsumexp_max_f32` / `get_row_logsumexp_max_f32` — numerically stable per-row
-    `max` + `log(sum(exp(x - max))) + max` (`Whisper` timestamp logit processor & softmax)
-  - `cfg_combine_rescale_f32` / `get_cfg_combine_rescale_f32` — fused classifier-free
-    guidance `uncond + gs * (cond - uncond)` + `std(cond) / std(cfg)` variance rescaling
+  - `rel_l1_stats_f32` / `rel_l1_stats_bf16` / `rel_l1_stats_f16` — deterministic
+    2-pass fused `sum(|cur - prev|)` and `sum(|prev|)` relative-L1 distance (`f32`
+    accumulation on `f32`/`bf16`/`f16`, zero `atom.global.add.f32`)
+  - `cosine_l2_stats_f32` — deterministic 2-pass fused `(dot(a, b), ||a||_2, ||b||_2, cosine)`
+  - `mean_var_f32` — deterministic 2-pass fused `(mean, var, std)`
+  - `row_logsumexp_max_f32` — numerically stable per-row `max` + `log(sum(exp(x - max))) + max`
+  - `cfg_combine_rescale_f32` — deterministic 1D fused CFG + variance rescaling
+  - `cfg_combine_rescale_2d_f32` / `cfg_combine_rescale_2d_bf16` — batched `[B, S]`
+    per-row fused CFG + numerically stable two-pass shifted variance with configurable
+    `ddof` (`1` matching PyTorch `.std()` default, or `0` matching population `std`)
 
-All 5 kernels share identical frozen `PyVIR` SHA-256 proof hashes across:
-  - `backend="c"` (AVX-512F / AVX2+FMA / ARM64 NEON multi-accumulator SIMD + `NYTRO_STRICT_FP`)
-  - `backend="metal"` (Apple Silicon `simd_sum`/`simd_max` + `threadgroup` shared memory)
-  - `backend="cuda"` (NVIDIA PTX 8.0 `shfl.sync.bfly.b32` + `.shared` + `atom.global.add.f32`)
+All wrappers accept **both NumPy arrays and live CUDA `torch.Tensor`s** directly
+(zero-copy `__dlpack__`, automatic `torch.cuda.current_stream()` sync, optional
+`out=` and `return_tensors=True` for CUDA Graph capture).
 """
 
 from __future__ import annotations
@@ -26,7 +24,7 @@ from __future__ import annotations
 from array import array
 from functools import lru_cache
 import math
-from typing import Any, Tuple as PyTuple
+from typing import Any, Optional, Tuple as PyTuple
 
 try:
     import numpy as np
@@ -35,11 +33,14 @@ except ImportError:
 
 from nytro import (
     MutSlice,
+    MutSlice2D,
     Slice,
     Slice2D,
+    bf16,
     cols,
     ensures,
     exp,
+    f16,
     f32,
     finite,
     i64,
@@ -53,20 +54,30 @@ from nytro import (
 
 __all__ = [
     "get_rel_l1_reduce_f32",
+    "get_rel_l1_reduce_bf16",
+    "get_rel_l1_reduce_f16",
     "get_cosine_l2_reduce_f32",
     "get_mean_var_reduce_f32",
     "get_row_logsumexp_max_f32",
     "get_cfg_combine_rescale_f32",
+    "get_cfg_combine_rescale_2d_f32",
+    "get_cfg_combine_rescale_2d_bf16",
     "rel_l1_stats_f32",
+    "rel_l1_stats_bf16",
+    "rel_l1_stats_f16",
     "cosine_l2_stats_f32",
     "mean_var_f32",
     "row_logsumexp_max_f32",
     "cfg_combine_rescale_f32",
+    "cfg_combine_rescale_2d_f32",
+    "cfg_combine_rescale_2d_bf16",
 ]
 
 
-def _normalize_backend(backend: str) -> str:
+def _normalize_backend(backend: str, is_cuda: bool = False) -> str:
     be = (backend or "c").strip().lower()
+    if be == "auto":
+        return "cuda" if is_cuda else "c"
     if be in ("c", "c11", "cpu"):
         return "c"
     if be in ("metal", "gpu", "mps"):
@@ -75,7 +86,22 @@ def _normalize_backend(backend: str) -> str:
         return "cuda"
     if be in ("rust", "rs"):
         return "rust"
-    raise ValueError(f"Unsupported backend {backend!r}; expected 'c', 'metal', 'cuda', or 'rust'")
+    raise ValueError(f"Unsupported backend {backend!r}; expected 'auto', 'c', 'metal', 'cuda', or 'rust'")
+
+
+def _is_torch_tensor(x: Any) -> bool:
+    return hasattr(x, "__dlpack__") and hasattr(x, "is_cuda") and hasattr(x, "dtype") and hasattr(x, "shape")
+
+
+def _sync_if_cuda(fn: Any, *tensors: Any) -> None:
+    for t in tensors:
+        if getattr(t, "is_cuda", False):
+            import nytro
+            import torch  # type: ignore
+
+            stream = torch.cuda.current_stream(t.device)
+            nytro.cuda_set_stream(fn, int(stream.cuda_stream))
+            return
 
 
 @lru_cache(maxsize=8)
@@ -91,7 +117,7 @@ def get_rel_l1_reduce_f32(backend: str = "c") -> Any:
         requires(len(cur) >= 1)
         requires(len(prev) == len(cur))
         requires(len(out_stats) >= 2)
-        requires(len(cur) <= 50000000)
+        requires(len(cur) <= 2000000000)
         requires(finite(cur))
         requires(finite(prev))
         ensures(result >= 1)
@@ -111,6 +137,66 @@ def get_rel_l1_reduce_f32(backend: str = "c") -> Any:
 
 
 @lru_cache(maxsize=8)
+def get_rel_l1_reduce_bf16(backend: str = "c") -> Any:
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def rel_l1_reduce_bf16(
+        cur: Slice[bf16],
+        prev: Slice[bf16],
+        out_stats: MutSlice[f32],
+    ) -> i64:
+        requires(len(cur) >= 1)
+        requires(len(prev) == len(cur))
+        requires(len(out_stats) >= 2)
+        requires(len(cur) <= 2000000000)
+        ensures(result >= 1)
+        n: i64 = len(cur)
+        s_diff: f32 = f32(0.0)
+        s_prev: f32 = f32(0.0)
+        for i in range(0, n):
+            c: f32 = f32(cur[i])
+            p: f32 = f32(prev[i])
+            s_diff += abs(c - p)
+            s_prev += abs(p)
+        out_stats[0] = s_diff
+        out_stats[1] = s_prev
+        return n
+
+    return rel_l1_reduce_bf16
+
+
+@lru_cache(maxsize=8)
+def get_rel_l1_reduce_f16(backend: str = "c") -> Any:
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def rel_l1_reduce_f16(
+        cur: Slice[f16],
+        prev: Slice[f16],
+        out_stats: MutSlice[f32],
+    ) -> i64:
+        requires(len(cur) >= 1)
+        requires(len(prev) == len(cur))
+        requires(len(out_stats) >= 2)
+        requires(len(cur) <= 2000000000)
+        ensures(result >= 1)
+        n: i64 = len(cur)
+        s_diff: f32 = f32(0.0)
+        s_prev: f32 = f32(0.0)
+        for i in range(0, n):
+            c: f32 = f32(cur[i])
+            p: f32 = f32(prev[i])
+            s_diff += abs(c - p)
+            s_prev += abs(p)
+        out_stats[0] = s_diff
+        out_stats[1] = s_prev
+        return n
+
+    return rel_l1_reduce_f16
+
+
+@lru_cache(maxsize=8)
 def get_cosine_l2_reduce_f32(backend: str = "c") -> Any:
     be = _normalize_backend(backend)
 
@@ -123,7 +209,7 @@ def get_cosine_l2_reduce_f32(backend: str = "c") -> Any:
         requires(len(a) >= 1)
         requires(len(b) == len(a))
         requires(len(out_stats) >= 3)
-        requires(len(a) <= 50000000)
+        requires(len(a) <= 2000000000)
         requires(finite(a))
         requires(finite(b))
         ensures(result >= 1)
@@ -156,7 +242,7 @@ def get_mean_var_reduce_f32(backend: str = "c") -> Any:
     ) -> i64:
         requires(len(x) >= 1)
         requires(len(out_stats) >= 2)
-        requires(len(x) <= 50000000)
+        requires(len(x) <= 2000000000)
         requires(finite(x))
         ensures(result >= 1)
         n: i64 = len(x)
@@ -225,7 +311,7 @@ def get_cfg_combine_rescale_f32(backend: str = "c") -> Any:
         requires(len(cond) >= 1)
         requires(len(uncond) == len(cond))
         requires(len(out) == len(cond))
-        requires(len(cond) <= 50000000)
+        requires(len(cond) <= 2000000000)
         requires(finite(cond))
         requires(finite(uncond))
         requires(finite(guidance_scale))
@@ -270,6 +356,154 @@ def get_cfg_combine_rescale_f32(backend: str = "c") -> Any:
     return cfg_combine_rescale_f32
 
 
+@lru_cache(maxsize=8)
+def get_cfg_combine_rescale_2d_f32(backend: str = "c") -> Any:
+    """Batched 2D `[B, S]` rescaled CFG with two-pass shifted variance & `ddof` (`0` or `1`)."""
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def cfg_combine_rescale_2d_f32(
+        cond: Slice2D[f32],
+        uncond: Slice2D[f32],
+        guidance_scale: f32,
+        rescale_factor: f32,
+        ddof: i64,
+        eps: f32,
+        out: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(cond) >= 1)
+        requires(cols(cond) >= 2)
+        requires(rows(uncond) == rows(cond))
+        requires(cols(uncond) == cols(cond))
+        requires(rows(out) == rows(cond))
+        requires(cols(out) == cols(cond))
+        requires(ddof >= 0)
+        requires(ddof <= 1)
+        requires(eps > 0.0)
+        requires(rescale_factor >= 0.0)
+        requires(rescale_factor <= 1.0)
+        ensures(result >= 1)
+        b_dim: i64 = rows(cond)
+        s_dim: i64 = cols(cond)
+        denom_var: f32 = f32(s_dim - ddof)
+        inv_s: f32 = f32(1.0) / f32(s_dim)
+        inv_v: f32 = f32(1.0) / denom_var
+        for b in prange(0, b_dim):
+            sum_c: f32 = f32(0.0)
+            sum_g: f32 = f32(0.0)
+            for j in range(0, s_dim):
+                c: f32 = cond[b, j]
+                u: f32 = uncond[b, j]
+                g: f32 = u + guidance_scale * (c - u)
+                sum_c += c
+                sum_g += g
+            mc: f32 = sum_c * inv_s
+            mg: f32 = sum_g * inv_s
+            ss_c: f32 = f32(0.0)
+            ss_g: f32 = f32(0.0)
+            for j in range(0, s_dim):
+                c2: f32 = cond[b, j]
+                u2: f32 = uncond[b, j]
+                g2: f32 = u2 + guidance_scale * (c2 - u2)
+                dc: f32 = c2 - mc
+                dg: f32 = g2 - mg
+                ss_c += dc * dc
+                ss_g += dg * dg
+            vc: f32 = ss_c * inv_v
+            vg: f32 = ss_g * inv_v
+            std_c: f32 = f32(0.0)
+            if vc > f32(0.0):
+                std_c = sqrt(vc)
+            std_g: f32 = f32(0.0)
+            if vg > f32(0.0):
+                std_g = sqrt(vg)
+            ratio: f32 = f32(1.0)
+            if std_g > eps and std_g > f32(0.0):
+                ratio = std_c / std_g
+            blend: f32 = rescale_factor * ratio + (f32(1.0) - rescale_factor)
+            for j in range(0, s_dim):
+                cv: f32 = cond[b, j]
+                uv: f32 = uncond[b, j]
+                out[b, j] = (uv + guidance_scale * (cv - uv)) * blend
+        return b_dim
+
+    return cfg_combine_rescale_2d_f32
+
+
+@lru_cache(maxsize=8)
+def get_cfg_combine_rescale_2d_bf16(backend: str = "c") -> Any:
+    """Batched 2D `[B, S]` `bf16` rescaled CFG with `f32` two-pass shifted variance & `ddof` (`0` or `1`)."""
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def cfg_combine_rescale_2d_bf16(
+        cond: Slice2D[bf16],
+        uncond: Slice2D[bf16],
+        guidance_scale: f32,
+        rescale_factor: f32,
+        ddof: i64,
+        eps: f32,
+        out: MutSlice2D[bf16],
+    ) -> i64:
+        requires(rows(cond) >= 1)
+        requires(cols(cond) >= 2)
+        requires(rows(uncond) == rows(cond))
+        requires(cols(uncond) == cols(cond))
+        requires(rows(out) == rows(cond))
+        requires(cols(out) == cols(cond))
+        requires(ddof >= 0)
+        requires(ddof <= 1)
+        requires(eps > 0.0)
+        requires(rescale_factor >= 0.0)
+        requires(rescale_factor <= 1.0)
+        ensures(result >= 1)
+        b_dim: i64 = rows(cond)
+        s_dim: i64 = cols(cond)
+        denom_var: f32 = f32(s_dim - ddof)
+        inv_s: f32 = f32(1.0) / f32(s_dim)
+        inv_v: f32 = f32(1.0) / denom_var
+        for b in prange(0, b_dim):
+            sum_c: f32 = f32(0.0)
+            sum_g: f32 = f32(0.0)
+            for j in range(0, s_dim):
+                c: f32 = f32(cond[b, j])
+                u: f32 = f32(uncond[b, j])
+                g: f32 = u + guidance_scale * (c - u)
+                sum_c += c
+                sum_g += g
+            mc: f32 = sum_c * inv_s
+            mg: f32 = sum_g * inv_s
+            ss_c: f32 = f32(0.0)
+            ss_g: f32 = f32(0.0)
+            for j in range(0, s_dim):
+                c2: f32 = f32(cond[b, j])
+                u2: f32 = f32(uncond[b, j])
+                g2: f32 = u2 + guidance_scale * (c2 - u2)
+                dc: f32 = c2 - mc
+                dg: f32 = g2 - mg
+                ss_c += dc * dc
+                ss_g += dg * dg
+            vc: f32 = ss_c * inv_v
+            vg: f32 = ss_g * inv_v
+            std_c: f32 = f32(0.0)
+            if vc > f32(0.0):
+                std_c = sqrt(vc)
+            std_g: f32 = f32(0.0)
+            if vg > f32(0.0):
+                std_g = sqrt(vg)
+            ratio: f32 = f32(1.0)
+            if std_g > eps and std_g > f32(0.0):
+                ratio = std_c / std_g
+            blend: f32 = rescale_factor * ratio + (f32(1.0) - rescale_factor)
+            for j in range(0, s_dim):
+                cv: f32 = f32(cond[b, j])
+                uv: f32 = f32(uncond[b, j])
+                out[b, j] = bf16((uv + guidance_scale * (cv - uv)) * blend)
+        return b_dim
+
+    return cfg_combine_rescale_2d_bf16
+
+
 def _as_contig_f32_1d(arr: Any) -> Any:
     if np is not None:
         if (
@@ -287,21 +521,123 @@ def rel_l1_stats_f32(
     cur: Any,
     prev: Any,
     *,
-    backend: str = "c",
-) -> PyTuple[float, float, float]:
-    """Compute `(sum_abs_diff, sum_abs_prev, rel_l1)` in a single verified pass."""
-    fn = get_rel_l1_reduce_f32(backend)
+    backend: str = "auto",
+    out_stats: Optional[Any] = None,
+    return_tensors: bool = False,
+) -> Any:
+    """Compute `(sum_abs_diff, sum_abs_prev, rel_l1)` in a single deterministic pass.
+
+    Supports both NumPy arrays and live CUDA `torch.Tensor`s (zero-copy `__dlpack__`).
+    Pass `return_tensors=True` (and optional `out_stats`) to stay 100% stream-async
+    with zero host sync (CUDA-Graph safe).
+    """
+    if _is_torch_tensor(cur) and getattr(cur, "is_cuda", False):
+        import torch  # type: ignore
+
+        ca = cur.detach().to(torch.float32).contiguous().reshape(-1)
+        pa = prev.detach().to(device=ca.device, dtype=torch.float32).contiguous().reshape(-1)
+        if int(ca.numel()) == 0 or int(ca.numel()) != int(pa.numel()):
+            raise ValueError(
+                f"rel_l1_stats_f32 requires non-empty equal-length inputs, got {int(ca.numel())} and {int(pa.numel())}"
+            )
+        fn = get_rel_l1_reduce_f32(_normalize_backend(backend, is_cuda=True))
+        stats = torch.empty(2, dtype=torch.float32, device=ca.device) if out_stats is None else out_stats
+        _sync_if_cuda(fn, ca, pa, stats)
+        fn(ca, pa, stats)
+        if return_tensors:
+            return stats
+        s_diff = float(stats[0].item())
+        s_prev = float(stats[1].item())
+        rel_l1 = (s_diff / s_prev) if s_prev > 0.0 else 0.0
+        return s_diff, s_prev, rel_l1
+
+    fn = get_rel_l1_reduce_f32(_normalize_backend(backend, is_cuda=False))
     ca = _as_contig_f32_1d(cur)
     pa = _as_contig_f32_1d(prev)
     if len(ca) == 0 or len(ca) != len(pa):
         raise ValueError(
             f"rel_l1_stats_f32 requires non-empty equal-length inputs, got {len(ca)} and {len(pa)}"
         )
-    if np is not None:
+    if out_stats is not None:
+        stats = out_stats
+    elif np is not None:
         stats = np.zeros(2, dtype=np.float32)
     else:
         stats = array("f", [0.0, 0.0])
     fn(ca, pa, stats)
+    if return_tensors:
+        return stats
+    s_diff = float(stats[0])
+    s_prev = float(stats[1])
+    rel_l1 = (s_diff / s_prev) if s_prev > 0.0 else 0.0
+    return s_diff, s_prev, rel_l1
+
+
+def rel_l1_stats_bf16(
+    cur: Any,
+    prev: Any,
+    *,
+    backend: str = "auto",
+    out_stats: Optional[Any] = None,
+    return_tensors: bool = False,
+) -> Any:
+    """Native `bf16` relative-L1 reduction with `f32` accumulation (zero `f32` cast copy)."""
+    if not _is_torch_tensor(cur):
+        raise TypeError("rel_l1_stats_bf16 expects a torch.bfloat16 tensor (CPU or CUDA)")
+    import torch  # type: ignore
+
+    ca = cur.detach().to(torch.bfloat16).contiguous().reshape(-1)
+    pa = prev.detach().to(device=ca.device, dtype=torch.bfloat16).contiguous().reshape(-1)
+    if int(ca.numel()) == 0 or int(ca.numel()) != int(pa.numel()):
+        raise ValueError(f"rel_l1_stats_bf16 requires non-empty equal-length inputs, got {int(ca.numel())} and {int(pa.numel())}")
+    fn = get_rel_l1_reduce_bf16(_normalize_backend(backend, is_cuda=bool(ca.is_cuda)))
+    stats = torch.empty(2, dtype=torch.float32, device=ca.device) if out_stats is None else out_stats
+    _sync_if_cuda(fn, ca, pa, stats)
+    fn(ca, pa, stats)
+    if return_tensors:
+        return stats
+    s_diff = float(stats[0].item())
+    s_prev = float(stats[1].item())
+    rel_l1 = (s_diff / s_prev) if s_prev > 0.0 else 0.0
+    return s_diff, s_prev, rel_l1
+
+
+def rel_l1_stats_f16(
+    cur: Any,
+    prev: Any,
+    *,
+    backend: str = "auto",
+    out_stats: Optional[Any] = None,
+    return_tensors: bool = False,
+) -> Any:
+    """Native `f16` relative-L1 reduction with `f32` accumulation (zero `f32` cast copy)."""
+    if _is_torch_tensor(cur):
+        import torch  # type: ignore
+
+        ca = cur.detach().to(torch.float16).contiguous().reshape(-1)
+        pa = prev.detach().to(device=ca.device, dtype=torch.float16).contiguous().reshape(-1)
+        if int(ca.numel()) == 0 or int(ca.numel()) != int(pa.numel()):
+            raise ValueError(f"rel_l1_stats_f16 requires non-empty equal-length inputs, got {int(ca.numel())} and {int(pa.numel())}")
+        fn = get_rel_l1_reduce_f16(_normalize_backend(backend, is_cuda=bool(ca.is_cuda)))
+        stats = torch.empty(2, dtype=torch.float32, device=ca.device) if out_stats is None else out_stats
+        _sync_if_cuda(fn, ca, pa, stats)
+        fn(ca, pa, stats)
+        if return_tensors:
+            return stats
+        s_diff = float(stats[0].item())
+        s_prev = float(stats[1].item())
+        rel_l1 = (s_diff / s_prev) if s_prev > 0.0 else 0.0
+        return s_diff, s_prev, rel_l1
+
+    if np is None:
+        raise ImportError("rel_l1_stats_f16 requires torch or numpy")
+    ca = np.ascontiguousarray(cur, dtype=np.float16).ravel()
+    pa = np.ascontiguousarray(prev, dtype=np.float16).ravel()
+    fn = get_rel_l1_reduce_f16(_normalize_backend(backend, is_cuda=False))
+    stats = np.zeros(2, dtype=np.float32) if out_stats is None else out_stats
+    fn(ca, pa, stats)
+    if return_tensors:
+        return stats
     s_diff = float(stats[0])
     s_prev = float(stats[1])
     rel_l1 = (s_diff / s_prev) if s_prev > 0.0 else 0.0
@@ -312,21 +648,49 @@ def cosine_l2_stats_f32(
     a: Any,
     b: Any,
     *,
-    backend: str = "c",
-) -> PyTuple[float, float, float, float]:
-    """Compute `(dot, norm_a, norm_b, cosine)` in a single verified pass."""
-    fn = get_cosine_l2_reduce_f32(backend)
+    backend: str = "auto",
+    out_stats: Optional[Any] = None,
+    return_tensors: bool = False,
+) -> Any:
+    """Compute `(dot, norm_a, norm_b, cosine)` in a single deterministic pass."""
+    if _is_torch_tensor(a) and getattr(a, "is_cuda", False):
+        import torch  # type: ignore
+
+        aa = a.detach().to(torch.float32).contiguous().reshape(-1)
+        ba = b.detach().to(device=aa.device, dtype=torch.float32).contiguous().reshape(-1)
+        if int(aa.numel()) == 0 or int(aa.numel()) != int(ba.numel()):
+            raise ValueError(
+                f"cosine_l2_stats_f32 requires non-empty equal-length inputs, got {int(aa.numel())} and {int(ba.numel())}"
+            )
+        fn = get_cosine_l2_reduce_f32(_normalize_backend(backend, is_cuda=True))
+        stats = torch.empty(3, dtype=torch.float32, device=aa.device) if out_stats is None else out_stats
+        _sync_if_cuda(fn, aa, ba, stats)
+        fn(aa, ba, stats)
+        if return_tensors:
+            return stats
+        dot_ab = float(stats[0].item())
+        norm_a = math.sqrt(max(0.0, float(stats[1].item())))
+        norm_b = math.sqrt(max(0.0, float(stats[2].item())))
+        denom = norm_a * norm_b
+        cosine = (dot_ab / denom) if denom > 0.0 else 0.0
+        return dot_ab, norm_a, norm_b, cosine
+
+    fn = get_cosine_l2_reduce_f32(_normalize_backend(backend, is_cuda=False))
     aa = _as_contig_f32_1d(a)
     ba = _as_contig_f32_1d(b)
     if len(aa) == 0 or len(aa) != len(ba):
         raise ValueError(
             f"cosine_l2_stats_f32 requires non-empty equal-length inputs, got {len(aa)} and {len(ba)}"
         )
-    if np is not None:
+    if out_stats is not None:
+        stats = out_stats
+    elif np is not None:
         stats = np.zeros(3, dtype=np.float32)
     else:
         stats = array("f", [0.0, 0.0, 0.0])
     fn(aa, ba, stats)
+    if return_tensors:
+        return stats
     dot_ab = float(stats[0])
     norm_a = math.sqrt(max(0.0, float(stats[1])))
     norm_b = math.sqrt(max(0.0, float(stats[2])))
@@ -338,19 +702,44 @@ def cosine_l2_stats_f32(
 def mean_var_f32(
     x: Any,
     *,
-    backend: str = "c",
-) -> PyTuple[float, float, float]:
-    """Compute `(mean, var, std)` in a single verified pass."""
-    fn = get_mean_var_reduce_f32(backend)
+    backend: str = "auto",
+    out_stats: Optional[Any] = None,
+    return_tensors: bool = False,
+) -> Any:
+    """Compute `(mean, var, std)` in a single deterministic pass."""
+    if _is_torch_tensor(x) and getattr(x, "is_cuda", False):
+        import torch  # type: ignore
+
+        xa = x.detach().to(torch.float32).contiguous().reshape(-1)
+        n = int(xa.numel())
+        if n == 0:
+            raise ValueError("mean_var_f32 requires a non-empty input")
+        fn = get_mean_var_reduce_f32(_normalize_backend(backend, is_cuda=True))
+        stats = torch.empty(2, dtype=torch.float32, device=xa.device) if out_stats is None else out_stats
+        _sync_if_cuda(fn, xa, stats)
+        fn(xa, stats)
+        if return_tensors:
+            return stats
+        mean = float(stats[0].item()) / float(n)
+        if n == 1:
+            return mean, 0.0, 0.0
+        var = max(0.0, float(stats[1].item()) / float(n) - mean * mean)
+        return mean, var, math.sqrt(var)
+
+    fn = get_mean_var_reduce_f32(_normalize_backend(backend, is_cuda=False))
     xa = _as_contig_f32_1d(x)
     n = len(xa)
     if n == 0:
         raise ValueError("mean_var_f32 requires a non-empty input")
-    if np is not None:
+    if out_stats is not None:
+        stats = out_stats
+    elif np is not None:
         stats = np.zeros(2, dtype=np.float32)
     else:
         stats = array("f", [0.0, 0.0])
     fn(xa, stats)
+    if return_tensors:
+        return stats
     mean = float(stats[0]) / float(n)
     if n == 1:
         return mean, 0.0, 0.0
@@ -362,10 +751,25 @@ def mean_var_f32(
 def row_logsumexp_max_f32(
     x_2d: Any,
     *,
-    backend: str = "c",
+    backend: str = "auto",
+    out_lse: Optional[Any] = None,
+    out_max: Optional[Any] = None,
 ) -> PyTuple[Any, Any]:
-    """Compute per-row `(lse, row_max)` over a 2D `f32` matrix."""
-    fn = get_row_logsumexp_max_f32(backend)
+    """Compute per-row `(lse, row_max)` over a 2D `f32` matrix (NumPy or CUDA `torch.Tensor`)."""
+    if _is_torch_tensor(x_2d) and getattr(x_2d, "is_cuda", False):
+        import torch  # type: ignore
+
+        xa = x_2d.detach().to(torch.float32).contiguous()
+        if xa.ndim != 2 or int(xa.shape[0]) == 0 or int(xa.shape[1]) == 0:
+            raise ValueError(f"row_logsumexp_max_f32 expects a non-empty 2D tensor, got shape {tuple(xa.shape)}")
+        fn = get_row_logsumexp_max_f32(_normalize_backend(backend, is_cuda=True))
+        lse = torch.empty((int(xa.shape[0]),), dtype=torch.float32, device=xa.device) if out_lse is None else out_lse
+        mx = torch.empty((int(xa.shape[0]),), dtype=torch.float32, device=xa.device) if out_max is None else out_max
+        _sync_if_cuda(fn, xa, lse, mx)
+        fn(xa, lse, mx)
+        return lse, mx
+
+    fn = get_row_logsumexp_max_f32(_normalize_backend(backend, is_cuda=False))
     if np is not None:
         if (
             isinstance(x_2d, np.ndarray)
@@ -378,11 +782,11 @@ def row_logsumexp_max_f32(
             xa = np.ascontiguousarray(x_2d, dtype=np.float32)
         if xa.ndim != 2 or xa.shape[0] == 0 or xa.shape[1] == 0:
             raise ValueError(f"row_logsumexp_max_f32 expects a non-empty 2D array, got shape {xa.shape}")
-        out_lse = np.empty(xa.shape[0], dtype=np.float32)
-        out_max = np.empty(xa.shape[0], dtype=np.float32)
-        fn(xa, out_lse, out_max)
-        return out_lse, out_max
-    raise ImportError("row_logsumexp_max_f32 requires NumPy for 2D Slice2D buffers")
+        lse = np.empty(xa.shape[0], dtype=np.float32) if out_lse is None else out_lse
+        mx = np.empty(xa.shape[0], dtype=np.float32) if out_max is None else out_max
+        fn(xa, lse, mx)
+        return lse, mx
+    raise ImportError("row_logsumexp_max_f32 requires NumPy or PyTorch for 2D Slice2D buffers")
 
 
 def cfg_combine_rescale_f32(
@@ -391,16 +795,33 @@ def cfg_combine_rescale_f32(
     guidance_scale: float,
     rescale_factor: float = 0.7,
     *,
-    backend: str = "c",
+    backend: str = "auto",
+    out: Optional[Any] = None,
 ) -> Any:
-    """Compute fused rescaled CFG `out = (uncond + gs * (cond - uncond)) * blend`."""
-    fn = get_cfg_combine_rescale_f32(backend)
+    """Compute fused deterministic 1D rescaled CFG `out = (uncond + gs * (cond - uncond)) * blend`."""
     gs = float(guidance_scale)
     rf = float(rescale_factor)
     if not math.isfinite(gs) or not math.isfinite(rf) or rf < 0.0 or rf > 1.0:
         raise ValueError(
             f"cfg_combine_rescale_f32 requires finite guidance_scale and 0 <= rescale_factor <= 1, got gs={gs}, rf={rf}"
         )
+    if _is_torch_tensor(cond) and getattr(cond, "is_cuda", False):
+        import torch  # type: ignore
+
+        orig_shape = tuple(cond.shape)
+        ca = cond.detach().to(torch.float32).contiguous().reshape(-1)
+        ua = uncond.detach().to(device=ca.device, dtype=torch.float32).contiguous().reshape(-1)
+        if int(ca.numel()) == 0 or int(ca.numel()) != int(ua.numel()):
+            raise ValueError(
+                f"cfg_combine_rescale_f32 requires non-empty equal-length inputs, got {int(ca.numel())} and {int(ua.numel())}"
+            )
+        fn = get_cfg_combine_rescale_f32(_normalize_backend(backend, is_cuda=True))
+        dst = torch.empty_like(ca) if out is None else out.reshape(-1)
+        _sync_if_cuda(fn, ca, ua, dst)
+        fn(ca, ua, gs, rf, dst)
+        return dst.reshape(orig_shape) if out is None else out
+
+    fn = get_cfg_combine_rescale_f32(_normalize_backend(backend, is_cuda=False))
     if np is not None:
         orig_shape = cond.shape if isinstance(cond, np.ndarray) else None
         ca = _as_contig_f32_1d(cond)
@@ -409,11 +830,13 @@ def cfg_combine_rescale_f32(
             raise ValueError(
                 f"cfg_combine_rescale_f32 requires non-empty equal-length inputs, got {ca.size} and {ua.size}"
             )
-        out = np.empty_like(ca)
-        fn(ca, ua, gs, rf, out)
+        dst = np.empty_like(ca) if out is None else out.ravel()
+        fn(ca, ua, gs, rf, dst)
+        if out is not None:
+            return out
         if orig_shape is not None and len(orig_shape) > 1:
-            return out.reshape(orig_shape)
-        return out
+            return dst.reshape(orig_shape)
+        return dst
     ca_py = _as_contig_f32_1d(cond)
     ua_py = _as_contig_f32_1d(uncond)
     if len(ca_py) == 0 or len(ca_py) != len(ua_py):
@@ -423,3 +846,86 @@ def cfg_combine_rescale_f32(
     out_py = array("f", [0.0]) * len(ca_py)
     fn(ca_py, ua_py, gs, rf, out_py)
     return list(out_py)
+
+
+def cfg_combine_rescale_2d_f32(
+    cond: Any,
+    uncond: Any,
+    guidance_scale: float,
+    rescale_factor: float = 0.7,
+    *,
+    ddof: int = 1,
+    eps: float = 1e-6,
+    backend: str = "auto",
+    out: Optional[Any] = None,
+) -> Any:
+    """Batched `[B, ...]` per-sample rescaled CFG with two-pass shifted variance and `ddof` (`0` or `1`)."""
+    gs = float(guidance_scale)
+    rf = float(rescale_factor)
+    ep = float(eps)
+    dd = int(ddof)
+    if dd not in (0, 1) or ep <= 0.0 or not (0.0 <= rf <= 1.0):
+        raise ValueError(f"Invalid cfg_combine_rescale_2d_f32 params: ddof={dd}, eps={ep}, rf={rf}")
+    if _is_torch_tensor(cond):
+        import torch  # type: ignore
+
+        orig_shape = tuple(cond.shape)
+        if cond.ndim < 2:
+            raise ValueError(f"cfg_combine_rescale_2d_f32 expects ndim >= 2 [B, ...], got {orig_shape}")
+        b_dim = int(orig_shape[0])
+        ca = cond.detach().to(torch.float32).contiguous().reshape(b_dim, -1)
+        ua = uncond.detach().to(device=ca.device, dtype=torch.float32).contiguous().reshape(b_dim, -1)
+        fn = get_cfg_combine_rescale_2d_f32(_normalize_backend(backend, is_cuda=bool(ca.is_cuda)))
+        dst = torch.empty_like(ca) if out is None else out.reshape(b_dim, -1)
+        _sync_if_cuda(fn, ca, ua, dst)
+        fn(ca, ua, gs, rf, dd, ep, dst)
+        return dst.reshape(orig_shape) if out is None else out
+
+    if np is None:
+        raise ImportError("cfg_combine_rescale_2d_f32 requires torch or numpy")
+    ca_arr = np.ascontiguousarray(cond, dtype=np.float32)
+    orig_shape = ca_arr.shape
+    if ca_arr.ndim < 2:
+        raise ValueError(f"cfg_combine_rescale_2d_f32 expects ndim >= 2 [B, ...], got {orig_shape}")
+    b_dim = int(orig_shape[0])
+    ca = ca_arr.reshape(b_dim, -1)
+    ua = np.ascontiguousarray(uncond, dtype=np.float32).reshape(b_dim, -1)
+    fn = get_cfg_combine_rescale_2d_f32(_normalize_backend(backend, is_cuda=False))
+    dst = np.empty_like(ca) if out is None else out.reshape(b_dim, -1)
+    fn(ca, ua, gs, rf, dd, ep, dst)
+    return dst.reshape(orig_shape) if out is None else out
+
+
+def cfg_combine_rescale_2d_bf16(
+    cond: Any,
+    uncond: Any,
+    guidance_scale: float,
+    rescale_factor: float = 0.7,
+    *,
+    ddof: int = 1,
+    eps: float = 1e-6,
+    backend: str = "auto",
+    out: Optional[Any] = None,
+) -> Any:
+    """Native `bf16` batched `[B, ...]` per-sample rescaled CFG with `f32` two-pass shifted variance."""
+    if not _is_torch_tensor(cond):
+        raise TypeError("cfg_combine_rescale_2d_bf16 expects a torch.bfloat16 tensor (CPU or CUDA)")
+    import torch  # type: ignore
+
+    gs = float(guidance_scale)
+    rf = float(rescale_factor)
+    ep = float(eps)
+    dd = int(ddof)
+    if dd not in (0, 1) or ep <= 0.0 or not (0.0 <= rf <= 1.0):
+        raise ValueError(f"Invalid cfg_combine_rescale_2d_bf16 params: ddof={dd}, eps={ep}, rf={rf}")
+    orig_shape = tuple(cond.shape)
+    if cond.ndim < 2:
+        raise ValueError(f"cfg_combine_rescale_2d_bf16 expects ndim >= 2 [B, ...], got {orig_shape}")
+    b_dim = int(orig_shape[0])
+    ca = cond.detach().to(torch.bfloat16).contiguous().reshape(b_dim, -1)
+    ua = uncond.detach().to(device=ca.device, dtype=torch.bfloat16).contiguous().reshape(b_dim, -1)
+    fn = get_cfg_combine_rescale_2d_bf16(_normalize_backend(backend, is_cuda=bool(ca.is_cuda)))
+    dst = torch.empty_like(ca) if out is None else out.reshape(b_dim, -1)
+    _sync_if_cuda(fn, ca, ua, dst)
+    fn(ca, ua, gs, rf, dd, ep, dst)
+    return dst.reshape(orig_shape) if out is None else out

@@ -155,9 +155,9 @@ def prebuild_stdlib_kernels(
         env.pop("NYTRO_PORTABLE", None)
 
     driver = (
-        "import inspect, nytro\n"
+        "import inspect, sys, nytro\n"
         "from nytro import stdlib\n"
-        "mods = [stdlib.ml, stdlib.finance, stdlib.codecs, stdlib.data, stdlib.stats, stdlib.audio, stdlib.vision, stdlib.serving, stdlib.reduce, stdlib.jsonfmt, stdlib.text, stdlib.gguf]\n"
+        "mods = [stdlib.ml, stdlib.finance, stdlib.codecs, stdlib.data, stdlib.stats, stdlib.audio, stdlib.vision, stdlib.serving, stdlib.reduce, stdlib.gpu_ops, stdlib.jsonfmt, stdlib.text, stdlib.gguf]\n"
         "built = 0\n"
         "for m in mods:\n"
         "    for name, obj in sorted(vars(m).items()):\n"
@@ -165,9 +165,13 @@ def prebuild_stdlib_kernels(
         "            continue\n"
         "        try:\n"
         "            sig = inspect.signature(obj)\n"
-        "            if len(sig.parameters) == 0 or m in (stdlib.reduce, stdlib.stats) and all(p.default is not inspect.Parameter.empty for p in sig.parameters.values()):\n"
+        "            if len(sig.parameters) == 0 or (m in (stdlib.reduce, stdlib.stats, stdlib.gpu_ops) and all(p.default is not inspect.Parameter.empty for p in sig.parameters.values())):\n"
         "                obj()\n"
         "                built += 1\n"
+        "                # On Linux wheels, ALSO prebuild zero-nvcc CUDA PTX 8.0 `.abi3.so` kernels so slim runtime Docker images need zero gcc/nvcc!\n"
+        "                if sys.platform == 'linux' and 'backend' in sig.parameters:\n"
+        "                    obj('cuda')\n"
+        "                    built += 1\n"
         "        except Exception as e:\n"
         "            print(f'[prebuild-stdlib] WARN {m.__name__}.{name}: {e}', flush=True)\n"
         "try:\n"

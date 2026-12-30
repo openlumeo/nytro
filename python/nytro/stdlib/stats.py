@@ -1570,7 +1570,6 @@ def get_scatter_min_i32(backend: str = "c") -> Any:
         requires(len(values) == len(indices))
         requires(len(out_min) >= 1)
         requires(len(out_min) <= 50000000)
-        requires(all_in(indices, 0, 49999999))
         ensures(result >= 1)
         n: i64 = len(indices)
         m: i64 = len(out_min)
@@ -1719,9 +1718,23 @@ def adaptive_spec_budget_f64(
     raise ImportError("adaptive_spec_budget_f64 requires NumPy for 2D Slice2D buffers")
 
 
-def prefix_scan_i32(x: Any, *, backend: str = "c") -> Any:
-    """Compute inclusive prefix scan `out[i] = sum_{j<=i} x[j]` on `c`, `metal`, or `cuda`."""
-    fn = get_prefix_scan_i32(backend)
+def prefix_scan_i32(x: Any, *, backend: str = "auto", out: Any = None) -> Any:
+    """Compute inclusive prefix scan `out[i] = sum_{j<=i} x[j]` on `c`, `metal`, or `cuda` (NumPy or CUDA `torch.Tensor`)."""
+    if hasattr(x, "__dlpack__") and getattr(x, "is_cuda", False):
+        import nytro
+        import torch  # type: ignore
+
+        xa = x.detach().to(torch.int32).contiguous().reshape(-1)
+        if int(xa.numel()) == 0:
+            return torch.empty(0, dtype=torch.int32, device=xa.device)
+        be = "cuda" if backend == "auto" else backend
+        fn = get_prefix_scan_i32(be)
+        dst = torch.empty_like(xa) if out is None else out.reshape(-1)
+        nytro.cuda_set_stream(fn, int(torch.cuda.current_stream(xa.device).cuda_stream))
+        fn(xa, dst)
+        return dst.reshape(x.shape) if out is None else out
+
+    fn = get_prefix_scan_i32("c" if backend == "auto" else backend)
     if np is not None:
         if isinstance(x, np.ndarray) and x.dtype == np.int32 and x.ndim == 1 and x.flags.c_contiguous:
             xa = x
@@ -1729,9 +1742,9 @@ def prefix_scan_i32(x: Any, *, backend: str = "c") -> Any:
             xa = np.ascontiguousarray(x, dtype=np.int32).ravel()
         if xa.size == 0:
             return np.empty(0, dtype=np.int32)
-        out = np.empty_like(xa)
-        fn(xa, out)
-        return out
+        dst = np.empty_like(xa) if out is None else out.ravel()
+        fn(xa, dst)
+        return dst if out is None else out
 
     xa_py = array("i", (int(v) for v in x))
     n = len(xa_py)
@@ -1747,10 +1760,29 @@ def scatter_min_i32(
     values: Any,
     out_min: Any,
     *,
-    backend: str = "c",
+    backend: str = "auto",
 ) -> Any:
     """In-place scatter-min `out_min[indices[i]] = min(out_min[indices[i]], values[i])` on `c`, `metal`, or `cuda`."""
-    fn = get_scatter_min_i32(backend)
+    if hasattr(indices, "__dlpack__") and getattr(indices, "is_cuda", False):
+        import nytro
+        import torch  # type: ignore
+
+        ia = indices.detach().to(torch.int32).contiguous().reshape(-1)
+        va = values.detach().to(device=ia.device, dtype=torch.int32).contiguous().reshape(-1)
+        oa = out_min.detach().reshape(-1)
+        if int(ia.numel()) != int(va.numel()):
+            raise ValueError(f"scatter_min_i32 expects len(indices) == len(values), got {int(ia.numel())} != {int(va.numel())}")
+        if int(ia.numel()) == 0:
+            return out_min
+        if int(oa.numel()) == 0:
+            raise ValueError("scatter_min_i32 requires non-empty out_min")
+        be = "cuda" if backend == "auto" else backend
+        fn = get_scatter_min_i32(be)
+        nytro.cuda_set_stream(fn, int(torch.cuda.current_stream(ia.device).cuda_stream))
+        fn(ia, va, oa)
+        return out_min
+
+    fn = get_scatter_min_i32("c" if backend == "auto" else backend)
     if np is not None:
         ia = indices if (isinstance(indices, np.ndarray) and indices.dtype == np.int32 and indices.ndim == 1 and indices.flags.c_contiguous) else np.ascontiguousarray(indices, dtype=np.int32).ravel()
         va = values if (isinstance(values, np.ndarray) and values.dtype == np.int32 and values.ndim == 1 and values.flags.c_contiguous) else np.ascontiguousarray(values, dtype=np.int32).ravel()

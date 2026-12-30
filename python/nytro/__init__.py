@@ -1725,6 +1725,26 @@ def cuda_set_stream(target: Any, stream: Optional[int]) -> None:
         fn(None if stream is None else int(stream))
 
 
+def cuda_warmup(target: Any, scratch_bytes: int = 0, device_id: int = -1) -> bool:
+    """Pre-initialize CUDA context, PTX module & scratch buffers before `torch.cuda.CUDAGraph()` capture."""
+    if target in _REGISTRY:
+        target = _REGISTRY[target].get("mod")
+    fn = getattr(target, "__nytro_cuda_warmup__", None)
+    if fn is not None:
+        return bool(fn(int(scratch_bytes), int(device_id)))
+    return False
+
+
+def cuda_info(target: Any) -> Dict[str, Any]:
+    """Return live CUDA PTX runtime telemetry & soundness metadata for a verified CUDA kernel/module."""
+    if target in _REGISTRY:
+        target = _REGISTRY[target].get("mod")
+    fn = getattr(target, "__nytro_cuda_info__", None)
+    if fn is not None:
+        return dict(fn())
+    return {}
+
+
 def cuda_graph_run(mod: Any, key: int, fn: Any) -> bool:
     """Capture-once & replay a verified CUDA kernel sequence as 1 single `cuGraphLaunch`.
 

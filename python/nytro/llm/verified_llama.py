@@ -505,8 +505,8 @@ class VerifiedLLaMA3Model:
                 vp.fill(0.0)
                 if not (self._cuda_upload(kp) and self._cuda_upload(vp)):
                     self._b1_graph_ready = False
-                    if hasattr(self.mod, "__nytro_cuda_graph_reset__") and hasattr(self, "_b1_graph_key"):
-                        self.mod.__nytro_cuda_graph_reset__(int(self._b1_graph_key))
+                    if hasattr(self.mod, "__nytro_cuda_graph_reset__"):
+                        self.mod.__nytro_cuda_graph_reset__()
                     break
         self._b1_kv_synced = False
         self._cached_tokens: List[int] = []
@@ -639,8 +639,8 @@ class VerifiedLLaMA3Model:
                 self._b1_graph_ready = False
                 self._b1_k_pools = []
                 self._b1_v_pools = []
-                if hasattr(m, "__nytro_cuda_graph_reset__") and hasattr(self, "_b1_graph_key"):
-                    m.__nytro_cuda_graph_reset__(int(self._b1_graph_key))
+                if hasattr(m, "__nytro_cuda_graph_reset__"):
+                    m.__nytro_cuda_graph_reset__()
                 return False
             return True
         if getattr(self, "_b1_graph_disabled", False):

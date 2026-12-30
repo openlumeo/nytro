@@ -206,7 +206,8 @@ def main() -> None:
         ("94/95 v94 Vectorized Q12 Bilinear, Zero-Numba Ngram Lookup, KV Slot Gather & vLLM-Omni Contracts", "benchmarks/test_v94_vllm_omni_bilinear_ngram_contracts.py"),
         ("95/96 v95 Hardened PR #35 (Stream PCM16, BM25, Subset-Sum, HW-Popcnt Jaccard, Porter2) & P1 EXIF/Kaldi", "benchmarks/test_v95_pr35_text_bm25_jaccard_resample_and_p1.py"),
         ("96/97 v96 Hardened PR #41 (Mixed-Radix Whisper rfft400, FP8/INT8/KV/SpecDecode, Letterbox Grid & Compliance)", "benchmarks/test_v96_pr41_rfft400_serving_fp8_int8_compliance.py"),
-        ("97/97 v97 Pre-Release vLLM-Omni Monte Carlo Edge-Case & Contract Simulation (G.711 audioop/A-law, GBR 0_1+rint)", "benchmarks/test_v97_vllm_omni_montecarlo_pre_release.py"),
+        ("97/98 v97 Pre-Release vLLM-Omni Monte Carlo Edge-Case & Contract Simulation (G.711 audioop/A-law, GBR 0_1+rint)", "benchmarks/test_v97_vllm_omni_montecarlo_pre_release.py"),
+        ("98/98 v98 GPU Production Hardening (Multi-GPU, Deterministic PTX, CUDAGraph, Soundness & vLLM-Omni Wave 2 GPU Ops)", "benchmarks/test_v98_gpu_production_hardening.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

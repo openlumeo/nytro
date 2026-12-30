@@ -445,7 +445,7 @@ fn emit_c_abi3_shim_all(
          typedef struct {{\n\
          \x20   void *ptr; int64_t len; int64_t rows; int64_t cols; int64_t d0; int64_t d1; int64_t d2; uintptr_t blo; size_t blen;\n\
          \x20   int kind; /* 0=none, 1=pybuf, 2=dlpack, 3=arrow */\n\
-         \x20   int got_borrow; uint8_t is_mut; uint8_t is_device;\n\
+         \x20   int got_borrow; uint8_t is_mut; uint8_t is_device; int32_t device_id;\n\
          \x20   Py_buffer view; PyObject *owned_cap;\n\
          }} PyrSliceHandle;\n\n\
          static inline int nytro_match_fmt(const char *fmt, int expect_kind) {{\n\
@@ -494,12 +494,37 @@ fn emit_c_abi3_shim_all(
          }}\n\n\
          static inline int pyr_attest_match_bounds(const void *ptr, int64_t len, int64_t lo, int64_t hi);\n\
          static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind);\n\n\
+         static inline PyObject *nytro_call_dlpack(PyObject *obj) {{\n\
+         #if PYR_ACCEPT_CUDA_DLPACK\n\
+         \x20   if (pyr_cuda_active_stream_is_set()) {{\n\
+         \x20       PyObject *dl_fn = PyObject_GetAttrString(obj, \"__dlpack__\");\n\
+         \x20       if (dl_fn) {{\n\
+         \x20           uint64_t _st_u = pyr_cuda_active_stream_u64();\n\
+         \x20           /* DLPack CUDA spec: stream=1 denotes legacy default stream (0), else raw CUstream */\n\
+         \x20           PyObject *st_obj = PyLong_FromUnsignedLongLong((unsigned long long)(_st_u == 0 ? 1ULL : _st_u));\n\
+         \x20           PyObject *empty_args = PyTuple_New(0);\n\
+         \x20           PyObject *kw = PyDict_New();\n\
+         \x20           PyObject *c = NULL;\n\
+         \x20           if (st_obj && empty_args && kw) {{\n\
+         \x20               PyDict_SetItemString(kw, \"stream\", st_obj);\n\
+         \x20               c = PyObject_Call(dl_fn, empty_args, kw);\n\
+         \x20           }}\n\
+         \x20           Py_XDECREF(st_obj); Py_XDECREF(empty_args); Py_XDECREF(kw); Py_DECREF(dl_fn);\n\
+         \x20           if (c && PyCapsule_IsValid(c, \"dltensor\")) return c;\n\
+         \x20           Py_XDECREF(c); PyErr_Clear();\n\
+         \x20       }} else {{\n\
+         \x20           PyErr_Clear();\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         #endif\n\
+         \x20   return PyObject_CallMethod(obj, \"__dlpack__\", NULL);\n\
+         }}\n\n\
          static int nytro_acquire_slice(\n\
          \x20   PyObject *obj, int expect_kind, Py_ssize_t itemsize, uint8_t is_mut,\n\
          \x20   const char *fn_name, const char *arg_name, PyrSliceHandle *h\n\
          ) {{\n\
          \x20   h->ptr = NULL; h->len = 0; h->blo = 0; h->blen = 0;\n\
-         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->owned_cap = NULL;\n\
+         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->device_id = -1; h->owned_cap = NULL;\n\
          \x20   if (expect_kind == 2 && itemsize == 1 && !is_mut && PyBytes_CheckExact(obj)) {{\n\
          \x20       char *_bp = NULL; Py_ssize_t _bn = 0;\n\
          \x20       if (PyBytes_AsStringAndSize(obj, &_bp, &_bn) != 0) return -1;\n\
@@ -537,7 +562,7 @@ fn emit_c_abi3_shim_all(
          \x20       if (PyCapsule_IsValid(obj, \"dltensor\")) {{\n\
          \x20           dl_cap = obj;\n\
          \x20       }} else if (PyObject_HasAttrString(obj, \"__dlpack__\")) {{\n\
-         \x20           PyObject *c = PyObject_CallMethod(obj, \"__dlpack__\", NULL);\n\
+         \x20           PyObject *c = nytro_call_dlpack(obj);\n\
          \x20           if (c && PyCapsule_IsValid(c, \"dltensor\")) {{ dl_cap = c; h->owned_cap = c; }}\n\
          \x20           else {{ Py_XDECREF(c); PyErr_Clear(); }}\n\
          \x20       }}\n\
@@ -572,6 +597,7 @@ fn emit_c_abi3_shim_all(
          \x20           }}\n\
          \x20           h->kind = 2;\n\
          \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
+         \x20           h->device_id = h->is_device ? mt->dl_tensor.device.device_id : -1;\n\
          \x20           h->ptr = (n > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->len = n;\n\
          \x20           h->blo = (uintptr_t)h->ptr;\n\
@@ -648,7 +674,7 @@ fn emit_c_abi3_shim_all(
          \x20   const char *fn_name, const char *arg_name, PyrSliceHandle *h\n\
          ) {{\n\
          \x20   h->ptr = NULL; h->len = 0; h->rows = 0; h->cols = 0; h->blo = 0; h->blen = 0;\n\
-         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->owned_cap = NULL;\n\
+         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->device_id = -1; h->owned_cap = NULL;\n\
          \x20   int flags = PyBUF_STRIDES | PyBUF_FORMAT | (is_mut ? PyBUF_WRITABLE : 0);\n\
          \x20   int _has_buf = PyObject_CheckBuffer(obj);\n\
          \x20   if (_has_buf && PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
@@ -675,7 +701,7 @@ fn emit_c_abi3_shim_all(
          \x20       if (PyCapsule_IsValid(obj, \"dltensor\")) {{\n\
          \x20           dl_cap = obj;\n\
          \x20       }} else if (PyObject_HasAttrString(obj, \"__dlpack__\")) {{\n\
-         \x20           PyObject *c = PyObject_CallMethod(obj, \"__dlpack__\", NULL);\n\
+         \x20           PyObject *c = nytro_call_dlpack(obj);\n\
          \x20           if (c && PyCapsule_IsValid(c, \"dltensor\")) {{ dl_cap = c; h->owned_cap = c; }}\n\
          \x20           else {{ Py_XDECREF(c); PyErr_Clear(); }}\n\
          \x20       }}\n\
@@ -708,6 +734,7 @@ fn emit_c_abi3_shim_all(
          \x20           }}\n\
          \x20           h->kind = 2;\n\
          \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
+         \x20           h->device_id = h->is_device ? mt->dl_tensor.device.device_id : -1;\n\
          \x20           h->ptr = (total2 > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->rows = r; h->cols = c; h->len = total2;\n\
          \x20           h->blo = (uintptr_t)h->ptr;\n\
@@ -730,7 +757,7 @@ fn emit_c_abi3_shim_all(
          \x20   const char *fn_name, const char *arg_name, PyrSliceHandle *h\n\
          ) {{\n\
          \x20   h->ptr = NULL; h->len = 0; h->rows = 0; h->cols = 0; h->d0 = 0; h->d1 = 0; h->d2 = 0;\n\
-         \x20   h->blo = 0; h->blen = 0; h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->owned_cap = NULL;\n\
+         \x20   h->blo = 0; h->blen = 0; h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->device_id = -1; h->owned_cap = NULL;\n\
          \x20   int flags = PyBUF_STRIDES | PyBUF_FORMAT | (is_mut ? PyBUF_WRITABLE : 0);\n\
          \x20   int _has_buf = PyObject_CheckBuffer(obj);\n\
          \x20   if (_has_buf && PyObject_GetBuffer(obj, &h->view, flags) == 0) {{\n\
@@ -760,7 +787,7 @@ fn emit_c_abi3_shim_all(
          \x20       if (PyCapsule_IsValid(obj, \"dltensor\")) {{\n\
          \x20           dl_cap = obj;\n\
          \x20       }} else if (PyObject_HasAttrString(obj, \"__dlpack__\")) {{\n\
-         \x20           PyObject *c = PyObject_CallMethod(obj, \"__dlpack__\", NULL);\n\
+         \x20           PyObject *c = nytro_call_dlpack(obj);\n\
          \x20           if (c && PyCapsule_IsValid(c, \"dltensor\")) {{ dl_cap = c; h->owned_cap = c; }}\n\
          \x20           else {{ Py_XDECREF(c); PyErr_Clear(); }}\n\
          \x20       }}\n\
@@ -797,6 +824,7 @@ fn emit_c_abi3_shim_all(
          \x20           }}\n\
          \x20           h->kind = 2;\n\
          \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
+         \x20           h->device_id = h->is_device ? mt->dl_tensor.device.device_id : -1;\n\
          \x20           h->ptr = (total3 > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->d0 = d0; h->d1 = d1; h->d2 = d2; h->len = total3;\n\
          \x20           h->blo = (uintptr_t)h->ptr;\n\
@@ -1077,6 +1105,10 @@ fn emit_c_abi3_shim_all(
         let _ = writeln!(
             &mut out,
             "    {{\"__nytro_set_cuda_stream__\", nytro_cuda_set_stream_fn, METH_O, \"Set thread-local active CUDA CUstream pointer (e.g. torch.cuda.current_stream().cuda_stream)\"}},"
+        );
+        let _ = writeln!(
+            &mut out,
+            "    {{\"__nytro_cuda_warmup__\", nytro_cuda_warmup_fn, METH_VARARGS, \"Pre-initialize CUDA context, PTX module, and optional scratch bytes before torch.cuda.CUDAGraph capture\"}},"
         );
     }
     let _ = writeln!(&mut out, "    {{NULL, NULL, 0, NULL}}");
@@ -1481,19 +1513,29 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda
         }
     }
 
-    // Wire zero-copy live CUDA device pointers when CUDA backend is enabled
+    // Wire zero-copy live CUDA device pointers & multi-GPU device_id when CUDA backend is enabled
     if has_cuda && !slice_indices.is_empty() {
-        let _ = writeln!(out, "    int _any_cuda_dev = 0, _all_cuda_dev = 1;");
+        let _ = writeln!(out, "    int _any_cuda_dev = 0, _all_cuda_dev = 1, _cuda_dev_id = -1;");
         let _ = writeln!(out, "    pyr_cuda_live_dev_reset();");
         for &(idx, _, _, _) in &slice_indices {
             let _ = writeln!(
                 out,
-                "    if (h_{idx}.is_device) {{ _any_cuda_dev = 1; pyr_cuda_live_dev_register(h_{idx}.ptr); }} else {{ _all_cuda_dev = 0; }}"
+                "    if (h_{idx}.is_device) {{\n\
+                 \x20       _any_cuda_dev = 1;\n\
+                 \x20       if (_cuda_dev_id < 0) _cuda_dev_id = h_{idx}.device_id;\n\
+                 \x20       else if (h_{idx}.device_id != _cuda_dev_id) {{\n\
+                 \x20           pyr_cuda_live_dev_reset();\n\
+                 \x20           PyErr_Format(PyExc_ValueError, \"Nytro CUDA: mixed GPU devices in {} (cuda:%d vs cuda:%d)\", _cuda_dev_id, h_{idx}.device_id);\n\
+                 \x20           goto cleanup;\n\
+                 \x20       }}\n\
+                 \x20       pyr_cuda_live_dev_register(h_{idx}.ptr);\n\
+                 \x20   }} else {{ _all_cuda_dev = 0; }}",
+                f.name
             );
         }
         let _ = writeln!(
             out,
-            "    if (_any_cuda_dev) pyr_cuda_live_dev_set_all_device(_all_cuda_dev);"
+            "    if (_any_cuda_dev) {{ pyr_cuda_live_dev_set_all_device(_all_cuda_dev); pyr_cuda_live_dev_set_device(_cuda_dev_id); }}"
         );
     }
 
@@ -1681,7 +1723,14 @@ fn emit_c_requires_check(
                     if ety == ElemTy::F64 {
                         let _ = writeln!(
                             out,
-                            "    if (!h_{idx}.is_device && !(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 2))) {{\n\
+                            "    if (h_{idx}.is_device) {{\n\
+                             #if PYR_ACCEPT_CUDA_DLPACK\n\
+                             \x20       if (pyr_cuda_note_device_finite_unchecked()) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_CUDA_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live CUDA device tensor\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
+                             #endif\n\
+                             \x20   }} else if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 2))) {{\n\
                              \x20       if (pyr_any_nonfinite_f64(h_{idx}.ptr, h_{idx}.len)) {{\n\
                              \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                              \x20           goto cleanup;\n\
@@ -1691,7 +1740,14 @@ fn emit_c_requires_check(
                     } else if ety == ElemTy::F32 {
                         let _ = writeln!(
                             out,
-                            "    if (!h_{idx}.is_device && !(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 3))) {{\n\
+                            "    if (h_{idx}.is_device) {{\n\
+                             #if PYR_ACCEPT_CUDA_DLPACK\n\
+                             \x20       if (pyr_cuda_note_device_finite_unchecked()) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_CUDA_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live CUDA device tensor\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
+                             #endif\n\
+                             \x20   }} else if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 3))) {{\n\
                              \x20       if (pyr_any_nonfinite_f32(h_{idx}.ptr, h_{idx}.len)) {{\n\
                              \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                              \x20           goto cleanup;\n\
@@ -1701,7 +1757,14 @@ fn emit_c_requires_check(
                     } else if ety == ElemTy::F16 {
                         let _ = writeln!(
                             out,
-                            "    if (!h_{idx}.is_device && pyr_any_nonfinite_f16(h_{idx}.ptr, h_{idx}.len)) {{\n\
+                            "    if (h_{idx}.is_device) {{\n\
+                             #if PYR_ACCEPT_CUDA_DLPACK\n\
+                             \x20       if (pyr_cuda_note_device_finite_unchecked()) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_CUDA_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live CUDA device tensor\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
+                             #endif\n\
+                             \x20   }} else if (pyr_any_nonfinite_f16(h_{idx}.ptr, h_{idx}.len)) {{\n\
                              \x20       PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (f16 NaN/Inf rejected)\");\n\
                              \x20       goto cleanup;\n\
                              \x20   }}"
@@ -1709,7 +1772,14 @@ fn emit_c_requires_check(
                     } else if ety == ElemTy::BF16 {
                         let _ = writeln!(
                             out,
-                            "    if (!h_{idx}.is_device && pyr_any_nonfinite_bf16(h_{idx}.ptr, h_{idx}.len)) {{\n\
+                            "    if (h_{idx}.is_device) {{\n\
+                             #if PYR_ACCEPT_CUDA_DLPACK\n\
+                             \x20       if (pyr_cuda_note_device_finite_unchecked()) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_CUDA_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live CUDA device tensor\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
+                             #endif\n\
+                             \x20   }} else if (pyr_any_nonfinite_bf16(h_{idx}.ptr, h_{idx}.len)) {{\n\
                              \x20       PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (bf16 NaN/Inf rejected)\");\n\
                              \x20       goto cleanup;\n\
                              \x20   }}"
@@ -1737,6 +1807,13 @@ fn emit_c_requires_check(
                 (&args[0], c_const_i64(&args[1]), c_const_i64(&args[2]))
             {
                 if let Some(&(idx, _, ety, _)) = slices.iter().find(|s| s.1 == buf) {
+                    let _ = writeln!(
+                        out,
+                        "    if (h_{idx}.is_device) {{\n\
+                         \x20       PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: requires(all_in({buf}, {lo}, {hi})) cannot be skipped on live CUDA device tensor; enforce explicit bounds inside the kernel\");\n\
+                         \x20       goto cleanup;\n\
+                         \x20   }}"
+                    );
                     match ety {
                         ElemTy::I64 => {
                             let _ = writeln!(

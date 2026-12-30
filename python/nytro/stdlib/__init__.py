@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import audio, byteops, codecs, data, finance, gguf, jsonfmt, ml, reduce, risk, serving, stats, text, vision
+from . import audio, byteops, codecs, data, finance, gguf, gpu_ops, jsonfmt, ml, reduce, risk, serving, stats, text, vision
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -198,10 +198,22 @@ def catalog() -> Dict[str, list[str]]:
         ],
         "reduce": [
             "rel_l1_stats_f32",
+            "rel_l1_stats_bf16",
+            "rel_l1_stats_f16",
             "cosine_l2_stats_f32",
             "mean_var_f32",
             "row_logsumexp_max_f32",
             "cfg_combine_rescale_f32",
+            "cfg_combine_rescale_2d_f32",
+            "cfg_combine_rescale_2d_bf16",
+        ],
+        "gpu_ops": [
+            "video_bcthw_to_bthwc_u8",
+            "snake1d",
+            "snake_beta1d",
+            "seedvr2_srgb_to_lab",
+            "seedvr2_lab_to_srgb_u8_hwc",
+            "seedvr2_atrous_lowpass_121",
         ],
         "jsonfmt": [
             "format_i64_ascii",
@@ -233,6 +245,7 @@ __all__ = [
     "vision",
     "serving",
     "reduce",
+    "gpu_ops",
     "jsonfmt",
     "gguf",
     "text",

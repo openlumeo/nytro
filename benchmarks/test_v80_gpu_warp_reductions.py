@@ -436,7 +436,8 @@ def gate_3_cuda_ptx80_and_cross_backend_pyvir() -> None:
         assert ".version 8.0" in ptx_src
         assert "shfl.sync.bfly.b32" in ptx_src
         assert ".shared .align 4 .f32" in ptx_src
-        assert "atom.global.add.f32" in ptx_src
+        assert "atom.global.add.f32" not in ptx_src, "Deterministic 2-pass reductions must not emit non-deterministic float atomics"
+        assert "_pass2(" in ptx_src
         assert "lg2.approx.f32" in ptx_src
         assert "pyr_cuda_active_stream()" in c_seam
         assert "cuMemsetD32Async" in c_seam
@@ -445,7 +446,7 @@ def gate_3_cuda_ptx80_and_cross_backend_pyvir() -> None:
         assert "simd_sum" in msl_src and "simd_max" in msl_src and "threadgroup float" in msl_src
 
         n_entries = _verify_ptx_register_bounds(ptx_src)
-        assert n_entries == 8, f"Expected 8 PTX entry points (5 + cfg_reduce + row_lse_splitk/combine), got {n_entries}"
+        assert n_entries == 12, f"Expected 12 PTX entry points (5 + cfg_reduce + row_lse_splitk/combine + 4 deterministic pass2), got {n_entries}"
 
     print(
         f"  [PASS] Gate 3: Cross-backend PyVIR SHA-256 identical (c11==metal==cuda={pyvir_hashes['c'][:16]}..) + "

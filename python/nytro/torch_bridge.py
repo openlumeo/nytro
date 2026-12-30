@@ -402,3 +402,149 @@ def register_transformer_ops(
             torch_mod=torch,
         ),
     }
+
+
+def register_vllm_omni_ops(
+    *,
+    namespace: str = "nytro_omni",
+    backend: str = "auto",
+    torch_mod: Any = None,
+) -> Dict[str, RegisteredOpSpec]:
+    """Register verified `vllm-omni` GPU/CPU multimodal ops with `torch.library.custom_op` + `register_fake`.
+
+    Enables zero-graph-break `torch.compile(fullgraph=True)` and `torch.cuda.CUDAGraph()` capture
+    across:
+      - `<ns>::video_bcthw_to_bthwc_u8` (`device_reduction.py` / `chunked_video.py`)
+      - `<ns>::snake1d` (`minimax_music3/dav.py` + 7 unfused vocoders)
+      - `<ns>::seedvr2_srgb_to_lab`
+      - `<ns>::seedvr2_lab_to_srgb_u8_hwc`
+      - `<ns>::seedvr2_atrous_lowpass_121`
+      - `<ns>::rel_l1_stats` (`f32`/`bf16`/`f16`, zero host sync)
+      - `<ns>::cfg_combine_rescale_2d` (batched `[B, ...]` with `ddof`)
+    """
+    import nytro
+    from nytro.stdlib import gpu_ops, reduce as nreduce
+
+    torch = _ensure_torch(torch_mod)
+    has_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available())
+    be = ("cuda" if has_cuda else "c") if backend == "auto" else backend
+
+    def _mod_of(fn: Any) -> Any:
+        return nytro._REGISTRY[fn]["mod"]
+
+    k_vid = gpu_ops.get_video_bcthw_f32_to_bthwc_u8(be)
+    k_snk = gpu_ops.get_snake1d_f32(be)
+    k_s2l = gpu_ops.get_seedvr2_srgb_to_lab_f32(be)
+    k_l2s = gpu_ops.get_seedvr2_lab_to_srgb_u8_hwc_f32(be)
+    k_atr = gpu_ops.get_seedvr2_atrous_lowpass_121_f32(be)
+    k_rl1 = nreduce.get_rel_l1_reduce_f32(be)
+    k_cfg = nreduce.get_cfg_combine_rescale_2d_f32(be)
+
+    def _vid_fwd(video: Any, low: float, high: float) -> Any:
+        return gpu_ops.video_bcthw_to_bthwc_u8(video, low=low, high=high, backend=be)
+
+    def _vid_fake(video: Any, low: float, high: float) -> Any:
+        b, c, f, h, w = video.shape
+        return torch.empty((b, f, h, w, c), dtype=torch.uint8, device=video.device)
+
+    def _snk_fwd(x: Any, alpha: Any, eps: float) -> Any:
+        return gpu_ops.snake1d(x, alpha, eps=eps, backend=be)
+
+    def _snk_fake(x: Any, alpha: Any, eps: float) -> Any:
+        return torch.empty_like(x)
+
+    def _s2l_fwd(rgb: Any) -> Any:
+        return gpu_ops.seedvr2_srgb_to_lab(rgb, backend=be)
+
+    def _s2l_fake(rgb: Any) -> Any:
+        return torch.empty(rgb.shape, dtype=torch.float32, device=rgb.device)
+
+    def _l2s_fwd(lab: Any) -> Any:
+        return gpu_ops.seedvr2_lab_to_srgb_u8_hwc(lab, backend=be)
+
+    def _l2s_fake(lab: Any) -> Any:
+        h, w = lab.shape[-2], lab.shape[-1]
+        return torch.empty((h, w, 3), dtype=torch.uint8, device=lab.device)
+
+    def _atr_fwd(x: Any, radius: int) -> Any:
+        return gpu_ops.seedvr2_atrous_lowpass_121(x, radius, backend=be)
+
+    def _atr_fake(x: Any, radius: int) -> Any:
+        return torch.empty(x.shape, dtype=torch.float32, device=x.device)
+
+    def _rl1_fwd(cur: Any, prev: Any) -> Any:
+        if cur.dtype == torch.bfloat16:
+            return nreduce.rel_l1_stats_bf16(cur, prev, backend=be, return_tensors=True)
+        if cur.dtype == torch.float16:
+            return nreduce.rel_l1_stats_f16(cur, prev, backend=be, return_tensors=True)
+        return nreduce.rel_l1_stats_f32(cur, prev, backend=be, return_tensors=True)
+
+    def _rl1_fake(cur: Any, prev: Any) -> Any:
+        return torch.empty((2,), dtype=torch.float32, device=cur.device)
+
+    def _cfg_fwd(cond: Any, uncond: Any, gs: float, rf: float, ddof: int, eps: float) -> Any:
+        if cond.dtype == torch.bfloat16:
+            return nreduce.cfg_combine_rescale_2d_bf16(cond, uncond, gs, rf, ddof=ddof, eps=eps, backend=be)
+        return nreduce.cfg_combine_rescale_2d_f32(cond, uncond, gs, rf, ddof=ddof, eps=eps, backend=be)
+
+    def _cfg_fake(cond: Any, uncond: Any, gs: float, rf: float, ddof: int, eps: float) -> Any:
+        return torch.empty_like(cond)
+
+    return {
+        "video_bcthw_to_bthwc_u8": register_custom_op(
+            f"{namespace}::video_bcthw_to_bthwc_u8",
+            _mod_of(k_vid),
+            _vid_fwd,
+            fake_impl=_vid_fake,
+            schema="(Tensor video, float low, float high) -> Tensor",
+            torch_mod=torch,
+        ),
+        "snake1d": register_custom_op(
+            f"{namespace}::snake1d",
+            _mod_of(k_snk),
+            _snk_fwd,
+            fake_impl=_snk_fake,
+            schema="(Tensor x, Tensor alpha, float eps) -> Tensor",
+            torch_mod=torch,
+        ),
+        "seedvr2_srgb_to_lab": register_custom_op(
+            f"{namespace}::seedvr2_srgb_to_lab",
+            _mod_of(k_s2l),
+            _s2l_fwd,
+            fake_impl=_s2l_fake,
+            schema="(Tensor rgb) -> Tensor",
+            torch_mod=torch,
+        ),
+        "seedvr2_lab_to_srgb_u8_hwc": register_custom_op(
+            f"{namespace}::seedvr2_lab_to_srgb_u8_hwc",
+            _mod_of(k_l2s),
+            _l2s_fwd,
+            fake_impl=_l2s_fake,
+            schema="(Tensor lab) -> Tensor",
+            torch_mod=torch,
+        ),
+        "seedvr2_atrous_lowpass_121": register_custom_op(
+            f"{namespace}::seedvr2_atrous_lowpass_121",
+            _mod_of(k_atr),
+            _atr_fwd,
+            fake_impl=_atr_fake,
+            schema="(Tensor x, int radius) -> Tensor",
+            torch_mod=torch,
+        ),
+        "rel_l1_stats": register_custom_op(
+            f"{namespace}::rel_l1_stats",
+            _mod_of(k_rl1),
+            _rl1_fwd,
+            fake_impl=_rl1_fake,
+            schema="(Tensor cur, Tensor prev) -> Tensor",
+            torch_mod=torch,
+        ),
+        "cfg_combine_rescale_2d": register_custom_op(
+            f"{namespace}::cfg_combine_rescale_2d",
+            _mod_of(k_cfg),
+            _cfg_fwd,
+            fake_impl=_cfg_fake,
+            schema="(Tensor cond, Tensor uncond, float gs, float rf, int ddof, float eps) -> Tensor",
+            torch_mod=torch,
+        ),
+    }

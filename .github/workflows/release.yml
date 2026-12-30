@@ -114,7 +114,7 @@ jobs:
           fi
           "$PY" -m pip install --no-deps --no-index --force-reinstall dist/nytro-*.whl
           /opt/python/cp311-cp311/bin/nytro doctor --json
-          CC=/nonexistent NYTRO_CACHE_DIR=/tmp/nytro-zero-cc-test "$PY" -c "import nytro; from nytro.stdlib import audio, serving; fn = audio.get_g711_alaw_encode(); assert nytro.manifest(fn)['prebuilt_hit'] is True; assert serving.ngram_lookup([1, 2, 3, 1, 2], 2, 4, 16, 2) == [3, 1]; print('PREBUILT_ZERO_CC_OK')"
+          CC=/nonexistent NYTRO_CACHE_DIR=/tmp/nytro-zero-cc-test "$PY" -c "import nytro; from nytro.stdlib import audio, gpu_ops, reduce, serving; fn = audio.get_g711_alaw_encode(); assert nytro.manifest(fn)['prebuilt_hit'] is True; fn_gpu = gpu_ops.get_video_bcthw_bf16_to_bthwc_u8('cuda'); assert nytro.manifest(fn_gpu)['prebuilt_hit'] is True; fn_red = reduce.get_rel_l1_reduce_bf16('cuda'); assert nytro.manifest(fn_red)['prebuilt_hit'] is True; assert serving.ngram_lookup([1, 2, 3, 1, 2], 2, 4, 16, 2) == [3, 1]; print('PREBUILT_ZERO_CC_CPU_AND_CUDA_OK')"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: wheel-linux-${{ matrix.arch }}

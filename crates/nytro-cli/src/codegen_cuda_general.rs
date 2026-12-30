@@ -220,9 +220,9 @@ fn is_supported_expr(expr: &Expr) -> bool {
             "max" | "min" if args.len() == 2 => {
                 is_supported_expr(&args[0]) && is_supported_expr(&args[1])
             }
-            "abs" | "sqrt" | "exp" | "log" | "tanh" | "sin" | "cos" | "f32" | "f64" | "float"
-            | "f16" | "bf16" | "i64" | "int" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16"
-            | "u8" | "f32_to_u32" | "u32_to_f32"
+            "abs" | "sqrt" | "exp" | "log" | "tanh" | "sin" | "cos" | "isnan" | "isfinite" | "isinf"
+            | "f32" | "f64" | "float" | "f16" | "bf16" | "i64" | "int" | "i32" | "i16" | "i8"
+            | "u64" | "u32" | "u16" | "u8" | "f32_to_u32" | "u32_to_f32"
                 if args.len() == 1 =>
             {
                 is_supported_expr(&args[0])
@@ -1592,6 +1592,25 @@ impl<'a> PtxGen<'a> {
                 } else {
                     (RegKind::F32, d)
                 }
+            }
+            "isnan" | "isfinite" | "isinf" => {
+                let at = infer_expr_ty(&args[0], self.vt);
+                let target_rk = if at == Ty::F64 { RegKind::F64 } else { RegKind::F32 };
+                let (k0, r0) = self.emit_expr(&args[0], Some(target_rk));
+                let a = self.coerce(&r0, k0, target_rk);
+                let p = self.alloc_p();
+                let d = self.alloc_r();
+                let test_op = match name {
+                    "isnan" => "notanumber",
+                    "isfinite" => "finite",
+                    _ => "infinite",
+                };
+                let _ = writeln!(
+                    &mut self.body,
+                    "    testp.{test_op}.{} {p}, {a};\n    selp.u32 {d}, 1, 0, {p};",
+                    target_rk.ptx_arith_ty()
+                );
+                (RegKind::U32, d)
             }
             "f32" => {
                 let (k0, r0) = self.emit_expr(&args[0], Some(RegKind::F32));
