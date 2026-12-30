@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the pinned Orca receipt with the standalone check and legacy adapter."""
+"""Benchmark the pinned Orca receipt with core text guards or legacy adapters."""
 #
 # MIT License
 #
@@ -41,10 +41,6 @@ from typing import Callable
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(ROOT / "benchmarks"))
-
-from nytro.stdlib.text import has_supplementary
-from receipt_legacy import make_legacy_receipt
-
 
 PINNED_REVISION = "e931d284814a75741b1b1967e9026dbd41071251"
 PINNED_RUNTIME_SHA256_LF = "9dbdce2a0d881fa22702626f8d27bfc333001e8a2d8b5643223c82fc8cfad150"
@@ -138,25 +134,167 @@ def make_scope(snippet: str, Atspi, mode: str = "original",
     return scope
 
 
+def run_core_only(snippet: str, Atspi, args, warmup: int) -> int:
+    # Keep this path independent from the legacy adapter and stdlib text API.
+    # Both compiled variants receive the same exact pinned source string.
+    from nytro.text_guards import compile_guards
+
+    original_scope = {"re": re, "MAX_NODES": 1200, "MAX_DEPTH": 64, "Atspi": Atspi}
+    compile_started = time.perf_counter_ns()
+    original_code = compile(snippet, "<sha256-pinned-orca-receipt>", "exec", dont_inherit=True)
+    original_compile_ns = time.perf_counter_ns() - compile_started
+    exec(original_code, original_scope)
+    guarded_scope = {"re": re, "MAX_NODES": 1200, "MAX_DEPTH": 64, "Atspi": Atspi}
+    compile_started = time.perf_counter_ns()
+    guarded_code = compile_guards(snippet, "<nytro-guarded>")
+    guarded_compile_ns = time.perf_counter_ns() - compile_started
+    exec(guarded_code, guarded_scope)
+    variants = {
+        "original": original_scope["synthetic_text_receipt"],
+        "nytro_guarded": guarded_scope["synthetic_text_receipt"],
+    }
+    original_function_code = variants["original"].__code__
+    guarded_function_code = variants["nytro_guarded"].__code__
+    if (original_function_code.co_code == guarded_function_code.co_code
+            and original_function_code.co_names == guarded_function_code.co_names):
+        raise SystemExit("compile_guards produced unchanged synthetic_text_receipt code")
+
+    reference_cases = [
+        ("empty", Field(""), "Ω"),
+        ("normal", Field("a" * 4096), "Orca café Ω"),
+        ("emoji_first", Field("\U0001f600" + "a" * 65535), "Ω"),
+        ("emoji_late", Field("a" * 65535 + "\U0001f600"), "Ω"),
+        ("sentinel_selected", Field("left\ufffc right"), "Ω"),
+        ("sentinel_unselected", Field("left\ufffc right", False), "Ω"),
+        ("protected", Field("secret", True, True), "Ω"),
+        ("no_selection", Field("ordinary", False), "Ω"),
+        ("invalid_control", Field("has\x00control"), "Ω"),
+        ("invalid_value", Field("plain"), "\x00"),
+    ]
+    rotating_fields = None
+    if args.rotate_fields:
+        rotating_fields = [
+            Field("\U0001f600" + chr(0x21 + i) * 65535)
+            for i in range(64)
+        ]
+        reference_cases.extend((f"rotating_{i:02d}", node, "Ω")
+                               for i, node in enumerate(rotating_fields))
+    for label, node, value in reference_cases:
+        expected = variants["original"](node, value)
+        for name, fn in variants.items():
+            got = fn(node, value)
+            if got != expected:
+                raise SystemExit(f"parity failed before timing: {label}/{name}")
+
+    early_node = Field("\U0001f600" + "a" * 65535)
+    early_value = "Ω"
+    timed_cases = {"early64k": [(early_node, early_value)]}
+    if rotating_fields is not None:
+        timed_cases["rotating_64_early64k"] = [(node, "Ω") for node in rotating_fields]
+
+    # Warm each variant equally on the repeated early field, then rotate order
+    # every block to balance first/last position effects.
+    for fn in variants.values():
+        for _ in range(warmup):
+            fn(early_node, early_value)
+    raw = {case: {name: [] for name in variants} for case in timed_cases}
+    for case, entries in timed_cases.items():
+        names = list(variants)
+        for block in range(args.blocks):
+            order = names[block % len(names):] + names[:block % len(names)]
+            for name in order:
+                fn = variants[name]
+                started = time.perf_counter_ns()
+                for i in range(args.iterations):
+                    node, value = entries[i % len(entries)]
+                    if fn(node, value) is not None:
+                        raise RuntimeError("timed core-only case unexpectedly produced a receipt")
+                elapsed = time.perf_counter_ns() - started
+                raw[case][name].append({
+                    "elapsed_ns": elapsed,
+                    "ns_per_call": elapsed / args.iterations,
+                })
+
+    result = {
+        "mode": "core-only",
+        "pinned_revision": PINNED_REVISION,
+        "runtime_sha256_after_crlf_to_lf": PINNED_RUNTIME_SHA256_LF,
+        "python": sys.version,
+        "implementation": platform.python_implementation(),
+        "platform": platform.platform(),
+        "warmup_calls_per_variant": warmup,
+        "compile_ns": {
+            "original_compile": original_compile_ns,
+            "nytro_compile_guards": guarded_compile_ns,
+        },
+        "rotate_fields": args.rotate_fields,
+        "rotating_field_count": len(rotating_fields) if rotating_fields is not None else 0,
+        "blocks": args.blocks,
+        "iterations_per_block": args.iterations,
+        "parity": "passed",
+        "parity_cases": [label for label, _, _ in reference_cases],
+        "results": {
+            case: {
+                name: {
+                    "raw_blocks": blocks,
+                    "median_ns_per_call": statistics.median(
+                        row["ns_per_call"] for row in blocks
+                    ),
+                    "median_us_per_call": statistics.median(
+                        row["ns_per_call"] for row in blocks
+                    ) / 1000.0,
+                }
+                for name, blocks in variants_raw.items()
+            }
+            for case, variants_raw in raw.items()
+        },
+    }
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+    for case, case_results in result["results"].items():
+        print(case)
+        for name, data in case_results.items():
+            print(f"  {name}: {data['median_us_per_call']:.3f} us/call")
+    print(f"raw samples: {args.output}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime", type=Path, required=True,
                         help="local runtime.py from pinned Orca revision e931d284814a75741b1b1967e9026dbd41071251")
-    parser.add_argument("--bundle", type=Path, required=True, help="verified receipt_scan bundle")
+    parser.add_argument("--bundle", type=Path, help="verified receipt_scan bundle (required outside --core-only)")
+    parser.add_argument("--core-only", action="store_true",
+                        help="compare pinned original source with compile_guards of that same source")
+    parser.add_argument("--warmup", type=int, default=None,
+                        help="warmup calls per variant (default: 3000 in core mode, one in existing mode)")
+    parser.add_argument("--rotate-fields", action="store_true",
+                        help="in core mode, rotate through 64 separately allocated 65,536-code-point fields")
     parser.add_argument("--blocks", type=int, default=30)
     parser.add_argument("--iterations", type=int, default=2000)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     if args.blocks < 1 or args.iterations < 1:
         parser.error("--blocks and --iterations must be positive")
+    if args.warmup is not None and args.warmup < 0:
+        parser.error("--warmup cannot be negative")
+    if args.rotate_fields and not args.core_only:
+        parser.error("--rotate-fields is available only with --core-only")
 
     # Runtime bytes are only parsed/extracted after the canonical SHA256 gate.
     snippet = read_pinned_functions(args.runtime)
+    Atspi = SimpleNamespace(Text=Field, StateType=SimpleNamespace(FOCUSED=1, EDITABLE=2, PROTECTED=3))
+    if args.core_only:
+        return run_core_only(snippet, Atspi, args, 3000 if args.warmup is None else args.warmup)
+    if args.bundle is None:
+        parser.error("--bundle is required unless --core-only is selected")
+
+    from nytro.stdlib.text import has_supplementary
+    from receipt_legacy import make_legacy_receipt
+
     import nytro
     kernel = nytro.load_verified_bundle(args.bundle.resolve())
     verified_literal = lambda text: bool(kernel.literal(text.encode("utf-8", "surrogatepass")))
-    Atspi = SimpleNamespace(Text=Field, StateType=SimpleNamespace(FOCUSED=1, EDITABLE=2, PROTECTED=3))
-
     original_scope = make_scope(snippet, Atspi)
     original = original_scope["synthetic_text_receipt"]
     pr45_scope = make_scope(snippet, Atspi, "pr45", verified_literal, has_supplementary)
@@ -189,8 +327,10 @@ def main() -> int:
     # Time only the full early64k receipt case, with normal work objects reused.
     node = Field("\U0001f600" + "a" * 65535)
     value = "Ω"
+    legacy_warmup = 1 if args.warmup is None else args.warmup
     for fn in variants.values():
-        fn(node, value)
+        for _ in range(legacy_warmup):
+            fn(node, value)
     samples = {name: [] for name in variants}
     elapsed_ns = {name: [] for name in variants}
     names = list(variants)
@@ -214,6 +354,7 @@ def main() -> int:
         "case": "early64k (selected text begins with supplementary scalar)",
         "blocks": args.blocks,
         "iterations_per_block": args.iterations,
+        "warmup_calls_per_variant": legacy_warmup,
         "parity_cases": [label for label, _, _ in reference_cases],
         "parity": "passed",
         "results": {
