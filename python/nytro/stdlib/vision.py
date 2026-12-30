@@ -3303,6 +3303,250 @@ def exif_lanczos_multicrop_norm_f32(
     return out_4d
 
 
+@lru_cache(maxsize=1)
+def get_video_letterbox_grid_u8() -> Any:
+    """Verified `prange` fused multi-frame aspect-preserving letterbox + grid tiling (`u8` RGB).
+
+    Tiles `frames[0..N-1]` (`[N, H, W, 3]`) into a `[grid_rows * tile_h, grid_cols * tile_w, 3]`
+    canvas with uniform background fill `(bg_r, bg_g, bg_b)`.
+    Zero PIL `Image.resize` / `paste` intermediate allocations.
+    """
+
+    @verified
+    def stdlib_video_letterbox_grid_u8(
+        frames: Slice3D[u8],
+        n_frames: i64,
+        src_h: i64,
+        src_w: i64,
+        tile_h: i64,
+        tile_w: i64,
+        grid_rows: i64,
+        grid_cols: i64,
+        bg_r: u8,
+        bg_g: u8,
+        bg_b: u8,
+        out_rgb: MutSlice3D[u8],
+    ) -> i64:
+        requires(dim0(frames) >= 1)
+        requires(dim0(frames) <= 1048576)
+        requires(dim1(frames) >= 1)
+        requires(dim1(frames) <= 16384)
+        requires(dim2(frames) == 3)
+        requires(n_frames >= 1)
+        requires(n_frames <= 1024)
+        requires(src_h >= 1)
+        requires(src_h <= 16384)
+        requires(src_w >= 1)
+        requires(src_w <= 16384)
+        requires(dim0(frames) == n_frames * src_h)
+        requires(dim1(frames) == src_w)
+        requires(tile_h >= 1)
+        requires(tile_h <= 4096)
+        requires(tile_w >= 1)
+        requires(tile_w <= 4096)
+        requires(grid_rows >= 1)
+        requires(grid_rows <= 64)
+        requires(grid_cols >= 1)
+        requires(grid_cols <= 64)
+        requires(dim0(out_rgb) == grid_rows * tile_h)
+        requires(dim1(out_rgb) == grid_cols * tile_w)
+        requires(dim2(out_rgb) == 3)
+        ensures(result >= 1)
+        out_h: i64 = dim0(out_rgb)
+        out_w: i64 = dim1(out_rgb)
+        fit_h: i64 = tile_h
+        fit_w: i64 = tile_w
+        if src_w * tile_h >= src_h * tile_w:
+            fit_w = tile_w
+            fit_h = (src_h * tile_w) // src_w
+        else:
+            fit_h = tile_h
+            fit_w = (src_w * tile_h) // src_h
+        if fit_h < 1:
+            fit_h = 1
+        if fit_w < 1:
+            fit_w = 1
+        if fit_h > tile_h:
+            fit_h = tile_h
+        if fit_w > tile_w:
+            fit_w = tile_w
+        off_y: i64 = (tile_h - fit_h) // 2
+        off_x: i64 = (tile_w - fit_w) // 2
+        inv_fh: f32 = f32(src_h) / f32(fit_h)
+        inv_fw: f32 = f32(src_w) / f32(fit_w)
+        half_f: f32 = f32(0.5)
+        max_sy: f32 = f32(src_h - 1)
+        max_sx: f32 = f32(src_w - 1)
+        frames_dim0: i64 = dim0(frames)
+
+        for gy in prange(0, out_h):
+            gr: i64 = gy // tile_h
+            ly: i64 = gy - gr * tile_h
+            in_y: i64 = 0
+            sy0: i64 = 0
+            sy1: i64 = 0
+            wy: f32 = f32(0.0)
+            wy1: f32 = f32(1.0)
+            if ly >= off_y and ly < off_y + fit_h:
+                in_y = 1
+                syf: f32 = (f32(ly - off_y) + half_f) * inv_fh - half_f
+                if syf < f32(0.0):
+                    syf = f32(0.0)
+                if syf > max_sy:
+                    syf = max_sy
+                sy0 = i64(syf)
+                if sy0 < 0:
+                    sy0 = 0
+                if sy0 >= src_h:
+                    sy0 = src_h - 1
+                sy1 = sy0 + 1
+                if sy1 >= src_h:
+                    sy1 = src_h - 1
+                wy = syf - f32(sy0)
+                wy1 = f32(1.0) - wy
+            for gx in range(0, out_w):
+                gc: i64 = gx // tile_w
+                lx: i64 = gx - gc * tile_w
+                f_idx: i64 = gr * grid_cols + gc
+                if in_y == 1 and f_idx >= 0 and f_idx < n_frames and lx >= off_x and lx < off_x + fit_w:
+                    sxf: f32 = (f32(lx - off_x) + half_f) * inv_fw - half_f
+                    if sxf < f32(0.0):
+                        sxf = f32(0.0)
+                    if sxf > max_sx:
+                        sxf = max_sx
+                    sx0: i64 = i64(sxf)
+                    if sx0 < 0:
+                        sx0 = 0
+                    if sx0 >= src_w:
+                        sx0 = src_w - 1
+                    sx1: i64 = sx0 + 1
+                    if sx1 >= src_w:
+                        sx1 = src_w - 1
+                    wx: f32 = sxf - f32(sx0)
+                    wx1: f32 = f32(1.0) - wx
+                    r0: i64 = f_idx * src_h + sy0
+                    r1: i64 = f_idx * src_h + sy1
+                    if r0 >= 0 and r0 < frames_dim0 and r1 >= 0 and r1 < frames_dim0:
+                        w00: f32 = wy1 * wx1
+                        w01: f32 = wy1 * wx
+                        w10: f32 = wy * wx1
+                        w11: f32 = wy * wx
+                        rv: i64 = i64(
+                            w00 * f32(frames[r0, sx0, 0])
+                            + w01 * f32(frames[r0, sx1, 0])
+                            + w10 * f32(frames[r1, sx0, 0])
+                            + w11 * f32(frames[r1, sx1, 0])
+                            + half_f
+                        )
+                        gv: i64 = i64(
+                            w00 * f32(frames[r0, sx0, 1])
+                            + w01 * f32(frames[r0, sx1, 1])
+                            + w10 * f32(frames[r1, sx0, 1])
+                            + w11 * f32(frames[r1, sx1, 1])
+                            + half_f
+                        )
+                        bv: i64 = i64(
+                            w00 * f32(frames[r0, sx0, 2])
+                            + w01 * f32(frames[r0, sx1, 2])
+                            + w10 * f32(frames[r1, sx0, 2])
+                            + w11 * f32(frames[r1, sx1, 2])
+                            + half_f
+                        )
+                        if rv < 0:
+                            rv = 0
+                        if rv > 255:
+                            rv = 255
+                        if gv < 0:
+                            gv = 0
+                        if gv > 255:
+                            gv = 255
+                        if bv < 0:
+                            bv = 0
+                        if bv > 255:
+                            bv = 255
+                        out_rgb[gy, gx, 0] = u8(rv)
+                        out_rgb[gy, gx, 1] = u8(gv)
+                        out_rgb[gy, gx, 2] = u8(bv)
+                    else:
+                        out_rgb[gy, gx, 0] = bg_r
+                        out_rgb[gy, gx, 1] = bg_g
+                        out_rgb[gy, gx, 2] = bg_b
+                else:
+                    out_rgb[gy, gx, 0] = bg_r
+                    out_rgb[gy, gx, 1] = bg_g
+                    out_rgb[gy, gx, 2] = bg_b
+        return n_frames
+
+    return stdlib_video_letterbox_grid_u8
+
+
+def video_letterbox_grid_u8(
+    frames_nhwc: Any,
+    tile_h: int,
+    tile_w: int,
+    grid_rows: int,
+    grid_cols: int,
+    bg_rgb: PyTuple[int, int, int] = (255, 255, 255),
+    out: Optional[Any] = None,
+) -> Any:
+    """Fuse multi-frame aspect-preserving letterbox resize + RGB grid tiling into one `u8` buffer."""
+    if np is None:
+        raise ImportError("video_letterbox_grid_u8 requires numpy")
+    fa = np.ascontiguousarray(frames_nhwc, dtype=np.uint8)
+    if fa.ndim != 4 or fa.shape[3] != 3:
+        raise ValueError(f"Expected (N, H, W, 3) uint8 frames, got shape {fa.shape}")
+    n_f, sh, sw, _ = [int(x) for x in fa.shape]
+    th, tw, gr, gc = int(tile_h), int(tile_w), int(grid_rows), int(grid_cols)
+    if th < 1 or th > 4096 or tw < 1 or tw > 4096:
+        raise ValueError(f"tile_h and tile_w must be in [1, 4096], got ({th}, {tw})")
+    if gr < 1 or gr > 64 or gc < 1 or gc > 64:
+        raise ValueError(f"grid_rows and grid_cols must be in [1, 64], got ({gr}, {gc})")
+    if len(bg_rgb) != 3:
+        raise ValueError(f"bg_rgb must have 3 elements, got {bg_rgb!r}")
+    br, bg, bb = int(bg_rgb[0]), int(bg_rgb[1]), int(bg_rgb[2])
+    if not (0 <= br <= 255 and 0 <= bg <= 255 and 0 <= bb <= 255):
+        raise ValueError(f"bg_rgb channels must be in [0, 255], got {(br, bg, bb)}")
+    out_shape = (gr * th, gc * tw, 3)
+    if out is None:
+        oa = np.empty(out_shape, dtype=np.uint8)
+    else:
+        if not (
+            isinstance(out, np.ndarray)
+            and out.dtype == np.uint8
+            and out.shape == out_shape
+            and out.flags.c_contiguous
+            and out.flags.writeable
+        ):
+            raise ValueError(
+                f"video_letterbox_grid_u8: out must be a writable C-contiguous uint8 numpy.ndarray of shape {out_shape}"
+            )
+        oa = out
+    if n_f == 0 or sh == 0 or sw == 0:
+        oa[:, :, 0] = br
+        oa[:, :, 1] = bg
+        oa[:, :, 2] = bb
+        return oa
+    if n_f > 1024 or sh > 16384 or sw > 16384 or n_f * sh > 1048576:
+        raise ValueError(
+            f"video_letterbox_grid_u8: frames shape {fa.shape} exceeds kernel bounds (N<=1024, H,W<=16384, N*H<=1048576)"
+        )
+    get_video_letterbox_grid_u8()(
+        fa.reshape((n_f * sh, sw, 3)),
+        n_f,
+        sh,
+        sw,
+        th,
+        tw,
+        gr,
+        gc,
+        br,
+        bg,
+        bb,
+        oa,
+    )
+    return oa
+
+
 __all__ = [
     "get_video_f32_to_gbr_u8",
     "get_patchify_norm_u8",
@@ -3317,6 +3561,7 @@ __all__ = [
     "get_exif_lanczos_multicrop_norm_f32",
     "get_exif_lanczos_pass1_rows_f32",
     "get_exif_lanczos_pass2_rows_f32",
+    "get_video_letterbox_grid_u8",
     "video_f32_to_gbr_u8",
     "patchify_norm_u8",
     "lanczos3_resize_u8",
@@ -3327,4 +3572,5 @@ __all__ = [
     "qwen_vl_bicubic_merge_patchify_norm_u8",
     "nv12_bilinear_patchify_norm_u8",
     "exif_lanczos_multicrop_norm_f32",
+    "video_letterbox_grid_u8",
 ]

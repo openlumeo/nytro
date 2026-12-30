@@ -1036,6 +1036,126 @@ def resample_linear_f32(samples: Any, out_len: int) -> Any:
     return list(out_py)
 
 
+@lru_cache(maxsize=1)
+def get_planar_interleave_pcm16_le_u8() -> Any:
+    """Verified `prange` planar `[C, N]` float32 interleave + optional peak-norm + LE PCM16 encode.
+
+    Uses exact `int32_shift` rounding: clamp `[-1, 1 - 2^-24]`, scale `* 2^31`, round half-to-even
+    (`rint`), arithmetic shift `>> 16`, write interleaved LE bytes into `out[i, c * 2 .. c * 2 + 1]`.
+    """
+
+    @verified
+    def stdlib_planar_interleave_pcm16_le_u8(
+        planar: Slice2D[f32],
+        gain: f32,
+        out: MutSlice2D[u8],
+    ) -> i64:
+        requires(rows(planar) >= 1)
+        requires(rows(planar) <= 32)
+        requires(cols(planar) >= 1)
+        requires(cols(planar) <= 50000000)
+        requires(rows(out) == cols(planar))
+        requires(cols(out) == rows(planar) * 2)
+        requires(finite(planar))
+        requires(finite(gain))
+        ensures(result >= 1)
+        n_ch: i64 = rows(planar)
+        n_samp: i64 = cols(planar)
+        lo_c: f32 = f32(-1.0)
+        hi_c: f32 = f32(0.9999999403953552)  # 1.0 - 2^-24
+        scale31: f64 = 2147483648.0
+        for i in prange(0, n_samp):
+            for c in range(0, n_ch):
+                v: f32 = planar[c, i] * gain
+                if v < lo_c:
+                    v = lo_c
+                if v > hi_c:
+                    v = hi_c
+                s: f64 = f64(v) * scale31
+                q32: i64 = 0
+                if s >= 2147483647.0:
+                    q32 = 2147483647
+                elif s <= -2147483648.0:
+                    q32 = -2147483648
+                elif s >= 0.0:
+                    q32 = i64(s)
+                    if q32 < 0:
+                        q32 = 0
+                    if q32 > 2147483647:
+                        q32 = 2147483647
+                    rem: f64 = s - f64(q32)
+                    if rem > 0.5 or (rem == 0.5 and (q32 & 1) != 0):
+                        q32 = q32 + 1
+                    if q32 > 2147483647:
+                        q32 = 2147483647
+                else:
+                    ns: f64 = -s
+                    qn: i64 = i64(ns)
+                    if qn < 0:
+                        qn = 0
+                    if qn > 2147483648:
+                        qn = 2147483648
+                    remn: f64 = ns - f64(qn)
+                    if remn > 0.5 or (remn == 0.5 and (qn & 1) != 0):
+                        qn = qn + 1
+                    if qn > 2147483648:
+                        qn = 2147483648
+                    q32 = -qn
+                q16: i64 = 0
+                if q32 >= 0:
+                    q16 = q32 >> 16
+                else:
+                    q16 = -((-q32 + 65535) >> 16)
+                if q16 < -32768:
+                    q16 = -32768
+                if q16 > 32767:
+                    q16 = 32767
+                u16_v: i64 = q16
+                if u16_v < 0:
+                    u16_v = u16_v + 65536
+                ob: i64 = c * 2
+                if ob >= 0 and ob + 1 < cols(out):
+                    out[i, ob] = u8(u16_v & 255)
+                    out[i, ob + 1] = u8((u16_v >> 8) & 255)
+        return n_samp * n_ch
+
+    return stdlib_planar_interleave_pcm16_le_u8
+
+
+def planar_interleave_pcm16_bytes(
+    planar_audio: Any,
+    peak_normalize_target: Optional[float] = None,
+) -> bytes:
+    """Fuse optional peak normalization + planar `[C, N]` interleaving + LE PCM16 encoding."""
+    if np is None:
+        raise ImportError("planar_interleave_pcm16_bytes requires numpy")
+    arr = np.ascontiguousarray(planar_audio, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr[None, :]
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 1D or 2D planar audio [C, N], got shape {arr.shape}")
+    n_ch, n_samp = int(arr.shape[0]), int(arr.shape[1])
+    if n_ch > 32:
+        raise ValueError(f"planar_interleave_pcm16_bytes supports at most 32 channels, got {n_ch}")
+    if n_ch == 0 or n_samp == 0:
+        return b""
+    gain = 1.0
+    if peak_normalize_target is not None:
+        tgt = float(peak_normalize_target)
+        if not math.isfinite(tgt) or tgt <= 0.0:
+            raise ValueError(f"peak_normalize_target must be finite and > 0, got {tgt}")
+        peak = float(np.max(np.abs(arr)))
+        if not math.isfinite(peak):
+            raise ValueError("planar_audio must contain only finite float32 values")
+        if peak > 0.0:
+            gain = tgt / peak
+            if not math.isfinite(float(np.float32(gain))):
+                raise ValueError(f"computed peak normalization gain={gain!r} overflows float32")
+    out = np.empty((n_samp, n_ch * 2), dtype=np.uint8)
+    get_planar_interleave_pcm16_le_u8()(arr, float(np.float32(gain)), out)
+    return out.tobytes()
+
+
 def float32_to_pcm16_bytes(samples: Any, *, mode: str = "int32_shift") -> bytes:
     """Fused single-pass `f32 -> LE PCM16 bytes` supporting explicit rounding/scale contracts:
     - `"int32_shift"` (default): clamp `[-1, 1]`, `* 2^31`, `rint`, `>> 16` (`vllm-omni` `utils/audio.py`)
@@ -4439,9 +4559,12 @@ def get_pcm16_le_u8_to_f32() -> Any:
             j: i64 = i * 2
             lo: i64 = i64(src[j])
             hi: i64 = i64(src[j + 1])
-            s: i64 = lo | (hi << 8)
-            if s >= 32768:
-                s = s - 65536
+            u: i64 = (lo | (hi << 8)) ^ 32768
+            if u < 0:
+                u = 0
+            if u > 65535:
+                u = 65535
+            s: i64 = u - 32768
             out[i] = f32(s) * scale
         return n
 
@@ -6668,8 +6791,474 @@ def get_kaldi_fbank_lfr_cmvn_blocked_f32() -> Any:
 
 _PCM16_DECODE_RESAMPLE_FN: Any = None
 _WHISPER_MEL_PAD_FN: Any = None
+_WHISPER_RFFT400_MEL_PAD_FN: Any = None
+_WHISPER_RFFT400_TABLES: Any = None
+_SPARSE_MEL_CACHE: Any = None
 _KALDI_FBANK_LFR_CMVN_FN: Any = None
 _KALDI_FBANK_LFR_CMVN_BLOCKED_FN: Any = None
+
+
+def _whisper_rfft400_tables_f32() -> PyTuple[Any, Any, Any, Any, Any, Any]:
+    """Cached twiddle tables for exact mixed-radix [8, 5, 5] rfft400 (N=200 complex)."""
+    global _WHISPER_RFFT400_TABLES
+    if _WHISPER_RFFT400_TABLES is not None:
+        return _WHISPER_RFFT400_TABLES
+    tw1_re = np.empty(200, dtype=np.float32)
+    tw1_im = np.empty(200, dtype=np.float32)
+    for k0 in range(8):
+        for m in range(25):
+            ang = -2.0 * math.pi * (m * k0) / 200.0
+            tw1_re[k0 * 25 + m] = math.cos(ang)
+            tw1_im[k0 * 25 + m] = math.sin(ang)
+    tw2_re = np.empty(25, dtype=np.float32)
+    tw2_im = np.empty(25, dtype=np.float32)
+    for k1 in range(5):
+        for n2 in range(5):
+            ang = -2.0 * math.pi * (n2 * k1) / 25.0
+            tw2_re[k1 * 5 + n2] = math.cos(ang)
+            tw2_im[k1 * 5 + n2] = math.sin(ang)
+    unpack_cos = np.empty(101, dtype=np.float32)
+    unpack_sin = np.empty(101, dtype=np.float32)
+    for k in range(101):
+        ang = -math.pi * k / 200.0
+        unpack_cos[k] = math.cos(ang)
+        unpack_sin[k] = math.sin(ang)
+    _WHISPER_RFFT400_TABLES = (tw1_re, tw1_im, tw2_re, tw2_im, unpack_cos, unpack_sin)
+    return _WHISPER_RFFT400_TABLES
+
+
+def _pack_sparse_mel_f32(mel_fb_t: Any) -> PyTuple[Any, Any, Any, Any]:
+    """Pack dense [n_mels, n_bins] filterbank into contiguous-span MelBand CSR arrays (cached)."""
+    global _SPARSE_MEL_CACHE
+    cache = _SPARSE_MEL_CACHE
+    if cache is not None:
+        cached_fb, packed = cache
+        if cached_fb.shape == mel_fb_t.shape and np.array_equal(cached_fb, mel_fb_t):
+            return packed
+    if not bool(np.all(np.isfinite(mel_fb_t))):
+        raise ValueError("mel_filters must contain only finite float32 values")
+    n_mels = int(mel_fb_t.shape[0])
+    b_lo = np.zeros(n_mels, dtype=np.int32)
+    b_cnt = np.zeros(n_mels, dtype=np.int32)
+    w_off = np.zeros(n_mels, dtype=np.int32)
+    chunks: list[Any] = []
+    cur = 0
+    for m in range(n_mels):
+        nz = np.flatnonzero(mel_fb_t[m])
+        w_off[m] = cur
+        if nz.size > 0:
+            lo = int(nz[0])
+            hi = int(nz[-1]) + 1
+            seg = np.ascontiguousarray(mel_fb_t[m, lo:hi], dtype=np.float32)
+            b_lo[m] = lo
+            b_cnt[m] = hi - lo
+            chunks.append(seg)
+            cur += hi - lo
+    if chunks:
+        mel_w = np.concatenate(chunks).astype(np.float32, copy=False)
+    else:
+        mel_w = np.zeros(1, dtype=np.float32)
+    packed = (mel_w, b_lo, b_cnt, w_off)
+    _SPARSE_MEL_CACHE = (mel_fb_t.copy(), packed)
+    return packed
+
+
+@lru_cache(maxsize=1)
+def get_whisper_rfft400_mel_pad_f32() -> Any:
+    """Single-pass fused Whisper reflect-pad + Hann + mixed-radix [8,5,5] rfft400 + sparse MelBand.
+
+    Replaces Bluestein Chirp-Z (2x 512-pt FFT + global [T, 201] power buffer) with an
+    exact L1d-resident 200-pt complex mixed-radix [8, 5, 5] FFT (exact 40 Hz bin spacing)
+    fused directly with contiguous-span MelBand projection + log10 + Whisper dynamic-range
+    clamp + norm + trailing zero-pad.
+    """
+
+    @verified
+    def stdlib_whisper_rfft400_mel_pad_f32(
+        samples: Slice[f32],
+        window: Slice[f32],
+        tw1_re: Slice[f32],
+        tw1_im: Slice[f32],
+        tw2_re: Slice[f32],
+        tw2_im: Slice[f32],
+        unpack_cos: Slice[f32],
+        unpack_sin: Slice[f32],
+        mel_w: Slice[f32],
+        mel_b_lo: Slice[i32],
+        mel_b_cnt: Slice[i32],
+        mel_w_off: Slice[i32],
+        hop_length: i64,
+        log_floor: f32,
+        log_scale: f32,
+        valid_frames: i64,
+        out_mel: MutSlice2D[f32],
+    ) -> i64:
+        requires(len(samples) >= 1)
+        requires(len(samples) <= 50000000)
+        requires(len(window) == 400)
+        requires(len(tw1_re) == 200)
+        requires(len(tw1_im) == 200)
+        requires(len(tw2_re) == 25)
+        requires(len(tw2_im) == 25)
+        requires(len(unpack_cos) == 101)
+        requires(len(unpack_sin) == 101)
+        requires(len(mel_w) >= 1)
+        requires(len(mel_w) <= 1048576)
+        requires(len(mel_b_lo) >= 1)
+        requires(len(mel_b_lo) <= 2048)
+        requires(len(mel_b_cnt) == len(mel_b_lo))
+        requires(len(mel_w_off) == len(mel_b_lo))
+        requires(hop_length >= 1)
+        requires(hop_length <= 65536)
+        requires(rows(out_mel) == len(mel_b_lo))
+        requires(cols(out_mel) >= 1)
+        requires(cols(out_mel) <= 1000000)
+        requires(valid_frames >= 1)
+        requires(valid_frames <= cols(out_mel))
+        requires(finite(samples))
+        requires(finite(window))
+        requires(finite(tw1_re))
+        requires(finite(tw1_im))
+        requires(finite(tw2_re))
+        requires(finite(tw2_im))
+        requires(finite(unpack_cos))
+        requires(finite(unpack_sin))
+        requires(finite(mel_w))
+        requires(finite(log_floor))
+        requires(log_floor > 0.0)
+        requires(finite(log_scale))
+        ensures(result >= 1)
+        n_sig: i64 = len(samples)
+        n_mels: i64 = rows(out_mel)
+        n_pad: i64 = cols(out_mel)
+        n_mel_w: i64 = len(mel_w)
+        log_floor_val: f32 = log(log_floor) * log_scale
+        zero_f: f32 = f32(0.0)
+        half_f: f32 = f32(0.5)
+        c8: f32 = f32(0.7071067811865476)
+        c5_1: f32 = f32(0.30901699437494745)
+        c5_2: f32 = f32(-0.8090169943749473)
+        s5_1: f32 = f32(0.9510565162951535)
+        s5_2: f32 = f32(0.5877852522924731)
+        clamp_span: f32 = f32(8.0)
+        bias: f32 = f32(4.0)
+        inv_scale: f32 = f32(0.25)
+
+        for f in prange(0, valid_frames):
+            z_re: LocalArray[f32, 200] = local_array(f32, 200)
+            z_im: LocalArray[f32, 200] = local_array(f32, 200)
+            out_re: LocalArray[f32, 200] = local_array(f32, 200)
+            out_im: LocalArray[f32, 200] = local_array(f32, 200)
+            pwr: LocalArray[f32, 201] = local_array(f32, 201)
+
+            f_start: i64 = f * hop_length - 200
+            if f_start >= 0 and f_start + 400 <= n_sig:
+                for k in range(0, 200):
+                    je: i64 = k * 2
+                    jo: i64 = je + 1
+                    idx_e: i64 = f_start + je
+                    idx_o: i64 = f_start + jo
+                    if idx_e >= 0 and idx_e < n_sig and idx_o >= 0 and idx_o < n_sig:
+                        z_re[k] = samples[idx_e] * window[je]
+                        z_im[k] = samples[idx_o] * window[jo]
+                    else:
+                        z_re[k] = zero_f
+                        z_im[k] = zero_f
+            else:
+                for k in range(0, 200):
+                    je: i64 = k * 2
+                    jo: i64 = je + 1
+                    se: i64 = f_start + je
+                    if se < 0:
+                        se = 0 - se
+                    if se >= n_sig:
+                        se = 2 * n_sig - 2 - se
+                    if se < 0:
+                        se = 0
+                    if se >= n_sig:
+                        se = n_sig - 1
+                    so: i64 = f_start + jo
+                    if so < 0:
+                        so = 0 - so
+                    if so >= n_sig:
+                        so = 2 * n_sig - 2 - so
+                    if so < 0:
+                        so = 0
+                    if so >= n_sig:
+                        so = n_sig - 1
+                    z_re[k] = samples[se] * window[je]
+                    z_im[k] = samples[so] * window[jo]
+
+            # Stage 1: 25 x Radix-8 DFT (stride 25) + W_200 twiddle
+            for m in range(0, 25):
+                a0r: f32 = z_re[m]
+                a0i: f32 = z_im[m]
+                a1r: f32 = z_re[m + 25]
+                a1i: f32 = z_im[m + 25]
+                a2r: f32 = z_re[m + 50]
+                a2i: f32 = z_im[m + 50]
+                a3r: f32 = z_re[m + 75]
+                a3i: f32 = z_im[m + 75]
+                a4r: f32 = z_re[m + 100]
+                a4i: f32 = z_im[m + 100]
+                a5r: f32 = z_re[m + 125]
+                a5i: f32 = z_im[m + 125]
+                a6r: f32 = z_re[m + 150]
+                a6i: f32 = z_im[m + 150]
+                a7r: f32 = z_re[m + 175]
+                a7i: f32 = z_im[m + 175]
+
+                e0r: f32 = a0r + a4r
+                e0i: f32 = a0i + a4i
+                e1r: f32 = a2r + a6r
+                e1i: f32 = a2i + a6i
+                e2r: f32 = a0r - a4r
+                e2i: f32 = a0i - a4i
+                e3r: f32 = a2r - a6r
+                e3i: f32 = a2i - a6i
+                E0r: f32 = e0r + e1r
+                E0i: f32 = e0i + e1i
+                E2r: f32 = e0r - e1r
+                E2i: f32 = e0i - e1i
+                E1r: f32 = e2r + e3i
+                E1i: f32 = e2i - e3r
+                E3r: f32 = e2r - e3i
+                E3i: f32 = e2i + e3r
+
+                o0r: f32 = a1r + a5r
+                o0i: f32 = a1i + a5i
+                o1r: f32 = a3r + a7r
+                o1i: f32 = a3i + a7i
+                o2r: f32 = a1r - a5r
+                o2i: f32 = a1i - a5i
+                o3r: f32 = a3r - a7r
+                o3i: f32 = a3i - a7i
+                O0r: f32 = o0r + o1r
+                O0i: f32 = o0i + o1i
+                O2r: f32 = o0r - o1r
+                O2i: f32 = o0i - o1i
+                O1r: f32 = o2r + o3i
+                O1i: f32 = o2i - o3r
+                O3r: f32 = o2r - o3i
+                O3i: f32 = o2i + o3r
+
+                t1r: f32 = c8 * (O1r + O1i)
+                t1i: f32 = c8 * (O1i - O1r)
+                t2r: f32 = O2i
+                t2i: f32 = zero_f - O2r
+                t3r: f32 = c8 * (O3i - O3r)
+                t3i: f32 = c8 * (zero_f - O3r - O3i)
+
+                y0r: f32 = E0r + O0r
+                y0i: f32 = E0i + O0i
+                y4r: f32 = E0r - O0r
+                y4i: f32 = E0i - O0i
+                y1r: f32 = E1r + t1r
+                y1i: f32 = E1i + t1i
+                y5r: f32 = E1r - t1r
+                y5i: f32 = E1i - t1i
+                y2r: f32 = E2r + t2r
+                y2i: f32 = E2i + t2i
+                y6r: f32 = E2r - t2r
+                y6i: f32 = E2i - t2i
+                y3r: f32 = E3r + t3r
+                y3i: f32 = E3i + t3i
+                y7r: f32 = E3r - t3r
+                y7i: f32 = E3i - t3i
+
+                z_re[m] = y0r
+                z_im[m] = y0i
+                i1: i64 = m + 25
+                z_re[i1] = y1r * tw1_re[i1] - y1i * tw1_im[i1]
+                z_im[i1] = y1r * tw1_im[i1] + y1i * tw1_re[i1]
+                i2: i64 = m + 50
+                z_re[i2] = y2r * tw1_re[i2] - y2i * tw1_im[i2]
+                z_im[i2] = y2r * tw1_im[i2] + y2i * tw1_re[i2]
+                i3: i64 = m + 75
+                z_re[i3] = y3r * tw1_re[i3] - y3i * tw1_im[i3]
+                z_im[i3] = y3r * tw1_im[i3] + y3i * tw1_re[i3]
+                i4: i64 = m + 100
+                z_re[i4] = y4r * tw1_re[i4] - y4i * tw1_im[i4]
+                z_im[i4] = y4r * tw1_im[i4] + y4i * tw1_re[i4]
+                i5: i64 = m + 125
+                z_re[i5] = y5r * tw1_re[i5] - y5i * tw1_im[i5]
+                z_im[i5] = y5r * tw1_im[i5] + y5i * tw1_re[i5]
+                i6: i64 = m + 150
+                z_re[i6] = y6r * tw1_re[i6] - y6i * tw1_im[i6]
+                z_im[i6] = y6r * tw1_im[i6] + y6i * tw1_re[i6]
+                i7: i64 = m + 175
+                z_re[i7] = y7r * tw1_re[i7] - y7i * tw1_im[i7]
+                z_im[i7] = y7r * tw1_im[i7] + y7i * tw1_re[i7]
+
+            # Stage 2: 40 x Radix-5 DFT (stride 5) + W_25 twiddle
+            for k0 in range(0, 8):
+                b0: i64 = k0 * 25
+                for n2 in range(0, 5):
+                    p0: i64 = b0 + n2
+                    u0r: f32 = z_re[p0]
+                    u0i: f32 = z_im[p0]
+                    u1r: f32 = z_re[p0 + 5]
+                    u1i: f32 = z_im[p0 + 5]
+                    u2r: f32 = z_re[p0 + 10]
+                    u2i: f32 = z_im[p0 + 10]
+                    u3r: f32 = z_re[p0 + 15]
+                    u3i: f32 = z_im[p0 + 15]
+                    u4r: f32 = z_re[p0 + 20]
+                    u4i: f32 = z_im[p0 + 20]
+
+                    s1r: f32 = u1r + u4r
+                    s1i: f32 = u1i + u4i
+                    s2r: f32 = u2r + u3r
+                    s2i: f32 = u2i + u3i
+                    d1r: f32 = u1r - u4r
+                    d1i: f32 = u1i - u4i
+                    d2r: f32 = u2r - u3r
+                    d2i: f32 = u2i - u3i
+
+                    m1r: f32 = u0r + c5_1 * s1r + c5_2 * s2r
+                    m1i: f32 = u0i + c5_1 * s1i + c5_2 * s2i
+                    m2r: f32 = u0r + c5_2 * s1r + c5_1 * s2r
+                    m2i: f32 = u0i + c5_2 * s1i + c5_1 * s2i
+                    q1r: f32 = s5_1 * d1r + s5_2 * d2r
+                    q1i: f32 = s5_1 * d1i + s5_2 * d2i
+                    q2r: f32 = s5_2 * d1r - s5_1 * d2r
+                    q2i: f32 = s5_2 * d1i - s5_1 * d2i
+
+                    z_re[p0] = u0r + s1r + s2r
+                    z_im[p0] = u0i + s1i + s2i
+
+                    x1r: f32 = m1r + q1i
+                    x1i: f32 = m1i - q1r
+                    x2r: f32 = m2r + q2i
+                    x2i: f32 = m2i - q2r
+                    x3r: f32 = m2r - q2i
+                    x3i: f32 = m2i + q2r
+                    x4r: f32 = m1r - q1i
+                    x4i: f32 = m1i + q1r
+
+                    w1i: i64 = 5 + n2
+                    z_re[p0 + 5] = x1r * tw2_re[w1i] - x1i * tw2_im[w1i]
+                    z_im[p0 + 5] = x1r * tw2_im[w1i] + x1i * tw2_re[w1i]
+                    w2i: i64 = 10 + n2
+                    z_re[p0 + 10] = x2r * tw2_re[w2i] - x2i * tw2_im[w2i]
+                    z_im[p0 + 10] = x2r * tw2_im[w2i] + x2i * tw2_re[w2i]
+                    w3i: i64 = 15 + n2
+                    z_re[p0 + 15] = x3r * tw2_re[w3i] - x3i * tw2_im[w3i]
+                    z_im[p0 + 15] = x3r * tw2_im[w3i] + x3i * tw2_re[w3i]
+                    w4i: i64 = 20 + n2
+                    z_re[p0 + 20] = x4r * tw2_re[w4i] - x4i * tw2_im[w4i]
+                    z_im[p0 + 20] = x4r * tw2_im[w4i] + x4i * tw2_re[w4i]
+
+            # Stage 3: 40 x Radix-5 DFT (stride 1) -> natural order out_re/out_im[k0 + 8*k1 + 40*k2]
+            for k0 in range(0, 8):
+                b0: i64 = k0 * 25
+                for k1 in range(0, 5):
+                    p0: i64 = b0 + k1 * 5
+                    u0r: f32 = z_re[p0]
+                    u0i: f32 = z_im[p0]
+                    u1r: f32 = z_re[p0 + 1]
+                    u1i: f32 = z_im[p0 + 1]
+                    u2r: f32 = z_re[p0 + 2]
+                    u2i: f32 = z_im[p0 + 2]
+                    u3r: f32 = z_re[p0 + 3]
+                    u3i: f32 = z_im[p0 + 3]
+                    u4r: f32 = z_re[p0 + 4]
+                    u4i: f32 = z_im[p0 + 4]
+
+                    s1r: f32 = u1r + u4r
+                    s1i: f32 = u1i + u4i
+                    s2r: f32 = u2r + u3r
+                    s2i: f32 = u2i + u3i
+                    d1r: f32 = u1r - u4r
+                    d1i: f32 = u1i - u4i
+                    d2r: f32 = u2r - u3r
+                    d2i: f32 = u2i - u3i
+
+                    m1r: f32 = u0r + c5_1 * s1r + c5_2 * s2r
+                    m1i: f32 = u0i + c5_1 * s1i + c5_2 * s2i
+                    m2r: f32 = u0r + c5_2 * s1r + c5_1 * s2r
+                    m2i: f32 = u0i + c5_2 * s1i + c5_1 * s2i
+                    q1r: f32 = s5_1 * d1r + s5_2 * d2r
+                    q1i: f32 = s5_1 * d1i + s5_2 * d2i
+                    q2r: f32 = s5_2 * d1r - s5_1 * d2r
+                    q2i: f32 = s5_2 * d1i - s5_1 * d2i
+
+                    ok: i64 = k0 + k1 * 8
+                    out_re[ok] = u0r + s1r + s2r
+                    out_im[ok] = u0i + s1i + s2i
+                    out_re[ok + 40] = m1r + q1i
+                    out_im[ok + 40] = m1i - q1r
+                    out_re[ok + 80] = m2r + q2i
+                    out_im[ok + 80] = m2i - q2r
+                    out_re[ok + 120] = m2r - q2i
+                    out_im[ok + 120] = m2i + q2r
+                    out_re[ok + 160] = m1r - q1i
+                    out_im[ok + 160] = m1i + q1r
+
+            # Real-FFT unpack -> power spectrum in L1d pwr[0..200]
+            dc: f32 = out_re[0] + out_im[0]
+            nyq: f32 = out_re[0] - out_im[0]
+            pwr[0] = dc * dc
+            pwr[200] = nyq * nyq
+            for k in range(1, 101):
+                hk: i64 = 200 - k
+                zkr: f32 = out_re[k]
+                zki: f32 = out_im[k]
+                zhr: f32 = out_re[hk]
+                zhi: f32 = out_im[hk]
+                er: f32 = half_f * (zkr + zhr)
+                ei: f32 = half_f * (zki - zhi)
+                orr: f32 = half_f * (zki + zhi)
+                oi: f32 = half_f * (zhr - zkr)
+                ck: f32 = unpack_cos[k]
+                sk: f32 = unpack_sin[k]
+                tr: f32 = ck * orr - sk * oi
+                ti: f32 = ck * oi + sk * orr
+                r1: f32 = er + tr
+                im1: f32 = ei + ti
+                r2: f32 = er - tr
+                im2: f32 = ti - ei
+                pwr[k] = r1 * r1 + im1 * im1
+                pwr[hk] = r2 * r2 + im2 * im2
+
+            # Sparse contiguous-span MelBand projection + log10 floor -> out_mel[m, f]
+            for m in range(0, n_mels):
+                lo_m: i64 = i64(mel_b_lo[m])
+                cnt_m: i64 = i64(mel_b_cnt[m])
+                off_m: i64 = i64(mel_w_off[m])
+                acc: f32 = zero_f
+                if lo_m >= 0 and cnt_m > 0 and lo_m + cnt_m <= 201 and off_m >= 0 and off_m + cnt_m <= n_mel_w:
+                    for j in range(0, cnt_m):
+                        p_idx: i64 = lo_m + j
+                        w_idx: i64 = off_m + j
+                        if p_idx >= 0 and p_idx < 201 and w_idx >= 0 and w_idx < n_mel_w:
+                            acc = acc + pwr[p_idx] * mel_w[w_idx]
+                if acc > 0.0 and acc > log_floor:
+                    out_mel[m, f] = log(acc) * log_scale
+                else:
+                    out_mel[m, f] = log_floor_val
+
+        # Pass 2: global max over valid [n_mels, valid_frames)
+        max_x: f32 = log_floor_val
+        for m in range(0, n_mels):
+            for f in range(0, valid_frames):
+                v: f32 = out_mel[m, f]
+                if v > max_x:
+                    max_x = v
+
+        # Pass 3: Whisper dynamic-range clamp + norm + trailing zero pad
+        min_x: f32 = max_x - clamp_span
+        for m in range(0, n_mels):
+            for f in range(0, valid_frames):
+                vx: f32 = out_mel[m, f]
+                if vx < min_x:
+                    vx = min_x
+                out_mel[m, f] = (vx + bias) * inv_scale
+            for f in range(valid_frames, n_pad):
+                out_mel[m, f] = zero_f
+        return valid_frames
+
+    return stdlib_whisper_rfft400_mel_pad_f32
 
 
 def pcm16_resample_whisper_mel_pad_f32(
@@ -6702,7 +7291,7 @@ def pcm16_resample_whisper_mel_pad_f32(
     with `0.0` in post-normalized log-mel space (rather than pre-STFT waveform zero-padding),
     so downstream encoders should mask columns `>= valid_frames` using the returned count.
     """
-    global _PCM16_DECODE_RESAMPLE_FN, _WHISPER_MEL_PAD_FN
+    global _PCM16_DECODE_RESAMPLE_FN, _WHISPER_MEL_PAD_FN, _WHISPER_RFFT400_MEL_PAD_FN
     if np is None:
         raise ImportError("pcm16_resample_whisper_mel_pad_f32 requires numpy")
     sr_in = int(src_sr)
@@ -6792,7 +7381,44 @@ def pcm16_resample_whisper_mel_pad_f32(
         _PCM16_DECODE_RESAMPLE_FN = dec_fn
     dec_fn(buf, work_16k)
 
-    # Reuse Nytro's verified reflect-pad + periodic Hann + STFT power kernel
+    # Fast path for Whisper/Qwen-Audio n_fft=400 (n_dst >= 201 guarantees single-step reflect parity):
+    # single-pass L1d-resident mixed-radix [8,5,5] rfft400 + sparse MelBand
+    if nf == 400 and n_dst >= 201:
+        valid_frames = min(1 + n_dst // hop, t_pad)
+        if valid_frames <= 0:
+            out_mel.fill(0.0)
+            return out_mel, 0
+        tw1_re, tw1_im, tw2_re, tw2_im, unpack_cos, unpack_sin = _whisper_rfft400_tables_f32()
+        window_400 = _default_hann_window_f32(400)
+        mel_w, mel_b_lo, mel_b_cnt, mel_w_off = _pack_sparse_mel_f32(mel_fb_t)
+        log_floor = float(struct.unpack("f", struct.pack("f", 1e-10))[0])
+        log_scale = float(struct.unpack("f", struct.pack("f", 0.4342944819032518))[0])
+        r400_fn = _WHISPER_RFFT400_MEL_PAD_FN
+        if r400_fn is None:
+            r400_fn = get_whisper_rfft400_mel_pad_f32()
+            _WHISPER_RFFT400_MEL_PAD_FN = r400_fn
+        r400_fn(
+            work_16k,
+            window_400,
+            tw1_re,
+            tw1_im,
+            tw2_re,
+            tw2_im,
+            unpack_cos,
+            unpack_sin,
+            mel_w,
+            mel_b_lo,
+            mel_b_cnt,
+            mel_w_off,
+            hop,
+            log_floor,
+            log_scale,
+            valid_frames,
+            out_mel,
+        )
+        return out_mel, valid_frames
+
+    # General n_fft / tiny-clip fallback: reuse Nytro's verified reflect-pad + periodic Hann + STFT power kernel
     power = stft_power_f32(work_16k, n_fft=nf, hop_length=hop, window=None, center=True)
     if power.shape[0] == 0:
         out_mel.fill(0.0)
@@ -7378,6 +8004,9 @@ __all__ = [
     "get_kaldi_fbank_f32",
     "get_lfr_cmvn_f32",
     "get_kaldi_fbank_lfr_cmvn_f32",
+    "get_planar_interleave_pcm16_le_u8",
+    "planar_interleave_pcm16_bytes",
+    "get_whisper_rfft400_mel_pad_f32",
     "pcm_clamp_f32",
     "preemphasis_f32",
     "rms_energy_f32",
