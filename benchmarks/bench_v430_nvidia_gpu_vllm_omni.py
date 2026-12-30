@@ -95,6 +95,21 @@ def _bench_cuda(fn: Callable[[], Any], warmup: int = 10, iters: int = 40) -> Tup
     return round(p50, 2), round(p95, 2), int(peak_delta)
 
 
+def _bench_cuda_batched_gpu(fn: Callable[[], Any], warmup: int = 10, iters: int = 50) -> float:
+    """Back-to-back queued stream timing (matches triton.testing.do_bench steady-state GPU time)."""
+    for _ in range(warmup):
+        fn()
+    torch.cuda.synchronize()
+    s = torch.cuda.Event(enable_timing=True)
+    e = torch.cuda.Event(enable_timing=True)
+    s.record()
+    for _ in range(iters):
+        fn()
+    e.record()
+    torch.cuda.synchronize()
+    return round((s.elapsed_time(e) * 1000.0) / float(iters), 2)
+
+
 # ---- Exact vllm-omni @ 62d7e9d Eager Reference Functions ----
 
 def _vllm_omni_device_reduction_eager(video: torch.Tensor) -> torch.Tensor:
@@ -221,35 +236,51 @@ def main() -> None:
             warmup=5,
             iters=25,
         )
+        n_gpu_us = _bench_cuda_batched_gpu(
+            lambda: gpu_ops.video_bcthw_to_bthwc_u8(vid, do_denormalize=True, out=out_u8, backend="cuda"),
+            warmup=5,
+            iters=30,
+        )
         n_alloc_p50, _, n_alloc_vram = _bench_cuda(
             lambda: gpu_ops.video_bcthw_to_bthwc_u8(vid, do_denormalize=True, backend="cuda"),
             warmup=3,
             iters=15,
         )
         c_p50 = None
+        c_gpu_us = None
+        c_cold_ms = None
         if not args.skip_compile:
             cfn = _try_compile(_vllm_omni_device_reduction_eager)
             if cfn is not None:
+                t0 = time.perf_counter()
+                _ = cfn(vid)
+                torch.cuda.synchronize()
+                c_cold_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 c_p50, _, _ = _bench_cuda(lambda: cfn(vid), warmup=5, iters=15)
-        bw = (bytes_rw / 1e9) / (n_p50 / 1e6)
+                c_gpu_us = _bench_cuda_batched_gpu(lambda: cfn(vid), warmup=5, iters=30)
+        bw = (bytes_rw / 1e9) / (n_gpu_us / 1e6)
         entry = {
             "shape": list(shape),
             "eager_p50_us": e_p50,
             "eager_peak_vram_mb": round(e_vram / (1024 * 1024), 1),
             "compile_p50_us": c_p50,
+            "compile_gpu_us": c_gpu_us,
+            "compile_cold_ms": c_cold_ms,
             "nytro_out_p50_us": n_p50,
             "nytro_out_p95_us": n_p95,
+            "nytro_gpu_us": n_gpu_us,
             "nytro_out_peak_vram_mb": round(n_vram / (1024 * 1024), 2),
             "nytro_alloc_p50_us": n_alloc_p50,
             "nytro_alloc_peak_vram_mb": round(n_alloc_vram / (1024 * 1024), 1),
-            "speedup_vs_eager": round(e_p50 / n_p50, 2),
+            "speedup_vs_eager": round(e_p50 / n_gpu_us, 2),
             "speedup_vs_compile": round(c_p50 / n_p50, 2) if c_p50 else None,
+            "speedup_vs_compile_gpu": round(c_gpu_us / n_gpu_us, 2) if c_gpu_us else None,
             "eff_bw_gb_s": round(bw, 1),
             "pct_peak_bw": round(100.0 * bw / peak_bw, 1) if peak_bw > 0 else None,
             "max_u8_diff": max_diff,
         }
         results["benchmarks"][f"video_bcthw_to_bthwc_u8_{label}"] = entry
-        print(f"  [video {label}] eager={e_p50:.0f}us ({entry['eager_peak_vram_mb']}MB) | compile={c_p50}us | nytro={n_p50:.0f}us ({entry['nytro_out_peak_vram_mb']}MB, {bw:.1f} GB/s, {entry['speedup_vs_eager']}x vs eager, diff={max_diff})")
+        print(f"  [video {label}] eager={e_p50:.0f}us ({entry['eager_peak_vram_mb']}MB) | compile_gpu={c_gpu_us}us (cold={c_cold_ms}ms) | nytro_gpu={n_gpu_us:.0f}us ({entry['speedup_vs_compile_gpu']}x vs compile, {bw:.1f} GB/s, diff={max_diff})")
         del vid, out_u8, ref, got
         torch.cuda.empty_cache()
 
@@ -268,29 +299,41 @@ def main() -> None:
         bytes_rw = x.numel() * x.element_size() * 2
         e_p50, _, e_vram = _bench_cuda(lambda: _vllm_omni_snake_eager(x, alpha) if dtype == torch.float32 else _vllm_omni_snake_eager(x.float(), alpha).to(dtype), warmup=5, iters=30)
         n_p50, n_p95, n_vram = _bench_cuda(lambda: gpu_ops.snake1d(x, alpha, out=out_s, backend="cuda"), warmup=10, iters=40)
+        n_gpu_us = _bench_cuda_batched_gpu(lambda: gpu_ops.snake1d(x, alpha, out=out_s, backend="cuda"), warmup=10, iters=50)
         c_p50 = None
+        c_gpu_us = None
+        c_cold_ms = None
         if not args.skip_compile:
             cfn = _try_compile(_vllm_omni_snake_eager)
             if cfn is not None and dtype == torch.float32:
+                t0 = time.perf_counter()
+                _ = cfn(x, alpha)
+                torch.cuda.synchronize()
+                c_cold_ms = round((time.perf_counter() - t0) * 1000.0, 1)
                 c_p50, _, _ = _bench_cuda(lambda: cfn(x, alpha), warmup=10, iters=30)
-        bw = (bytes_rw / 1e9) / (n_p50 / 1e6)
+                c_gpu_us = _bench_cuda_batched_gpu(lambda: cfn(x, alpha), warmup=10, iters=50)
+        bw = (bytes_rw / 1e9) / (n_gpu_us / 1e6)
         entry = {
             "shape": list(shape),
             "dtype": str(dtype),
             "eager_p50_us": e_p50,
             "eager_peak_vram_mb": round(e_vram / (1024 * 1024), 1),
             "compile_p50_us": c_p50,
+            "compile_gpu_us": c_gpu_us,
+            "compile_cold_ms": c_cold_ms,
             "nytro_out_p50_us": n_p50,
             "nytro_out_p95_us": n_p95,
+            "nytro_gpu_us": n_gpu_us,
             "nytro_out_peak_vram_mb": round(n_vram / (1024 * 1024), 2),
-            "speedup_vs_eager": round(e_p50 / n_p50, 2),
+            "speedup_vs_eager": round(e_p50 / n_gpu_us, 2),
             "speedup_vs_compile": round(c_p50 / n_p50, 2) if c_p50 else None,
+            "speedup_vs_compile_gpu": round(c_gpu_us / n_gpu_us, 2) if c_gpu_us else None,
             "eff_bw_gb_s": round(bw, 1),
             "pct_peak_bw": round(100.0 * bw / peak_bw, 1) if peak_bw > 0 else None,
             "max_err": max_err,
         }
         results["benchmarks"][f"snake1d_{label}"] = entry
-        print(f"  [snake1d {label}] eager={e_p50:.1f}us ({entry['eager_peak_vram_mb']}MB) | compile={c_p50}us | nytro={n_p50:.1f}us ({bw:.1f} GB/s, {entry['speedup_vs_eager']}x vs eager, err={max_err:.2e})")
+        print(f"  [snake1d {label}] eager={e_p50:.1f}us ({entry['eager_peak_vram_mb']}MB) | compile_gpu={c_gpu_us}us (cold={c_cold_ms}ms) | nytro_gpu={n_gpu_us:.1f}us ({entry['speedup_vs_compile_gpu']}x vs compile, {bw:.1f} GB/s, err={max_err:.2e})")
         del x, out_s, ref, got
         torch.cuda.empty_cache()
 
@@ -369,26 +412,42 @@ def main() -> None:
         warmup=10,
         iters=40,
     )
+    n_gpu_us = _bench_cuda_batched_gpu(
+        lambda: nreduce.rel_l1_stats_bf16(cur_bf16, prev_bf16, backend="cuda", out_stats=st_buf, return_tensors=True),
+        warmup=10,
+        iters=60,
+    )
     c_p50 = None
+    c_gpu_us = None
+    c_cold_ms = None
     if not args.skip_compile:
         cfn = _try_compile(lambda a, b: ((a.float() - b.float()).abs().sum(), b.float().abs().sum()))
         if cfn is not None:
+            t0 = time.perf_counter()
+            _ = cfn(cur_bf16, prev_bf16)
+            torch.cuda.synchronize()
+            c_cold_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             c_p50, _, _ = _bench_cuda(lambda: cfn(cur_bf16, prev_bf16), warmup=10, iters=40)
-    bw = (bytes_rw / 1e9) / (n_p50 / 1e6)
+            c_gpu_us = _bench_cuda_batched_gpu(lambda: cfn(cur_bf16, prev_bf16), warmup=10, iters=60)
+    bw = (bytes_rw / 1e9) / (n_gpu_us / 1e6)
     results["benchmarks"]["rel_l1_bf16_12M"] = {
         "numel": int(cur_bf16.numel()),
         "eager_p50_us": e_p50,
         "compile_p50_us": c_p50,
+        "compile_gpu_us": c_gpu_us,
+        "compile_cold_ms": c_cold_ms,
         "nytro_p50_us": n_p50,
         "nytro_p95_us": n_p95,
-        "speedup_vs_eager": round(e_p50 / n_p50, 2),
+        "nytro_gpu_us": n_gpu_us,
+        "speedup_vs_eager": round(e_p50 / n_gpu_us, 2),
         "speedup_vs_compile": round(c_p50 / n_p50, 2) if c_p50 else None,
+        "speedup_vs_compile_gpu": round(c_gpu_us / n_gpu_us, 2) if c_gpu_us else None,
         "eff_bw_gb_s": round(bw, 1),
         "pct_peak_bw": round(100.0 * bw / peak_bw, 1) if peak_bw > 0 else None,
         "bitwise_deterministic_10x": det_exact,
         "rel_err": rel_err,
     }
-    print(f"  [rel_l1 bf16 12.6M] eager={e_p50:.1f}us | compile={c_p50}us | nytro={n_p50:.1f}us ({bw:.1f} GB/s, det={det_exact}, rel_err={rel_err:.2e})")
+    print(f"  [rel_l1 bf16 12.6M] eager={e_p50:.1f}us | compile_gpu={c_gpu_us}us (cold={c_cold_ms}ms) | nytro_gpu={n_gpu_us:.1f}us ({results['benchmarks']['rel_l1_bf16_12M']['speedup_vs_compile_gpu']}x vs compile, {bw:.1f} GB/s, det={det_exact}, rel_err={rel_err:.2e})")
 
     # 5. Compliance Gates: CUDAGraph + torch.compile(fullgraph=True) + non-default stream + stack size
     k_snk = gpu_ops.get_snake1d_f32("cuda")

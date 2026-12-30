@@ -31,6 +31,12 @@ try:
 except ImportError:
     np = None  # type: ignore[assignment]
 
+try:
+    import torch as _torch  # type: ignore
+except ImportError:
+    _torch = None  # type: ignore[assignment]
+
+import nytro as _nytro
 from nytro import (
     MutSlice,
     MutSlice2D,
@@ -93,14 +99,17 @@ def _is_torch_tensor(x: Any) -> bool:
     return hasattr(x, "__dlpack__") and hasattr(x, "is_cuda") and hasattr(x, "dtype") and hasattr(x, "shape")
 
 
+_GET_RAW_CUDA_STREAM = getattr(getattr(_torch, "_C", None), "_cuda_getCurrentRawStream", None)
+
+
 def _sync_if_cuda(fn: Any, *tensors: Any) -> None:
     for t in tensors:
         if getattr(t, "is_cuda", False):
-            import nytro
-            import torch  # type: ignore
-
-            stream = torch.cuda.current_stream(t.device)
-            nytro.cuda_set_stream(fn, int(stream.cuda_stream))
+            if _GET_RAW_CUDA_STREAM is not None:
+                idx = t.device.index
+                _nytro.cuda_set_stream(fn, int(_GET_RAW_CUDA_STREAM(0 if idx is None else idx)))
+            elif _torch is not None:
+                _nytro.cuda_set_stream(fn, int(_torch.cuda.current_stream(t.device).cuda_stream))
             return
 
 
@@ -584,11 +593,30 @@ def rel_l1_stats_bf16(
     """Native `bf16` relative-L1 reduction with `f32` accumulation (zero `f32` cast copy)."""
     if not _is_torch_tensor(cur):
         raise TypeError("rel_l1_stats_bf16 expects a torch.bfloat16 tensor (CPU or CUDA)")
-    import torch  # type: ignore
+    torch = _torch
+    if torch is None:
+        import torch  # type: ignore
 
-    ca = cur.detach().to(torch.bfloat16).contiguous().reshape(-1)
-    pa = prev.detach().to(device=ca.device, dtype=torch.bfloat16).contiguous().reshape(-1)
-    if int(ca.numel()) == 0 or int(ca.numel()) != int(pa.numel()):
+    ca = (
+        cur
+        if (not cur.requires_grad and cur.dtype == torch.bfloat16 and cur.is_contiguous())
+        else cur.detach().to(torch.bfloat16).contiguous()
+    )
+    pa = (
+        prev
+        if (
+            not prev.requires_grad
+            and prev.dtype == torch.bfloat16
+            and prev.device == ca.device
+            and prev.is_contiguous()
+        )
+        else prev.detach().to(device=ca.device, dtype=torch.bfloat16).contiguous()
+    )
+    if ca.ndim != 1:
+        ca = ca.view(-1)
+    if pa.ndim != 1:
+        pa = pa.view(-1)
+    if ca.numel() == 0 or ca.numel() != pa.numel():
         raise ValueError(f"rel_l1_stats_bf16 requires non-empty equal-length inputs, got {int(ca.numel())} and {int(pa.numel())}")
     fn = get_rel_l1_reduce_bf16(_normalize_backend(backend, is_cuda=bool(ca.is_cuda)))
     stats = torch.empty(2, dtype=torch.float32, device=ca.device) if out_stats is None else out_stats

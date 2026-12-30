@@ -32,6 +32,12 @@ try:
 except ImportError:
     np = None  # type: ignore[assignment]
 
+try:
+    import torch as _torch  # type: ignore
+except ImportError:
+    _torch = None  # type: ignore[assignment]
+
+import nytro as _nytro
 from nytro import (
     MutSlice,
     MutSlice2D,
@@ -98,14 +104,17 @@ def _is_torch_tensor(x: Any) -> bool:
     return hasattr(x, "__dlpack__") and hasattr(x, "is_cuda") and hasattr(x, "dtype") and hasattr(x, "shape")
 
 
+_GET_RAW_CUDA_STREAM = getattr(getattr(_torch, "_C", None), "_cuda_getCurrentRawStream", None)
+
+
 def _sync_if_cuda(fn: Any, *tensors: Any) -> None:
     for t in tensors:
         if getattr(t, "is_cuda", False):
-            import nytro
-            import torch  # type: ignore
-
-            stream = torch.cuda.current_stream(t.device)
-            nytro.cuda_set_stream(fn, int(stream.cuda_stream))
+            if _GET_RAW_CUDA_STREAM is not None:
+                idx = t.device.index
+                _nytro.cuda_set_stream(fn, int(_GET_RAW_CUDA_STREAM(0 if idx is None else idx)))
+            elif _torch is not None:
+                _nytro.cuda_set_stream(fn, int(_torch.cuda.current_stream(t.device).cuda_stream))
             return
 
 
@@ -702,13 +711,15 @@ def video_bcthw_to_bthwc_u8(
     scale = 255.0 / (hi - lo)
 
     if _is_torch_tensor(video):
-        import torch  # type: ignore
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore
 
         if video.ndim != 5:
             raise ValueError(f"video_bcthw_to_bthwc_u8 expects 5D BCTHW tensor, got shape {tuple(video.shape)}")
-        b_dim, c_dim, f_dim, h_dim, w_dim = (int(d) for d in video.shape)
+        b_dim, c_dim, f_dim, h_dim, w_dim = video.shape
         s_dim = f_dim * h_dim * w_dim
-        src = video.detach().contiguous()
+        src = video if (not video.requires_grad and video.is_contiguous()) else video.detach().contiguous()
         be = _normalize_backend(backend, is_cuda=bool(src.is_cuda))
         if src.dtype == torch.bfloat16:
             fn = get_video_bcthw_bf16_to_bthwc_u8(be)
@@ -722,13 +733,13 @@ def video_bcthw_to_bthwc_u8(
         if out is None:
             dst = torch.empty((b_dim, f_dim, h_dim, w_dim, c_dim), dtype=torch.uint8, device=src.device)
         else:
-            if tuple(out.shape) != (b_dim, f_dim, h_dim, w_dim, c_dim) or out.dtype != torch.uint8 or not out.is_contiguous():
+            if out.shape != (b_dim, f_dim, h_dim, w_dim, c_dim) or out.dtype != torch.uint8 or not out.is_contiguous():
                 raise ValueError(
                     f"out must be contiguous uint8 of shape {(b_dim, f_dim, h_dim, w_dim, c_dim)}"
                 )
             dst = out
         _sync_if_cuda(fn, src, dst)
-        fn(src.reshape(b_dim, c_dim, s_dim), float(lo), float(scale), dst.reshape(b_dim * s_dim, c_dim))
+        fn(src.view(b_dim, c_dim, s_dim), float(lo), float(scale), dst.view(b_dim * s_dim, c_dim))
         return dst
 
     if np is None:
@@ -762,14 +773,26 @@ def snake1d(
 ) -> Any:
     """Single-pass verified `Snake1d`: `x + (1 / (alpha + eps)) * sin(alpha * x)^2` on `[B, C, T]`."""
     if _is_torch_tensor(x):
-        import torch  # type: ignore
+        torch = _torch
+        if torch is None:
+            import torch  # type: ignore
 
         if x.ndim != 3:
             raise ValueError(f"snake1d expects 3D [B, C, T] tensor, got shape {tuple(x.shape)}")
-        b_dim, c_dim, t_dim = (int(d) for d in x.shape)
-        xc = x.detach().contiguous()
-        ac = alpha.detach().to(device=xc.device, dtype=torch.float32).reshape(-1).contiguous()
-        if int(ac.numel()) != c_dim:
+        b_dim, c_dim, t_dim = x.shape
+        xc = x if (not x.requires_grad and x.is_contiguous()) else x.detach().contiguous()
+        ac = (
+            alpha
+            if (
+                not alpha.requires_grad
+                and alpha.dtype == torch.float32
+                and alpha.ndim == 1
+                and alpha.is_contiguous()
+                and alpha.device == xc.device
+            )
+            else alpha.detach().to(device=xc.device, dtype=torch.float32).reshape(-1).contiguous()
+        )
+        if ac.numel() != c_dim:
             raise ValueError(f"snake1d alpha must have {c_dim} elements, got {int(ac.numel())}")
         be = _normalize_backend(backend, is_cuda=bool(xc.is_cuda))
         if xc.dtype == torch.bfloat16:
@@ -780,7 +803,7 @@ def snake1d(
             fn = get_snake1d_f32(be)
         dst = torch.empty_like(xc) if out is None else out
         _sync_if_cuda(fn, xc, ac, dst)
-        fn(xc.reshape(-1), ac, t_dim, float(eps), dst.reshape(-1))
+        fn(xc.view(-1), ac, t_dim, float(eps), dst.view(-1))
         return dst
 
     if np is None:
