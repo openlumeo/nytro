@@ -1686,7 +1686,7 @@ pub fn compile_native_library_with_options(
     let manifest_json = format!(
         "{{\n\
          \x20 \"schema\": \"nytro.native_lib.v1\",\n\
-         \x20 \"version\": \"4.2.0\",\n\
+         \x20 \"version\": \"4.3.0\",\n\
          \x20 \"module\": \"{module_name}\",\n\
          \x20 \"backend\": \"{}\",\n\
          \x20 \"toolchain\": \"{toolchain}\",\n\

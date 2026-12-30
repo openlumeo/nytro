@@ -3,7 +3,7 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `nytro` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v4.2.0` (Dual-Licensed `Apache-2.0 OR MIT` + Prebuilt AOT Stdlib Wheels + Full vLLM-Omni Host & Multimodal Wave 0/1 Runtime: Mixed-Radix Whisper `rfft400`, 65,536/65,536 Exact G.711 `audioop`/A-law, `[0,1]`+`rint` Planar GBR, Zero-Numba `ngram_lookup`, MRv2 `kv_slot_gather_i64`, Serving FP8/INT8/KV/SpecDecode, Cross-Platform `load_verified_bundle`, plus `v4.1.0` Zero-SDK Tensor Core FP8/BF16/FA2) |
+| **Current Version** | `v4.3.0` (Dual-Licensed `Apache-2.0 OR MIT` + Prebuilt AOT CPU & Zero-SDK CUDA PTX 8.0 Wheels + 128-Bit PTX vLLM-Omni Wave 2 GPU Ops + Toolchain-Fingerprinted Binary CAS + `nytro audit`/`affected`/`install`/`ledger` + Verified Loop Optimizer + Unicode Early-Exit Guards) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`) |
 | **Target Platforms** | macOS (`arm64` Apple Silicon), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Windows (`win_amd64` deferred pending live CI validation), Python `3.9`–`3.13+` (CPython Stable ABI `abi3` + Free-Threaded `3.13t` `Py_MOD_GIL_NOT_USED`) |
 | **Package Footprint** | `~2.3 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `~550 KiB` PEP 625 sdist |

@@ -1,6 +1,6 @@
 {
   "name": "nytro",
-  "version": "4.2.0",
+  "version": "4.3.0",
   "description": "Formally verified zero-nvcc Python-to-C11/Metal/PTX 8.0 compiler, repo hotspot auditor, incremental verifier, and MCP server.",
   "mcpServers": {
     "nytro": {

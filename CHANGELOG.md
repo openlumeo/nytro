@@ -1,5 +1,19 @@
 # Changelog
 
+## `v4.3.0` (2026-12-30)
+- **CUDA Production Hardening & 128-Bit PTX 8.0 vLLM-Omni Wave 2 GPU Ops (PR #46, `nytro.stdlib.gpu_ops`, `nytro.stdlib.reduce`, `benchmarks/test_v98_gpu_production_hardening.py`):**
+  - Added 128-bit vectorized PTX 8.0 kernels (`ld.global.v4.f32`, `st.global.cs.v2.u32`, SM-aligned persistent grids, 2D/3D zero-div grids) for `reduce.rel_l1_reduce_{f32,bf16,f16}`, `reduce.cosine_l2_reduce_f32`, `reduce.mean_var_reduce_f32`, `gpu_ops.video_bcthw_{f32,bf16,f16}_to_bthwc_u8` (`cvt.rni.u32.f32`), `gpu_ops.snake1d_{f32,bf16}` / `snake_beta1d_{f32,bf16}`, and the 3-kernel `seedvr2` wavelet color-fix suite (`srgb_to_lab`, `atrous_lowpass_121`, `lab_to_srgb_u8_hwc`).
+  - Added multi-GPU context tracking, stream-aware `_cuda_getCurrentRawStream` dispatch, `CUDAGraph` capture & `torch.compile(fullgraph=True)` parity, Rust tamper-rejection tests, and Linux `--prebuild-stdlib` CUDA PTX wheel bundling with zero-`gcc`/zero-`nvcc` smoke verification.
+  - **Live NVIDIA L4 (`sm_89`, `24 GB`, CUDA 13.0, PyTorch 2.14.1, `benchmarks/baselines/nvidia_l4_v430_vllm_omni_receipt.json`):** `video_bcthw` **`20.43×` / `20.29×`** vs eager (`237.6` / `236.9 GB/s`, `0.96×` / `0.94×` vs `torch.compile`, `0`-bit exact), `snake1d` Block 3 `f32` **`1.16×`** vs `torch.compile` (`236.9 GB/s`), `snake1d` Block 3 `bf16` **`1.00×`** vs `torch.compile` (`238.1 GB/s`), `seedvr2` 1080p **`15.28×`** (`13.13 ms -> 0.859 ms`/f), `rel_l1_bf16` **`1.00×`** vs `torch.compile` (`253.1 GB/s`, 10× bitwise deterministic), `CUDAGraph=True`, `fullgraph=True`, `CU_LIMIT_STACK_SIZE delta = 0 B`.
+- **Toolchain-Fingerprinted CAS, Repo Graph Audit, Incremental Affected, Agent Install & Bitemporal Ledger (PR #47, `crates/nytro-cli/src/cas.rs`, `python/nytro/{repo_graph,affected,agent_install,ledger}.py`, `benchmarks/test_v99_graph_audit_cas_ledger.py`):**
+  - **Toolchain CAS (`nytro.binary_cas.v3`):** Process-memoized `toolchain_fingerprint()` hashing `cc --version`, `z3 --version`, and `/proc/driver/nvidia/version` into CAS keys, with `NYTRO_MAX_CAS_BYTES` (256 MiB default) cap.
+  - **`nytro audit <repo>` & `nytro install`:** Pure-AST zero-TCB typed dependency graph, god-node fan-in ranking, and 7 hotspot detectors mapped to `nytro.stdlib.catalog()`; single canonical agent rule template generating `.claude-plugin/`, `.codex-plugin/`, `gemini-extension.json`, Cursor, Antigravity, Copilot, `AGENTS.md`, and `GEMINI.md` with cross-platform lockfiles and atomic writes.
+  - **`nytro affected <paths|--git-diff>`:** Fail-closed reverse blast-radius BFS to downstream `@verified` kernels.
+  - **`nytro ledger`:** Append-only bitemporal `nytro.bitemporal_ledger.v1` JSONL proof/benchmark ledger (`valid_time` + `tx_time`, `NYTRO_NOW`, tombstones, line-churn suppression, `PROVED > AUDITED > UNCHECKED` ladder, `as-of`, `regressions`).
+- **Opt-In Verified Loop Optimizer & Unicode Early-Exit Guards (PR #44, PR #45):**
+  - Added opt-in `nytro optimize {scan,build,inspect}` (`python/nytro/optimizer/`) with Z3-proved scalar C11 kernels, independent `nytro-check --require-external` proof replay on load, snapshot reuse, weighted prefix resume, constant-time `hmac.compare_digest` verification, bounded reads, and GC TOCTOU hardening.
+  - Added opt-in host-Python `nytro.stdlib.text.{has_supplementary,has_supplementary_or}` and conservative AST guard compiler `nytro.text_guards.compile_guards` with iterative AST walk, line-overlap guard, and `NYTRO_MAX_TEXT_GUARD_BYTES` cap.
+
 ## `v4.2.0` (2026-12-30)
 - **Dual-Licensed `Apache-2.0 OR MIT` Core + Prebuilt AOT Stdlib Release Wheels (PR #38, `.github/workflows/release.yml`, `scripts/build_wheel.py`):**
   - Upgraded the entire Nytro core workspace, Python package, satellite wheels, VS Code extension, Homebrew formula, and CycloneDX SBOM to **`Apache-2.0 OR MIT`** dual licensing for drop-in compatibility with Apache-2.0 AI serving frameworks (`vllm`, `vllm-omni`, `sglang`).
