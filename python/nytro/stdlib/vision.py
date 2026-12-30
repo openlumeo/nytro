@@ -4811,33 +4811,31 @@ def get_box_iou_matrix_f32() -> Any:
                 area_a = aw * ah
             for j in range(0, nb):
                 bx1: f32 = boxes_b[j, 0]
+                by1: f32 = boxes_b[j, 1]
                 bx2: f32 = boxes_b[j, 2]
+                by2: f32 = boxes_b[j, 3]
                 ix1: f32 = ax1
                 if bx1 > ix1:
                     ix1 = bx1
+                iy1: f32 = ay1
+                if by1 > iy1:
+                    iy1 = by1
                 ix2: f32 = ax2
                 if bx2 < ix2:
                     ix2 = bx2
+                iy2: f32 = ay2
+                if by2 < iy2:
+                    iy2 = by2
                 iw: f32 = ix2 - ix1
-                if iw > zero:
-                    by1: f32 = boxes_b[j, 1]
-                    by2: f32 = boxes_b[j, 3]
-                    iy1: f32 = ay1
-                    if by1 > iy1:
-                        iy1 = by1
-                    iy2: f32 = ay2
-                    if by2 < iy2:
-                        iy2 = by2
-                    ih: f32 = iy2 - iy1
-                    if ih > zero:
-                        inter: f32 = iw * ih
-                        union: f32 = area_a + area_b_buf[j] - inter
-                        if union > 0.0:
-                            out_iou[i, j] = inter / union
-                        else:
-                            out_iou[i, j] = zero
-                    else:
-                        out_iou[i, j] = zero
+                if iw < zero:
+                    iw = zero
+                ih: f32 = iy2 - iy1
+                if ih < zero:
+                    ih = zero
+                inter: f32 = iw * ih
+                union: f32 = area_a + area_b_buf[j] - inter
+                if union > 0.0:
+                    out_iou[i, j] = inter / union
                 else:
                     out_iou[i, j] = zero
         return na

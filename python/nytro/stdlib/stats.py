@@ -2943,21 +2943,20 @@ def get_hamming_distance_matrix_u8() -> Any:
                 if i == j:
                     out_dist[i, j] = i32(0)
                 else:
-                    diff: i64 = 0
+                    d0: i64 = 0
+                    d1: i64 = 0
+                    d2: i64 = 0
+                    d3: i64 = 0
                     k: i64 = 0
                     while k + 4 <= d:
-                        if rows_u8[i, k] != rows_u8[j, k]:
-                            diff += 1
-                        if rows_u8[i, k + 1] != rows_u8[j, k + 1]:
-                            diff += 1
-                        if rows_u8[i, k + 2] != rows_u8[j, k + 2]:
-                            diff += 1
-                        if rows_u8[i, k + 3] != rows_u8[j, k + 3]:
-                            diff += 1
+                        d0 += (i64(rows_u8[i, k] ^ rows_u8[j, k]) + 255) >> 8
+                        d1 += (i64(rows_u8[i, k + 1] ^ rows_u8[j, k + 1]) + 255) >> 8
+                        d2 += (i64(rows_u8[i, k + 2] ^ rows_u8[j, k + 2]) + 255) >> 8
+                        d3 += (i64(rows_u8[i, k + 3] ^ rows_u8[j, k + 3]) + 255) >> 8
                         k += 4
+                    diff: i64 = d0 + d1 + d2 + d3
                     while k < d:
-                        if rows_u8[i, k] != rows_u8[j, k]:
-                            diff += 1
+                        diff += (i64(rows_u8[i, k] ^ rows_u8[j, k]) + 255) >> 8
                         k += 1
                     out_dist[i, j] = i32(diff)
         return n

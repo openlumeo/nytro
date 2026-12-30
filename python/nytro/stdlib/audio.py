@@ -51,6 +51,7 @@ from array import array
 from functools import lru_cache
 import math
 import struct
+import threading
 from typing import Any, Optional, Tuple as PyTuple
 
 try:
@@ -8450,6 +8451,9 @@ def get_pcm16_rms_peak_u8() -> Any:
     return stdlib_pcm16_rms_peak_u8
 
 
+_RMS_TLS = threading.local()
+
+
 def pcm16_rms_dbfs_u8(pcm_bytes: Any) -> Tuple[float, float, float]:
     """Single-pass verified PCM16 `(rms, peak, dbfs)` directly from raw little-endian bytes."""
     nb = len(pcm_bytes)
@@ -8462,16 +8466,24 @@ def pcm16_rms_dbfs_u8(pcm_bytes: Any) -> Tuple[float, float, float]:
     n_chunks = 8 if nb >= 16384 else 1
     chunk_bytes = ((nb // n_chunks) // 2) * 2
     used = n_chunks * chunk_bytes
-    out_sq = array("d", [0.0] * n_chunks)
-    out_pk = array("q", [0] * n_chunks)
+    ws = getattr(_RMS_TLS, "ws", None)
+    if ws is None:
+        ws = (
+            array("d", [0.0]),
+            array("q", [0]),
+            array("d", [0.0] * 8),
+            array("q", [0] * 8),
+        )
+        _RMS_TLS.ws = ws
+    out_sq, out_pk = (ws[0], ws[1]) if n_chunks == 1 else (ws[2], ws[3])
     fn = get_pcm16_rms_peak_u8()
     n_samp = int(fn(np.frombuffer(pcm_bytes, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes), out_sq, out_pk))
-    tot_sq = sum(out_sq)
-    pk = max(out_pk)
+    tot_sq = out_sq[0] if n_chunks == 1 else sum(out_sq)
+    pk = out_pk[0] if n_chunks == 1 else max(out_pk)
     if used < nb:
         rem = nb - used
-        t_sq = array("d", [0.0])
-        t_pk = array("q", [0])
+        t_sq = ws[0]
+        t_pk = ws[1]
         n_samp += int(fn(np.frombuffer(pcm_bytes, dtype=np.uint8, count=rem, offset=used).reshape(1, rem), t_sq, t_pk))
         tot_sq += t_sq[0]
         if t_pk[0] > pk:
