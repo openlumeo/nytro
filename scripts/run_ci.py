@@ -111,6 +111,14 @@ def main() -> None:
         results.append(("Core 6 example modules (C11)", build_core_examples(py_inc)))
 
     suites = [
+        ("Optimizer CLI", "benchmarks/optimizer_cli_cases.py"),
+        ("Optimizer snapshot projection", "benchmarks/optimizer_projection_cases.py"),
+        ("Optimizer weighted resume", "benchmarks/optimizer_resume_cases.py"),
+        ("Optimizer held-out native cases", "benchmarks/optimizer_holdout_cases.py"),
+        ("Optimizer rewrite audit", "benchmarks/optimizer_audit_cases.py"),
+        ("Optimizer fallback parity", "benchmarks/optimizer_fallback_cases.py"),
+        ("Automatic loop optimizer", "benchmarks/test_auto_loops.py"),
+        ("Automatic loop scanner", "benchmarks/optimizer_scanner_cases.py"),
         ("2/41 Foundational TCB & Completeness (32 attacks)", "benchmarks/test_tcb_completeness.py"),
         ("3/41 Live Developer Experience (`import nytro`)", "examples/live_user_demo.py"),
         ("4/41 Agent Loop (`nytro-mcp` + PEP 740)", "benchmarks/test_agent_loop.py"),

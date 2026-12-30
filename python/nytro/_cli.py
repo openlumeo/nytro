@@ -14,6 +14,10 @@ def _exec_bin(name: str) -> None:
 
 
 def main_cli() -> None:
+    if sys.argv[1:2] == ["optimize"]:
+        from nytro.optimizer import main
+
+        raise SystemExit(main(sys.argv[2:]))
     if len(sys.argv) >= 2 and sys.argv[1] == "doctor":
         from nytro.doctor import main as doctor_main
 

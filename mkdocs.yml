@@ -16,6 +16,7 @@ theme:
 nav:
   - Overview: index.md
   - Quickstart: quickstart.md
+  - Automatic loops (preview): automatic_loops.md
   - 5-Persona Cookbooks:
       - Quant & FinTech: cookbook_quant.md
       - ML, PyTorch & LLMs: cookbook_ml.md
