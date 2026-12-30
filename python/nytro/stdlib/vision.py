@@ -2753,6 +2753,410 @@ def get_exif_lanczos_multicrop_norm_f32() -> Any:
     return stdlib_exif_lanczos_multicrop_norm_f32
 
 
+_LANCZOS3_LUT_F32: Any = None
+
+
+def _get_lanczos3_lut_f32() -> Any:
+    """Cached 3073-entry Lanczos-3 lookup table on [0.0, 3.0] (1024 samples/unit)."""
+    global _LANCZOS3_LUT_F32
+    if _LANCZOS3_LUT_F32 is not None:
+        return _LANCZOS3_LUT_F32
+    lut = np.empty(3073, dtype=np.float32)
+    lut[0] = 1.0
+    xs = np.arange(1, 3072, dtype=np.float64) / 1024.0
+    px = math.pi * xs
+    px3 = px / 3.0
+    lut[1:3072] = ((np.sin(px) / px) * (np.sin(px3) / px3)).astype(np.float32)
+    lut[3072] = 0.0
+    _LANCZOS3_LUT_F32 = lut
+    return lut
+
+
+@lru_cache(maxsize=1)
+def get_exif_lanczos_p1_strips_f32() -> Any:
+    """Row-parallel Pass 1 for a single tile (EXIF 1..8, trivially race-free on `row_idx`)."""
+
+    @verified
+    def stdlib_exif_lanczos_p1_strips_f32(
+        src: Slice3D[u8],
+        lut: Slice[f32],
+        tmp: MutSlice2D[f32],
+        outer_lo: i64,
+        outer_span: i64,
+        p1_box0: i64,
+        p1_box1: i64,
+        p1_out: i64,
+        flip_outer: i64,
+        flip_p1: i64,
+    ) -> i64:
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) == 3)
+        requires(dim0(src) <= 16384)
+        requires(dim1(src) <= 16384)
+        requires(len(lut) == 3073)
+        requires(rows(tmp) >= 1)
+        requires(rows(tmp) <= 16384)
+        requires(cols(tmp) >= 3)
+        requires(cols(tmp) <= 12288)
+        requires(outer_lo >= 0)
+        requires(outer_lo <= dim0(src))
+        requires(outer_span >= 1)
+        requires(outer_span <= rows(tmp))
+        requires(p1_box0 >= 0)
+        requires(p1_box1 > p1_box0)
+        requires(p1_box1 <= dim1(src))
+        requires(p1_out >= 1)
+        requires(p1_out <= 4096)
+        requires(p1_out * 3 <= cols(tmp))
+        requires(flip_outer >= 0)
+        requires(flip_outer <= 1)
+        requires(flip_p1 >= 0)
+        requires(flip_p1 <= 1)
+        requires(finite(lut))
+        ensures(result >= 1)
+        raw_h: i64 = dim0(src)
+        raw_w: i64 = dim1(src)
+        p1_crop_len: i64 = p1_box1 - p1_box0
+        p1_scale: f64 = f64(p1_crop_len) / f64(p1_out)
+        fscale: f64 = 1.0
+        if p1_scale > 1.0:
+            fscale = p1_scale
+        inv_fs: f32 = f32(1.0 / fscale)
+        support: f64 = 3.0 * fscale
+        p1_stride: i64 = i64(2.0 * support + 4.0)
+        if p1_stride < 1:
+            p1_stride = 1
+        if p1_stride > p1_crop_len:
+            p1_stride = p1_crop_len
+
+        p1_start: LocalArray[i32, 4096] = local_array(i32, 4096)
+        p1_cnt: LocalArray[i32, 4096] = local_array(i32, 4096)
+        p1_w: LocalArray[f32, 16384] = local_array(f32, 16384)
+
+        for out_i in range(0, p1_out):
+            c1: f64 = f64(p1_box0) + (f64(out_i) + 0.5) * p1_scale - 0.5
+            c1_32: f32 = f32(c1)
+            l1: i64 = i64(c1 - support - 1.0)
+            if l1 < p1_box0:
+                l1 = p1_box0
+            if l1 >= p1_box1:
+                l1 = p1_box1 - 1
+            r1: i64 = i64(c1 + support + 1.0)
+            if r1 < l1:
+                r1 = l1
+            if r1 >= p1_box1:
+                r1 = p1_box1 - 1
+            cnt1: i64 = r1 - l1 + 1
+            if cnt1 > p1_stride:
+                cnt1 = p1_stride
+                r1 = l1 + cnt1 - 1
+            w_base: i64 = out_i * p1_stride
+            w_sum1: f32 = f32(0.0)
+            for k in range(0, cnt1):
+                kk: i64 = l1 + k
+                dx1: f32 = (f32(kk) - c1_32) * inv_fs
+                if dx1 < f32(0.0):
+                    dx1 = f32(0.0) - dx1
+                wt1: f32 = f32(0.0)
+                if dx1 < f32(3.0):
+                    lpos1: f32 = dx1 * f32(1024.0)
+                    li1: i64 = i64(lpos1)
+                    if li1 < 0:
+                        li1 = 0
+                    if li1 > 3071:
+                        li1 = 3071
+                    lfrac1: f32 = lpos1 - f32(li1)
+                    lv1: f32 = lut[li1]
+                    wt1 = lv1 + lfrac1 * (lut[li1 + 1] - lv1)
+                w_sum1 = w_sum1 + wt1
+                dst_k: i64 = k
+                if flip_p1 == 1:
+                    dst_k = cnt1 - 1 - k
+                wi: i64 = w_base + dst_k
+                if wi >= 0 and wi < 16384:
+                    p1_w[wi] = wt1
+            if w_sum1 > f32(1e-12):
+                inv_w1: f32 = f32(1.0) / w_sum1
+                for k in range(0, cnt1):
+                    wi2: i64 = w_base + k
+                    if wi2 >= 0 and wi2 < 16384:
+                        p1_w[wi2] = p1_w[wi2] * inv_w1
+                rx0_val: i64 = l1
+                if flip_p1 == 1:
+                    rx0_val = raw_w - 1 - r1
+                p1_start[out_i] = i32(rx0_val)
+                p1_cnt[out_i] = i32(cnt1)
+            else:
+                frx_val: i64 = l1
+                if flip_p1 == 1:
+                    frx_val = raw_w - 1 - l1
+                if frx_val < 0:
+                    frx_val = 0
+                if frx_val >= raw_w:
+                    frx_val = raw_w - 1
+                p1_start[out_i] = i32(frx_val)
+                p1_cnt[out_i] = i32(1)
+                if w_base >= 0 and w_base < 16384:
+                    p1_w[w_base] = f32(1.0)
+
+        for row_idx in prange(0, outer_span):
+            outer_k: i64 = outer_lo + row_idx
+            ry: i64 = outer_k
+            if flip_outer == 1:
+                ry = raw_h - 1 - outer_k
+            if ry < 0:
+                ry = 0
+            if ry >= raw_h:
+                ry = raw_h - 1
+            for out_i in range(0, p1_out):
+                rx0: i64 = i64(p1_start[out_i])
+                cnt: i64 = i64(p1_cnt[out_i])
+                w_base_r: i64 = out_i * p1_stride
+                r_acc: f32 = f32(0.0)
+                g_acc: f32 = f32(0.0)
+                b_acc: f32 = f32(0.0)
+                if rx0 >= 0 and cnt >= 1 and rx0 + cnt <= raw_w and w_base_r >= 0 and w_base_r + cnt <= 16384:
+                    for k in range(0, cnt):
+                        wi3: i64 = w_base_r + k
+                        rx: i64 = rx0 + k
+                        if wi3 >= 0 and wi3 < 16384 and rx >= 0 and rx < raw_w:
+                            w1: f32 = p1_w[wi3]
+                            r_acc = r_acc + w1 * f32(src[ry, rx, 0])
+                            g_acc = g_acc + w1 * f32(src[ry, rx, 1])
+                            b_acc = b_acc + w1 * f32(src[ry, rx, 2])
+                out_base: i64 = out_i * 3
+                if out_base >= 0 and out_base + 2 < cols(tmp):
+                    tmp[row_idx, out_base] = r_acc
+                    tmp[row_idx, out_base + 1] = g_acc
+                    tmp[row_idx, out_base + 2] = b_acc
+        return outer_span
+
+    return stdlib_exif_lanczos_p1_strips_f32
+
+
+@lru_cache(maxsize=1)
+def get_exif_lanczos_p2_strips_f32() -> Any:
+    """Row-parallel Pass 2 for a single tile (EXIF 1..8, single write to `out_r/g/b[ty, tx]`)."""
+
+    @verified
+    def stdlib_exif_lanczos_p2_strips_f32(
+        tmp: Slice2D[f32],
+        lut: Slice[f32],
+        out_r: MutSlice2D[f32],
+        out_g: MutSlice2D[f32],
+        out_b: MutSlice2D[f32],
+        p2_lo: i64,
+        p2_hi: i64,
+        is_transposed: i64,
+        inv_s0: f32,
+        inv_s1: f32,
+        inv_s2: f32,
+        b0: f32,
+        b1: f32,
+        b2: f32,
+    ) -> i64:
+        requires(rows(tmp) >= 1)
+        requires(rows(tmp) <= 16384)
+        requires(cols(tmp) >= 3)
+        requires(cols(tmp) <= 12288)
+        requires(len(lut) == 3073)
+        requires(rows(out_r) >= 1)
+        requires(rows(out_r) <= 4096)
+        requires(cols(out_r) >= 1)
+        requires(cols(out_r) <= 4096)
+        requires(rows(out_g) == rows(out_r))
+        requires(cols(out_g) == cols(out_r))
+        requires(rows(out_b) == rows(out_r))
+        requires(cols(out_b) == cols(out_r))
+        requires(p2_lo >= 0)
+        requires(p2_hi >= p2_lo)
+        requires(p2_hi <= 16384)
+        requires(p2_hi - p2_lo + 1 <= rows(tmp))
+        requires(is_transposed >= 0)
+        requires(is_transposed <= 1)
+        requires(finite(tmp))
+        requires(finite(lut))
+        requires(finite(inv_s0))
+        requires(finite(inv_s1))
+        requires(finite(inv_s2))
+        requires(finite(b0))
+        requires(finite(b1))
+        requires(finite(b2))
+        ensures(result >= 1)
+        tile_h: i64 = rows(out_r)
+        tile_w: i64 = cols(out_r)
+        tmp_h: i64 = rows(tmp)
+        tmp_w3: i64 = cols(tmp)
+        p2_len: i64 = p2_hi - p2_lo + 1
+        p2_out_dim: i64 = tile_h
+        if is_transposed != 0:
+            p2_out_dim = tile_w
+        scale2: f64 = f64(p2_len) / f64(p2_out_dim)
+        fscale2: f64 = 1.0
+        if scale2 > 1.0:
+            fscale2 = scale2
+        inv_fs2: f32 = f32(1.0 / fscale2)
+        support2: f64 = 3.0 * fscale2
+
+        if is_transposed == 0:
+            for ty in prange(0, tile_h):
+                p2_w_row: LocalArray[f32, 4096] = local_array(f32, 4096)
+                acc_r: LocalArray[f32, 4096] = local_array(f32, 4096)
+                acc_g: LocalArray[f32, 4096] = local_array(f32, 4096)
+                acc_b: LocalArray[f32, 4096] = local_array(f32, 4096)
+                cy: f64 = f64(p2_lo) + (f64(ty) + 0.5) * scale2 - 0.5
+                cy32: f32 = f32(cy)
+                ly: i64 = i64(cy - support2 - 1.0)
+                if ly < p2_lo:
+                    ly = p2_lo
+                if ly > p2_hi:
+                    ly = p2_hi
+                ry_hi: i64 = i64(cy + support2 + 1.0)
+                if ry_hi < ly:
+                    ry_hi = ly
+                if ry_hi > p2_hi:
+                    ry_hi = p2_hi
+                ycnt: i64 = ry_hi - ly + 1
+                if ycnt > 4096:
+                    ycnt = 4096
+                w_sum2: f32 = f32(0.0)
+                for k in range(0, ycnt):
+                    dy: f32 = (f32(ly + k) - cy32) * inv_fs2
+                    if dy < f32(0.0):
+                        dy = f32(0.0) - dy
+                    wy: f32 = f32(0.0)
+                    if dy < f32(3.0):
+                        lpos2: f32 = dy * f32(1024.0)
+                        li2: i64 = i64(lpos2)
+                        if li2 < 0:
+                            li2 = 0
+                        if li2 > 3071:
+                            li2 = 3071
+                        lfrac2: f32 = lpos2 - f32(li2)
+                        lv2: f32 = lut[li2]
+                        wy = lv2 + lfrac2 * (lut[li2 + 1] - lv2)
+                    w_sum2 = w_sum2 + wy
+                    p2_w_row[k] = wy
+                if w_sum2 > f32(1e-12):
+                    inv_w2: f32 = f32(1.0) / w_sum2
+                    for k in range(0, ycnt):
+                        p2_w_row[k] = p2_w_row[k] * inv_w2
+                else:
+                    p2_w_row[0] = f32(1.0)
+                    ycnt = 1
+                for tx in range(0, tile_w):
+                    acc_r[tx] = f32(0.0)
+                    acc_g[tx] = f32(0.0)
+                    acc_b[tx] = f32(0.0)
+                for k in range(0, ycnt):
+                    wy2: f32 = p2_w_row[k]
+                    if wy2 != f32(0.0):
+                        r_idx: i64 = (ly - p2_lo) + k
+                        if r_idx >= 0 and r_idx < tmp_h:
+                            for tx in range(0, tile_w):
+                                tb: i64 = tx * 3
+                                if tb >= 0 and tb + 2 < tmp_w3:
+                                    acc_r[tx] = acc_r[tx] + wy2 * tmp[r_idx, tb]
+                                    acc_g[tx] = acc_g[tx] + wy2 * tmp[r_idx, tb + 1]
+                                    acc_b[tx] = acc_b[tx] + wy2 * tmp[r_idx, tb + 2]
+                for tx in range(0, tile_w):
+                    rf: f32 = acc_r[tx]
+                    gf: f32 = acc_g[tx]
+                    bf: f32 = acc_b[tx]
+                    if rf < f32(0.0):
+                        rf = f32(0.0)
+                    if rf > f32(255.0):
+                        rf = f32(255.0)
+                    if gf < f32(0.0):
+                        gf = f32(0.0)
+                    if gf > f32(255.0):
+                        gf = f32(255.0)
+                    if bf < f32(0.0):
+                        bf = f32(0.0)
+                    if bf > f32(255.0):
+                        bf = f32(255.0)
+                    out_r[ty, tx] = rf * inv_s0 + b0
+                    out_g[ty, tx] = gf * inv_s1 + b1
+                    out_b[ty, tx] = bf * inv_s2 + b2
+        else:
+            # Transposed (EXIF 5..8): parallelize over output row `ty` (contiguous writes to out_r/g/b[ty, tx])
+            for ty in prange(0, tile_h):
+                p2_w_row: LocalArray[f32, 4096] = local_array(f32, 4096)
+                tb: i64 = ty * 3
+                for tx in range(0, tile_w):
+                    cx: f64 = f64(p2_lo) + (f64(tx) + 0.5) * scale2 - 0.5
+                    cx32: f32 = f32(cx)
+                    lx: i64 = i64(cx - support2 - 1.0)
+                    if lx < p2_lo:
+                        lx = p2_lo
+                    if lx > p2_hi:
+                        lx = p2_hi
+                    rx_hi: i64 = i64(cx + support2 + 1.0)
+                    if rx_hi < lx:
+                        rx_hi = lx
+                    if rx_hi > p2_hi:
+                        rx_hi = p2_hi
+                    xcnt: i64 = rx_hi - lx + 1
+                    if xcnt > 4096:
+                        xcnt = 4096
+                    w_sum2: f32 = f32(0.0)
+                    for k in range(0, xcnt):
+                        dx: f32 = (f32(lx + k) - cx32) * inv_fs2
+                        if dx < f32(0.0):
+                            dx = f32(0.0) - dx
+                        wx: f32 = f32(0.0)
+                        if dx < f32(3.0):
+                            lpos2: f32 = dx * f32(1024.0)
+                            li2: i64 = i64(lpos2)
+                            if li2 < 0:
+                                li2 = 0
+                            if li2 > 3071:
+                                li2 = 3071
+                            lfrac2: f32 = lpos2 - f32(li2)
+                            lv2: f32 = lut[li2]
+                            wx = lv2 + lfrac2 * (lut[li2 + 1] - lv2)
+                        w_sum2 = w_sum2 + wx
+                        p2_w_row[k] = wx
+                    rf: f32 = f32(0.0)
+                    gf: f32 = f32(0.0)
+                    bf: f32 = f32(0.0)
+                    if w_sum2 > f32(1e-12):
+                        inv_w2: f32 = f32(1.0) / w_sum2
+                        if tb >= 0 and tb + 2 < tmp_w3:
+                            for k in range(0, xcnt):
+                                c_idx: i64 = (lx - p2_lo) + k
+                                if c_idx >= 0 and c_idx < tmp_h:
+                                    w2: f32 = p2_w_row[k] * inv_w2
+                                    rf = rf + w2 * tmp[c_idx, tb]
+                                    gf = gf + w2 * tmp[c_idx, tb + 1]
+                                    bf = bf + w2 * tmp[c_idx, tb + 2]
+                    else:
+                        c0: i64 = lx - p2_lo
+                        if c0 >= 0 and c0 < tmp_h and tb >= 0 and tb + 2 < tmp_w3:
+                            rf = tmp[c0, tb]
+                            gf = tmp[c0, tb + 1]
+                            bf = tmp[c0, tb + 2]
+                    if rf < f32(0.0):
+                        rf = f32(0.0)
+                    if rf > f32(255.0):
+                        rf = f32(255.0)
+                    if gf < f32(0.0):
+                        gf = f32(0.0)
+                    if gf > f32(255.0):
+                        gf = f32(255.0)
+                    if bf < f32(0.0):
+                        bf = f32(0.0)
+                    if bf > f32(255.0):
+                        bf = f32(255.0)
+                    out_r[ty, tx] = rf * inv_s0 + b0
+                    out_g[ty, tx] = gf * inv_s1 + b1
+                    out_b[ty, tx] = bf * inv_s2 + b2
+        return tile_h
+
+    return stdlib_exif_lanczos_p2_strips_f32
+
+
 def exif_lanczos_multicrop_norm_f32(
     image_hwc: Any,
     crop_boxes: Any,
@@ -2827,6 +3231,53 @@ def exif_lanczos_multicrop_norm_f32(
     else:
         out_4d = _validate_vision_out_f32(out, out_shape_4d, "exif_lanczos_multicrop_norm_f32")
         out_3d = out_4d.reshape(out_shape_3d)
+    # Row-parallel per-tile two-phase path: saturates all cores on large tiles (e.g. tile-0 1024x1024)
+    p1_lens = (bx1 - bx0) if ori <= 4 else (by1 - by0)
+    p1_out_dim = tw if ori <= 4 else th
+    max_p1_stride = int(
+        np.max(
+            np.minimum(
+                p1_lens,
+                np.maximum(1, (2.0 * 3.0 * np.maximum(1.0, p1_lens / float(p1_out_dim)) + 4.0).astype(np.int64)),
+            )
+        )
+    )
+    if max_span >= 64 and p1_out_dim * max_p1_stride <= 16384 and p1_out_dim <= 4096:
+        lut = _get_lanczos3_lut_f32()
+        p1_fn = get_exif_lanczos_p1_strips_f32()
+        p2_fn = get_exif_lanczos_p2_strips_f32()
+        flip_x = 1 if (ori in (2, 3) if ori <= 4 else ori in (6, 7)) else 0
+        flip_y = 1 if (ori in (3, 4) if ori <= 4 else ori in (7, 8)) else 0
+        is_tr = 1 if ori >= 5 else 0
+        tmp_2d = np.empty((max_span, p1_out_dim * 3), dtype=np.float32)
+        for t in range(n_tiles):
+            t_by0, t_bx0, t_by1, t_bx1 = int(by0[t]), int(bx0[t]), int(by1[t]), int(bx1[t])
+            if ori <= 4:
+                o_lo, o_hi = max(0, min(raw_h - 1, t_by0)), max(0, min(raw_h - 1, t_by1 - 1))
+                p1_b0, p1_b1, f_out, f_p1 = t_bx0, t_bx1, flip_y, flip_x
+            else:
+                o_lo, o_hi = max(0, min(raw_h - 1, t_bx0)), max(0, min(raw_h - 1, t_bx1 - 1))
+                p1_b0, p1_b1, f_out, f_p1 = t_by0, t_by1, flip_x, flip_y
+            o_hi = max(o_lo, o_hi)
+            o_span = min(max_span, o_hi - o_lo + 1)
+            p1_fn(src, lut, tmp_2d, o_lo, o_span, p1_b0, p1_b1, p1_out_dim, f_out, f_p1)
+            p2_fn(
+                tmp_2d,
+                lut,
+                out_4d[t, 0],
+                out_4d[t, 1],
+                out_4d[t, 2],
+                o_lo,
+                o_lo + o_span - 1,
+                is_tr,
+                inv_s0,
+                inv_s1,
+                inv_s2,
+                b0,
+                b1,
+                b2,
+            )
+        return out_4d
     get_exif_lanczos_multicrop_norm_f32()(
         src, boxes, tmp, out_3d, th, tw, ori, inv_s0, inv_s1, inv_s2, b0, b1, b2
     )
@@ -2844,6 +3295,8 @@ __all__ = [
     "get_qwen_vl_bicubic_merge_patchify_norm_u8",
     "get_nv12_bilinear_patchify_norm_u8",
     "get_exif_lanczos_multicrop_norm_f32",
+    "get_exif_lanczos_p1_strips_f32",
+    "get_exif_lanczos_p2_strips_f32",
     "video_f32_to_gbr_u8",
     "patchify_norm_u8",
     "lanczos3_resize_u8",

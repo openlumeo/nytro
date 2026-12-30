@@ -47,6 +47,7 @@ from nytro import (
     finite,
     i32,
     i64,
+    i8,
     popcount,
     prange,
     requires,
@@ -791,6 +792,599 @@ def get_gguf_q4_0_requant_f32() -> Any:
     return stdlib_gguf_q4_0_requant_f32
 
 
+@lru_cache(maxsize=1)
+def get_fp8_e4m3fn_quant_f32() -> Any:
+    """Verified `prange` fused FP8 (OCP E4M3FN) quantize with per-row scale (`satfinite`, max=448.0)."""
+
+    @verified
+    def stdlib_fp8_e4m3fn_quant_f32(
+        src: Slice2D[f32],
+        out_q: MutSlice2D[u8],
+        out_scale: MutSlice[f32],
+    ) -> i64:
+        requires(rows(src) >= 1)
+        requires(rows(src) <= 1000000)
+        requires(cols(src) >= 1)
+        requires(cols(src) <= 65536)
+        requires(rows(out_q) == rows(src))
+        requires(cols(out_q) == cols(src))
+        requires(len(out_scale) == rows(src))
+        requires(finite(src))
+        ensures(result >= 1)
+        n_rows: i64 = rows(src)
+        n_cols: i64 = cols(src)
+        inv_448: f32 = f32(1.0 / 448.0)
+        min_scale: f32 = f32(1e-12)
+        for r in prange(0, n_rows):
+            amax: f32 = f32(0.0)
+            for c in range(0, n_cols):
+                v: f32 = src[r, c]
+                if v < f32(0.0):
+                    v = f32(0.0) - v
+                if v > amax:
+                    amax = v
+            scale: f32 = amax * inv_448
+            if scale < min_scale:
+                scale = min_scale
+            inv_s: f32 = f32(1.0e12)
+            if scale > 0.0:
+                inv_s = f32(1.0) / scale
+            elif scale < 0.0:
+                inv_s = f32(1.0) / scale
+            out_scale[r] = scale
+            for c in range(0, n_cols):
+                x: f32 = src[r, c] * inv_s
+                sign: i64 = 0
+                ax: f32 = x
+                if x < f32(0.0):
+                    sign = 128
+                    ax = f32(0.0) - x
+                if ax >= f32(448.0):
+                    out_q[r, c] = u8(sign | 126)
+                elif ax < f32(0.015625):
+                    ms: i64 = i64(ax * f32(512.0) + f32(0.5))
+                    if ms < 0:
+                        ms = 0
+                    if ms > 7:
+                        ms = 7
+                    out_q[r, c] = u8(sign | ms)
+                else:
+                    ev: i64 = 0
+                    yv: f32 = ax
+                    if yv >= f32(256.0):
+                        yv = yv * f32(0.00390625)
+                        ev = ev + 8
+                    if yv >= f32(16.0):
+                        yv = yv * f32(0.0625)
+                        ev = ev + 4
+                    if yv >= f32(4.0):
+                        yv = yv * f32(0.25)
+                        ev = ev + 2
+                    if yv >= f32(2.0):
+                        yv = yv * f32(0.5)
+                        ev = ev + 1
+                    if yv < f32(0.0625):
+                        yv = yv * f32(16.0)
+                        ev = ev - 4
+                    if yv < f32(0.25):
+                        yv = yv * f32(4.0)
+                        ev = ev - 2
+                    if yv < f32(0.5):
+                        yv = yv * f32(2.0)
+                        ev = ev - 1
+                    if yv < f32(1.0):
+                        yv = yv * f32(2.0)
+                        ev = ev - 1
+                    mm: i64 = i64((yv - f32(1.0)) * f32(8.0) + f32(0.5))
+                    if mm >= 8:
+                        mm = 0
+                        ev = ev + 1
+                    if mm < 0:
+                        mm = 0
+                    biased: i64 = ev + 7
+                    if biased >= 15:
+                        if mm >= 7:
+                            mm = 6
+                        out_q[r, c] = u8(sign | 120 | mm)
+                    elif biased <= 0:
+                        out_q[r, c] = u8(sign)
+                    else:
+                        out_q[r, c] = u8(sign | (biased << 3) | mm)
+        return n_rows * n_cols
+
+    return stdlib_fp8_e4m3fn_quant_f32
+
+
+@lru_cache(maxsize=1)
+def get_fp8_e4m3fn_dequant_u8() -> Any:
+    """Verified `prange` branchless-LUT OCP E4M3FN dequantize (`out[r, c] = lut[q] * scale[r]`)."""
+
+    @verified
+    def stdlib_fp8_e4m3fn_dequant_u8(
+        q_bytes: Slice2D[u8],
+        scales: Slice[f32],
+        lut: Slice[f32],
+        out: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(q_bytes) >= 1)
+        requires(rows(q_bytes) <= 1000000)
+        requires(cols(q_bytes) >= 1)
+        requires(cols(q_bytes) <= 65536)
+        requires(len(scales) == rows(q_bytes))
+        requires(len(lut) == 256)
+        requires(rows(out) == rows(q_bytes))
+        requires(cols(out) == cols(q_bytes))
+        requires(finite(scales))
+        requires(finite(lut))
+        ensures(result >= 1)
+        n_rows: i64 = rows(q_bytes)
+        n_cols: i64 = cols(q_bytes)
+        for r in prange(0, n_rows):
+            sc: f32 = scales[r]
+            for c in range(0, n_cols):
+                idx: i64 = i64(q_bytes[r, c])
+                if idx < 0:
+                    idx = 0
+                if idx > 255:
+                    idx = 255
+                out[r, c] = lut[idx] * sc
+        return n_rows * n_cols
+
+    return stdlib_fp8_e4m3fn_dequant_u8
+
+
+@lru_cache(maxsize=1)
+def get_int8_per_token_quant_f32() -> Any:
+    """Verified `prange` symmetric INT8 per-token quantize (`scale = amax / 127.0`)."""
+
+    @verified
+    def stdlib_int8_per_token_quant_f32(
+        src: Slice2D[f32],
+        out_q: MutSlice2D[i8],
+        out_scale: MutSlice[f32],
+    ) -> i64:
+        requires(rows(src) >= 1)
+        requires(rows(src) <= 1000000)
+        requires(cols(src) >= 1)
+        requires(cols(src) <= 65536)
+        requires(rows(out_q) == rows(src))
+        requires(cols(out_q) == cols(src))
+        requires(len(out_scale) == rows(src))
+        requires(finite(src))
+        ensures(result >= 1)
+        n_rows: i64 = rows(src)
+        n_cols: i64 = cols(src)
+        inv_127: f32 = f32(1.0 / 127.0)
+        min_scale: f32 = f32(1e-12)
+        for r in prange(0, n_rows):
+            amax: f32 = f32(0.0)
+            for c in range(0, n_cols):
+                v: f32 = src[r, c]
+                if v < f32(0.0):
+                    v = f32(0.0) - v
+                if v > amax:
+                    amax = v
+            scale: f32 = amax * inv_127
+            if scale < min_scale:
+                scale = min_scale
+            inv_s: f32 = f32(1.0e12)
+            if scale > 0.0:
+                inv_s = f32(1.0) / scale
+            elif scale < 0.0:
+                inv_s = f32(1.0) / scale
+            out_scale[r] = scale
+            for c in range(0, n_cols):
+                xf: f32 = src[r, c] * inv_s
+                qi: i64 = 0
+                if xf >= f32(0.0):
+                    qi = i64(xf + f32(0.5))
+                else:
+                    qi = i64(xf - f32(0.5))
+                if qi < -127:
+                    qi = -127
+                if qi > 127:
+                    qi = 127
+                out_q[r, c] = i8(qi)
+        return n_rows * n_cols
+
+    return stdlib_int8_per_token_quant_f32
+
+
+@lru_cache(maxsize=1)
+def get_radix_match_batch_i64() -> Any:
+    """Verified `prange` batched radix-cache prefix matcher (returns best matching row index)."""
+
+    @verified
+    def stdlib_radix_match_batch_i64(
+        query: Slice[i64],
+        keys: Slice2D[i64],
+        key_lens: Slice[i32],
+        out_match_lens: MutSlice[i32],
+    ) -> i64:
+        requires(len(query) >= 1)
+        requires(len(query) <= 131072)
+        requires(rows(keys) >= 1)
+        requires(rows(keys) <= 65536)
+        requires(cols(keys) >= 1)
+        requires(cols(keys) <= 131072)
+        requires(len(key_lens) == rows(keys))
+        requires(len(out_match_lens) == rows(keys))
+        ensures(result >= 0)
+        q_len: i64 = len(query)
+        n_keys: i64 = rows(keys)
+        k_cap: i64 = cols(keys)
+        for r in prange(0, n_keys):
+            kl: i64 = i64(key_lens[r])
+            if kl < 0:
+                kl = 0
+            if kl > k_cap:
+                kl = k_cap
+            lim: i64 = kl
+            if q_len < lim:
+                lim = q_len
+            m: i64 = 0
+            done: i64 = 0
+            for j in range(0, lim):
+                if done == 0:
+                    if keys[r, j] == query[j]:
+                        m = j + 1
+                    else:
+                        done = 1
+            out_match_lens[r] = i32(m)
+        best_r: i64 = 0
+        best_m: i64 = -1
+        for r in range(0, n_keys):
+            mv: i64 = i64(out_match_lens[r])
+            if mv > best_m:
+                best_m = mv
+                best_r = r
+        return best_r
+
+    return stdlib_radix_match_batch_i64
+
+
+_FP8_E4M3FN_LUT: Any = None
+
+
+def _get_fp8_e4m3fn_lut_f32() -> Any:
+    global _FP8_E4M3FN_LUT
+    if _FP8_E4M3FN_LUT is not None:
+        return _FP8_E4M3FN_LUT
+    lut = np.zeros(256, dtype=np.float32)
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0x0F
+        man = b & 0x07
+        if exp == 0:
+            lut[b] = sign * (man / 8.0) * (2.0**-6)
+        elif exp == 15 and man == 7:
+            lut[b] = 0.0
+        else:
+            lut[b] = sign * (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+    _FP8_E4M3FN_LUT = lut
+    return lut
+
+
+def fp8_e4m3fn_quant_f32(src_2d: Any, out_q: Optional[Any] = None, out_scale: Optional[Any] = None) -> PyTuple[Any, Any]:
+    if np is None:
+        raise ImportError("fp8_e4m3fn_quant_f32 requires numpy")
+    sa = np.ascontiguousarray(src_2d, dtype=np.float32)
+    nr, nc = sa.shape
+    oq = np.empty((nr, nc), dtype=np.uint8) if out_q is None else out_q
+    os_ = np.empty(nr, dtype=np.float32) if out_scale is None else out_scale
+    get_fp8_e4m3fn_quant_f32()(sa, oq, os_)
+    return oq, os_
+
+
+def fp8_e4m3fn_dequant_u8(q_2d: Any, scales: Any, out: Optional[Any] = None) -> Any:
+    if np is None:
+        raise ImportError("fp8_e4m3fn_dequant_u8 requires numpy")
+    qa = np.ascontiguousarray(q_2d, dtype=np.uint8)
+    sca = np.ascontiguousarray(scales, dtype=np.float32)
+    oa = np.empty(qa.shape, dtype=np.float32) if out is None else out
+    get_fp8_e4m3fn_dequant_u8()(qa, sca, _get_fp8_e4m3fn_lut_f32(), oa)
+    return oa
+
+
+def int8_per_token_quant_f32(src_2d: Any, out_q: Optional[Any] = None, out_scale: Optional[Any] = None) -> PyTuple[Any, Any]:
+    if np is None:
+        raise ImportError("int8_per_token_quant_f32 requires numpy")
+    sa = np.ascontiguousarray(src_2d, dtype=np.float32)
+    nr, nc = sa.shape
+    oq = np.empty((nr, nc), dtype=np.int8) if out_q is None else out_q
+    os_ = np.empty(nr, dtype=np.float32) if out_scale is None else out_scale
+    get_int8_per_token_quant_f32()(sa, oq, os_)
+    return oq, os_
+
+
+def radix_match_batch_i64(query: Any, keys_2d: Any, key_lens: Any, out_match_lens: Optional[Any] = None) -> PyTuple[int, Any]:
+    if np is None:
+        raise ImportError("radix_match_batch_i64 requires numpy")
+    qa = np.ascontiguousarray(query, dtype=np.int64)
+    ka = np.ascontiguousarray(keys_2d, dtype=np.int64)
+    kla = np.ascontiguousarray(key_lens, dtype=np.int32)
+    oa = np.empty(ka.shape[0], dtype=np.int32) if out_match_lens is None else out_match_lens
+    best_r = int(get_radix_match_batch_i64()(qa, ka, kla, oa))
+    return best_r, oa
+
+
+@lru_cache(maxsize=1)
+def get_spec_decode_reject_sample_f32() -> Any:
+    """Verified `prange` speculative-decoding rejection sampler + bonus token CDF selector.
+
+    Standard draft-verification algorithm (Leviathan et al.) for LLM serving:
+      1. For each request `b in [0, B)`, accept draft token `k in [0, K)` while
+         `uniform_u[b, k] <= min(1.0, target_prob[b, k] / max(draft_prob[b, k], eps))`.
+      2. Stop at the first rejected position `acc = k`; copy accepted draft IDs into
+         `out_tokens[b, 0..acc-1]`.
+      3. Sample the bonus/fallback token `bonus_id` from `bonus_probs[b, 0..V-1]` using
+         `bonus_u[b]` via a single-pass normalized CDF scan (falling back to argmax when
+         the row sum is `<= 0`). Writes `out_tokens[b, acc] = bonus_id` and
+         `out_accepted[b] = acc`.
+    """
+
+    @verified
+    def stdlib_spec_decode_reject_sample_f32(
+        draft_ids: Slice2D[i32],
+        draft_probs: Slice2D[f32],
+        target_probs: Slice2D[f32],
+        uniform_u: Slice2D[f32],
+        bonus_probs: Slice2D[f32],
+        bonus_u: Slice[f32],
+        eps: f32,
+        out_tokens: MutSlice2D[i32],
+        out_accepted: MutSlice[i32],
+    ) -> i64:
+        requires(rows(draft_ids) >= 1)
+        requires(rows(draft_ids) <= 65536)
+        requires(cols(draft_ids) >= 1)
+        requires(cols(draft_ids) <= 64)
+        requires(rows(draft_probs) == rows(draft_ids))
+        requires(cols(draft_probs) == cols(draft_ids))
+        requires(rows(target_probs) == rows(draft_ids))
+        requires(cols(target_probs) == cols(draft_ids))
+        requires(rows(uniform_u) == rows(draft_ids))
+        requires(cols(uniform_u) == cols(draft_ids))
+        requires(rows(bonus_probs) == rows(draft_ids))
+        requires(cols(bonus_probs) >= 1)
+        requires(cols(bonus_probs) <= 262144)
+        requires(len(bonus_u) == rows(draft_ids))
+        requires(rows(out_tokens) == rows(draft_ids))
+        requires(cols(out_tokens) == cols(draft_ids) + 1)
+        requires(len(out_accepted) == rows(draft_ids))
+        requires(finite(draft_probs))
+        requires(finite(target_probs))
+        requires(finite(uniform_u))
+        requires(finite(bonus_probs))
+        requires(finite(bonus_u))
+        requires(finite(eps))
+        requires(eps > 0.0)
+        ensures(result >= 0)
+        bsz: i64 = rows(draft_ids)
+        k_draft: i64 = cols(draft_ids)
+        vocab: i64 = cols(bonus_probs)
+        one_f: f32 = f32(1.0)
+        zero_f: f32 = f32(0.0)
+        total_acc: i64 = 0
+
+        for b in prange(0, bsz):
+            acc: i64 = 0
+            stopped: i64 = 0
+            for k in range(0, k_draft):
+                if stopped == 0:
+                    dp: f32 = draft_probs[b, k]
+                    if dp < eps:
+                        dp = eps
+                    tp: f32 = target_probs[b, k]
+                    if tp < zero_f:
+                        tp = zero_f
+                    u: f32 = uniform_u[b, k]
+                    if u * dp <= tp:
+                        out_tokens[b, k] = draft_ids[b, k]
+                        acc = k + 1
+                    else:
+                        stopped = 1
+            for k in range(acc, k_draft + 1):
+                out_tokens[b, k] = i32(-1)
+            out_accepted[b] = i32(acc)
+
+            # Single-pass bonus/fallback token sampling from bonus_probs[b, :]
+            row_sum: f32 = zero_f
+            best_v: f32 = bonus_probs[b, 0]
+            best_i: i64 = 0
+            for v in range(0, vocab):
+                pv: f32 = bonus_probs[b, v]
+                if pv > zero_f:
+                    row_sum = row_sum + pv
+                if pv > best_v:
+                    best_v = pv
+                    best_i = v
+            picked: i64 = best_i
+            if row_sum > zero_f:
+                bu: f32 = bonus_u[b]
+                if bu < zero_f:
+                    bu = zero_f
+                if bu > one_f:
+                    bu = one_f
+                thresh: f32 = bu * row_sum
+                cdf: f32 = zero_f
+                found: i64 = 0
+                for v in range(0, vocab):
+                    if found == 0:
+                        pv2: f32 = bonus_probs[b, v]
+                        if pv2 > zero_f:
+                            cdf = cdf + pv2
+                            if cdf >= thresh:
+                                picked = v
+                                found = 1
+            if acc >= 0 and acc <= k_draft:
+                out_tokens[b, acc] = i32(picked)
+        for b in range(0, bsz):
+            acc_b: i64 = i64(out_accepted[b])
+            if acc_b > 0 and acc_b <= k_draft:
+                total_acc = total_acc + acc_b
+        return total_acc
+
+    return stdlib_spec_decode_reject_sample_f32
+
+
+@lru_cache(maxsize=1)
+def get_prepare_block_tables_i32() -> Any:
+    """Verified zero-alloc PagedAttention scheduler metadata builder (`slot_mapping`, `seq_lens`, `num_blocks`).
+
+    Single-pass C11 replacement for Python paged-KV scheduler metadata prep:
+      - `seq_len = req_num_computed[b] + req_num_scheduled[b]`
+      - `num_blocks = (seq_len + block_size - 1) // block_size` (0 when `seq_len <= 0`)
+      - For each scheduled token offset `j in [0, req_num_scheduled[b])`:
+        `pos = req_num_computed[b] + j`
+        `logical_blk = pos // block_size`
+        `out_slot_mapping[q0 + j] = block_tables[b, logical_blk] * block_size + (pos % block_size)`
+        (or `-1` if `pos < 0` or `logical_blk >= max_blocks` or `phys_blk < 0`).
+    """
+
+    @verified
+    def stdlib_prepare_block_tables_i32(
+        req_num_computed: Slice[i32],
+        req_num_scheduled: Slice[i32],
+        block_tables: Slice2D[i32],
+        query_start_loc: Slice[i32],
+        block_size: i64,
+        out_slot_mapping: MutSlice[i64],
+        out_seq_lens: MutSlice[i32],
+        out_num_blocks: MutSlice[i32],
+    ) -> i64:
+        requires(len(req_num_computed) >= 1)
+        requires(len(req_num_computed) <= 65536)
+        requires(len(req_num_scheduled) == len(req_num_computed))
+        requires(rows(block_tables) == len(req_num_computed))
+        requires(cols(block_tables) >= 1)
+        requires(cols(block_tables) <= 65536)
+        requires(len(query_start_loc) == len(req_num_computed) + 1)
+        requires(block_size >= 1)
+        requires(block_size <= 4096)
+        requires(len(out_slot_mapping) >= 1)
+        requires(len(out_slot_mapping) <= 4194304)
+        requires(len(out_seq_lens) == len(req_num_computed))
+        requires(len(out_num_blocks) == len(req_num_computed))
+        ensures(result >= 0)
+        bsz: i64 = len(req_num_computed)
+        max_blks: i64 = cols(block_tables)
+        n_slots: i64 = len(out_slot_mapping)
+        written: i64 = 0
+
+        for b in range(0, bsz):
+            comp: i64 = i64(req_num_computed[b])
+            sched: i64 = i64(req_num_scheduled[b])
+            if comp < 0:
+                comp = 0
+            if comp > 1073741824:
+                comp = 1073741824
+            if sched < 0:
+                sched = 0
+            if sched > 1073741824:
+                sched = 1073741824
+            seq_len: i64 = comp + sched
+            if seq_len > 2147483647:
+                seq_len = 2147483647
+            out_seq_lens[b] = i32(seq_len)
+            n_blks: i64 = 0
+            if seq_len > 0:
+                n_blks = (seq_len + block_size - 1) // block_size
+            out_num_blocks[b] = i32(n_blks)
+
+            q0: i64 = i64(query_start_loc[b])
+            if q0 < 0:
+                q0 = 0
+            if q0 > n_slots:
+                q0 = n_slots
+            q_lim: i64 = n_slots - q0
+            cnt: i64 = sched
+            if cnt > q_lim:
+                cnt = q_lim
+            for j in range(0, cnt):
+                pos: i64 = comp + j
+                lblk: i64 = pos // block_size
+                boff: i64 = pos % block_size
+                slot_val: i64 = -1
+                if lblk >= 0 and lblk < max_blks:
+                    pblk: i64 = i64(block_tables[b, lblk])
+                    if pblk >= 0 and pblk <= 268435456:
+                        slot_val = pblk * block_size + boff
+                s_idx: i64 = q0 + j
+                if s_idx >= 0 and s_idx < n_slots:
+                    out_slot_mapping[s_idx] = slot_val
+                    written = written + 1
+        return written
+
+    return stdlib_prepare_block_tables_i32
+
+
+def spec_decode_reject_sample_f32(
+    draft_ids: Any,
+    draft_probs: Any,
+    target_probs: Any,
+    uniform_u: Any,
+    bonus_probs: Any,
+    bonus_u: Any,
+    eps: float = 1e-12,
+    out_tokens: Optional[Any] = None,
+    out_accepted: Optional[Any] = None,
+) -> PyTuple[Any, Any, int]:
+    """High-level wrapper for verified speculative-decoding rejection sampling."""
+    if np is None:
+        raise ImportError("spec_decode_reject_sample_f32 requires numpy")
+    d_ids = np.ascontiguousarray(draft_ids, dtype=np.int32)
+    d_p = np.ascontiguousarray(draft_probs, dtype=np.float32)
+    t_p = np.ascontiguousarray(target_probs, dtype=np.float32)
+    u_arr = np.ascontiguousarray(uniform_u, dtype=np.float32)
+    b_p = np.ascontiguousarray(bonus_probs, dtype=np.float32)
+    b_u = np.ascontiguousarray(bonus_u, dtype=np.float32)
+    bsz, k_draft = d_ids.shape
+    if out_tokens is None:
+        out_tokens = np.empty((bsz, k_draft + 1), dtype=np.int32)
+    if out_accepted is None:
+        out_accepted = np.empty(bsz, dtype=np.int32)
+    total_acc = int(
+        get_spec_decode_reject_sample_f32()(
+            d_ids, d_p, t_p, u_arr, b_p, b_u, float(np.float32(eps)), out_tokens, out_accepted
+        )
+    )
+    return out_tokens, out_accepted, total_acc
+
+
+def prepare_block_tables_i32(
+    req_num_computed: Any,
+    req_num_scheduled: Any,
+    block_tables: Any,
+    query_start_loc: Any,
+    block_size: int,
+    out_slot_mapping: Optional[Any] = None,
+    out_seq_lens: Optional[Any] = None,
+    out_num_blocks: Optional[Any] = None,
+) -> PyTuple[Any, Any, Any, int]:
+    """High-level wrapper for verified PagedAttention scheduler metadata prep."""
+    if np is None:
+        raise ImportError("prepare_block_tables_i32 requires numpy")
+    comp = np.ascontiguousarray(req_num_computed, dtype=np.int32)
+    sched = np.ascontiguousarray(req_num_scheduled, dtype=np.int32)
+    bt = np.ascontiguousarray(block_tables, dtype=np.int32)
+    qsl = np.ascontiguousarray(query_start_loc, dtype=np.int32)
+    bsz = int(comp.shape[0])
+    total_tok = int(qsl[-1]) if qsl.size > 0 else int(np.sum(sched))
+    if out_slot_mapping is None:
+        out_slot_mapping = np.full(max(1, total_tok), -1, dtype=np.int64)
+    if out_seq_lens is None:
+        out_seq_lens = np.empty(bsz, dtype=np.int32)
+    if out_num_blocks is None:
+        out_num_blocks = np.empty(bsz, dtype=np.int32)
+    written = int(
+        get_prepare_block_tables_i32()(
+            comp, sched, bt, qsl, int(block_size), out_slot_mapping, out_seq_lens, out_num_blocks
+        )
+    )
+    return out_slot_mapping[:total_tok], out_seq_lens, out_num_blocks, written
+
+
 # ---------------------------------------------------------------------------
 # Python wrappers
 # ---------------------------------------------------------------------------
@@ -1083,6 +1677,12 @@ __all__ = [
     "get_completion_head_i32",
     "get_token_budget_partition_i64",
     "get_gguf_q4_0_requant_f32",
+    "get_spec_decode_reject_sample_f32",
+    "get_prepare_block_tables_i32",
+    "get_fp8_e4m3fn_quant_f32",
+    "get_fp8_e4m3fn_dequant_u8",
+    "get_int8_per_token_quant_f32",
+    "get_radix_match_batch_i64",
     "lora_meta_prep_i32",
     "check_interleaved_av_u8",
     "apply_grammar_bitmask_f32",
@@ -1091,4 +1691,10 @@ __all__ = [
     "completion_head_i32",
     "token_budget_partition_i64",
     "gguf_q4_0_requant_f32",
+    "spec_decode_reject_sample_f32",
+    "prepare_block_tables_i32",
+    "fp8_e4m3fn_quant_f32",
+    "fp8_e4m3fn_dequant_u8",
+    "int8_per_token_quant_f32",
+    "radix_match_batch_i64",
 ]
