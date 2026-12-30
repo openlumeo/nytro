@@ -205,6 +205,7 @@ def main() -> None:
         ("93/94 v93 Fused Multimodal Vision/Audio Ingress, AV Scan, out= Fast Paths & 32c Runtime Pool", "benchmarks/test_v93_multimodal_fusion_avscan_runtime.py"),
         ("94/95 v94 Vectorized Q12 Bilinear, Zero-Numba Ngram Lookup, KV Slot Gather & vLLM-Omni Contracts", "benchmarks/test_v94_vllm_omni_bilinear_ngram_contracts.py"),
         ("95/96 v95 Hardened PR #35 (Stream PCM16, BM25, Subset-Sum, HW-Popcnt Jaccard, Porter2) & P1 EXIF/Kaldi", "benchmarks/test_v95_pr35_text_bm25_jaccard_resample_and_p1.py"),
+        ("Unicode supplementary text contract", "benchmarks/test_text_supplementary.py"),
         ("96/97 v96 Hardened PR #41 (Mixed-Radix Whisper rfft400, FP8/INT8/KV/SpecDecode, Letterbox Grid & Compliance)", "benchmarks/test_v96_pr41_rfft400_serving_fp8_int8_compliance.py"),
         ("97/97 v97 Pre-Release vLLM-Omni Monte Carlo Edge-Case & Contract Simulation (G.711 audioop/A-law, GBR 0_1+rint)", "benchmarks/test_v97_vllm_omni_montecarlo_pre_release.py"),
         # Security hardening suites (SECURITY.md findings)
