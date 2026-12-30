@@ -1026,15 +1026,37 @@ def get_cosine_similarity_scaled_f64() -> Any:
                 sb = bv
         if sa <= 0.0 or sb <= 0.0:
             return 0.0
-        dot: f64 = 0.0
-        na: f64 = 0.0
-        nb: f64 = 0.0
-        for i in range(0, n):
-            ra: f64 = a[i] / sa
-            rb: f64 = b[i] / sb
-            dot += ra * rb
-            na += ra * ra
-            nb += rb * rb
+        inv_sa: f64 = 1.0 / sa
+        inv_sb: f64 = 1.0 / sb
+        dot0: f64 = 0.0
+        dot1: f64 = 0.0
+        na0: f64 = 0.0
+        na1: f64 = 0.0
+        nb0: f64 = 0.0
+        nb1: f64 = 0.0
+        i: i64 = 0
+        while i + 2 <= n:
+            ra0: f64 = a[i] * inv_sa
+            rb0: f64 = b[i] * inv_sb
+            ra1: f64 = a[i + 1] * inv_sa
+            rb1: f64 = b[i + 1] * inv_sb
+            dot0 += ra0 * rb0
+            dot1 += ra1 * rb1
+            na0 += ra0 * ra0
+            na1 += ra1 * ra1
+            nb0 += rb0 * rb0
+            nb1 += rb1 * rb1
+            i += 2
+        while i < n:
+            ra: f64 = a[i] * inv_sa
+            rb: f64 = b[i] * inv_sb
+            dot0 += ra * rb
+            na0 += ra * ra
+            nb0 += rb * rb
+            i += 1
+        dot: f64 = dot0 + dot1
+        na: f64 = na0 + na1
+        nb: f64 = nb0 + nb1
         if na <= 0.0 or nb <= 0.0:
             return 0.0
         denom: f64 = sqrt(na) * sqrt(nb)

@@ -2944,9 +2944,21 @@ def get_hamming_distance_matrix_u8() -> Any:
                     out_dist[i, j] = i32(0)
                 else:
                     diff: i64 = 0
-                    for k in range(0, d):
+                    k: i64 = 0
+                    while k + 4 <= d:
                         if rows_u8[i, k] != rows_u8[j, k]:
                             diff += 1
+                        if rows_u8[i, k + 1] != rows_u8[j, k + 1]:
+                            diff += 1
+                        if rows_u8[i, k + 2] != rows_u8[j, k + 2]:
+                            diff += 1
+                        if rows_u8[i, k + 3] != rows_u8[j, k + 3]:
+                            diff += 1
+                        k += 4
+                    while k < d:
+                        if rows_u8[i, k] != rows_u8[j, k]:
+                            diff += 1
+                        k += 1
                     out_dist[i, j] = i32(diff)
         return n
 

@@ -8294,24 +8294,47 @@ def get_pcm16_mix_gain_clip_u8() -> Any:
         requires(gb_q15 >= -524288 and gb_q15 <= 524288)
         n_chunks: i64 = rows(pcm_a)
         n_bytes: i64 = cols(pcm_a)
-        n_samp: i64 = n_bytes >> 1
         for c in prange(0, n_chunks):
-            for i in range(0, n_samp):
-                b0: i64 = i * 2
-                b1: i64 = b0 + 1
-                if b1 < n_bytes:
-                    ua: i64 = i64(pcm_a[c, b0]) | (i64(pcm_a[c, b1]) << 8)
-                    sa: i64 = ua - ((ua & 32768) << 1)
-                    ub: i64 = i64(pcm_b[c, b0]) | (i64(pcm_b[c, b1]) << 8)
-                    sb: i64 = ub - ((ub & 32768) << 1)
-                    iv: i64 = (sa * ga_q15 + sb * gb_q15 + 16384) >> 15
-                    if iv > 32767:
-                        iv = 32767
-                    if iv < -32768:
-                        iv = -32768
-                    out_pcm[c, b0] = u8(iv & 255)
-                    out_pcm[c, b1] = u8((iv >> 8) & 255)
-        return n_chunks * n_samp
+            b0: i64 = 0
+            while b0 + 4 <= n_bytes:
+                u0: i64 = i64(pcm_a[c, b0]) | (i64(pcm_a[c, b0 + 1]) << 8)
+                s0: i64 = u0 - ((u0 & 32768) << 1)
+                v0: i64 = i64(pcm_b[c, b0]) | (i64(pcm_b[c, b0 + 1]) << 8)
+                t0: i64 = v0 - ((v0 & 32768) << 1)
+                iv0: i64 = (s0 * ga_q15 + t0 * gb_q15 + 16384) >> 15
+                if iv0 > 32767:
+                    iv0 = 32767
+                if iv0 < -32768:
+                    iv0 = -32768
+                out_pcm[c, b0] = u8(iv0 & 255)
+                out_pcm[c, b0 + 1] = u8((iv0 >> 8) & 255)
+
+                u1: i64 = i64(pcm_a[c, b0 + 2]) | (i64(pcm_a[c, b0 + 3]) << 8)
+                s1: i64 = u1 - ((u1 & 32768) << 1)
+                v1: i64 = i64(pcm_b[c, b0 + 2]) | (i64(pcm_b[c, b0 + 3]) << 8)
+                t1: i64 = v1 - ((v1 & 32768) << 1)
+                iv1: i64 = (s1 * ga_q15 + t1 * gb_q15 + 16384) >> 15
+                if iv1 > 32767:
+                    iv1 = 32767
+                if iv1 < -32768:
+                    iv1 = -32768
+                out_pcm[c, b0 + 2] = u8(iv1 & 255)
+                out_pcm[c, b0 + 3] = u8((iv1 >> 8) & 255)
+                b0 += 4
+            while b0 + 2 <= n_bytes:
+                ua: i64 = i64(pcm_a[c, b0]) | (i64(pcm_a[c, b0 + 1]) << 8)
+                sa: i64 = ua - ((ua & 32768) << 1)
+                ub: i64 = i64(pcm_b[c, b0]) | (i64(pcm_b[c, b0 + 1]) << 8)
+                sb: i64 = ub - ((ub & 32768) << 1)
+                iv: i64 = (sa * ga_q15 + sb * gb_q15 + 16384) >> 15
+                if iv > 32767:
+                    iv = 32767
+                if iv < -32768:
+                    iv = -32768
+                out_pcm[c, b0] = u8(iv & 255)
+                out_pcm[c, b0 + 1] = u8((iv >> 8) & 255)
+                b0 += 2
+        return n_chunks * (n_bytes >> 1)
 
     return stdlib_pcm16_mix_gain_clip_u8
 
