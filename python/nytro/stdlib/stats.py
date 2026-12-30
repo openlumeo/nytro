@@ -26,7 +26,10 @@ from __future__ import annotations
 from array import array
 from functools import lru_cache
 import math
+import threading
 from typing import Any, Sequence, Tuple as PyTuple
+
+_STATS_TLS = threading.local()
 
 try:
     import numpy as np
@@ -56,9 +59,11 @@ from nytro import (
     prange,
     requires,
     rows,
+    sqrt,
     u32,
     u32_to_f32,
     u64,
+    u8,
     verified,
 )
 
@@ -2160,6 +2165,463 @@ def jaccard_matrix_u64(bitsets: Any, n_docs: int, n_words: int) -> Any:
     return [list(out_p[i * nd : (i + 1) * nd]) for i in range(nd)]
 
 
+@lru_cache(maxsize=1)
+def get_linear_sum_assignment_f64() -> Any:
+    """Verified O(N^2 * M) rectangular Hungarian / Jonker-Volgenant linear sum assignment solver."""
+
+    @verified
+    def stdlib_linear_sum_assignment_f64(
+        cost: Slice2D[f64],
+        valid: Slice2D[u8],
+        u: MutSlice[f64],
+        v: MutSlice[f64],
+        p: MutSlice[i64],
+        way: MutSlice[i64],
+        minv: MutSlice[f64],
+        minv_valid: MutSlice[u8],
+        used: MutSlice[u8],
+        out_col: MutSlice[i64],
+    ) -> i64:
+        requires(rows(cost) >= 1)
+        requires(cols(cost) >= rows(cost))
+        requires(rows(cost) <= 2048)
+        requires(cols(cost) <= 4096)
+        requires(rows(valid) == rows(cost))
+        requires(cols(valid) == cols(cost))
+        requires(len(u) == rows(cost) + 1)
+        requires(len(v) == cols(cost) + 1)
+        requires(len(p) == cols(cost) + 1)
+        requires(len(way) == cols(cost) + 1)
+        requires(len(minv) == cols(cost) + 1)
+        requires(len(minv_valid) == cols(cost) + 1)
+        requires(len(used) == cols(cost) + 1)
+        requires(len(out_col) == rows(cost))
+        requires(finite(cost))
+        ensures(result >= -1)
+        ensures(result <= rows(cost))
+
+        n: i64 = rows(cost)
+        m: i64 = cols(cost)
+        zero: f64 = 0.0
+        for i in range(0, n + 1):
+            u[i] = zero
+        for j in range(0, m + 1):
+            v[j] = zero
+            p[j] = 0
+            way[j] = 0
+
+        for i in range(1, n + 1):
+            p[0] = i
+            j0: i64 = 0
+            for j in range(0, m + 1):
+                minv[j] = zero
+                minv_valid[j] = u8(0)
+                used[j] = u8(0)
+            for _step in range(0, m + 1):
+                if j0 >= 0 and j0 <= m:
+                    used[j0] = u8(1)
+                i0: i64 = 0
+                if j0 >= 0 and j0 <= m:
+                    i0 = p[j0]
+                has_delta: i64 = 0
+                delta: f64 = zero
+                j1: i64 = 0
+                for j in range(1, m + 1):
+                    if used[j] == u8(0):
+                        if i0 >= 1 and i0 <= n:
+                            if valid[i0 - 1, j - 1] != u8(0):
+                                cur: f64 = cost[i0 - 1, j - 1] - u[i0] - v[j]
+                                if minv_valid[j] == u8(0) or cur < minv[j]:
+                                    minv[j] = cur
+                                    minv_valid[j] = u8(1)
+                                    way[j] = j0
+                        if minv_valid[j] != u8(0):
+                            if has_delta == 0 or minv[j] < delta:
+                                delta = minv[j]
+                                j1 = j
+                                has_delta = 1
+                if has_delta == 0:
+                    return -1
+                for j in range(0, m + 1):
+                    if used[j] != u8(0):
+                        pj: i64 = p[j]
+                        if pj >= 0 and pj <= n:
+                            u[pj] = u[pj] + delta
+                        v[j] = v[j] - delta
+                    elif minv_valid[j] != u8(0):
+                        minv[j] = minv[j] - delta
+                j0 = j1
+                if j0 < 0 or j0 > m:
+                    return -1
+                if p[j0] == 0:
+                    break
+            for _back in range(0, m + 1):
+                if j0 < 0 or j0 > m:
+                    return -1
+                j1b: i64 = way[j0]
+                if j1b < 0 or j1b > m:
+                    return -1
+                p[j0] = p[j1b]
+                j0 = j1b
+                if j0 == 0:
+                    break
+
+        for j in range(1, m + 1):
+            r: i64 = p[j]
+            if r >= 1 and r <= n:
+                out_col[r - 1] = j - 1
+        return n
+
+    return stdlib_linear_sum_assignment_f64
+
+
+def linear_sum_assignment_f64(cost_matrix: Any) -> PyTuple[Any, Any]:
+    """Solve rectangular linear sum assignment matching `scipy.optimize.linear_sum_assignment`."""
+    if np is None:
+        raise ImportError("linear_sum_assignment_f64 requires numpy")
+    a = np.asarray(cost_matrix, dtype=np.float64)
+    if a.ndim != 2:
+        raise ValueError(f"expected a 2D array, got {a.ndim}D")
+    n, m = int(a.shape[0]), int(a.shape[1])
+    if n == 0 or m == 0:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+    if np.isnan(a).any() or np.isneginf(a).any():
+        raise ValueError("matrix contains invalid numeric entries")
+    transposed = n > m
+    work = np.ascontiguousarray(a.T if transposed else a, dtype=np.float64)
+    rn, cm = int(work.shape[0]), int(work.shape[1])
+    finite_mask = np.isfinite(work)
+    if not finite_mask.any(axis=1).all():
+        raise ValueError("cost matrix is infeasible")
+    if finite_mask.all():
+        cost_fin = work
+        ones_cache = getattr(_STATS_TLS, "lsa_ones", None)
+        if ones_cache is None or ones_cache.shape != (rn, cm):
+            ones_cache = np.ones((rn, cm), dtype=np.uint8)
+            if rn * cm <= 65536:
+                _STATS_TLS.lsa_ones = ones_cache
+        valid_u8 = ones_cache
+    else:
+        cost_fin = np.where(finite_mask, work, 0.0)
+        valid_u8 = finite_mask.astype(np.uint8)
+    ws = getattr(_STATS_TLS, "lsa_ws", None)
+    need_r = rn + 1
+    need_c = cm + 1
+    if ws is None or ws[0] < need_r or ws[1] < need_c or cm > 2048:
+        cap_r = max(need_r, 64) if cm <= 2048 else need_r
+        cap_c = max(need_c, 64) if cm <= 2048 else need_c
+        ws_new = (
+            cap_r,
+            cap_c,
+            np.empty(cap_r, dtype=np.float64),
+            np.empty(cap_c, dtype=np.float64),
+            np.empty(cap_c, dtype=np.int64),
+            np.empty(cap_c, dtype=np.int64),
+            np.empty(cap_c, dtype=np.float64),
+            np.empty(cap_c, dtype=np.uint8),
+            np.empty(cap_c, dtype=np.uint8),
+            np.empty(cap_r, dtype=np.int64),
+        )
+        if cm <= 2048:
+            _STATS_TLS.lsa_ws = ws_new
+        ws = ws_new
+    u = ws[2][:need_r]
+    v = ws[3][:need_c]
+    p = ws[4][:need_c]
+    way = ws[5][:need_c]
+    minv = ws[6][:need_c]
+    minv_valid = ws[7][:need_c]
+    used = ws[8][:need_c]
+    out_col = ws[9][:rn]
+    rc = int(
+        get_linear_sum_assignment_f64()(
+            cost_fin,
+            valid_u8,
+            u,
+            v,
+            p,
+            way,
+            minv,
+            minv_valid,
+            used,
+            out_col,
+        )
+    )
+    if rc < 0:
+        raise ValueError("cost matrix is infeasible")
+    res_col = out_col.copy()
+    row_ind = np.arange(rn, dtype=np.int64)
+    if transposed:
+        order = np.argsort(res_col, kind="stable")
+        return res_col[order], row_ind[order]
+    return row_ind, res_col
+
+
+@lru_cache(maxsize=1)
+def get_kalman_xyah_predict_f64() -> Any:
+    """Verified `prange` batched KalmanFilterXYAH predict (matches Ultralytics `multi_predict`)."""
+
+    @verified
+    def stdlib_kalman_xyah_predict_f64(
+        means: MutSlice2D[f64],
+        covs: MutSlice2D[f64],
+    ) -> i64:
+        requires(rows(means) >= 1)
+        requires(rows(means) <= 200000)
+        requires(cols(means) == 8)
+        requires(rows(covs) == rows(means))
+        requires(cols(covs) == 64)
+        requires(finite(means))
+        requires(finite(covs))
+        ensures(result == rows(means))
+
+        n: i64 = rows(means)
+        std_pos: f64 = 0.05
+        std_vel: f64 = 0.00625
+        cp2: f64 = 1e-4
+        cv2: f64 = 1e-10
+        for t in prange(0, n):
+            h: f64 = means[t, 3]
+            p: f64 = std_pos * h
+            v: f64 = std_vel * h
+            p2: f64 = p * p
+            v2: f64 = v * v
+            for k in range(0, 4):
+                means[t, k] = means[t, k] + means[t, k + 4]
+            for r in range(0, 4):
+                for c in range(0, 4):
+                    i00: i64 = r * 8 + c
+                    i01: i64 = r * 8 + (c + 4)
+                    i10: i64 = (r + 4) * 8 + c
+                    i11: i64 = (r + 4) * 8 + (c + 4)
+                    c11: f64 = covs[t, i11]
+                    covs[t, i00] = covs[t, i00] + covs[t, i01] + covs[t, i10] + c11
+                    covs[t, i01] = covs[t, i01] + c11
+                    covs[t, i10] = covs[t, i10] + c11
+            covs[t, 0] = covs[t, 0] + p2
+            covs[t, 9] = covs[t, 9] + p2
+            covs[t, 18] = covs[t, 18] + cp2
+            covs[t, 27] = covs[t, 27] + p2
+            covs[t, 36] = covs[t, 36] + v2
+            covs[t, 45] = covs[t, 45] + v2
+            covs[t, 54] = covs[t, 54] + cv2
+            covs[t, 63] = covs[t, 63] + v2
+        return n
+
+    return stdlib_kalman_xyah_predict_f64
+
+
+@lru_cache(maxsize=1)
+def get_kalman_xyah_update_f64() -> Any:
+    """Verified `prange` batched KalmanFilterXYAH update via inline 4x4 Cholesky (zero BLAS/Accelerate)."""
+
+    @verified
+    def stdlib_kalman_xyah_update_f64(
+        means: MutSlice2D[f64],
+        covs: MutSlice2D[f64],
+        meas: Slice2D[f64],
+        confs: Slice[f64],
+    ) -> i64:
+        requires(rows(means) >= 1)
+        requires(rows(means) <= 200000)
+        requires(cols(means) == 8)
+        requires(rows(covs) == rows(means))
+        requires(cols(covs) == 64)
+        requires(rows(meas) == rows(means))
+        requires(cols(meas) == 4)
+        requires(len(confs) == rows(means))
+        requires(finite(means))
+        requires(finite(covs))
+        requires(finite(meas))
+        requires(finite(confs))
+        ensures(result == rows(means))
+
+        n: i64 = rows(means)
+        std_pos: f64 = 0.05
+        eps: f64 = 1e-12
+        for t in prange(0, n):
+            h: f64 = means[t, 3]
+            p: f64 = std_pos * h
+            r0: f64 = p * p
+            r1: f64 = r0
+            r2: f64 = 0.01
+            r3: f64 = r0
+            cf: f64 = confs[t]
+            if cf >= 0.0:
+                sc: f64 = 1.0 - cf
+                if sc < 0.05:
+                    sc = 0.05
+                r0 = r0 * sc
+                r1 = r1 * sc
+                r2 = r2 * sc
+                r3 = r3 * sc
+
+            s_mat: LocalArray[f64, 16] = local_array(f64, 16)
+            l_mat: LocalArray[f64, 16] = local_array(f64, 16)
+            for i in range(0, 4):
+                for j in range(0, 4):
+                    s_mat[i * 4 + j] = covs[t, i * 8 + j]
+                    l_mat[i * 4 + j] = 0.0
+            s_mat[0] = s_mat[0] + r0
+            s_mat[5] = s_mat[5] + r1
+            s_mat[10] = s_mat[10] + r2
+            s_mat[15] = s_mat[15] + r3
+
+            # 4x4 Cholesky S = L * L^T
+            spd_ok: i64 = 1
+            for i in range(0, 4):
+                for j in range(0, i + 1):
+                    acc: f64 = s_mat[i * 4 + j]
+                    for k in range(0, j):
+                        acc = acc - l_mat[i * 4 + k] * l_mat[j * 4 + k]
+                    if i == j:
+                        if acc > 1e-12:
+                            l_mat[i * 4 + j] = sqrt(acc)
+                        else:
+                            spd_ok = 0
+                            l_mat[i * 4 + j] = 1.0
+                    else:
+                        diag_j: f64 = l_mat[j * 4 + j]
+                        if diag_j > 1e-12:
+                            l_mat[i * 4 + j] = acc / diag_j
+                        else:
+                            spd_ok = 0
+
+            if spd_ok == 1:
+                # Solve S * K^T = P[:, :4]^T for each of the 8 state rows -> K[row, col]
+                k_mat: LocalArray[f64, 32] = local_array(f64, 32)
+                y_vec: LocalArray[f64, 4] = local_array(f64, 4)
+                x_vec: LocalArray[f64, 4] = local_array(f64, 4)
+                for row in range(0, 8):
+                    for i in range(0, 4):
+                        acc_f: f64 = covs[t, row * 8 + i]
+                        for k in range(0, i):
+                            acc_f = acc_f - l_mat[i * 4 + k] * y_vec[k]
+                        d_i: f64 = l_mat[i * 4 + i]
+                        if d_i > 1e-12:
+                            y_vec[i] = acc_f / d_i
+                        else:
+                            y_vec[i] = 0.0
+                    for bi in range(0, 4):
+                        ri: i64 = 3 - bi
+                        acc_b: f64 = y_vec[ri]
+                        for k in range(ri + 1, 4):
+                            acc_b = acc_b - l_mat[k * 4 + ri] * x_vec[k]
+                        d_i2: f64 = l_mat[ri * 4 + ri]
+                        if d_i2 > 1e-12:
+                            x_vec[ri] = acc_b / d_i2
+                        else:
+                            x_vec[ri] = 0.0
+                    for j in range(0, 4):
+                        k_mat[row * 4 + j] = x_vec[j]
+
+                innov0: f64 = meas[t, 0] - means[t, 0]
+                innov1: f64 = meas[t, 1] - means[t, 1]
+                innov2: f64 = meas[t, 2] - means[t, 2]
+                innov3: f64 = meas[t, 3] - means[t, 3]
+                for row in range(0, 8):
+                    means[t, row] = (
+                        means[t, row]
+                        + k_mat[row * 4 + 0] * innov0
+                        + k_mat[row * 4 + 1] * innov1
+                        + k_mat[row * 4 + 2] * innov2
+                        + k_mat[row * 4 + 3] * innov3
+                    )
+
+                new_p: LocalArray[f64, 64] = local_array(f64, 64)
+                for r in range(0, 8):
+                    p0: f64 = covs[t, r * 8 + 0]
+                    p1: f64 = covs[t, r * 8 + 1]
+                    p2: f64 = covs[t, r * 8 + 2]
+                    p3: f64 = covs[t, r * 8 + 3]
+                    for c in range(0, 8):
+                        upd: f64 = (
+                            p0 * k_mat[c * 4 + 0]
+                            + p1 * k_mat[c * 4 + 1]
+                            + p2 * k_mat[c * 4 + 2]
+                            + p3 * k_mat[c * 4 + 3]
+                        )
+                        new_p[r * 8 + c] = covs[t, r * 8 + c] - upd
+                for r in range(0, 8):
+                    for c in range(0, 8):
+                        covs[t, r * 8 + c] = 0.5 * (new_p[r * 8 + c] + new_p[c * 8 + r])
+        return n
+
+    return stdlib_kalman_xyah_update_f64
+
+
+def kalman_xyah_predict_f64(means: Any, covs: Any, inplace: bool = False) -> PyTuple[Any, Any]:
+    """Batched KalmanFilterXYAH predict matching Ultralytics `KalmanFilterXYAH.multi_predict`."""
+    if np is None:
+        raise ImportError("kalman_xyah_predict_f64 requires numpy")
+    m_in = np.asarray(means, dtype=np.float64)
+    c_in = np.asarray(covs, dtype=np.float64)
+    single = m_in.ndim == 1
+    if single:
+        m2 = np.ascontiguousarray(m_in.reshape(1, 8), dtype=np.float64).copy()
+        c2 = np.ascontiguousarray(c_in.reshape(1, 64), dtype=np.float64).copy()
+    else:
+        if m_in.ndim != 2 or m_in.shape[1] != 8:
+            raise ValueError(f"Expected means shape (N, 8), got {m_in.shape}")
+        n = int(m_in.shape[0])
+        if c_in.shape not in ((n, 8, 8), (n, 64)):
+            raise ValueError(f"Expected covs shape ({n}, 8, 8) or ({n}, 64), got {c_in.shape}")
+        if n == 0:
+            return m_in.copy(), c_in.copy()
+        m2 = m_in if (inplace and m_in.flags.c_contiguous and m_in.flags.writeable) else np.ascontiguousarray(m_in, dtype=np.float64).copy()
+        c_flat = c_in.reshape(n, 64)
+        c2 = c_flat if (inplace and c_flat.flags.c_contiguous and c_flat.flags.writeable) else np.ascontiguousarray(c_flat, dtype=np.float64).copy()
+    get_kalman_xyah_predict_f64()(m2, c2)
+    if single:
+        return m2[0], c2[0].reshape(8, 8)
+    return m2, c2.reshape(-1, 8, 8)
+
+
+def kalman_xyah_update_f64(
+    means: Any,
+    covs: Any,
+    measurements: Any,
+    confidences: Any = None,
+    inplace: bool = False,
+) -> PyTuple[Any, Any]:
+    """Batched KalmanFilterXYAH update via verified inline 4x4 Cholesky (zero BLAS/Accelerate)."""
+    if np is None:
+        raise ImportError("kalman_xyah_update_f64 requires numpy")
+    m_in = np.asarray(means, dtype=np.float64)
+    c_in = np.asarray(covs, dtype=np.float64)
+    z_in = np.asarray(measurements, dtype=np.float64)
+    single = m_in.ndim == 1
+    if single:
+        m2 = np.ascontiguousarray(m_in.reshape(1, 8), dtype=np.float64).copy()
+        c2 = np.ascontiguousarray(c_in.reshape(1, 64), dtype=np.float64).copy()
+        z2 = np.ascontiguousarray(z_in.reshape(1, 4), dtype=np.float64)
+        n = 1
+    else:
+        if m_in.ndim != 2 or m_in.shape[1] != 8:
+            raise ValueError(f"Expected means shape (N, 8), got {m_in.shape}")
+        n = int(m_in.shape[0])
+        if c_in.shape not in ((n, 8, 8), (n, 64)) or z_in.shape != (n, 4):
+            raise ValueError(f"Shape mismatch: means={m_in.shape}, covs={c_in.shape}, meas={z_in.shape}")
+        if n == 0:
+            return m_in.copy(), c_in.copy()
+        m2 = m_in if (inplace and m_in.flags.c_contiguous and m_in.flags.writeable) else np.ascontiguousarray(m_in, dtype=np.float64).copy()
+        c_flat = c_in.reshape(n, 64)
+        c2 = c_flat if (inplace and c_flat.flags.c_contiguous and c_flat.flags.writeable) else np.ascontiguousarray(c_flat, dtype=np.float64).copy()
+        z2 = np.ascontiguousarray(z_in, dtype=np.float64)
+    if confidences is None:
+        cf = np.full(n, -1.0, dtype=np.float64)
+    elif np.ndim(confidences) == 0:
+        cf = np.full(n, float(confidences), dtype=np.float64)
+    else:
+        cf = np.ascontiguousarray(confidences, dtype=np.float64).ravel()
+        if cf.shape[0] != n:
+            raise ValueError(f"confidences length {cf.shape[0]} != {n}")
+    get_kalman_xyah_update_f64()(m2, c2, z2, cf)
+    if single:
+        return m2[0], c2[0].reshape(8, 8)
+    return m2, c2.reshape(-1, 8, 8)
+
+
 __all__ = [
     "get_finite_count_f64",
     "get_finite_count_f32",
@@ -2175,6 +2637,9 @@ __all__ = [
     "get_bm25_score_csr_f64",
     "get_subset_sum_ways_i64",
     "get_jaccard_matrix_u64",
+    "get_linear_sum_assignment_f64",
+    "get_kalman_xyah_predict_f64",
+    "get_kalman_xyah_update_f64",
     "all_finite_f64",
     "percentiles_f64",
     "top_k_f32",
@@ -2187,4 +2652,7 @@ __all__ = [
     "bm25_score_csr_f64",
     "subset_sum_ways_i64",
     "jaccard_matrix_u64",
+    "linear_sum_assignment_f64",
+    "kalman_xyah_predict_f64",
+    "kalman_xyah_update_f64",
 ]

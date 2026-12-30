@@ -18,7 +18,10 @@ from __future__ import annotations
 from functools import lru_cache
 import math
 import struct
+import threading
 from typing import Any, Optional, Tuple as PyTuple
+
+_VISION_TLS = threading.local()
 
 try:
     import numpy as np
@@ -34,20 +37,26 @@ from nytro import (
     Slice2D,
     Slice3D,
     cols,
+    cos,
     dim0,
     dim1,
     dim2,
     ensures,
+    exp,
     f32,
+    f32_to_u32,
     f64,
     finite,
     i32,
     i64,
     local_array,
+    log,
     prange,
     requires,
     rows,
     sin,
+    sqrt,
+    u32,
     u8,
     verified,
 )
@@ -3697,6 +3706,990 @@ def video_letterbox_grid_u8(
     return oa
 
 
+@lru_cache(maxsize=1)
+def get_yolo_letterbox_bgr2rgb_chw_norm_f32() -> Any:
+    """Verified single-pass `prange` fused YOLO LetterBox + BGR->RGB + HWC->CHW + scale/bias normalizer."""
+
+    @verified
+    def stdlib_yolo_letterbox_bgr2rgb_chw_norm_f32(
+        src: Slice3D[u8],
+        out: MutSlice3D[f32],
+        new_unpad_h: i64,
+        new_unpad_w: i64,
+        top: i64,
+        left: i64,
+        pad_r: f32,
+        pad_g: f32,
+        pad_b: f32,
+        bgr_to_rgb: i64,
+        scale_r: f32,
+        scale_g: f32,
+        scale_b: f32,
+        bias_r: f32,
+        bias_g: f32,
+        bias_b: f32,
+    ) -> i64:
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) == 3)
+        requires(dim0(src) <= 16384)
+        requires(dim1(src) <= 16384)
+        requires(dim0(out) == 3)
+        requires(dim1(out) >= 1)
+        requires(dim2(out) >= 1)
+        requires(dim1(out) <= 16384)
+        requires(dim2(out) <= 16384)
+        requires(new_unpad_h >= 1)
+        requires(new_unpad_w >= 1)
+        requires(new_unpad_h <= 16384)
+        requires(new_unpad_w <= 16384)
+        requires(top >= 0)
+        requires(left >= 0)
+        requires(top + new_unpad_h <= dim1(out))
+        requires(left + new_unpad_w <= dim2(out))
+        requires(finite(pad_r))
+        requires(finite(pad_g))
+        requires(finite(pad_b))
+        requires(finite(scale_r))
+        requires(finite(scale_g))
+        requires(finite(scale_b))
+        requires(finite(bias_r))
+        requires(finite(bias_g))
+        requires(finite(bias_b))
+        ensures(result >= 1)
+
+        in_h: i64 = dim0(src)
+        in_w: i64 = dim1(src)
+        out_h: i64 = dim1(out)
+        out_w: i64 = dim2(out)
+        y_end: i64 = top + new_unpad_h
+        x_end: i64 = left + new_unpad_w
+        same_size: i64 = 0
+        if new_unpad_h == in_h and new_unpad_w == in_w:
+            same_size = 1
+
+        half_f: f32 = f32(0.5)
+        zero_f: f32 = f32(0.0)
+        one_f: f32 = f32(1.0)
+        sy_scale: f32 = f32(in_h) / f32(new_unpad_h)
+        sx_scale: f32 = f32(in_w) / f32(new_unpad_w)
+        max_sy: f32 = f32(in_h - 1)
+        max_sx: f32 = f32(in_w - 1)
+
+        for y in prange(0, out_h):
+            if y < top or y >= y_end:
+                for x in range(0, out_w):
+                    out[0, y, x] = pad_r
+                    out[1, y, x] = pad_g
+                    out[2, y, x] = pad_b
+            else:
+                ly: i64 = y - top
+                sy0: i64 = ly
+                sy1: i64 = ly
+                wy: f32 = zero_f
+                wy1: f32 = one_f
+                if same_size == 0:
+                    syf: f32 = (f32(ly) + half_f) * sy_scale - half_f
+                    if syf < zero_f:
+                        syf = zero_f
+                    if syf > max_sy:
+                        syf = max_sy
+                    sy0 = i64(syf)
+                    if sy0 < 0:
+                        sy0 = 0
+                    if sy0 >= in_h:
+                        sy0 = in_h - 1
+                    sy1 = sy0 + 1
+                    if sy1 >= in_h:
+                        sy1 = in_h - 1
+                    wy = syf - f32(sy0)
+                    wy1 = one_f - wy
+                else:
+                    if sy0 < 0:
+                        sy0 = 0
+                    if sy0 >= in_h:
+                        sy0 = in_h - 1
+                    sy1 = sy0
+
+                for x in range(0, out_w):
+                    if x < left or x >= x_end:
+                        out[0, y, x] = pad_r
+                        out[1, y, x] = pad_g
+                        out[2, y, x] = pad_b
+                    else:
+                        lx: i64 = x - left
+                        if same_size == 1:
+                            sx_c: i64 = lx
+                            if sx_c < 0:
+                                sx_c = 0
+                            if sx_c >= in_w:
+                                sx_c = in_w - 1
+                            c0: f32 = f32(src[sy0, sx_c, 0])
+                            c1: f32 = f32(src[sy0, sx_c, 1])
+                            c2: f32 = f32(src[sy0, sx_c, 2])
+                            if bgr_to_rgb != 0:
+                                out[0, y, x] = c2 * scale_r + bias_r
+                                out[1, y, x] = c1 * scale_g + bias_g
+                                out[2, y, x] = c0 * scale_b + bias_b
+                            else:
+                                out[0, y, x] = c0 * scale_r + bias_r
+                                out[1, y, x] = c1 * scale_g + bias_g
+                                out[2, y, x] = c2 * scale_b + bias_b
+                        else:
+                            sxf: f32 = (f32(lx) + half_f) * sx_scale - half_f
+                            if sxf < zero_f:
+                                sxf = zero_f
+                            if sxf > max_sx:
+                                sxf = max_sx
+                            sx0: i64 = i64(sxf)
+                            if sx0 < 0:
+                                sx0 = 0
+                            if sx0 >= in_w:
+                                sx0 = in_w - 1
+                            sx1: i64 = sx0 + 1
+                            if sx1 >= in_w:
+                                sx1 = in_w - 1
+                            wx: f32 = sxf - f32(sx0)
+                            wx1: f32 = one_f - wx
+                            w00: f32 = wy1 * wx1
+                            w01: f32 = wy1 * wx
+                            w10: f32 = wy * wx1
+                            w11: f32 = wy * wx
+                            v0: f32 = (
+                                w00 * f32(src[sy0, sx0, 0])
+                                + w01 * f32(src[sy0, sx1, 0])
+                                + w10 * f32(src[sy1, sx0, 0])
+                                + w11 * f32(src[sy1, sx1, 0])
+                            )
+                            v1: f32 = (
+                                w00 * f32(src[sy0, sx0, 1])
+                                + w01 * f32(src[sy0, sx1, 1])
+                                + w10 * f32(src[sy1, sx0, 1])
+                                + w11 * f32(src[sy1, sx1, 1])
+                            )
+                            v2: f32 = (
+                                w00 * f32(src[sy0, sx0, 2])
+                                + w01 * f32(src[sy0, sx1, 2])
+                                + w10 * f32(src[sy1, sx0, 2])
+                                + w11 * f32(src[sy1, sx1, 2])
+                            )
+                            if bgr_to_rgb != 0:
+                                out[0, y, x] = v2 * scale_r + bias_r
+                                out[1, y, x] = v1 * scale_g + bias_g
+                                out[2, y, x] = v0 * scale_b + bias_b
+                            else:
+                                out[0, y, x] = v0 * scale_r + bias_r
+                                out[1, y, x] = v1 * scale_g + bias_g
+                                out[2, y, x] = v2 * scale_b + bias_b
+        return out_h * out_w
+
+    return stdlib_yolo_letterbox_bgr2rgb_chw_norm_f32
+
+
+def yolo_letterbox_bgr2rgb_chw_norm_f32(
+    img_hwc: Any,
+    out_h: int,
+    out_w: int,
+    new_unpad_h: int,
+    new_unpad_w: int,
+    top: int,
+    left: int,
+    pad_value: int = 114,
+    bgr_to_rgb: bool = True,
+    mean: PyTuple[float, float, float] = (0.0, 0.0, 0.0),
+    std: PyTuple[float, float, float] = (1.0, 1.0, 1.0),
+    out: Optional[Any] = None,
+) -> Any:
+    """Single-pass fused YOLO LetterBox + BGR->RGB + HWC->CHW + `/255` + `(x - mean) / std`."""
+    if np is None:
+        raise ImportError("yolo_letterbox_bgr2rgb_chw_norm_f32 requires numpy")
+    src = np.ascontiguousarray(img_hwc, dtype=np.uint8)
+    if src.ndim != 3 or src.shape[2] != 3:
+        raise ValueError(f"Expected (H, W, 3) uint8 image, got shape {src.shape}")
+    oh, ow = int(out_h), int(out_w)
+    uh, uw = int(new_unpad_h), int(new_unpad_w)
+    tp, lf = int(top), int(left)
+    if oh < 1 or ow < 1 or uh < 1 or uw < 1 or tp < 0 or lf < 0 or tp + uh > oh or lf + uw > ow:
+        raise ValueError(f"Invalid letterbox geometry: out=({oh},{ow}), unpad=({uh},{uw}), top={tp}, left={lf}")
+    sr, sg, sb = float(std[0]), float(std[1]), float(std[2])
+    mr, mg, mb = float(mean[0]), float(mean[1]), float(mean[2])
+    if sr == 0.0 or sg == 0.0 or sb == 0.0:
+        raise ValueError("std components must be non-zero")
+    scale_r = 1.0 / (255.0 * sr)
+    scale_g = 1.0 / (255.0 * sg)
+    scale_b = 1.0 / (255.0 * sb)
+    bias_r = -mr / sr
+    bias_g = -mg / sg
+    bias_b = -mb / sb
+    pv = float(pad_value)
+    pad_r = pv * scale_r + bias_r
+    pad_g = pv * scale_g + bias_g
+    pad_b = pv * scale_b + bias_b
+    out_shape = (3, oh, ow)
+    if out is None:
+        oa = np.empty(out_shape, dtype=np.float32)
+    else:
+        if not (
+            isinstance(out, np.ndarray)
+            and out.dtype == np.float32
+            and out.shape == out_shape
+            and out.flags.c_contiguous
+            and out.flags.writeable
+        ):
+            raise ValueError(f"out must be writable C-contiguous float32 ndarray of shape {out_shape}")
+        oa = out
+    get_yolo_letterbox_bgr2rgb_chw_norm_f32()(
+        src,
+        oa,
+        uh,
+        uw,
+        tp,
+        lf,
+        pad_r,
+        pad_g,
+        pad_b,
+        1 if bgr_to_rgb else 0,
+        scale_r,
+        scale_g,
+        scale_b,
+        bias_r,
+        bias_g,
+        bias_b,
+    )
+    return oa
+
+
+@lru_cache(maxsize=1)
+def get_random_hsv_bgr_u8() -> Any:
+    """Verified single-pass `prange` in-place BGR->HSV->LUT->BGR augmentation (zero scratch buffers)."""
+
+    @verified
+    def stdlib_random_hsv_bgr_u8(
+        img: MutSlice3D[u8],
+        lut_h: Slice[u8],
+        lut_s: Slice[u8],
+        lut_v: Slice[u8],
+    ) -> i64:
+        requires(dim0(img) >= 1)
+        requires(dim1(img) >= 1)
+        requires(dim2(img) == 3)
+        requires(dim0(img) <= 16384)
+        requires(dim1(img) <= 16384)
+        requires(len(lut_h) == 256)
+        requires(len(lut_s) == 256)
+        requires(len(lut_v) == 256)
+        ensures(result >= 1)
+
+        h_dim: i64 = dim0(img)
+        w_dim: i64 = dim1(img)
+        half_f: f32 = f32(0.5)
+        inv30: f32 = f32(1.0 / 30.0)
+        inv255: f32 = f32(1.0 / 255.0)
+        c255: f32 = f32(255.0)
+        c30: f32 = f32(30.0)
+        c60: f32 = f32(60.0)
+        c120: f32 = f32(120.0)
+        one_f: f32 = f32(1.0)
+
+        for y in prange(0, h_dim):
+            for x in range(0, w_dim):
+                b: i64 = i64(img[y, x, 0])
+                g: i64 = i64(img[y, x, 1])
+                r: i64 = i64(img[y, x, 2])
+                vmax: i64 = b
+                if g > vmax:
+                    vmax = g
+                if r > vmax:
+                    vmax = r
+                vmin: i64 = b
+                if g < vmin:
+                    vmin = g
+                if r < vmin:
+                    vmin = r
+                diff: i64 = vmax - vmin
+
+                sv: i64 = 0
+                if vmax > 0:
+                    sv = i64(c255 * f32(diff) / f32(vmax) + half_f)
+                if sv < 0:
+                    sv = 0
+                if sv > 255:
+                    sv = 255
+
+                hv: i64 = 0
+                if diff > 0:
+                    hf_raw: f32 = f32(0.0)
+                    if vmax == r:
+                        hf_raw = c30 * f32(g - b) / f32(diff)
+                    elif vmax == g:
+                        hf_raw = c60 + c30 * f32(b - r) / f32(diff)
+                    else:
+                        hf_raw = c120 + c30 * f32(r - g) / f32(diff)
+                    if hf_raw < f32(0.0):
+                        hf_raw = hf_raw + f32(180.0)
+                    hv = i64(hf_raw + half_f)
+                    if hv >= 180:
+                        hv = hv - 180
+                    if hv < 0:
+                        hv = 0
+                    if hv > 179:
+                        hv = 179
+
+                if vmax < 0:
+                    vmax = 0
+                if vmax > 255:
+                    vmax = 255
+                h2: i64 = i64(lut_h[hv])
+                s2: i64 = i64(lut_s[sv])
+                v2: i64 = i64(lut_v[vmax])
+
+                vf: f32 = f32(v2)
+                if s2 == 0:
+                    out_b: i64 = v2
+                    out_g: i64 = v2
+                    out_r: i64 = v2
+                    if out_b < 0:
+                        out_b = 0
+                    if out_b > 255:
+                        out_b = 255
+                    img[y, x, 0] = u8(out_b)
+                    img[y, x, 1] = u8(out_b)
+                    img[y, x, 2] = u8(out_b)
+                else:
+                    hf: f32 = f32(h2) * inv30
+                    sector: i64 = i64(hf)
+                    if sector >= 6:
+                        sector = sector - 6
+                    if sector < 0:
+                        sector = 0
+                    frac: f32 = hf - f32(sector)
+                    sf: f32 = f32(s2) * inv255
+                    pf: f32 = vf * (one_f - sf)
+                    qf: f32 = vf * (one_f - sf * frac)
+                    tf: f32 = vf * (one_f - sf * (one_f - frac))
+                    bf: f32 = pf
+                    gf: f32 = tf
+                    rf: f32 = vf
+                    if sector == 1:
+                        bf = pf
+                        gf = vf
+                        rf = qf
+                    elif sector == 2:
+                        bf = tf
+                        gf = vf
+                        rf = pf
+                    elif sector == 3:
+                        bf = vf
+                        gf = qf
+                        rf = pf
+                    elif sector == 4:
+                        bf = vf
+                        gf = pf
+                        rf = tf
+                    elif sector == 5:
+                        bf = qf
+                        gf = pf
+                        rf = vf
+                    ob: i64 = i64(bf + half_f)
+                    og: i64 = i64(gf + half_f)
+                    or_: i64 = i64(rf + half_f)
+                    if ob < 0:
+                        ob = 0
+                    if ob > 255:
+                        ob = 255
+                    if og < 0:
+                        og = 0
+                    if og > 255:
+                        og = 255
+                    if or_ < 0:
+                        or_ = 0
+                    if or_ > 255:
+                        or_ = 255
+                    img[y, x, 0] = u8(ob)
+                    img[y, x, 1] = u8(og)
+                    img[y, x, 2] = u8(or_)
+        return h_dim * w_dim
+
+    return stdlib_random_hsv_bgr_u8
+
+
+def random_hsv_bgr_u8(
+    img_bgr: Any,
+    lut_hue: Any,
+    lut_sat: Any,
+    lut_val: Any,
+    inplace: bool = True,
+) -> Any:
+    """Single-pass fused BGR->HSV->LUT->BGR augmentation matching Ultralytics `RandomHSV`."""
+    if np is None:
+        raise ImportError("random_hsv_bgr_u8 requires numpy")
+    if inplace and isinstance(img_bgr, np.ndarray) and img_bgr.dtype == np.uint8 and img_bgr.flags.c_contiguous and img_bgr.flags.writeable:
+        arr = img_bgr
+    else:
+        arr = np.ascontiguousarray(img_bgr, dtype=np.uint8).copy()
+    if arr.ndim != 3 or arr.shape[2] != 3:
+        raise ValueError(f"Expected (H, W, 3) uint8 BGR image, got shape {arr.shape}")
+    lh = np.ascontiguousarray(lut_hue, dtype=np.uint8).ravel()
+    ls = np.ascontiguousarray(lut_sat, dtype=np.uint8).ravel()
+    lv = np.ascontiguousarray(lut_val, dtype=np.uint8).ravel()
+    if lh.size != 256 or ls.size != 256 or lv.size != 256:
+        raise ValueError("lut_hue, lut_sat, lut_val must each have length 256")
+    get_random_hsv_bgr_u8()(arr, lh, ls, lv)
+    return arr
+
+
+@lru_cache(maxsize=1)
+def get_nms_xyxy_f32() -> Any:
+    """Verified O(N) stable LSD-radix sort + greedy xyxy NMS matching `torchvision.ops.nms`."""
+
+    @verified
+    def stdlib_nms_xyxy_f32(
+        boxes: Slice2D[f32],
+        scores: Slice[f32],
+        iou_threshold: f32,
+        keys_a: MutSlice[i64],
+        keys_b: MutSlice[i64],
+        order: MutSlice[i64],
+        order_tmp: MutSlice[i64],
+        sx1: MutSlice[f32],
+        sy1: MutSlice[f32],
+        sx2: MutSlice[f32],
+        sy2: MutSlice[f32],
+        sarea: MutSlice[f32],
+        suppressed: MutSlice[u8],
+        out_keep: MutSlice[i64],
+    ) -> i64:
+        requires(rows(boxes) >= 1)
+        requires(rows(boxes) <= 200000)
+        requires(cols(boxes) == 4)
+        requires(len(scores) == rows(boxes))
+        requires(len(keys_a) == rows(boxes))
+        requires(len(keys_b) == rows(boxes))
+        requires(len(order) == rows(boxes))
+        requires(len(order_tmp) == rows(boxes))
+        requires(len(sx1) == rows(boxes))
+        requires(len(sy1) == rows(boxes))
+        requires(len(sx2) == rows(boxes))
+        requires(len(sy2) == rows(boxes))
+        requires(len(sarea) == rows(boxes))
+        requires(len(suppressed) == rows(boxes))
+        requires(len(out_keep) == rows(boxes))
+        requires(finite(boxes))
+        requires(finite(scores))
+        requires(finite(iou_threshold))
+        ensures(result >= 0)
+        ensures(result <= rows(boxes))
+
+        n: i64 = rows(boxes)
+        c0: LocalArray[i32, 256] = local_array(i32, 256)
+        c1: LocalArray[i32, 256] = local_array(i32, 256)
+        c2: LocalArray[i32, 256] = local_array(i32, 256)
+        c3: LocalArray[i32, 256] = local_array(i32, 256)
+        for b in range(0, 256):
+            c0[b] = i32(0)
+            c1[b] = i32(0)
+            c2[b] = i32(0)
+            c3[b] = i32(0)
+
+        for i in range(0, n):
+            u: i64 = i64(f32_to_u32(scores[i]))
+            k: i64 = u ^ 2147483648
+            if (u & 2147483648) != 0:
+                k = u ^ 4294967295
+            k = k ^ 4294967295
+            keys_a[i] = k
+            order[i] = i
+            suppressed[i] = u8(0)
+            b0: i64 = k & 255
+            b1: i64 = (k >> 8) & 255
+            b2: i64 = (k >> 16) & 255
+            b3: i64 = (k >> 24) & 255
+            if b0 >= 0 and b0 < 256:
+                c0[b0] = c0[b0] + i32(1)
+            if b1 >= 0 and b1 < 256:
+                c1[b1] = c1[b1] + i32(1)
+            if b2 >= 0 and b2 < 256:
+                c2[b2] = c2[b2] + i32(1)
+            if b3 >= 0 and b3 < 256:
+                c3[b3] = c3[b3] + i32(1)
+
+        s0: i32 = i32(0)
+        s1: i32 = i32(0)
+        s2: i32 = i32(0)
+        s3: i32 = i32(0)
+        for b in range(0, 256):
+            t0: i32 = c0[b]
+            c0[b] = s0
+            s0 = s0 + t0
+            t1: i32 = c1[b]
+            c1[b] = s1
+            s1 = s1 + t1
+            t2: i32 = c2[b]
+            c2[b] = s2
+            s2 = s2 + t2
+            t3: i32 = c3[b]
+            c3[b] = s3
+            s3 = s3 + t3
+
+        for i in range(0, n):
+            kv: i64 = keys_a[i]
+            bi: i64 = kv & 255
+            if bi >= 0 and bi < 256:
+                pos: i64 = i64(c0[bi])
+                c0[bi] = c0[bi] + i32(1)
+                if pos >= 0 and pos < n:
+                    keys_b[pos] = kv
+                    order_tmp[pos] = order[i]
+
+        for i in range(0, n):
+            kv: i64 = keys_b[i]
+            bi: i64 = (kv >> 8) & 255
+            if bi >= 0 and bi < 256:
+                pos: i64 = i64(c1[bi])
+                c1[bi] = c1[bi] + i32(1)
+                if pos >= 0 and pos < n:
+                    keys_a[pos] = kv
+                    order[pos] = order_tmp[i]
+
+        for i in range(0, n):
+            kv: i64 = keys_a[i]
+            bi: i64 = (kv >> 16) & 255
+            if bi >= 0 and bi < 256:
+                pos: i64 = i64(c2[bi])
+                c2[bi] = c2[bi] + i32(1)
+                if pos >= 0 and pos < n:
+                    keys_b[pos] = kv
+                    order_tmp[pos] = order[i]
+
+        for i in range(0, n):
+            kv: i64 = keys_b[i]
+            bi: i64 = (kv >> 24) & 255
+            if bi >= 0 and bi < 256:
+                pos: i64 = i64(c3[bi])
+                c3[bi] = c3[bi] + i32(1)
+                if pos >= 0 and pos < n:
+                    keys_a[pos] = kv
+                    order[pos] = order_tmp[i]
+
+        for i in range(0, n):
+            idx: i64 = order[i]
+            if idx >= 0 and idx < n:
+                x1: f32 = boxes[idx, 0]
+                y1: f32 = boxes[idx, 1]
+                x2: f32 = boxes[idx, 2]
+                y2: f32 = boxes[idx, 3]
+                sx1[i] = x1
+                sy1[i] = y1
+                sx2[i] = x2
+                sy2[i] = y2
+                sarea[i] = (x2 - x1) * (y2 - y1)
+            else:
+                sx1[i] = f32(0.0)
+                sy1[i] = f32(0.0)
+                sx2[i] = f32(0.0)
+                sy2[i] = f32(0.0)
+                sarea[i] = f32(0.0)
+
+        zero_f: f32 = f32(0.0)
+        n_kept: i64 = 0
+        for i in range(0, n):
+            if suppressed[i] == u8(0):
+                if n_kept >= 0 and n_kept < n:
+                    out_keep[n_kept] = order[i]
+                    n_kept += 1
+                x1i: f32 = sx1[i]
+                y1i: f32 = sy1[i]
+                x2i: f32 = sx2[i]
+                y2i: f32 = sy2[i]
+                ai: f32 = sarea[i]
+                for j in range(i + 1, n):
+                    if suppressed[j] == u8(0):
+                        ix1: f32 = x1i
+                        if sx1[j] > ix1:
+                            ix1 = sx1[j]
+                        iy1: f32 = y1i
+                        if sy1[j] > iy1:
+                            iy1 = sy1[j]
+                        ix2: f32 = x2i
+                        if sx2[j] < ix2:
+                            ix2 = sx2[j]
+                        iy2: f32 = y2i
+                        if sy2[j] < iy2:
+                            iy2 = sy2[j]
+                        w: f32 = ix2 - ix1
+                        if w > zero_f:
+                            h: f32 = iy2 - iy1
+                            if h > zero_f:
+                                inter: f32 = w * h
+                                union_d: f64 = f64(ai + sarea[j] - inter)
+                                if union_d > 0.0:
+                                    if f64(inter) / union_d > f64(iou_threshold):
+                                        suppressed[j] = u8(1)
+        return n_kept
+
+    return stdlib_nms_xyxy_f32
+
+
+def nms_xyxy_f32(boxes: Any, scores: Any, iou_threshold: float) -> Any:
+    """Verified O(N) stable radix-sort + greedy xyxy NMS matching `torchvision.ops.nms` & `TorchNMS.nms`."""
+    if np is None:
+        raise ImportError("nms_xyxy_f32 requires numpy")
+    b = np.ascontiguousarray(boxes, dtype=np.float32)
+    s = np.ascontiguousarray(scores, dtype=np.float32).ravel()
+    if b.ndim != 2 or b.shape[1] != 4:
+        raise ValueError(f"Expected (N, 4) boxes, got shape {b.shape}")
+    n = int(b.shape[0])
+    if s.shape[0] != n:
+        raise ValueError(f"scores length {s.shape[0]} != boxes count {n}")
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    ws = getattr(_VISION_TLS, "nms_ws", None)
+    if ws is None or ws[0] < n or n > 16384:
+        cap = max(n, 256) if n <= 16384 else n
+        ws_new = (
+            cap,
+            np.empty(cap, dtype=np.int64),
+            np.empty(cap, dtype=np.int64),
+            np.empty(cap, dtype=np.int64),
+            np.empty(cap, dtype=np.int64),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.uint8),
+            np.empty(cap, dtype=np.int64),
+        )
+        if n <= 16384:
+            _VISION_TLS.nms_ws = ws_new
+        ws = ws_new
+    keys_a = ws[1][:n]
+    keys_b = ws[2][:n]
+    order = ws[3][:n]
+    order_tmp = ws[4][:n]
+    sx1 = ws[5][:n]
+    sy1 = ws[6][:n]
+    sx2 = ws[7][:n]
+    sy2 = ws[8][:n]
+    sarea = ws[9][:n]
+    suppressed = ws[10][:n]
+    out_keep = ws[11][:n]
+    k = int(
+        get_nms_xyxy_f32()(
+            b,
+            s,
+            float(iou_threshold),
+            keys_a,
+            keys_b,
+            order,
+            order_tmp,
+            sx1,
+            sy1,
+            sx2,
+            sy2,
+            sarea,
+            suppressed,
+            out_keep,
+        )
+    )
+    return out_keep[:k].copy()
+
+
+@lru_cache(maxsize=1)
+def get_rotated_nms_probiou_f32() -> Any:
+    """Verified OBB greedy ProbIoU NMS matching Ultralytics `batch_probiou` without O(N^2) matrix allocs."""
+
+    @verified
+    def stdlib_rotated_nms_probiou_f32(
+        xywhr: Slice2D[f32],
+        scores: Slice[f32],
+        iou_threshold: f32,
+        keys_a: MutSlice[i64],
+        keys_b: MutSlice[i64],
+        order: MutSlice[i64],
+        order_tmp: MutSlice[i64],
+        scx: MutSlice[f32],
+        scy: MutSlice[f32],
+        sa: MutSlice[f32],
+        sb: MutSlice[f32],
+        sc: MutSlice[f32],
+        sdet: MutSlice[f32],
+        suppressed: MutSlice[u8],
+        out_keep: MutSlice[i64],
+    ) -> i64:
+        requires(rows(xywhr) >= 1)
+        requires(rows(xywhr) <= 100000)
+        requires(cols(xywhr) == 5)
+        requires(len(scores) == rows(xywhr))
+        requires(len(keys_a) == rows(xywhr))
+        requires(len(keys_b) == rows(xywhr))
+        requires(len(order) == rows(xywhr))
+        requires(len(order_tmp) == rows(xywhr))
+        requires(len(scx) == rows(xywhr))
+        requires(len(scy) == rows(xywhr))
+        requires(len(sa) == rows(xywhr))
+        requires(len(sb) == rows(xywhr))
+        requires(len(sc) == rows(xywhr))
+        requires(len(sdet) == rows(xywhr))
+        requires(len(suppressed) == rows(xywhr))
+        requires(len(out_keep) == rows(xywhr))
+        requires(finite(xywhr))
+        requires(finite(scores))
+        requires(finite(iou_threshold))
+        ensures(result >= 0)
+        ensures(result <= rows(xywhr))
+
+        n: i64 = rows(xywhr)
+        c0: LocalArray[i32, 256] = local_array(i32, 256)
+        c1: LocalArray[i32, 256] = local_array(i32, 256)
+        c2: LocalArray[i32, 256] = local_array(i32, 256)
+        c3: LocalArray[i32, 256] = local_array(i32, 256)
+        for b in range(0, 256):
+            c0[b] = i32(0)
+            c1[b] = i32(0)
+            c2[b] = i32(0)
+            c3[b] = i32(0)
+
+        for i in range(0, n):
+            u: i64 = i64(f32_to_u32(scores[i]))
+            k: i64 = u ^ 2147483648
+            if (u & 2147483648) != 0:
+                k = u ^ 4294967295
+            k = k ^ 4294967295
+            keys_a[i] = k
+            order[i] = i
+            suppressed[i] = u8(0)
+            b0: i64 = k & 255
+            b1: i64 = (k >> 8) & 255
+            b2: i64 = (k >> 16) & 255
+            b3: i64 = (k >> 24) & 255
+            if b0 >= 0 and b0 < 256:
+                c0[b0] = c0[b0] + i32(1)
+            if b1 >= 0 and b1 < 256:
+                c1[b1] = c1[b1] + i32(1)
+            if b2 >= 0 and b2 < 256:
+                c2[b2] = c2[b2] + i32(1)
+            if b3 >= 0 and b3 < 256:
+                c3[b3] = c3[b3] + i32(1)
+
+        s0: i32 = i32(0)
+        s1: i32 = i32(0)
+        s2: i32 = i32(0)
+        s3: i32 = i32(0)
+        for b in range(0, 256):
+            t0: i32 = c0[b]
+            c0[b] = s0
+            s0 = s0 + t0
+            t1: i32 = c1[b]
+            c1[b] = s1
+            s1 = s1 + t1
+            t2: i32 = c2[b]
+            c2[b] = s2
+            s2 = s2 + t2
+            t3: i32 = c3[b]
+            c3[b] = s3
+            s3 = s3 + t3
+
+        for i in range(0, n):
+            kv: i64 = keys_a[i]
+            bi: i64 = kv & 255
+            if bi >= 0 and bi < 256:
+                pos: i64 = i64(c0[bi])
+                c0[bi] = c0[bi] + i32(1)
+                if pos >= 0 and pos < n:
+                    keys_b[pos] = kv
+                    order_tmp[pos] = order[i]
+
+        for i in range(0, n):
+            kv: i64 = keys_b[i]
+            bi: i64 = (kv >> 8) & 255
+            if bi >= 0 and bi < 256:
+                pos: i64 = i64(c1[bi])
+                c1[bi] = c1[bi] + i32(1)
+                if pos >= 0 and pos < n:
+                    keys_a[pos] = kv
+                    order[pos] = order_tmp[i]
+
+        for i in range(0, n):
+            kv: i64 = keys_a[i]
+            bi: i64 = (kv >> 16) & 255
+            if bi >= 0 and bi < 256:
+                pos: i64 = i64(c2[bi])
+                c2[bi] = c2[bi] + i32(1)
+                if pos >= 0 and pos < n:
+                    keys_b[pos] = kv
+                    order_tmp[pos] = order[i]
+
+        for i in range(0, n):
+            kv: i64 = keys_b[i]
+            bi: i64 = (kv >> 24) & 255
+            if bi >= 0 and bi < 256:
+                pos: i64 = i64(c3[bi])
+                c3[bi] = c3[bi] + i32(1)
+                if pos >= 0 and pos < n:
+                    keys_a[pos] = kv
+                    order[pos] = order_tmp[i]
+
+        inv12: f32 = f32(1.0 / 12.0)
+        for i in range(0, n):
+            idx: i64 = order[i]
+            if idx >= 0 and idx < n:
+                cx: f32 = xywhr[idx, 0]
+                cy: f32 = xywhr[idx, 1]
+                w: f32 = xywhr[idx, 2]
+                h: f32 = xywhr[idx, 3]
+                ang: f32 = xywhr[idx, 4]
+                a0: f32 = w * w * inv12
+                b0: f32 = h * h * inv12
+                cs: f32 = f32(cos(f64(ang)))
+                sn: f32 = f32(sin(f64(ang)))
+                cs2: f32 = cs * cs
+                sn2: f32 = sn * sn
+                av: f32 = a0 * cs2 + b0 * sn2
+                bv: f32 = a0 * sn2 + b0 * cs2
+                cv: f32 = (a0 - b0) * cs * sn
+                dv: f32 = av * bv - cv * cv
+                if dv < f32(0.0):
+                    dv = f32(0.0)
+                scx[i] = cx
+                scy[i] = cy
+                sa[i] = av
+                sb[i] = bv
+                sc[i] = cv
+                sdet[i] = dv
+            else:
+                scx[i] = f32(0.0)
+                scy[i] = f32(0.0)
+                sa[i] = f32(0.0)
+                sb[i] = f32(0.0)
+                sc[i] = f32(0.0)
+                sdet[i] = f32(0.0)
+
+        eps: f32 = f32(1e-7)
+        q25: f32 = f32(0.25)
+        half_f: f32 = f32(0.5)
+        one_f: f32 = f32(1.0)
+        four_f: f32 = f32(4.0)
+        cap100: f32 = f32(100.0)
+        n_kept: i64 = 0
+        for i in range(0, n):
+            if suppressed[i] == u8(0):
+                if n_kept >= 0 and n_kept < n:
+                    out_keep[n_kept] = order[i]
+                    n_kept += 1
+                x1: f32 = scx[i]
+                y1: f32 = scy[i]
+                a1: f32 = sa[i]
+                b1: f32 = sb[i]
+                c1v: f32 = sc[i]
+                d1: f32 = sdet[i]
+                for j in range(i + 1, n):
+                    if suppressed[j] == u8(0):
+                        dx: f32 = x1 - scx[j]
+                        dy: f32 = y1 - scy[j]
+                        asum: f32 = a1 + sa[j]
+                        bsum: f32 = b1 + sb[j]
+                        csum: f32 = c1v + sc[j]
+                        denom_d: f64 = f64(asum * bsum - csum * csum) + 1e-7
+                        if denom_d > 1e-12:
+                            t1: f32 = f32((f64(asum * dy * dy + bsum * dx * dx) / denom_d) * 0.25)
+                            t2: f32 = f32((f64(csum * dx * dy) / denom_d) * 0.5)
+                            prod_d: f64 = f64(d1 * sdet[j])
+                            s_prod: f64 = 0.0
+                            if prod_d > 0.0:
+                                s_prod = sqrt(prod_d)
+                            den3_d: f64 = 4.0 * s_prod + 1e-7
+                            t3_d: f64 = 0.0
+                            if den3_d > 1e-12:
+                                t3_d = denom_d / den3_d + 1e-7
+                            t3: f32 = f32(0.0)
+                            if t3_d > 1e-12:
+                                t3 = half_f * f32(log(t3_d))
+                            bd: f32 = t1 + t2 + t3
+                            if bd < eps:
+                                bd = eps
+                            if bd > cap100:
+                                bd = cap100
+                            hd_d: f64 = 1.0 - exp(f64(-bd)) + 1e-7
+                            hd_s: f32 = f32(0.0)
+                            if hd_d > 0.0:
+                                hd_s = f32(sqrt(hd_d))
+                            iou: f32 = one_f - hd_s
+                            if iou > iou_threshold:
+                                suppressed[j] = u8(1)
+        return n_kept
+
+    return stdlib_rotated_nms_probiou_f32
+
+
+def rotated_nms_probiou_f32(xywhr: Any, scores: Any, iou_threshold: float) -> Any:
+    """Verified OBB greedy ProbIoU NMS matching Ultralytics `batch_probiou` with O(N) memory."""
+    if np is None:
+        raise ImportError("rotated_nms_probiou_f32 requires numpy")
+    b = np.ascontiguousarray(xywhr, dtype=np.float32)
+    s = np.ascontiguousarray(scores, dtype=np.float32).ravel()
+    if b.ndim != 2 or b.shape[1] != 5:
+        raise ValueError(f"Expected (N, 5) xywhr boxes, got shape {b.shape}")
+    n = int(b.shape[0])
+    if s.shape[0] != n:
+        raise ValueError(f"scores length {s.shape[0]} != boxes count {n}")
+    if n == 0:
+        return np.empty(0, dtype=np.int64)
+    ws = getattr(_VISION_TLS, "rnms_ws", None)
+    if ws is None or ws[0] < n or n > 16384:
+        cap = max(n, 256) if n <= 16384 else n
+        ws_new = (
+            cap,
+            np.empty(cap, dtype=np.int64),
+            np.empty(cap, dtype=np.int64),
+            np.empty(cap, dtype=np.int64),
+            np.empty(cap, dtype=np.int64),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.float32),
+            np.empty(cap, dtype=np.uint8),
+            np.empty(cap, dtype=np.int64),
+        )
+        if n <= 16384:
+            _VISION_TLS.rnms_ws = ws_new
+        ws = ws_new
+    keys_a = ws[1][:n]
+    keys_b = ws[2][:n]
+    order = ws[3][:n]
+    order_tmp = ws[4][:n]
+    scx = ws[5][:n]
+    scy = ws[6][:n]
+    sa = ws[7][:n]
+    sb = ws[8][:n]
+    sc = ws[9][:n]
+    sdet = ws[10][:n]
+    suppressed = ws[11][:n]
+    out_keep = ws[12][:n]
+    k = int(
+        get_rotated_nms_probiou_f32()(
+            b,
+            s,
+            float(iou_threshold),
+            keys_a,
+            keys_b,
+            order,
+            order_tmp,
+            scx,
+            scy,
+            sa,
+            sb,
+            sc,
+            sdet,
+            suppressed,
+            out_keep,
+        )
+    )
+    return out_keep[:k].copy()
+
+
 __all__ = [
     "get_video_f32_to_gbr_u8",
     "get_video_f32_mode_to_gbr_u8",
@@ -3713,6 +4706,10 @@ __all__ = [
     "get_exif_lanczos_pass1_rows_f32",
     "get_exif_lanczos_pass2_rows_f32",
     "get_video_letterbox_grid_u8",
+    "get_yolo_letterbox_bgr2rgb_chw_norm_f32",
+    "get_random_hsv_bgr_u8",
+    "get_nms_xyxy_f32",
+    "get_rotated_nms_probiou_f32",
     "video_f32_to_gbr_u8",
     "patchify_norm_u8",
     "lanczos3_resize_u8",
@@ -3724,4 +4721,8 @@ __all__ = [
     "nv12_bilinear_patchify_norm_u8",
     "exif_lanczos_multicrop_norm_f32",
     "video_letterbox_grid_u8",
+    "yolo_letterbox_bgr2rgb_chw_norm_f32",
+    "random_hsv_bgr_u8",
+    "nms_xyxy_f32",
+    "rotated_nms_probiou_f32",
 ]

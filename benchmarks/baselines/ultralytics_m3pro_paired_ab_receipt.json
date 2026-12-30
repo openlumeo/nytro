@@ -1,0 +1,127 @@
+{
+  "hardware": "arm64 / macOS-27.0.1-arm64-arm-64bit",
+  "python": "3.12.14",
+  "numpy": "2.5.5",
+  "ultralytics_head": "0526280",
+  "rounds": 30,
+  "benchmarks": [
+    {
+      "name": "YOLO 1080p->640 LetterBox+BGR2RGB+CHW+/255 (out=)",
+      "base_p50_us": 12444.42,
+      "nytro_p50_us": 228.29,
+      "nytro_p95_us": 298.53,
+      "speedup": 54.51,
+      "ci95": [
+        53.05,
+        56.87
+      ],
+      "peak_base_kb": 10802.3,
+      "peak_nytro_kb": 0.5
+    },
+    {
+      "name": "Classify 640->224 BGR2RGB+Norm (PIL->NP vs Nytro)",
+      "base_p50_us": 3677.06,
+      "nytro_p50_us": 74.24,
+      "nytro_p95_us": 83.98,
+      "speedup": 49.53,
+      "ci95": [
+        47.68,
+        50.65
+      ],
+      "peak_base_kb": 1799.2,
+      "peak_nytro_kb": 0.5
+    },
+    {
+      "name": "TorchNMS.nms host greedy xyxy (N=128)",
+      "base_p50_us": 118.49,
+      "nytro_p50_us": 8.4,
+      "nytro_p95_us": 9.94,
+      "speedup": 14.11,
+      "ci95": [
+        13.54,
+        14.35
+      ],
+      "peak_base_kb": 297.5,
+      "peak_nytro_kb": 3.3
+    },
+    {
+      "name": "TorchNMS.nms host greedy xyxy (N=1000)",
+      "base_p50_us": 1926.3,
+      "nytro_p50_us": 1080.84,
+      "nytro_p95_us": 1152.24,
+      "speedup": 1.78,
+      "ci95": [
+        1.75,
+        1.79
+      ],
+      "peak_base_kb": 4041.0,
+      "peak_nytro_kb": 8.4
+    },
+    {
+      "name": "OBB batch_probiou NMS (N=256)",
+      "base_p50_us": 570.62,
+      "nytro_p50_us": 336.09,
+      "nytro_p95_us": 365.87,
+      "speedup": 1.7,
+      "ci95": [
+        1.69,
+        1.72
+      ],
+      "peak_base_kb": 1624.6,
+      "peak_nytro_kb": 4.0
+    },
+    {
+      "name": "Hungarian 64x64 vs Ultralytics _lsa_numpy",
+      "base_p50_us": 280.15,
+      "nytro_p50_us": 44.61,
+      "nytro_p95_us": 53.67,
+      "speedup": 6.28,
+      "ci95": [
+        6.12,
+        6.44
+      ],
+      "peak_base_kb": 78.4,
+      "peak_nytro_kb": 12.4
+    },
+    {
+      "name": "Hungarian 64x64 vs SciPy 1.18 C++ lsa",
+      "base_p50_us": 21.92,
+      "nytro_p50_us": 44.45,
+      "nytro_p95_us": 45.92,
+      "speedup": 0.49,
+      "ci95": [
+        0.49,
+        0.5
+      ],
+      "peak_base_kb": 1.3,
+      "peak_nytro_kb": 12.4
+    },
+    {
+      "name": "KalmanFilterXYAH.multi_predict (128 tracks)",
+      "base_p50_us": 54.98,
+      "nytro_p50_us": 31.84,
+      "nytro_p95_us": 39.5,
+      "speedup": 1.73,
+      "ci95": [
+        1.64,
+        1.81
+      ],
+      "peak_base_kb": 130.7,
+      "peak_nytro_kb": 72.8
+    },
+    {
+      "name": "KalmanFilterXYAH.update loop (128 tracks)",
+      "base_p50_us": 1194.28,
+      "nytro_p50_us": 46.18,
+      "nytro_p95_us": 55.64,
+      "speedup": 25.86,
+      "ci95": [
+        24.61,
+        27.54
+      ],
+      "peak_base_kb": 79.1,
+      "peak_nytro_kb": 74.0
+    }
+  ],
+  "random_hsv_640_inplace_p50_us": 1444.23
+}

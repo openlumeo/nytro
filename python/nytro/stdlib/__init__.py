@@ -130,6 +130,9 @@ def catalog() -> Dict[str, list[str]]:
             "bm25_score_csr_f64",
             "subset_sum_ways_i64",
             "jaccard_matrix_u64",
+            "linear_sum_assignment_f64",
+            "kalman_xyah_predict_f64",
+            "kalman_xyah_update_f64",
         ],
         "audio": [
             "pcm_clamp_f32",
@@ -177,6 +180,10 @@ def catalog() -> Dict[str, list[str]]:
             "nv12_bilinear_patchify_norm_u8",
             "exif_lanczos_multicrop_norm_f32",
             "video_letterbox_grid_u8",
+            "yolo_letterbox_bgr2rgb_chw_norm_f32",
+            "random_hsv_bgr_u8",
+            "nms_xyxy_f32",
+            "rotated_nms_probiou_f32",
         ],
         "serving": [
             "lora_meta_prep_i32",
