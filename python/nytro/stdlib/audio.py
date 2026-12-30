@@ -8406,24 +8406,46 @@ def get_pcm16_rms_peak_u8() -> Any:
         n_bytes: i64 = cols(pcm)
         n_samp: i64 = n_bytes >> 1
         for c in prange(0, n_chunks):
-            sum_sq: f64 = 0.0
+            sum_sq0: f64 = 0.0
+            sum_sq1: f64 = 0.0
             peak: i64 = 0
-            for i in range(0, n_samp):
-                b0: i64 = i * 2
-                b1: i64 = b0 + 1
-                if b1 < n_bytes:
-                    u: i64 = i64(pcm[c, b0]) | (i64(pcm[c, b1]) << 8)
-                    s: i64 = u - ((u & 32768) << 1)
-                    av: i64 = s
-                    if s < 0:
-                        av = -s
-                    if av > peak:
-                        peak = av
-                    sf: f64 = f64(s) / 32768.0
-                    sum_sq += sf * sf
-            out_sum_sq[c] = sum_sq
+            b0: i64 = 0
+            inv32k: f64 = 1.0 / 32768.0
+            while b0 + 4 <= n_bytes:
+                u0: i64 = i64(pcm[c, b0]) | (i64(pcm[c, b0 + 1]) << 8)
+                s0: i64 = u0 - ((u0 & 32768) << 1)
+                av0: i64 = s0
+                if s0 < 0:
+                    av0 = -s0
+                if av0 > peak:
+                    peak = av0
+                sf0: f64 = f64(s0) * inv32k
+                sum_sq0 += sf0 * sf0
+
+                u1: i64 = i64(pcm[c, b0 + 2]) | (i64(pcm[c, b0 + 3]) << 8)
+                s1: i64 = u1 - ((u1 & 32768) << 1)
+                av1: i64 = s1
+                if s1 < 0:
+                    av1 = -s1
+                if av1 > peak:
+                    peak = av1
+                sf1: f64 = f64(s1) * inv32k
+                sum_sq1 += sf1 * sf1
+                b0 += 4
+            while b0 + 2 <= n_bytes:
+                u: i64 = i64(pcm[c, b0]) | (i64(pcm[c, b0 + 1]) << 8)
+                s: i64 = u - ((u & 32768) << 1)
+                av: i64 = s
+                if s < 0:
+                    av = -s
+                if av > peak:
+                    peak = av
+                sf: f64 = f64(s) * inv32k
+                sum_sq0 += sf * sf
+                b0 += 2
+            out_sum_sq[c] = sum_sq0 + sum_sq1
             out_peak[c] = peak
-        return n_chunks * n_samp
+        return n_chunks * (n_bytes >> 1)
 
     return stdlib_pcm16_rms_peak_u8
 

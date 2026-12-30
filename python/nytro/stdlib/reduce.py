@@ -1015,15 +1015,39 @@ def get_cosine_similarity_scaled_f64() -> Any:
         requires(finite(b))
         ensures(result >= -1.0 and result <= 1.0)
         n: i64 = len(a)
-        sa: f64 = 0.0
-        sb: f64 = 0.0
-        for i in range(0, n):
-            av: f64 = abs(a[i])
-            bv: f64 = abs(b[i])
-            if av > sa:
-                sa = av
-            if bv > sb:
-                sb = bv
+        sa0: f64 = 0.0
+        sa1: f64 = 0.0
+        sb0: f64 = 0.0
+        sb1: f64 = 0.0
+        p: i64 = 0
+        while p + 2 <= n:
+            av0: f64 = abs(a[p])
+            av1: f64 = abs(a[p + 1])
+            bv0: f64 = abs(b[p])
+            bv1: f64 = abs(b[p + 1])
+            if av0 > sa0:
+                sa0 = av0
+            if av1 > sa1:
+                sa1 = av1
+            if bv0 > sb0:
+                sb0 = bv0
+            if bv1 > sb1:
+                sb1 = bv1
+            p += 2
+        while p < n:
+            av: f64 = abs(a[p])
+            bv: f64 = abs(b[p])
+            if av > sa0:
+                sa0 = av
+            if bv > sb0:
+                sb0 = bv
+            p += 1
+        sa: f64 = sa0
+        if sa1 > sa:
+            sa = sa1
+        sb: f64 = sb0
+        if sb1 > sb:
+            sb = sb1
         if sa <= 0.0 or sb <= 0.0:
             return 0.0
         inv_sa: f64 = 1.0 / sa

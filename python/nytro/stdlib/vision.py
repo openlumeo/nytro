@@ -4777,12 +4777,14 @@ def get_box_iou_matrix_f32() -> Any:
     def stdlib_box_iou_matrix_f32(
         boxes_a: Slice2D[f32],
         boxes_b: Slice2D[f32],
+        area_b_buf: MutSlice[f32],
         out_iou: MutSlice2D[f32],
     ) -> i64:
         requires(rows(boxes_a) >= 1 and rows(boxes_a) <= 65536)
         requires(cols(boxes_a) == 4)
         requires(rows(boxes_b) >= 1 and rows(boxes_b) <= 65536)
         requires(cols(boxes_b) == 4)
+        requires(len(area_b_buf) == rows(boxes_b))
         requires(rows(out_iou) == rows(boxes_a))
         requires(cols(out_iou) == rows(boxes_b))
         requires(finite(boxes_a))
@@ -4790,6 +4792,13 @@ def get_box_iou_matrix_f32() -> Any:
         na: i64 = rows(boxes_a)
         nb: i64 = rows(boxes_b)
         zero: f32 = f32(0.0)
+        for j in range(0, nb):
+            bw: f32 = boxes_b[j, 2] - boxes_b[j, 0]
+            bh: f32 = boxes_b[j, 3] - boxes_b[j, 1]
+            ab: f32 = zero
+            if bw > zero and bh > zero:
+                ab = bw * bh
+            area_b_buf[j] = ab
         for i in prange(0, na):
             ax1: f32 = boxes_a[i, 0]
             ay1: f32 = boxes_a[i, 1]
@@ -4822,12 +4831,7 @@ def get_box_iou_matrix_f32() -> Any:
                     ih: f32 = iy2 - iy1
                     if ih > zero:
                         inter: f32 = iw * ih
-                        bw: f32 = bx2 - bx1
-                        bh: f32 = by2 - by1
-                        area_b: f32 = zero
-                        if bw > zero and bh > zero:
-                            area_b = bw * bh
-                        union: f32 = area_a + area_b - inter
+                        union: f32 = area_a + area_b_buf[j] - inter
                         if union > 0.0:
                             out_iou[i, j] = inter / union
                         else:
@@ -4860,7 +4864,8 @@ def box_iou_matrix_f32(boxes_a: Any, boxes_b: Any, out: Optional[Any] = None) ->
         if not (isinstance(out, np.ndarray) and out.dtype == np.float32 and out.shape == (na, nb) and out.flags.c_contiguous and out.flags.writeable):
             raise ValueError(f"out must be writable C-contiguous float32 ({na}, {nb})")
         out_arr = out
-    get_box_iou_matrix_f32()(a, b, out_arr)
+    area_b_buf = np.empty(nb, dtype=np.float32)
+    get_box_iou_matrix_f32()(a, b, area_b_buf, out_arr)
     return out_arr
 
 
