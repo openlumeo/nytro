@@ -1,0 +1,173 @@
+{
+  "commit": "5f25401",
+  "pr": "openlumeo/nytro#49",
+  "ultralytics_commit": "0526280",
+  "hardware": {
+    "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+    "cpu_count": 12,
+    "gpu": "NVIDIA L4 (23034 MiB, sm_89, driver 580.82.07)",
+    "cuda_available": true
+  },
+  "versions": {
+    "python": "3.13.18",
+    "nytro_pypi_prebuilt_wheel": "4.3.0 (cpu_prebuilt=True, cuda_prebuilt=True, CC=/nonexistent verified)",
+    "numpy": "2.4.6",
+    "cv2": "4.14.0",
+    "PIL": "13.0.0",
+    "scipy": "1.18.1",
+    "torch": "2.14.1+cu130",
+    "torchvision": "0.29.1+cu130"
+  },
+  "parity": {
+    "gate_v100": "4/4 PASS",
+    "yolo_letterbox_vs_cv2_max_diff": 0.0,
+    "random_hsv_vs_cv2_mean_diff_u8": 0.282,
+    "random_hsv_vs_cv2_p99_diff_u8": 1.0,
+    "nms_xyxy_vs_torchvision_exact": true,
+    "rotated_nms_probiou_vs_ultralytics_batch_probiou_exact": true
+  },
+  "cold_import_ms_median_5x": {
+    "torch": 1979.2,
+    "torch_plus_torchvision": 3618.2,
+    "torchvision_delta": 1639.0,
+    "torch_plus_nytro_vision": 1996.3,
+    "nytro_vision_delta": 17.1,
+    "import_tax_reduction_x": 95.8
+  },
+  "benchmarks_30r_alternating_ab_ba": [
+    {
+      "name": "YOLO 1080p->640 LetterBox+CHW+/255 vs REAL cv2+torch",
+      "base_p50_us": 1275.9,
+      "nytro_p50_us": 624.74,
+      "nytro_p95_us": 647.98,
+      "speedup": 2.04,
+      "ci95": [2.01, 2.1],
+      "peak_base_kb": 1875.5,
+      "peak_nytro_kb": 0.9
+    },
+    {
+      "name": "Classify 640->224 vs REAL cv2+PIL+torchvision",
+      "base_p50_us": 4087.48,
+      "nytro_p50_us": 162.88,
+      "nytro_p95_us": 181.9,
+      "speedup": 25.09,
+      "ci95": [23.46, 26.11],
+      "peak_base_kb": 1202.5,
+      "peak_nytro_kb": 0.9
+    },
+    {
+      "name": "RandomHSV 640x640 vs REAL OpenCV 3-pass",
+      "base_p50_us": 830.22,
+      "nytro_p50_us": 332.46,
+      "nytro_p95_us": 2191.55,
+      "speedup": 2.5,
+      "ci95": [2.38, 2.68],
+      "peak_base_kb": 2400.5,
+      "peak_nytro_kb": 0.6
+    },
+    {
+      "name": "NMS xyxy (N=128) vs REAL TorchNMS.nms host",
+      "base_p50_us": 447.02,
+      "nytro_p50_us": 42.94,
+      "nytro_p95_us": 46.72,
+      "speedup": 10.41,
+      "ci95": [9.68, 11.41],
+      "peak_base_kb": 297.7,
+      "peak_nytro_kb": 3.3
+    },
+    {
+      "name": "NMS xyxy (N=128) vs REAL torchvision.ops.nms CPU",
+      "base_p50_us": 122.66,
+      "nytro_p50_us": 42.29,
+      "nytro_p95_us": 43.88,
+      "speedup": 2.9,
+      "ci95": [2.72, 3.13],
+      "peak_base_kb": 0.5,
+      "peak_nytro_kb": 3.3
+    },
+    {
+      "name": "NMS xyxy (N=1000) vs REAL TorchNMS.nms host",
+      "base_p50_us": 6904.85,
+      "nytro_p50_us": 2181.01,
+      "nytro_p95_us": 2199.69,
+      "speedup": 3.17,
+      "ci95": [3.14, 3.18],
+      "peak_base_kb": 4208.8,
+      "peak_nytro_kb": 8.3
+    },
+    {
+      "name": "NMS xyxy (N=1000) vs REAL torchvision.ops.nms CPU",
+      "base_p50_us": 3718.91,
+      "nytro_p50_us": 2175.16,
+      "nytro_p95_us": 2186.45,
+      "speedup": 1.71,
+      "ci95": [1.71, 1.72],
+      "peak_base_kb": 0.5,
+      "peak_nytro_kb": 8.3
+    },
+    {
+      "name": "OBB ProbIoU NMS (N=256) vs REAL Ultralytics CPU fast_nms",
+      "base_p50_us": 1533.48,
+      "nytro_p50_us": 254.85,
+      "speedup": 6.02,
+      "exact_match": true
+    },
+    {
+      "name": "OBB ProbIoU NMS (N=256) vs REAL Ultralytics CUDA L4 fast_nms",
+      "base_p50_us": 1217.38,
+      "nytro_p50_us": 254.85,
+      "speedup": 4.78,
+      "exact_match": true
+    },
+    {
+      "name": "Hungarian 64x64 vs REAL Ultralytics _lsa_numpy",
+      "base_p50_us": 560.43,
+      "nytro_p50_us": 48.22,
+      "nytro_p95_us": 53.57,
+      "speedup": 11.62,
+      "ci95": [10.66, 12.65],
+      "peak_base_kb": 71.2,
+      "peak_nytro_kb": 1.5
+    },
+    {
+      "name": "Hungarian 64x64 vs REAL SciPy C++ lsa",
+      "base_p50_us": 96.58,
+      "nytro_p50_us": 46.22,
+      "nytro_p95_us": 49.28,
+      "speedup": 2.09,
+      "ci95": [1.97, 2.28],
+      "peak_base_kb": 1.3,
+      "peak_nytro_kb": 1.5
+    },
+    {
+      "name": "KalmanFilterXYAH.multi_predict (128 tracks)",
+      "base_p50_us": 131.37,
+      "nytro_p50_us": 81.44,
+      "nytro_p95_us": 90.01,
+      "speedup": 1.61,
+      "ci95": [1.48, 1.78],
+      "peak_base_kb": 130.7,
+      "peak_nytro_kb": 72.8
+    },
+    {
+      "name": "KalmanFilterXYAH.update loop (128 tracks)",
+      "base_p50_us": 4416.31,
+      "nytro_p50_us": 96.74,
+      "nytro_p95_us": 101.99,
+      "speedup": 45.65,
+      "ci95": [44.37, 48.55],
+      "peak_base_kb": 79.1,
+      "peak_nytro_kb": 73.9
+    }
+  ],
+  "cuda_l4_nms_honest_check": {
+    "notes": "Honest GPU check: at N=128 TorchNMS.nms(CUDA) hits nms.py:278 GPU->CPU->GPU round-trip (640.73 us) and torchvision.ops.nms(CUDA)+sync takes 306.31 us vs Nytro CPU 80.41 us. At N=1000 on CUDA L4, torchvision.ops.nms(CUDA) (450.20 us) beats Nytro CPU (2395.69 us) until Wave-2 PTX NMS ships, while TorchNMS.nms(CUDA) takes 6640.02 us.",
+    "n128_torchvision_cuda_us": 306.31,
+    "n128_torchnms_cuda_us": 640.73,
+    "n128_nytro_cpu_us": 80.41,
+    "n1000_torchvision_cuda_us": 450.2,
+    "n1000_torchnms_cuda_us": 6640.02,
+    "n1000_nytro_cpu_us": 2395.69
+  }
+}

@@ -87,13 +87,14 @@ def _ultra_probiou_nms_numpy(xywhr: np.ndarray, scores: np.ndarray, iou_threshol
         asum = a[r_idx] + a[c_idx]
         bsum = bv[r_idx] + bv[c_idx]
         csum = cv[r_idx] + cv[c_idx]
-        denom = asum * bsum - csum * csum + eps
+        det_raw = np.maximum(asum * bsum - csum * csum, 0.0)
+        denom = det_raw + eps
         t1 = (((asum * dy * dy + bsum * dx * dx) / denom) * 0.25)
-        t2 = (((csum * dx * dy) / denom) * 0.5)
-        det1 = np.maximum(a[r_idx] * bv[r_idx] - cv[r_idx] * cv[r_idx], 0.0)
-        det2 = np.maximum(a[c_idx] * bv[c_idx] - cv[c_idx] * cv[c_idx], 0.0)
-        t3 = 0.5 * np.log(denom / (4.0 * np.sqrt(np.maximum(det1 * det2, 0.0)) + eps) + eps)
-        bd = np.clip(t1 + t2 + t3, eps, 100.0)
+        t2 = (((csum * dx * dy) / denom) * (-0.5))
+        s1 = np.sqrt(np.maximum(a[r_idx] * bv[r_idx] - cv[r_idx] * cv[r_idx], 0.0))
+        s2 = np.sqrt(np.maximum(a[c_idx] * bv[c_idx] - cv[c_idx] * cv[c_idx], 0.0))
+        t3 = 0.5 * np.log(det_raw / (4.0 * s1 * s2 + eps) + eps)
+        bd = np.clip(t1 + t2 + t3, eps, 80.0)
         iou = 1.0 - np.sqrt(np.maximum(1.0 - np.exp(-bd) + eps, 0.0))
         over = (iou > iou_threshold) & (c_idx > r_idx)
         for i, row in zip(r_idx[:, 0].tolist(), over):

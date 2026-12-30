@@ -7,51 +7,51 @@
   "benchmarks": [
     {
       "name": "YOLO 1080p->640 LetterBox+BGR2RGB+CHW+/255 (out=)",
-      "base_p50_us": 12289.11,
-      "nytro_p50_us": 226.37,
-      "nytro_p95_us": 262.43,
-      "speedup": 54.29,
+      "base_p50_us": 12820.71,
+      "nytro_p50_us": 169.27,
+      "nytro_p95_us": 235.28,
+      "speedup": 75.74,
       "ci95": [
-        53.43,
-        57.54
+        71.98,
+        80.13
       ],
       "peak_base_kb": 10802.3,
-      "peak_nytro_kb": 0.5
+      "peak_nytro_kb": 0.9
     },
     {
       "name": "Classify 640->224 BGR2RGB+Norm (PIL->NP vs Nytro)",
-      "base_p50_us": 3643.73,
-      "nytro_p50_us": 73.36,
-      "nytro_p95_us": 76.74,
-      "speedup": 49.67,
+      "base_p50_us": 3927.85,
+      "nytro_p50_us": 67.27,
+      "nytro_p95_us": 84.22,
+      "speedup": 58.39,
       "ci95": [
-        49.14,
-        51.14
+        55.78,
+        64.23
       ],
       "peak_base_kb": 1799.2,
-      "peak_nytro_kb": 0.5
+      "peak_nytro_kb": 0.9
     },
     {
       "name": "TorchNMS.nms host greedy xyxy (N=128)",
-      "base_p50_us": 118.44,
-      "nytro_p50_us": 8.29,
-      "nytro_p95_us": 9.38,
-      "speedup": 14.29,
+      "base_p50_us": 124.52,
+      "nytro_p50_us": 8.77,
+      "nytro_p95_us": 11.34,
+      "speedup": 14.19,
       "ci95": [
-        13.82,
-        14.59
+        13.72,
+        14.7
       ],
       "peak_base_kb": 297.5,
       "peak_nytro_kb": 3.3
     },
     {
       "name": "TorchNMS.nms host greedy xyxy (N=1000)",
-      "base_p50_us": 1873.9,
-      "nytro_p50_us": 1031.11,
-      "nytro_p95_us": 1105.93,
-      "speedup": 1.82,
+      "base_p50_us": 2002.98,
+      "nytro_p50_us": 1108.0,
+      "nytro_p95_us": 1205.6,
+      "speedup": 1.81,
       "ci95": [
-        1.78,
+        1.75,
         1.84
       ],
       "peak_base_kb": 4041.0,
@@ -59,38 +59,38 @@
     },
     {
       "name": "OBB batch_probiou NMS (N=256)",
-      "base_p50_us": 554.36,
-      "nytro_p50_us": 329.65,
-      "nytro_p95_us": 340.42,
-      "speedup": 1.68,
+      "base_p50_us": 553.32,
+      "nytro_p50_us": 67.75,
+      "nytro_p95_us": 76.62,
+      "speedup": 8.17,
       "ci95": [
-        1.67,
-        1.71
+        7.95,
+        8.37
       ],
-      "peak_base_kb": 1624.6,
+      "peak_base_kb": 1752.7,
       "peak_nytro_kb": 4.0
     },
     {
       "name": "Hungarian 64x64 vs Ultralytics _lsa_numpy",
-      "base_p50_us": 276.84,
-      "nytro_p50_us": 16.58,
-      "nytro_p95_us": 18.21,
-      "speedup": 16.7,
+      "base_p50_us": 295.16,
+      "nytro_p50_us": 17.57,
+      "nytro_p95_us": 21.28,
+      "speedup": 16.8,
       "ci95": [
-        16.45,
-        16.9
+        16.08,
+        17.33
       ],
       "peak_base_kb": 78.4,
       "peak_nytro_kb": 1.6
     },
     {
       "name": "Hungarian 64x64 vs SciPy 1.18 C++ lsa",
-      "base_p50_us": 21.21,
-      "nytro_p50_us": 16.05,
-      "nytro_p95_us": 16.73,
-      "speedup": 1.32,
+      "base_p50_us": 22.1,
+      "nytro_p50_us": 16.94,
+      "nytro_p95_us": 19.07,
+      "speedup": 1.3,
       "ci95": [
-        1.31,
+        1.3,
         1.33
       ],
       "peak_base_kb": 1.3,
@@ -98,30 +98,30 @@
     },
     {
       "name": "KalmanFilterXYAH.multi_predict (128 tracks)",
-      "base_p50_us": 52.67,
-      "nytro_p50_us": 30.21,
-      "nytro_p95_us": 43.45,
-      "speedup": 1.74,
+      "base_p50_us": 58.02,
+      "nytro_p50_us": 33.16,
+      "nytro_p95_us": 43.73,
+      "speedup": 1.75,
       "ci95": [
         1.65,
-        1.82
+        1.85
       ],
       "peak_base_kb": 130.7,
       "peak_nytro_kb": 72.8
     },
     {
       "name": "KalmanFilterXYAH.update loop (128 tracks)",
-      "base_p50_us": 1183.14,
-      "nytro_p50_us": 45.56,
-      "nytro_p95_us": 51.84,
-      "speedup": 25.97,
+      "base_p50_us": 1260.42,
+      "nytro_p50_us": 42.52,
+      "nytro_p95_us": 49.02,
+      "speedup": 29.64,
       "ci95": [
-        24.83,
-        26.84
+        27.9,
+        30.73
       ],
       "peak_base_kb": 79.1,
       "peak_nytro_kb": 74.0
     }
   ],
-  "random_hsv_640_inplace_p50_us": 1382.87
+  "random_hsv_640_inplace_p50_us": 1545.98
 }
