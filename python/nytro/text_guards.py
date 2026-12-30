@@ -8,10 +8,24 @@ from __future__ import annotations
 
 import ast
 import builtins as _builtins
+import os
 import sys
 from types import SimpleNamespace as _SimpleNamespace
 
 from ._text_guard_match import matches
+
+_DEFAULT_MAX_SOURCE_BYTES = 16 * 1024 * 1024
+
+
+def _max_source_bytes() -> int:
+    raw = os.environ.get("NYTRO_MAX_TEXT_GUARD_BYTES")
+    if not raw:
+        return _DEFAULT_MAX_SOURCE_BYTES
+    try:
+        parsed = int(raw)
+        return parsed if parsed > 0 else _DEFAULT_MAX_SOURCE_BYTES
+    except ValueError:
+        return _DEFAULT_MAX_SOURCE_BYTES
 
 
 _globals = _builtins.globals
@@ -221,6 +235,13 @@ def _insert_import(tree: ast.Module, alias: str, globals_name: str) -> None:
 
 def compile_guards(source: str, filename: str = "<nytro-text-guards>") -> object:
     """Compile source after conservatively wrapping approved membership tests."""
+    if not isinstance(source, str):
+        raise TypeError("source must be a str")
+    if not isinstance(filename, str):
+        raise TypeError("filename must be a str")
+    max_bytes = _max_source_bytes()
+    if len(source) > max_bytes or (len(source) * 4 > max_bytes and len(source.encode("utf-8")) > max_bytes):
+        raise ValueError(f"source exceeds NYTRO_MAX_TEXT_GUARD_BYTES limit ({max_bytes} bytes)")
     tree = ast.parse(source, filename=filename, mode="exec")
     alias = _fresh_alias(tree)
     globals_name = _fresh_alias(tree, "_nytro_text_globals", {alias})

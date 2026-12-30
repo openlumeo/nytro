@@ -662,6 +662,48 @@ def deleted(text, config, start, end):
 
         self.assertIsNone(fn(Config(), "x", 0, 1))
 
+    def test_same_line_semicolon_binding_is_declined(self) -> None:
+        valid_same_line = (
+            "def f(text):\n"
+            "    if 'x' in text: return None\n"
+            "    if any(ord(ch) > 65535 for ch in text): return None\n"
+            "    return 'ok'\n"
+        )
+        fn_ref = _load(valid_same_line, False)["f"]
+        fn_opt = _load(valid_same_line, True)["f"]
+        for sample in ("plain", "x", "\U0001f642"):
+            self.assertEqual(fn_ref(sample), fn_opt(sample))
+
+        # Verify _text_guard_match declines when a prior statement shares end_lineno >= first.lineno.
+        import ast
+        from nytro._text_guard_match import matches
+        tree = ast.parse(SOURCE)
+        fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
+        # Inject a preceding statement claiming end_lineno == first guard's lineno
+        first_if_idx = next(i for i, s in enumerate(fn_node.body) if isinstance(s, ast.If))
+        synthetic = ast.Pass(lineno=fn_node.body[first_if_idx].lineno, end_lineno=fn_node.body[first_if_idx].lineno, col_offset=4)
+        fn_node.body.insert(first_if_idx, synthetic)
+        self.assertEqual(list(matches(fn_node)), [])
+
+    def test_compile_guards_validates_inputs_and_size_cap(self) -> None:
+        import os
+        from nytro.text_guards import compile_guards
+
+        with self.assertRaises(TypeError):
+            compile_guards(b"def f(): pass")  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            compile_guards("def f(): pass", filename=123)  # type: ignore[arg-type]
+        prev = os.environ.get("NYTRO_MAX_TEXT_GUARD_BYTES")
+        try:
+            os.environ["NYTRO_MAX_TEXT_GUARD_BYTES"] = "16"
+            with self.assertRaises(ValueError):
+                compile_guards("def f(text):\n    return text\n")
+        finally:
+            if prev is None:
+                os.environ.pop("NYTRO_MAX_TEXT_GUARD_BYTES", None)
+            else:
+                os.environ["NYTRO_MAX_TEXT_GUARD_BYTES"] = prev
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

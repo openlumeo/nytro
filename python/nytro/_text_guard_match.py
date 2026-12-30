@@ -5,9 +5,7 @@ import ast
 
 
 def _walk(node: ast.AST):
-    yield node
-    for child in ast.iter_child_nodes(node):
-        yield from _walk(child)
+    return ast.walk(node)
 
 
 def _none_return(node: ast.If) -> bool:
@@ -275,6 +273,10 @@ def matches(fn: ast.FunctionDef | ast.AsyncFunctionDef):
         params.add(fn.args.kwarg.arg)
     for i, first in enumerate(body[:-1]):
         if not isinstance(first, ast.If) or first.orelse or not _none_return(first):
+            continue
+        if any(getattr(prev, "end_lineno", prev.lineno) >= first.lineno for prev in body[:i]):
+            # Line-based binding checks assume strictly earlier lines; decline
+            # semicolon-joined statements on the same line as the guard.
             continue
         member_info = _membership(first.test)
         if member_info is None:
