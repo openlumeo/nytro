@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import math
 import random
 
@@ -52,6 +53,29 @@ def test_adaptive_dispatcher_reprobe_on_none_rearms_and_telemetry() -> None:
     assert st["bypass_active"] is True
     assert st["reprobes"] == 1
     assert st["early_returns"] == 1
+
+
+def test_adaptive_dispatcher_thread_safety() -> None:
+    disp = AdaptiveDispatcher(
+        native_fn=lambda x: len(x),
+        fallback_fn=lambda x: len(x),
+        min_size=2,
+        window=8,
+        max_fallback_rate=0.5,
+        reprobe_every=8,
+    )
+
+    def worker(idx: int) -> int:
+        total = 0
+        for j in range(100):
+            total += disp(b"x" if (idx + j) % 5 == 0 else b"xxxx")
+        return total
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        results = list(ex.map(worker, range(8)))
+    assert len(results) == 8
+    st = disp.stats()
+    assert st["native_calls"] + st["fallback_calls"] + st["bypassed_calls"] == 800
 
 
 def test_binary_average_precision_u8_parity() -> None:

@@ -8276,65 +8276,10 @@ __all__ = [
 
 @lru_cache(maxsize=1)
 def get_pcm16_mix_gain_clip_u8() -> Any:
-    """Verified single-pass 2-stream little-endian PCM16 mix with per-stream gains and saturating i16 clip."""
+    """Verified Q15 2-stream little-endian PCM16 mix (`(C, B)` 2D view, thread-disjoint on `C`)."""
 
     @verified
     def stdlib_pcm16_mix_gain_clip_u8(
-        pcm_a: Slice[u8],
-        pcm_b: Slice[u8],
-        gain_a: f32,
-        gain_b: f32,
-        out_pcm: MutSlice[u8],
-    ) -> i64:
-        requires(len(pcm_a) >= 2)
-        requires(len(pcm_b) == len(pcm_a))
-        requires(len(out_pcm) == len(pcm_a))
-        requires(gain_a >= f32(-16.0) and gain_a <= f32(16.0))
-        requires(gain_b >= f32(-16.0) and gain_b <= f32(16.0))
-        n_bytes: i64 = len(pcm_a)
-        n_samp: i64 = n_bytes >> 1
-        for i in range(0, n_samp):
-            b0: i64 = i * 2
-            b1: i64 = b0 + 1
-            if b1 < n_bytes:
-                ua: i64 = i64(pcm_a[b0]) | (i64(pcm_a[b1]) << 8)
-                sa: i64 = ua
-                if ua >= 32768:
-                    sa = ua - 65536
-                ub: i64 = i64(pcm_b[b0]) | (i64(pcm_b[b1]) << 8)
-                sb: i64 = ub
-                if ub >= 32768:
-                    sb = ub - 65536
-                mixed: f32 = f32(sa) * gain_a + f32(sb) * gain_b
-                iv: i64 = 0
-                if mixed >= f32(32767.0):
-                    iv = 32767
-                elif mixed <= f32(-32768.0):
-                    iv = -32768
-                elif mixed >= f32(0.0):
-                    iv = i64(mixed + f32(0.5))
-                else:
-                    iv = i64(mixed - f32(0.5))
-                if iv > 32767:
-                    iv = 32767
-                if iv < -32768:
-                    iv = -32768
-                uv: i64 = iv
-                if iv < 0:
-                    uv = iv + 65536
-                out_pcm[b0] = u8(uv & 255)
-                out_pcm[b1] = u8((uv >> 8) & 255)
-        return n_samp
-
-    return stdlib_pcm16_mix_gain_clip_u8
-
-
-@lru_cache(maxsize=1)
-def get_pcm16_mix_gain_clip_chunks_u8() -> Any:
-    """Chunk-parallel branchless Q15 verified 2-stream PCM16 mix (`(C, B)` 2D view, thread-disjoint on `C`)."""
-
-    @verified
-    def stdlib_pcm16_mix_gain_clip_chunks_u8(
         pcm_a: Slice2D[u8],
         pcm_b: Slice2D[u8],
         ga_q15: i64,
@@ -8368,7 +8313,7 @@ def get_pcm16_mix_gain_clip_chunks_u8() -> Any:
                     out_pcm[c, b1] = u8((iv >> 8) & 255)
         return n_chunks * n_samp
 
-    return stdlib_pcm16_mix_gain_clip_chunks_u8
+    return stdlib_pcm16_mix_gain_clip_u8
 
 
 def pcm16_mix_gain_clip_u8(
@@ -8392,79 +8337,46 @@ def pcm16_mix_gain_clip_u8(
     gb = float(gain_b)
     if not (-16.0 <= ga <= 16.0 and -16.0 <= gb <= 16.0):
         raise ValueError("gains must be in [-16.0, 16.0]")
+    if np is None:
+        raise ImportError("pcm16_mix_gain_clip_u8 requires numpy")
     dst = bytearray(na) if out is None else out
-    if na >= 16384 and np is not None:
-        n_chunks = 8
-        chunk_bytes = ((na // n_chunks) // 2) * 2
-        if chunk_bytes >= 2:
-            used = n_chunks * chunk_bytes
-            ga_q15 = int(round(ga * 32768.0))
-            gb_q15 = int(round(gb * 32768.0))
-            a2 = np.frombuffer(pcm_a, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes)
-            b2 = np.frombuffer(pcm_b, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes)
-            d2 = np.frombuffer(dst, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes)
-            get_pcm16_mix_gain_clip_chunks_u8()(a2, b2, ga_q15, gb_q15, d2)
-            if used < na:
-                get_pcm16_mix_gain_clip_u8()(
-                    memoryview(pcm_a)[used:], memoryview(pcm_b)[used:], ga, gb, memoryview(dst)[used:]
-                )
-            return dst
-    get_pcm16_mix_gain_clip_u8()(pcm_a, pcm_b, ga, gb, dst)
+    ga_q15 = int(round(ga * 32768.0))
+    gb_q15 = int(round(gb * 32768.0))
+    n_chunks = 8 if na >= 16384 else 1
+    chunk_bytes = ((na // n_chunks) // 2) * 2
+    used = n_chunks * chunk_bytes
+    fn = get_pcm16_mix_gain_clip_u8()
+    fn(
+        np.frombuffer(pcm_a, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes),
+        np.frombuffer(pcm_b, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes),
+        ga_q15,
+        gb_q15,
+        np.frombuffer(dst, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes),
+    )
+    if used < na:
+        rem = na - used
+        fn(
+            np.frombuffer(pcm_a, dtype=np.uint8, count=rem, offset=used).reshape(1, rem),
+            np.frombuffer(pcm_b, dtype=np.uint8, count=rem, offset=used).reshape(1, rem),
+            ga_q15,
+            gb_q15,
+            np.frombuffer(dst, dtype=np.uint8, count=rem, offset=used).reshape(1, rem),
+        )
     return dst
 
 
 @lru_cache(maxsize=1)
 def get_pcm16_rms_peak_u8() -> Any:
-    """Verified single-pass PCM16 RMS and peak amplitude directly over raw little-endian `Slice[u8]`."""
+    """Verified single-pass PCM16 sum-sq + peak over `(C, B)` 2D view."""
 
     @verified
     def stdlib_pcm16_rms_peak_u8(
-        pcm: Slice[u8],
-        out_stats: MutSlice[f64],
-    ) -> i64:
-        requires(len(pcm) >= 2)
-        requires(len(out_stats) >= 2)
-        n_bytes: i64 = len(pcm)
-        n_samp: i64 = n_bytes >> 1
-        sum_sq: f64 = 0.0
-        peak: i64 = 0
-        for i in range(0, n_samp):
-            b0: i64 = i * 2
-            b1: i64 = b0 + 1
-            if b1 < n_bytes:
-                u: i64 = i64(pcm[b0]) | (i64(pcm[b1]) << 8)
-                s: i64 = u
-                if u >= 32768:
-                    s = u - 65536
-                av: i64 = s
-                if s < 0:
-                    av = -s
-                if av > peak:
-                    peak = av
-                sf: f64 = f64(s) / 32768.0
-                sum_sq += sf * sf
-        rms: f64 = 0.0
-        if n_samp > 0 and sum_sq > 0.0:
-            rms = sqrt(sum_sq / f64(n_samp))
-        out_stats[0] = rms
-        out_stats[1] = f64(peak) / 32768.0
-        return n_samp
-
-    return stdlib_pcm16_rms_peak_u8
-
-
-@lru_cache(maxsize=1)
-def get_pcm16_rms_peak_chunks_u8() -> Any:
-    """Chunk-parallel verified PCM16 sum-sq + peak over `(C, B)` 2D view."""
-
-    @verified
-    def stdlib_pcm16_rms_peak_chunks_u8(
         pcm: Slice2D[u8],
         out_sum_sq: MutSlice[f64],
         out_peak: MutSlice[i64],
     ) -> i64:
         requires(rows(pcm) >= 1 and rows(pcm) <= 64)
-        requires(cols(pcm) >= 2)
+        requires(cols(pcm) >= 2 and cols(pcm) <= 134217728)
         requires(len(out_sum_sq) == rows(pcm))
         requires(len(out_peak) == rows(pcm))
         n_chunks: i64 = rows(pcm)
@@ -8478,9 +8390,7 @@ def get_pcm16_rms_peak_chunks_u8() -> Any:
                 b1: i64 = b0 + 1
                 if b1 < n_bytes:
                     u: i64 = i64(pcm[c, b0]) | (i64(pcm[c, b1]) << 8)
-                    s: i64 = u
-                    if u >= 32768:
-                        s = u - 65536
+                    s: i64 = u - ((u & 32768) << 1)
                     av: i64 = s
                     if s < 0:
                         av = -s
@@ -8492,7 +8402,7 @@ def get_pcm16_rms_peak_chunks_u8() -> Any:
             out_peak[c] = peak
         return n_chunks * n_samp
 
-    return stdlib_pcm16_rms_peak_chunks_u8
+    return stdlib_pcm16_rms_peak_u8
 
 
 def pcm16_rms_dbfs_u8(pcm_bytes: Any) -> Tuple[float, float, float]:
@@ -8502,30 +8412,26 @@ def pcm16_rms_dbfs_u8(pcm_bytes: Any) -> Tuple[float, float, float]:
         raise ValueError(f"pcm16_rms_dbfs_u8 byte length must be even, got {nb}")
     if nb == 0:
         return 0.0, 0.0, -120.0
-    if nb >= 16384 and np is not None:
-        n_chunks = 8
-        chunk_bytes = ((nb // n_chunks) // 2) * 2
-        if chunk_bytes >= 2:
-            used = n_chunks * chunk_bytes
-            p2 = np.frombuffer(pcm_bytes, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes)
-            out_sq = array("d", [0.0] * n_chunks)
-            out_pk = array("q", [0] * n_chunks)
-            n_samp = int(get_pcm16_rms_peak_chunks_u8()(p2, out_sq, out_pk))
-            tot_sq = sum(out_sq)
-            pk = max(out_pk)
-            if used < nb:
-                tail_stats = array("d", [0.0, 0.0])
-                tail_n = int(get_pcm16_rms_peak_u8()(memoryview(pcm_bytes)[used:], tail_stats))
-                tot_sq += tail_stats[0] * tail_stats[0] * tail_n
-                pk = max(pk, int(round(tail_stats[1] * 32768.0)))
-                n_samp += tail_n
-            rms = math.sqrt(tot_sq / n_samp) if (n_samp > 0 and tot_sq > 0.0) else 0.0
-            peak = pk / 32768.0
-            dbfs = 20.0 * math.log10(rms) if rms > 1e-6 else -120.0
-            return rms, peak, dbfs
-    stats = array("d", [0.0, 0.0])
-    get_pcm16_rms_peak_u8()(pcm_bytes, stats)
-    rms = float(stats[0])
-    peak = float(stats[1])
+    if np is None:
+        raise ImportError("pcm16_rms_dbfs_u8 requires numpy")
+    n_chunks = 8 if nb >= 16384 else 1
+    chunk_bytes = ((nb // n_chunks) // 2) * 2
+    used = n_chunks * chunk_bytes
+    out_sq = array("d", [0.0] * n_chunks)
+    out_pk = array("q", [0] * n_chunks)
+    fn = get_pcm16_rms_peak_u8()
+    n_samp = int(fn(np.frombuffer(pcm_bytes, dtype=np.uint8, count=used).reshape(n_chunks, chunk_bytes), out_sq, out_pk))
+    tot_sq = sum(out_sq)
+    pk = max(out_pk)
+    if used < nb:
+        rem = nb - used
+        t_sq = array("d", [0.0])
+        t_pk = array("q", [0])
+        n_samp += int(fn(np.frombuffer(pcm_bytes, dtype=np.uint8, count=rem, offset=used).reshape(1, rem), t_sq, t_pk))
+        tot_sq += t_sq[0]
+        if t_pk[0] > pk:
+            pk = t_pk[0]
+    rms = math.sqrt(tot_sq / n_samp) if (n_samp > 0 and tot_sq > 0.0) else 0.0
+    peak = pk / 32768.0
     dbfs = 20.0 * math.log10(rms) if rms > 1e-6 else -120.0
     return rms, peak, dbfs
