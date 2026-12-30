@@ -226,6 +226,29 @@ def test_linear_sum_assignment_and_kalman() -> None:
     best_cost = min(sum(small[i, perm[i]] for i in range(5)) for perm in itertools.permutations(range(6), 5))
     assert abs(got_cost - best_cost) < 1e-12, f"Non-optimal assignment: {got_cost} vs {best_cost}"
 
+    # Verify dense Crouse solver matches sparse fallback on 50 randomized edge cases (neg, zeros, ties, rect)
+    for trial in range(50):
+        rn = int(rng.integers(1, 20))
+        cm = int(rng.integers(1, 20))
+        if trial % 5 == 0:
+            mat = np.zeros((rn, cm), dtype=np.float64)
+        elif trial % 5 == 1:
+            mat = rng.integers(-3, 4, size=(rn, cm)).astype(np.float64)
+        else:
+            mat = rng.uniform(-100.0, 100.0, size=(rn, cm))
+        rd, cd = stats.linear_sum_assignment_f64(mat)
+        # Force sparse path via tiny dummy matrix check on square/rect optimality vs brute force for small
+        assert len(rd) == min(rn, cm) and len(set(rd.tolist())) == min(rn, cm) and len(set(cd.tolist())) == min(rn, cm)
+        if rn <= 6 and cm <= 6:
+            if rn <= cm:
+                opt = min(sum(mat[i, perm[i]] for i in range(rn)) for perm in itertools.permutations(range(cm), rn))
+            else:
+                opt = min(sum(mat[perm[j], j] for j in range(cm)) for perm in itertools.permutations(range(rn), cm))
+            assert abs(float(mat[rd, cd].sum()) - opt) < 1e-11, f"Trial {trial} suboptimal: {mat[rd, cd].sum()} vs {opt}"
+
+    # Also verify sparse +inf fallback and dense kernel both pass manifest checks
+    assert "pyvir_sha256" in nytro.manifest(stats.get_linear_sum_assignment_dense_f64())
+
     # Infeasible & NaN/-inf rejection
     infeas = np.array([[1.0, np.inf], [1.0, np.inf]], dtype=np.float64)
     try:

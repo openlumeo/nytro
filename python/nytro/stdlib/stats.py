@@ -2166,6 +2166,192 @@ def jaccard_matrix_u64(bitsets: Any, n_docs: int, n_words: int) -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_linear_sum_assignment_dense_f64() -> Any:
+    """Verified Crouse (2016) / Jonker-Volgenant dense rectangular solver (zero `+inf` mask overhead)."""
+
+    @verified
+    def stdlib_linear_sum_assignment_dense_f64(
+        cost: Slice2D[f64],
+        u: MutSlice[f64],
+        v: MutSlice[f64],
+        row4col: MutSlice[i64],
+        col4row: MutSlice[i64],
+        shortest: MutSlice[f64],
+        path: MutSlice[i64],
+        remaining: MutSlice[i64],
+        visited_cols: MutSlice[i64],
+    ) -> i64:
+        requires(rows(cost) >= 1)
+        requires(cols(cost) >= rows(cost))
+        requires(rows(cost) <= 2048)
+        requires(cols(cost) <= 4096)
+        requires(len(u) == rows(cost))
+        requires(len(v) == cols(cost))
+        requires(len(row4col) == cols(cost))
+        requires(len(col4row) == rows(cost))
+        requires(len(shortest) == cols(cost))
+        requires(len(path) == cols(cost))
+        requires(len(remaining) == cols(cost))
+        requires(len(visited_cols) == cols(cost))
+        requires(finite(cost))
+        ensures(result == rows(cost))
+
+        n: i64 = rows(cost)
+        m: i64 = cols(cost)
+        for j in range(0, m):
+            v[j] = 0.0
+            row4col[j] = -1
+
+        # Phase 0: exact dual-feasible row reduction + greedy initial match
+        for i in range(0, n):
+            min_c: f64 = cost[i, 0]
+            best_j: i64 = 0
+            for j in range(1, m):
+                cij: f64 = cost[i, j]
+                if cij < min_c:
+                    min_c = cij
+                    best_j = j
+            u[i] = min_c
+            col4row[i] = -1
+            if best_j >= 0 and best_j < m:
+                if row4col[best_j] == -1:
+                    row4col[best_j] = i
+                    col4row[i] = best_j
+
+        # For square matrices, tighten column duals for unmatched columns & greedily match more rows
+        if n == m:
+            for j in range(0, m):
+                if row4col[j] == -1:
+                    min_v: f64 = cost[0, j] - u[0]
+                    for i in range(1, n):
+                        red: f64 = cost[i, j] - u[i]
+                        if red < min_v:
+                            min_v = red
+                    v[j] = min_v
+            for i in range(0, n):
+                if col4row[i] == -1:
+                    ui: f64 = u[i]
+                    for j in range(0, m):
+                        if row4col[j] == -1:
+                            if cost[i, j] - ui - v[j] <= 0.0:
+                                row4col[j] = i
+                                col4row[i] = j
+                                break
+
+        # Phase 1: Crouse (2016) shortest augmenting paths on remaining unmatched rows only
+        for start_row in range(0, n):
+            if col4row[start_row] != -1:
+                continue
+            u_start: f64 = u[start_row]
+            best_idx: i64 = 0
+            s0: f64 = cost[start_row, 0] - u_start - v[0]
+            shortest[0] = s0
+            path[0] = start_row
+            remaining[0] = 0
+            lowest: f64 = s0
+            for j in range(1, m):
+                sj: f64 = cost[start_row, j] - u_start - v[j]
+                shortest[j] = sj
+                path[j] = start_row
+                remaining[j] = j
+                if sj < lowest:
+                    lowest = sj
+                    best_idx = j
+
+            num_rem: i64 = m
+            num_vis: i64 = 0
+            min_val: f64 = lowest
+            sink: i64 = -1
+            j_star: i64 = -1
+            if best_idx >= 0 and best_idx < m:
+                j_star = remaining[best_idx]
+            if j_star >= 0 and j_star < m:
+                if row4col[j_star] == -1:
+                    sink = j_star
+                else:
+                    num_rem = num_rem - 1
+                    if best_idx >= 0 and best_idx < m and num_rem >= 0 and num_rem < m:
+                        remaining[best_idx] = remaining[num_rem]
+                    if num_vis >= 0 and num_vis < m:
+                        visited_cols[num_vis] = j_star
+                        num_vis = num_vis + 1
+                    cur_row: i64 = row4col[j_star]
+                    for _step in range(0, m):
+                        if num_rem <= 0 or cur_row < 0 or cur_row >= n:
+                            break
+                        u_cur: f64 = u[cur_row]
+                        j0: i64 = remaining[0]
+                        best_idx = 0
+                        lowest = 0.0
+                        if j0 >= 0 and j0 < m:
+                            c0: f64 = min_val + cost[cur_row, j0] - u_cur - v[j0]
+                            if c0 < shortest[j0]:
+                                shortest[j0] = c0
+                                path[j0] = cur_row
+                            lowest = shortest[j0]
+                        for idx in range(1, num_rem):
+                            if idx >= 0 and idx < m:
+                                jc: i64 = remaining[idx]
+                                if jc >= 0 and jc < m:
+                                    cand: f64 = min_val + cost[cur_row, jc] - u_cur - v[jc]
+                                    sjc: f64 = shortest[jc]
+                                    if cand < sjc:
+                                        shortest[jc] = cand
+                                        path[jc] = cur_row
+                                        sjc = cand
+                                    if sjc < lowest:
+                                        lowest = sjc
+                                        best_idx = idx
+                        min_val = lowest
+                        j_star = -1
+                        if best_idx >= 0 and best_idx < m:
+                            j_star = remaining[best_idx]
+                        if j_star < 0 or j_star >= m:
+                            break
+                        if row4col[j_star] == -1:
+                            sink = j_star
+                            break
+                        num_rem = num_rem - 1
+                        if best_idx >= 0 and best_idx < m and num_rem >= 0 and num_rem < m:
+                            remaining[best_idx] = remaining[num_rem]
+                        if num_vis >= 0 and num_vis < m:
+                            visited_cols[num_vis] = j_star
+                            num_vis = num_vis + 1
+                        cur_row = row4col[j_star]
+
+            # Deferred O(num_vis) dual update
+            u[start_row] = u[start_row] + min_val
+            for vi in range(0, num_vis):
+                if vi >= 0 and vi < m:
+                    jv: i64 = visited_cols[vi]
+                    if jv >= 0 and jv < m:
+                        dj: f64 = min_val - shortest[jv]
+                        v[jv] = v[jv] - dj
+                        rj: i64 = row4col[jv]
+                        if rj >= 0 and rj < n:
+                            u[rj] = u[rj] + dj
+
+            # Augment along shortest path from sink back to start_row
+            j_aug: i64 = sink
+            for _aug in range(0, n + 1):
+                if j_aug < 0 or j_aug >= m:
+                    break
+                r_aug: i64 = path[j_aug]
+                if r_aug < 0 or r_aug >= n:
+                    break
+                row4col[j_aug] = r_aug
+                next_j: i64 = col4row[r_aug]
+                col4row[r_aug] = j_aug
+                if r_aug == start_row:
+                    break
+                j_aug = next_j
+
+        return n
+
+    return stdlib_linear_sum_assignment_dense_f64
+
+
+@lru_cache(maxsize=1)
 def get_linear_sum_assignment_f64() -> Any:
     """Verified O(N^2 * M) rectangular Hungarian / Jonker-Volgenant linear sum assignment solver."""
 
@@ -2285,11 +2471,56 @@ def linear_sum_assignment_f64(cost_matrix: Any) -> PyTuple[Any, Any]:
     n, m = int(a.shape[0]), int(a.shape[1])
     if n == 0 or m == 0:
         return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
-    if np.isnan(a).any() or np.isneginf(a).any():
-        raise ValueError("matrix contains invalid numeric entries")
     transposed = n > m
     work = np.ascontiguousarray(a.T if transposed else a, dtype=np.float64)
     rn, cm = int(work.shape[0]), int(work.shape[1])
+
+    # Fast zero-overhead Crouse dense path (C ABI `requires(finite(cost))` validates finiteness in C)
+    if rn <= 2048 and cm <= 4096:
+        dws = getattr(_STATS_TLS, "lsa_dense_ws", None)
+        if dws is None or dws[0] < rn or dws[1] < cm or cm > 2048:
+            cap_r = max(rn, 64) if cm <= 2048 else rn
+            cap_c = max(cm, 64) if cm <= 2048 else cm
+            dws_new = (
+                cap_r,
+                cap_c,
+                np.empty(cap_r, dtype=np.float64),
+                np.empty(cap_c, dtype=np.float64),
+                np.empty(cap_c, dtype=np.int64),
+                np.empty(cap_r, dtype=np.int64),
+                np.empty(cap_c, dtype=np.float64),
+                np.empty(cap_c, dtype=np.int64),
+                np.empty(cap_c, dtype=np.int64),
+                np.empty(cap_c, dtype=np.int64),
+                np.arange(cap_r, dtype=np.int64),
+            )
+            if cm <= 2048:
+                _STATS_TLS.lsa_dense_ws = dws_new
+            dws = dws_new
+        try:
+            col4row = dws[5][:rn]
+            get_linear_sum_assignment_dense_f64()(
+                work,
+                dws[2][:rn],
+                dws[3][:cm],
+                dws[4][:cm],
+                col4row,
+                dws[6][:cm],
+                dws[7][:cm],
+                dws[8][:cm],
+                dws[9][:cm],
+            )
+            res_col = col4row.copy()
+            row_ind = dws[10][:rn].copy()
+            if transposed:
+                order = np.argsort(res_col, kind="stable")
+                return res_col[order], row_ind[order]
+            return row_ind, res_col
+        except ValueError:
+            pass
+
+    if np.isnan(a).any() or np.isneginf(a).any():
+        raise ValueError("matrix contains invalid numeric entries")
     finite_mask = np.isfinite(work)
     if not finite_mask.any(axis=1).all():
         raise ValueError("cost matrix is infeasible")
@@ -2637,6 +2868,7 @@ __all__ = [
     "get_bm25_score_csr_f64",
     "get_subset_sum_ways_i64",
     "get_jaccard_matrix_u64",
+    "get_linear_sum_assignment_dense_f64",
     "get_linear_sum_assignment_f64",
     "get_kalman_xyah_predict_f64",
     "get_kalman_xyah_update_f64",
