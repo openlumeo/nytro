@@ -183,6 +183,8 @@ def main() -> None:
     args = ap.parse_args()
 
     assert torch.cuda.is_available(), "CUDA GPU required for live NVIDIA benchmark"
+    _ = torch.empty(1, device="cuda")
+    torch.cuda.synchronize()
     dev_name = torch.cuda.get_device_name(0)
     cc = torch.cuda.get_device_capability(0)
     peak_bw = _peak_bw_gb_s(dev_name)

@@ -140,8 +140,11 @@ def get_video_bcthw_f32_to_bthwc_u8(backend: str = "c") -> Any:
         s_dim: i64 = dim2(src)
         total_bs: i64 = rows(out)
         for bs in prange(0, total_bs):
-            b: i64 = bs // s_dim
-            s: i64 = bs % s_dim
+            b: i64 = 0
+            s: i64 = bs
+            if b_dim > 1:
+                b = bs // s_dim
+                s = bs % s_dim
             if b < b_dim and s < s_dim:
                 for c in range(0, c_dim):
                     v: f32 = src[b, c, s]
@@ -195,8 +198,11 @@ def get_video_bcthw_bf16_to_bthwc_u8(backend: str = "c") -> Any:
         s_dim: i64 = dim2(src)
         total_bs: i64 = rows(out)
         for bs in prange(0, total_bs):
-            b: i64 = bs // s_dim
-            s: i64 = bs % s_dim
+            b: i64 = 0
+            s: i64 = bs
+            if b_dim > 1:
+                b = bs // s_dim
+                s = bs % s_dim
             if b < b_dim and s < s_dim:
                 for c in range(0, c_dim):
                     v: f32 = f32(src[b, c, s])
@@ -250,8 +256,11 @@ def get_video_bcthw_f16_to_bthwc_u8(backend: str = "c") -> Any:
         s_dim: i64 = dim2(src)
         total_bs: i64 = rows(out)
         for bs in prange(0, total_bs):
-            b: i64 = bs // s_dim
-            s: i64 = bs % s_dim
+            b: i64 = 0
+            s: i64 = bs
+            if b_dim > 1:
+                b = bs // s_dim
+                s = bs % s_dim
             if b < b_dim and s < s_dim:
                 for c in range(0, c_dim):
                     v: f32 = f32(src[b, c, s])
@@ -291,35 +300,34 @@ def get_snake1d_f32(backend: str = "c") -> Any:
 
     @verified(backend=be)
     def snake1d_f32(
-        x: Slice2D[f32],
+        x: Slice[f32],
         alpha: Slice[f32],
+        t_dim: i64,
         eps: f32,
-        out: MutSlice2D[f32],
+        out: MutSlice[f32],
     ) -> i64:
-        requires(rows(x) >= 1)
-        requires(cols(x) >= 1)
+        requires(t_dim >= 1)
         requires(len(alpha) >= 1)
-        requires(rows(out) == rows(x))
-        requires(cols(out) == cols(x))
+        requires(len(x) >= 1)
+        requires(len(out) == len(x))
         ensures(result >= 1)
-        n_rows: i64 = rows(x)
-        t_dim: i64 = cols(x)
+        n: i64 = len(x)
         c_dim: i64 = len(alpha)
-        for r in prange(0, n_rows):
-            c_i: i64 = r % c_dim
-            a: f32 = alpha[c_i]
-            denom: f32 = a + eps
-            inv_a: f32 = f32(0.0)
-            if denom > f32(0.0):
-                inv_a = f32(1.0) / denom
-            else:
-                if denom < f32(0.0):
+        for idx in prange(0, n):
+            c_i: i64 = (idx // t_dim) % c_dim
+            if c_i >= 0 and c_i < c_dim:
+                a: f32 = alpha[c_i]
+                denom: f32 = a + eps
+                inv_a: f32 = f32(0.0)
+                if denom > f32(0.0):
                     inv_a = f32(1.0) / denom
-            for t in range(0, t_dim):
-                xv: f32 = x[r, t]
+                else:
+                    if denom < f32(0.0):
+                        inv_a = f32(1.0) / denom
+                xv: f32 = x[idx]
                 s: f32 = sin(a * xv)
-                out[r, t] = xv + inv_a * s * s
-        return n_rows
+                out[idx] = xv + inv_a * s * s
+        return n
 
     return snake1d_f32
 
@@ -330,35 +338,34 @@ def get_snake1d_bf16(backend: str = "c") -> Any:
 
     @verified(backend=be)
     def snake1d_bf16(
-        x: Slice2D[bf16],
+        x: Slice[bf16],
         alpha: Slice[f32],
+        t_dim: i64,
         eps: f32,
-        out: MutSlice2D[bf16],
+        out: MutSlice[bf16],
     ) -> i64:
-        requires(rows(x) >= 1)
-        requires(cols(x) >= 1)
+        requires(t_dim >= 1)
         requires(len(alpha) >= 1)
-        requires(rows(out) == rows(x))
-        requires(cols(out) == cols(x))
+        requires(len(x) >= 1)
+        requires(len(out) == len(x))
         ensures(result >= 1)
-        n_rows: i64 = rows(x)
-        t_dim: i64 = cols(x)
+        n: i64 = len(x)
         c_dim: i64 = len(alpha)
-        for r in prange(0, n_rows):
-            c_i: i64 = r % c_dim
-            a: f32 = alpha[c_i]
-            denom: f32 = a + eps
-            inv_a: f32 = f32(0.0)
-            if denom > f32(0.0):
-                inv_a = f32(1.0) / denom
-            else:
-                if denom < f32(0.0):
+        for idx in prange(0, n):
+            c_i: i64 = (idx // t_dim) % c_dim
+            if c_i >= 0 and c_i < c_dim:
+                a: f32 = alpha[c_i]
+                denom: f32 = a + eps
+                inv_a: f32 = f32(0.0)
+                if denom > f32(0.0):
                     inv_a = f32(1.0) / denom
-            for t in range(0, t_dim):
-                xv: f32 = f32(x[r, t])
+                else:
+                    if denom < f32(0.0):
+                        inv_a = f32(1.0) / denom
+                xv: f32 = f32(x[idx])
                 s: f32 = sin(a * xv)
-                out[r, t] = bf16(xv + inv_a * s * s)
-        return n_rows
+                out[idx] = bf16(xv + inv_a * s * s)
+        return n
 
     return snake1d_bf16
 
@@ -369,38 +376,37 @@ def get_snake_beta1d_f32(backend: str = "c") -> Any:
 
     @verified(backend=be)
     def snake_beta1d_f32(
-        x: Slice2D[f32],
+        x: Slice[f32],
         alpha: Slice[f32],
         beta: Slice[f32],
+        t_dim: i64,
         eps: f32,
-        out: MutSlice2D[f32],
+        out: MutSlice[f32],
     ) -> i64:
-        requires(rows(x) >= 1)
-        requires(cols(x) >= 1)
+        requires(t_dim >= 1)
         requires(len(alpha) >= 1)
         requires(len(beta) == len(alpha))
-        requires(rows(out) == rows(x))
-        requires(cols(out) == cols(x))
+        requires(len(x) >= 1)
+        requires(len(out) == len(x))
         ensures(result >= 1)
-        n_rows: i64 = rows(x)
-        t_dim: i64 = cols(x)
+        n: i64 = len(x)
         c_dim: i64 = len(alpha)
-        for r in prange(0, n_rows):
-            c_i: i64 = r % c_dim
-            a: f32 = alpha[c_i]
-            b: f32 = beta[c_i]
-            denom: f32 = b + eps
-            inv_b: f32 = f32(0.0)
-            if denom > f32(0.0):
-                inv_b = f32(1.0) / denom
-            else:
-                if denom < f32(0.0):
+        for idx in prange(0, n):
+            c_i: i64 = (idx // t_dim) % c_dim
+            if c_i >= 0 and c_i < c_dim:
+                a: f32 = alpha[c_i]
+                b: f32 = beta[c_i]
+                denom: f32 = b + eps
+                inv_b: f32 = f32(0.0)
+                if denom > f32(0.0):
                     inv_b = f32(1.0) / denom
-            for t in range(0, t_dim):
-                xv: f32 = x[r, t]
+                else:
+                    if denom < f32(0.0):
+                        inv_b = f32(1.0) / denom
+                xv: f32 = x[idx]
                 s: f32 = sin(a * xv)
-                out[r, t] = xv + inv_b * s * s
-        return n_rows
+                out[idx] = xv + inv_b * s * s
+        return n
 
     return snake_beta1d_f32
 
@@ -411,38 +417,37 @@ def get_snake_beta1d_bf16(backend: str = "c") -> Any:
 
     @verified(backend=be)
     def snake_beta1d_bf16(
-        x: Slice2D[bf16],
+        x: Slice[bf16],
         alpha: Slice[f32],
         beta: Slice[f32],
+        t_dim: i64,
         eps: f32,
-        out: MutSlice2D[bf16],
+        out: MutSlice[bf16],
     ) -> i64:
-        requires(rows(x) >= 1)
-        requires(cols(x) >= 1)
+        requires(t_dim >= 1)
         requires(len(alpha) >= 1)
         requires(len(beta) == len(alpha))
-        requires(rows(out) == rows(x))
-        requires(cols(out) == cols(x))
+        requires(len(x) >= 1)
+        requires(len(out) == len(x))
         ensures(result >= 1)
-        n_rows: i64 = rows(x)
-        t_dim: i64 = cols(x)
+        n: i64 = len(x)
         c_dim: i64 = len(alpha)
-        for r in prange(0, n_rows):
-            c_i: i64 = r % c_dim
-            a: f32 = alpha[c_i]
-            b: f32 = beta[c_i]
-            denom: f32 = b + eps
-            inv_b: f32 = f32(0.0)
-            if denom > f32(0.0):
-                inv_b = f32(1.0) / denom
-            else:
-                if denom < f32(0.0):
+        for idx in prange(0, n):
+            c_i: i64 = (idx // t_dim) % c_dim
+            if c_i >= 0 and c_i < c_dim:
+                a: f32 = alpha[c_i]
+                b: f32 = beta[c_i]
+                denom: f32 = b + eps
+                inv_b: f32 = f32(0.0)
+                if denom > f32(0.0):
                     inv_b = f32(1.0) / denom
-            for t in range(0, t_dim):
-                xv: f32 = f32(x[r, t])
+                else:
+                    if denom < f32(0.0):
+                        inv_b = f32(1.0) / denom
+                xv: f32 = f32(x[idx])
                 s: f32 = sin(a * xv)
-                out[r, t] = bf16(xv + inv_b * s * s)
-        return n_rows
+                out[idx] = bf16(xv + inv_b * s * s)
+        return n
 
     return snake_beta1d_bf16
 
@@ -616,44 +621,42 @@ def get_seedvr2_atrous_lowpass_121_f32(backend: str = "c") -> Any:
 
     @verified(backend=be)
     def seedvr2_atrous_lowpass_121_f32(
-        src: Slice2D[f32],
-        h_dim: i64,
+        src: Slice3D[f32],
         radius: i64,
-        out: MutSlice2D[f32],
+        out: MutSlice[f32],
     ) -> i64:
-        requires(rows(src) >= 1)
-        requires(cols(src) >= 1)
-        requires(h_dim >= 1)
-        requires(h_dim <= rows(src))
-        requires(rows(src) <= 524288)
-        requires(cols(src) <= 8192)
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) >= 1)
+        requires(dim0(src) <= 64)
+        requires(dim1(src) <= 8192)
+        requires(dim2(src) <= 8192)
         requires(radius >= 1)
         requires(radius <= 4096)
-        requires(rows(out) == rows(src))
-        requires(cols(out) == cols(src))
+        requires(len(out) >= 1)
+        requires(len(out) <= 500000000)
         ensures(result >= 1)
-        n_rows: i64 = rows(src)
-        w_dim: i64 = cols(src)
-        for r in prange(0, n_rows):
-            y: i64 = r % h_dim
-            c_base: i64 = r - y
-            ym: i64 = y - radius
-            if ym < 0:
-                ym = 0
-            yp: i64 = y + radius
-            if yp >= h_dim:
-                yp = h_dim - 1
-            rm: i64 = c_base + ym
-            rp: i64 = c_base + yp
-            if rm < 0:
-                rm = 0
-            if rm >= n_rows:
-                rm = n_rows - 1
-            if rp < 0:
-                rp = 0
-            if rp >= n_rows:
-                rp = n_rows - 1
-            for x in range(0, w_dim):
+        c_dim: i64 = dim0(src)
+        h_dim: i64 = dim1(src)
+        w_dim: i64 = dim2(src)
+        hw: i64 = h_dim * w_dim
+        total: i64 = len(out)
+        for idx in prange(0, total):
+            c_i: i64 = idx // hw
+            rem: i64 = idx % hw
+            y: i64 = rem // w_dim
+            x: i64 = rem % w_dim
+            if c_i >= 0 and c_i < c_dim and y >= 0 and y < h_dim and x >= 0 and x < w_dim:
+                ym: i64 = y - radius
+                if ym < 0:
+                    ym = 0
+                if ym >= h_dim:
+                    ym = h_dim - 1
+                yp: i64 = y + radius
+                if yp < 0:
+                    yp = 0
+                if yp >= h_dim:
+                    yp = h_dim - 1
                 xm: i64 = x - radius
                 if xm < 0:
                     xm = 0
@@ -664,11 +667,11 @@ def get_seedvr2_atrous_lowpass_121_f32(backend: str = "c") -> Any:
                     xp = 0
                 if xp >= w_dim:
                     xp = w_dim - 1
-                v_top: f32 = src[rm, xm] + f32(2.0) * src[rm, x] + src[rm, xp]
-                v_mid: f32 = src[r, xm] + f32(2.0) * src[r, x] + src[r, xp]
-                v_bot: f32 = src[rp, xm] + f32(2.0) * src[rp, x] + src[rp, xp]
-                out[r, x] = (v_top + f32(2.0) * v_mid + v_bot) * f32(0.0625)
-        return n_rows
+                v_top: f32 = src[c_i, ym, xm] + f32(2.0) * src[c_i, ym, x] + src[c_i, ym, xp]
+                v_mid: f32 = src[c_i, y, xm] + f32(2.0) * src[c_i, y, x] + src[c_i, y, xp]
+                v_bot: f32 = src[c_i, yp, xm] + f32(2.0) * src[c_i, yp, x] + src[c_i, yp, xp]
+                out[idx] = (v_top + f32(2.0) * v_mid + v_bot) * f32(0.0625)
+        return total
 
     return seedvr2_atrous_lowpass_121_f32
 
@@ -777,7 +780,7 @@ def snake1d(
             fn = get_snake1d_f32(be)
         dst = torch.empty_like(xc) if out is None else out
         _sync_if_cuda(fn, xc, ac, dst)
-        fn(xc.reshape(b_dim * c_dim, t_dim), ac, float(eps), dst.reshape(b_dim * c_dim, t_dim))
+        fn(xc.reshape(-1), ac, t_dim, float(eps), dst.reshape(-1))
         return dst
 
     if np is None:
@@ -791,7 +794,7 @@ def snake1d(
         raise ValueError(f"snake1d alpha must have {c_dim} elements, got {ac.size}")
     fn = get_snake1d_f32(_normalize_backend(backend, is_cuda=False))
     dst = np.empty_like(xc) if out is None else out
-    fn(xc.reshape(b_dim * c_dim, t_dim), ac, float(eps), dst.reshape(b_dim * c_dim, t_dim))
+    fn(xc.reshape(-1), ac, t_dim, float(eps), dst.reshape(-1))
     return dst
 
 
@@ -825,7 +828,7 @@ def snake_beta1d(
             fn = get_snake_beta1d_f32(be)
         dst = torch.empty_like(xc) if out is None else out
         _sync_if_cuda(fn, xc, ac, bc, dst)
-        fn(xc.reshape(b_dim * c_dim, t_dim), ac, bc, float(eps), dst.reshape(b_dim * c_dim, t_dim))
+        fn(xc.reshape(-1), ac, bc, t_dim, float(eps), dst.reshape(-1))
         return dst
 
     if np is None:
@@ -838,7 +841,7 @@ def snake_beta1d(
     bc = np.ascontiguousarray(beta, dtype=np.float32).ravel()
     fn = get_snake_beta1d_f32(_normalize_backend(backend, is_cuda=False))
     dst = np.empty_like(xc) if out is None else out
-    fn(xc.reshape(b_dim * c_dim, t_dim), ac, bc, float(eps), dst.reshape(b_dim * c_dim, t_dim))
+    fn(xc.reshape(-1), ac, bc, t_dim, float(eps), dst.reshape(-1))
     return dst
 
 
@@ -948,7 +951,7 @@ def seedvr2_atrous_lowpass_121(
         fn = get_seedvr2_atrous_lowpass_121_f32(be)
         dst = torch.empty(orig_shape, dtype=torch.float32, device=src.device) if out is None else out
         _sync_if_cuda(fn, src, dst)
-        fn(src.reshape(c_dim * h_dim, w_dim), h_dim, rad, dst.reshape(c_dim * h_dim, w_dim))
+        fn(src.reshape(c_dim, h_dim, w_dim), rad, dst.reshape(-1))
         return dst
 
     if np is None:
@@ -963,5 +966,5 @@ def seedvr2_atrous_lowpass_121(
         raise ValueError(f"seedvr2_atrous_lowpass_121 expects [C, H, W] or [1, C, H, W], got {orig_shape}")
     fn = get_seedvr2_atrous_lowpass_121_f32(_normalize_backend(backend, is_cuda=False))
     dst = np.empty(orig_shape, dtype=np.float32) if out is None else out
-    fn(src.reshape(c_dim * h_dim, w_dim), h_dim, rad, dst.reshape(c_dim * h_dim, w_dim))
+    fn(src.reshape(c_dim, h_dim, w_dim), rad, dst.reshape(-1))
     return dst
