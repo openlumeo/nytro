@@ -7,10 +7,10 @@
 //! - Synthesizes deterministic CEGIS repairs for common verification failures while
 //!   guaranteeing the repaired candidate is re-verified & anti-gaming audited.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::frontend::parse_python_module;
-use crate::pyvir::{Expr, Function, Stmt};
+use crate::pyvir::{BinOp, Expr, Function, Stmt, Ty};
 use crate::verifier::{VerifyError, verify_module};
 
 #[derive(Clone, Debug)]
@@ -78,7 +78,7 @@ impl AuditReport {
 
 /// Runs full formal verification + anti-gaming spec-quality audit on a Python module.
 pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
-    let module = match parse_python_module(module_name, src) {
+    let mut module = match parse_python_module(module_name, src) {
         Ok(m) => m,
         Err(e) => {
             return AuditReport {
@@ -100,7 +100,8 @@ pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
         }
     };
 
-    let verified = match verify_module(&module) {
+    let ae_stats = crate::aegraph::optimize_module(&mut module);
+    let verified = match crate::verifier::verify_module_with_aegraph(&module, Some(&ae_stats)) {
         Ok(v) => v,
         Err(e) => {
             let status = if e.code == "SPEC_VACUOUS" {
@@ -177,7 +178,7 @@ pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
             }
         }
 
-        // 3. Report positive coverage metadata
+        // 3. Report positive coverage metadata + numerical advisories (#51 P2/P3)
         if !func.ensures.is_empty() {
             findings.push(AuditFinding {
                 severity: "INFO",
@@ -188,6 +189,26 @@ pub fn audit_python_source(module_name: &str, src: &str) -> AuditReport {
                     func.ensures.len(),
                     accesses
                 ),
+            });
+        }
+        let has_finite_slice_req = func.requires.iter().any(|(req, _)| {
+            matches!(req, Expr::Call { name, args, .. } if name == "finite" && args.len() == 1)
+        });
+        let (has_fp_square, has_fp_to_int_cast) = scan_fp_advisories(&func.body, verified.fn_var_types.get(&func.name));
+        if has_finite_slice_req && has_fp_square {
+            findings.push(AuditFinding {
+                severity: "INFO",
+                code: "FP_SQUARE_OVERFLOW",
+                function: func.name.clone(),
+                message: "squares floating-point values under unbounded finite() input; extreme magnitudes (~1e200 / ~1e-310) can overflow to Inf/NaN or underflow to 0.0 (consider scaled norm / nytro.stdlib.reduce.l2_norm_scaled_f64)".into(),
+            });
+        }
+        if has_fp_to_int_cast {
+            findings.push(AuditFinding {
+                severity: "INFO",
+                code: "STRICT_FP_TRUNCATION",
+                function: func.name.clone(),
+                message: "truncates/casts floating-point expression to integer; use @verified(strict_fp=True) (-ffp-contract=off) if bit-exact ARM64/x86 FMA boundary parity is required".into(),
             });
         }
     }
@@ -257,7 +278,7 @@ impl RepairResult {
 /// Rich diagnostic + Z3 counterexample + optional candidate CEGIS fix JSON (MCP v2 `nytro_explain`).
 pub fn explain_python_source(module_name: &str, src: &str) -> String {
     let filename = format!("{module_name}.py");
-    let module = match parse_python_module(module_name, src) {
+    let mut module = match parse_python_module(module_name, src) {
         Ok(m) => m,
         Err(e) => {
             return format!(
@@ -268,7 +289,8 @@ pub fn explain_python_source(module_name: &str, src: &str) -> String {
         }
     };
 
-    match verify_module(&module) {
+    let ae_stats = crate::aegraph::optimize_module(&mut module);
+    match crate::verifier::verify_module_with_aegraph(&module, Some(&ae_stats)) {
         Ok(v) => format!(
             "{{\"status\":\"PASS\",\"module\":\"{}\",\"pyvir_sha256\":\"{}\",\"obligations\":{},\"simd_loops\":{},\"caret_diagnostic\":null,\"can_auto_fix\":false}}",
             json_esc(module_name),
@@ -757,6 +779,138 @@ fn inspect_expr(e: &Expr, used_vars: &mut HashSet<String>, accesses: &mut usize)
         }
         _ => {}
     }
+}
+
+fn expr_is_float(e: &Expr, var_types: Option<&HashMap<String, Ty>>) -> bool {
+    match e {
+        Expr::Float(_, _) => true,
+        Expr::Var(v, _) => var_types
+            .and_then(|m| m.get(v))
+            .map(|t| matches!(t, Ty::F32 | Ty::F64 | Ty::F16 | Ty::BF16))
+            .unwrap_or(false),
+        Expr::Index { buf, .. } | Expr::Index2D { buf, .. } | Expr::Index3D { buf, .. } => var_types
+            .and_then(|m| m.get(buf))
+            .map(|t| matches!(t.elem_ty(), Some(crate::pyvir::ElemTy::F32 | crate::pyvir::ElemTy::F64 | crate::pyvir::ElemTy::F16 | crate::pyvir::ElemTy::BF16)))
+            .unwrap_or(false),
+        Expr::BinOp { lhs, rhs, .. } => expr_is_float(lhs, var_types) || expr_is_float(rhs, var_types),
+        Expr::UnaryOp { expr, .. } => expr_is_float(expr, var_types),
+        Expr::Call { name, .. } => matches!(
+            name.as_str(),
+            "f32" | "f64" | "f16" | "bf16" | "sqrt" | "exp" | "log" | "sin" | "cos" | "tanh" | "fabs"
+        ),
+        _ => false,
+    }
+}
+
+fn scan_expr_fp_advisories(
+    e: &Expr,
+    var_types: Option<&HashMap<String, Ty>>,
+    has_fp_square: &mut bool,
+    has_fp_to_int_cast: &mut bool,
+) {
+    match e {
+        Expr::BinOp { op, lhs, rhs, .. } => {
+            if *op == BinOp::Mul
+                && lhs.format_canonical() == rhs.format_canonical()
+                && expr_is_float(lhs, var_types)
+            {
+                *has_fp_square = true;
+            }
+            scan_expr_fp_advisories(lhs, var_types, has_fp_square, has_fp_to_int_cast);
+            scan_expr_fp_advisories(rhs, var_types, has_fp_square, has_fp_to_int_cast);
+        }
+        Expr::UnaryOp { expr, .. } => {
+            scan_expr_fp_advisories(expr, var_types, has_fp_square, has_fp_to_int_cast);
+        }
+        Expr::Call { name, args, .. } => {
+            if matches!(
+                name.as_str(),
+                "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+            ) && args.first().map(|a| expr_is_float(a, var_types)).unwrap_or(false)
+            {
+                *has_fp_to_int_cast = true;
+            }
+            for a in args {
+                scan_expr_fp_advisories(a, var_types, has_fp_square, has_fp_to_int_cast);
+            }
+        }
+        Expr::Index { index, .. } => {
+            scan_expr_fp_advisories(index, var_types, has_fp_square, has_fp_to_int_cast);
+        }
+        Expr::Index2D { row, col, .. } => {
+            scan_expr_fp_advisories(row, var_types, has_fp_square, has_fp_to_int_cast);
+            scan_expr_fp_advisories(col, var_types, has_fp_square, has_fp_to_int_cast);
+        }
+        Expr::Index3D { i0, i1, i2, .. } => {
+            scan_expr_fp_advisories(i0, var_types, has_fp_square, has_fp_to_int_cast);
+            scan_expr_fp_advisories(i1, var_types, has_fp_square, has_fp_to_int_cast);
+            scan_expr_fp_advisories(i2, var_types, has_fp_square, has_fp_to_int_cast);
+        }
+        _ => {}
+    }
+}
+
+fn scan_fp_advisories(
+    stmts: &[Stmt],
+    var_types: Option<&HashMap<String, Ty>>,
+) -> (bool, bool) {
+    let mut has_fp_square = false;
+    let mut has_fp_to_int_cast = false;
+    fn walk(
+        stmts: &[Stmt],
+        var_types: Option<&HashMap<String, Ty>>,
+        sq: &mut bool,
+        cast: &mut bool,
+    ) {
+        for s in stmts {
+            match s {
+                Stmt::Let { value, .. }
+                | Stmt::AugAssign { value, .. } => {
+                    scan_expr_fp_advisories(value, var_types, sq, cast);
+                }
+                Stmt::IndexAssign { index, value, .. } => {
+                    scan_expr_fp_advisories(index, var_types, sq, cast);
+                    scan_expr_fp_advisories(value, var_types, sq, cast);
+                }
+                Stmt::Index2DAssign { row, col, value, .. } => {
+                    scan_expr_fp_advisories(row, var_types, sq, cast);
+                    scan_expr_fp_advisories(col, var_types, sq, cast);
+                    scan_expr_fp_advisories(value, var_types, sq, cast);
+                }
+                Stmt::Index3DAssign { i0, i1, i2, value, .. } => {
+                    scan_expr_fp_advisories(i0, var_types, sq, cast);
+                    scan_expr_fp_advisories(i1, var_types, sq, cast);
+                    scan_expr_fp_advisories(i2, var_types, sq, cast);
+                    scan_expr_fp_advisories(value, var_types, sq, cast);
+                }
+                Stmt::ForRange { start, end, body, .. } => {
+                    scan_expr_fp_advisories(start, var_types, sq, cast);
+                    scan_expr_fp_advisories(end, var_types, sq, cast);
+                    walk(body, var_types, sq, cast);
+                }
+                Stmt::While { cond, body, .. } => {
+                    scan_expr_fp_advisories(cond, var_types, sq, cast);
+                    walk(body, var_types, sq, cast);
+                }
+                Stmt::If { cond, then_body, else_body, .. } => {
+                    scan_expr_fp_advisories(cond, var_types, sq, cast);
+                    walk(then_body, var_types, sq, cast);
+                    walk(else_body, var_types, sq, cast);
+                }
+                Stmt::Return(Some(e), _) => {
+                    scan_expr_fp_advisories(e, var_types, sq, cast);
+                }
+                Stmt::ReturnTuple(es, _) => {
+                    for e in es {
+                        scan_expr_fp_advisories(e, var_types, sq, cast);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(stmts, var_types, &mut has_fp_square, &mut has_fp_to_int_cast);
+    (has_fp_square, has_fp_to_int_cast)
 }
 
 pub fn json_esc(s: &str) -> String {

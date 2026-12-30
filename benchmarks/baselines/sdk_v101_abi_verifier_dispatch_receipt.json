@@ -1,0 +1,54 @@
+{
+  "hardware": "macOS-27.0.1-arm64-arm-64bit",
+  "python": "3.12.14",
+  "results": [
+    {
+      "name": "3072-d list[float] cosine: array('d') -> direct abi3",
+      "base_p50_us": 57.2,
+      "new_p50_us": 24.7,
+      "speedup": 2.32
+    },
+    {
+      "name": "3072-d list[float] cosine: pure Python -> direct abi3",
+      "base_p50_us": 188.69,
+      "new_p50_us": 23.72,
+      "speedup": 7.96
+    },
+    {
+      "name": "3072-d list[float] scaled cosine: pure Py -> stdlib",
+      "base_p50_us": 181.16,
+      "new_p50_us": 27.72,
+      "speedup": 6.54
+    },
+    {
+      "name": "10k list[int] ctx_prec: array('i') -> direct abi3",
+      "base_p50_us": 92.96,
+      "new_p50_us": 36.43,
+      "speedup": 2.55
+    },
+    {
+      "name": "10k list[int] ctx_prec: pure Python -> direct abi3",
+      "base_p50_us": 239.39,
+      "new_p50_us": 36.24,
+      "speedup": 6.61
+    },
+    {
+      "name": "Cold compile 6 kernels (6x @verified vs 1x @verified_module)",
+      "base_ms": 4267.2,
+      "new_ms": 714.1,
+      "speedup": 5.98
+    },
+    {
+      "name": "SSE multiline 16-event batch: stock Py -> Nytro scanner",
+      "base_p50_us": 8.32,
+      "new_p50_us": 1.0,
+      "speedup": 8.35
+    },
+    {
+      "name": "SSE 100% CRLF fallback stream: stock Py -> AdaptiveDisp",
+      "base_p50_us": 1.76,
+      "new_p50_us": 1.88,
+      "speedup": 0.93
+    }
+  ]
+}

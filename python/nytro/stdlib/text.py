@@ -21,7 +21,7 @@ from __future__ import annotations
 import re
 from array import array
 from functools import lru_cache
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence, Tuple
 
 try:
     import numpy as np
@@ -31,6 +31,7 @@ except ImportError:
 from nytro import (
     MutSlice,
     Slice,
+    Tuple as NytroTuple,
     ensures,
     i64,
     requires,
@@ -847,10 +848,200 @@ def stem_english(word: str) -> str:
     return stem_english_batch((word,))[0]
 
 
+SSE_COMPLETE = 0
+SSE_INCOMPLETE = 1
+SSE_UNSUPPORTED_CRLF = 2
+SSE_UNSUPPORTED_META = 3
+SSE_CAPACITY_FULL = 4
+
+
+@lru_cache(maxsize=1)
+def get_scan_sse_lf_batch_u8() -> Any:
+    """Verified single-pass incremental SSE LF `data:` batch boundary scanner (issue #50).
+
+    Scans `buf[start_pos:len(buf)]` for complete LF-delimited SSE events composed solely of
+    `data:` lines terminated by a blank line (`\\n\\n`). Writes `(event_start, event_end)` byte
+    offsets into `out_offsets` (`len(out_offsets) >= 2 * max_events`) and returns
+    `(status, bytes_consumed, num_events)` where:
+      - `0` (`SSE_COMPLETE`): entire buffer consumed cleanly.
+      - `1` (`SSE_INCOMPLETE`): complete events up to `bytes_consumed` emitted; trailing partial event left for caller.
+      - `2` (`SSE_UNSUPPORTED_CRLF`): `\\r` found after `bytes_consumed`; caller handles unsupported event & resumes cleanly.
+      - `3` (`SSE_UNSUPPORTED_META`): non-`data:` line found after `bytes_consumed`; clean boundary handoff.
+      - `4` (`SSE_CAPACITY_FULL`): `max_events` filled up to `bytes_consumed`; caller drains & resumes.
+    """
+
+    @verified
+    def stdlib_scan_sse_lf_batch_u8(
+        buf: Slice[u8],
+        start_pos: i64,
+        out_offsets: MutSlice[i64],
+        max_events: i64,
+    ) -> Tuple[i64, i64, i64]:
+        requires(len(buf) >= 1)
+        requires(start_pos >= 0)
+        requires(start_pos <= len(buf))
+        requires(max_events >= 1)
+        requires(max_events <= 1048576)
+        requires(len(out_offsets) >= max_events * 2)
+        ensures(result[0] >= 0)
+        ensures(result[0] <= 4)
+        ensures(result[1] >= start_pos)
+        ensures(result[1] <= len(buf))
+        ensures(result[2] >= 0)
+        ensures(result[2] <= max_events)
+
+        n: i64 = len(buf)
+        pos: i64 = start_pos
+        consumed: i64 = start_pos
+        n_events: i64 = 0
+        status: i64 = 0
+
+        # States inside an event:
+        #   0 = at start of event (expecting `data:` or empty `\n`)
+        #   1 = inside event at start of next line (expecting `data:` or blank `\n` to end event)
+        ev_start: i64 = pos
+        in_event: i64 = 0
+
+        while pos < n:
+            b0: u8 = buf[pos]
+            if b0 == u8(13):
+                status = 2
+                break
+            if b0 == u8(10):
+                if in_event == 1:
+                    ev_end: i64 = pos
+                    if n_events >= max_events:
+                        status = 4
+                        break
+                    slot0: i64 = n_events * 2
+                    slot1: i64 = slot0 + 1
+                    if slot0 >= 0 and slot1 < len(out_offsets):
+                        out_offsets[slot0] = ev_start
+                        out_offsets[slot1] = ev_end
+                    n_events += 1
+                    pos += 1
+                    consumed = pos
+                    in_event = 0
+                    ev_start = pos
+                else:
+                    # Empty separator line between events
+                    pos += 1
+                    consumed = pos
+                    ev_start = pos
+            else:
+                # Check if we have a full `data:` prefix (bytes: 100, 97, 116, 97, 58)
+                rem: i64 = n - pos
+                if rem < 5:
+                    # Could be truncated `data:` prefix or unsupported meta
+                    is_pref: i64 = 1
+                    if rem >= 1:
+                        if buf[pos] != u8(100):
+                            is_pref = 0
+                    if rem >= 2:
+                        p1: i64 = pos + 1
+                        if p1 >= 0 and p1 < n:
+                            if buf[p1] != u8(97):
+                                is_pref = 0
+                    if rem >= 3:
+                        p2: i64 = pos + 2
+                        if p2 >= 0 and p2 < n:
+                            if buf[p2] != u8(116):
+                                is_pref = 0
+                    if rem >= 4:
+                        p3: i64 = pos + 3
+                        if p3 >= 0 and p3 < n:
+                            if buf[p3] != u8(97):
+                                is_pref = 0
+                    if is_pref == 1:
+                        status = 1
+                    else:
+                        status = 3
+                    break
+
+                p1_ok: i64 = pos + 1
+                p2_ok: i64 = pos + 2
+                p3_ok: i64 = pos + 3
+                p4_ok: i64 = pos + 4
+                is_data: i64 = 0
+                if p4_ok < n:
+                    if (
+                        buf[pos] == u8(100)
+                        and buf[p1_ok] == u8(97)
+                        and buf[p2_ok] == u8(116)
+                        and buf[p3_ok] == u8(97)
+                        and buf[p4_ok] == u8(58)
+                    ):
+                        is_data = 1
+                if is_data == 0:
+                    status = 3
+                    break
+
+                if in_event == 0:
+                    ev_start = pos
+                    in_event = 1
+
+                # Scan to end of `data:` line looking for `\n` or `\r`
+                pos += 5
+                found_nl: i64 = 0
+                found_cr: i64 = 0
+                while pos < n:
+                    c: u8 = buf[pos]
+                    if c == u8(10):
+                        found_nl = 1
+                        pos += 1
+                        break
+                    if c == u8(13):
+                        found_cr = 1
+                        break
+                    pos += 1
+                if found_cr == 1:
+                    status = 2
+                    break
+                if found_nl == 0:
+                    status = 1
+                    break
+
+        if status == 0 and in_event == 1:
+            status = 1
+        return status, consumed, n_events
+
+    return stdlib_scan_sse_lf_batch_u8
+
+
+def scan_sse_lf_batch_u8(
+    buf: Any,
+    out_offsets: Any,
+    *,
+    start_pos: int = 0,
+    max_events: Optional[int] = None,
+) -> Tuple[int, int, int]:
+    """Scan LF-delimited `data:` SSE events into reusable `out_offsets` (`int64` buffer).
+
+    Returns `(status, bytes_consumed, num_events)` where `status` is one of
+    `SSE_COMPLETE (0)`, `SSE_INCOMPLETE (1)`, `SSE_UNSUPPORTED_CRLF (2)`,
+    `SSE_UNSUPPORTED_META (3)`, `SSE_CAPACITY_FULL (4)`.
+    """
+    n = len(buf)
+    if n == 0 or start_pos >= n:
+        return SSE_COMPLETE, start_pos, 0
+    cap = (len(out_offsets) // 2) if max_events is None else int(max_events)
+    if cap < 1:
+        return SSE_CAPACITY_FULL, start_pos, 0
+    st, consumed, cnt = get_scan_sse_lf_batch_u8()(buf, int(start_pos), out_offsets, cap)
+    return int(st), int(consumed), int(cnt)
+
+
 __all__ = [
+    "SSE_CAPACITY_FULL",
+    "SSE_COMPLETE",
+    "SSE_INCOMPLETE",
+    "SSE_UNSUPPORTED_CRLF",
+    "SSE_UNSUPPORTED_META",
     "get_porter2_batch_u8",
+    "get_scan_sse_lf_batch_u8",
     "has_supplementary",
     "has_supplementary_or",
+    "scan_sse_lf_batch_u8",
     "stem_english",
     "stem_english_batch",
 ]

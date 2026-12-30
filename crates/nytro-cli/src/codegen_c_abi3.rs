@@ -263,17 +263,18 @@ fn emit_c_abi3_shim_all(
              }}\n\
          #elif defined(__aarch64__) && (!defined(__BYTE_ORDER__) || __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__)\n\
              {{\n\
-                 const uint32x4_t _em = vdupq_n_u32(0x7FF00000U);\n\
-                 uint32x4_t _a0 = vdupq_n_u32(0U), _a1 = vdupq_n_u32(0U);\n\
-                 for (; _i + 16 <= n; _i += 16) {{\n\
-                     uint32x4x2_t _d0 = vld2q_u32((const uint32_t *)(const void *)(_bp + (size_t)_i * 8U));\n\
-                     uint32x4x2_t _d1 = vld2q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 4) * 8U));\n\
-                     uint32x4x2_t _d2 = vld2q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 8) * 8U));\n\
-                     uint32x4x2_t _d3 = vld2q_u32((const uint32_t *)(const void *)(_bp + (size_t)(_i + 12) * 8U));\n\
-                     _a0 = vorrq_u32(_a0, vorrq_u32(vceqq_u32(vandq_u32(_d0.val[1], _em), _em), vceqq_u32(vandq_u32(_d1.val[1], _em), _em)));\n\
-                     _a1 = vorrq_u32(_a1, vorrq_u32(vceqq_u32(vandq_u32(_d2.val[1], _em), _em), vceqq_u32(vandq_u32(_d3.val[1], _em), _em)));\n\
+                 const uint64x2_t _em = vdupq_n_u64(0x7FF0000000000000ULL);\n\
+                 uint64x2_t _a0 = vdupq_n_u64(0ULL), _a1 = vdupq_n_u64(0ULL);\n\
+                 for (; _i + 8 <= n; _i += 8) {{\n\
+                     uint64x2_t _b0 = vld1q_u64((const uint64_t *)(const void *)(_bp + (size_t)_i * 8U));\n\
+                     uint64x2_t _b1 = vld1q_u64((const uint64_t *)(const void *)(_bp + (size_t)(_i + 2) * 8U));\n\
+                     uint64x2_t _b2 = vld1q_u64((const uint64_t *)(const void *)(_bp + (size_t)(_i + 4) * 8U));\n\
+                     uint64x2_t _b3 = vld1q_u64((const uint64_t *)(const void *)(_bp + (size_t)(_i + 6) * 8U));\n\
+                     _a0 = vorrq_u64(_a0, vorrq_u64(vceqq_u64(vandq_u64(_b0, _em), _em), vceqq_u64(vandq_u64(_b1, _em), _em)));\n\
+                     _a1 = vorrq_u64(_a1, vorrq_u64(vceqq_u64(vandq_u64(_b2, _em), _em), vceqq_u64(vandq_u64(_b3, _em), _em)));\n\
                  }}\n\
-                 if (vmaxvq_u32(vorrq_u32(_a0, _a1)) != 0U) return 1;\n\
+                 uint64x2_t _any = vorrq_u64(_a0, _a1);\n\
+                 if ((vgetq_lane_u64(_any, 0) | vgetq_lane_u64(_any, 1)) != 0ULL) return 1;\n\
              }}\n\
          #endif\n\
              uint64_t _bad = 0ULL;\n\
@@ -444,10 +445,52 @@ fn emit_c_abi3_shim_all(
          }};\n\
          typedef struct {{\n\
          \x20   void *ptr; int64_t len; int64_t rows; int64_t cols; int64_t d0; int64_t d1; int64_t d2; uintptr_t blo; size_t blen;\n\
-         \x20   int kind; /* 0=none, 1=pybuf, 2=dlpack, 3=arrow */\n\
+         \x20   int kind; /* 0=none, 1=pybuf, 2=dlpack, 3=arrow, 4=tls_arena */\n\
          \x20   int got_borrow; uint8_t is_mut; uint8_t is_device; int32_t device_id;\n\
+         \x20   int arena_slot; uint8_t seq_checked_finite; uint8_t seq_nonfinite;\n\
          \x20   Py_buffer view; PyObject *owned_cap;\n\
          }} PyrSliceHandle;\n\n\
+         /* Zero-allocation TLS scratch arena for fast PyList/PyTuple unboxing & opt-in strided packing */\n\
+         #define PYR_SEQ_ARENA_SLOTS 8\n\
+         #define PYR_SEQ_INLINE_BYTES 4096\n\
+         typedef struct {{\n\
+         \x20   void *heap_buf;\n\
+         \x20   size_t heap_cap;\n\
+         \x20   uint8_t in_use;\n\
+         \x20   double inline_buf[PYR_SEQ_INLINE_BYTES / sizeof(double)];\n\
+         }} PyrSeqArenaSlot;\n\
+         #ifdef _MSC_VER\n\
+         static __declspec(thread) PyrSeqArenaSlot g_pyr_seq_arena[PYR_SEQ_ARENA_SLOTS];\n\
+         #else\n\
+         static _Thread_local PyrSeqArenaSlot g_pyr_seq_arena[PYR_SEQ_ARENA_SLOTS];\n\
+         #endif\n\
+         static int g_pyr_allow_strided = 0;\n\
+         static inline void *pyr_seq_arena_acquire(size_t bytes, int *out_slot) {{\n\
+         \x20   *out_slot = -1;\n\
+         \x20   for (int _s = 0; _s < PYR_SEQ_ARENA_SLOTS; _s++) {{\n\
+         \x20       if (!g_pyr_seq_arena[_s].in_use) {{\n\
+         \x20           g_pyr_seq_arena[_s].in_use = 1;\n\
+         \x20           *out_slot = _s;\n\
+         \x20           if (bytes <= PYR_SEQ_INLINE_BYTES) return (void *)g_pyr_seq_arena[_s].inline_buf;\n\
+         \x20           if (g_pyr_seq_arena[_s].heap_cap < bytes) {{\n\
+         \x20               size_t _ncap = bytes < 8192U ? 8192U : bytes;\n\
+         \x20               void *_nb = realloc(g_pyr_seq_arena[_s].heap_buf, _ncap);\n\
+         \x20               if (!_nb) {{ g_pyr_seq_arena[_s].in_use = 0; *out_slot = -1; return NULL; }}\n\
+         \x20               g_pyr_seq_arena[_s].heap_buf = _nb;\n\
+         \x20               g_pyr_seq_arena[_s].heap_cap = _ncap;\n\
+         \x20           }}\n\
+         \x20           return g_pyr_seq_arena[_s].heap_buf;\n\
+         \x20       }}\n\
+         \x20   }}\n\
+         \x20   /* Fallback if >8 list/tuple args in one call: transient malloc (slot = -2) */\n\
+         \x20   void *_fb = malloc(bytes > 0 ? bytes : 1);\n\
+         \x20   if (_fb) *out_slot = -2;\n\
+         \x20   return _fb;\n\
+         }}\n\
+         static inline void pyr_seq_arena_release(int slot, void *ptr) {{\n\
+         \x20   if (slot >= 0 && slot < PYR_SEQ_ARENA_SLOTS) g_pyr_seq_arena[slot].in_use = 0;\n\
+         \x20   else if (slot == -2 && ptr) free(ptr);\n\
+         }}\n\n\
          static inline int nytro_match_fmt(const char *fmt, int expect_kind) {{\n\
          \x20   if (!fmt) return expect_kind == 2;\n\
          \x20   if (fmt[0] == '@' || fmt[0] == '=' || fmt[0] == '<' || fmt[0] == '>') fmt++;\n\
@@ -524,11 +567,127 @@ fn emit_c_abi3_shim_all(
          \x20   const char *fn_name, const char *arg_name, PyrSliceHandle *h\n\
          ) {{\n\
          \x20   h->ptr = NULL; h->len = 0; h->blo = 0; h->blen = 0;\n\
-         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->device_id = -1; h->owned_cap = NULL;\n\
+         \x20   h->kind = 0; h->got_borrow = 0; h->is_mut = is_mut; h->is_device = 0; h->device_id = -1; h->arena_slot = -1; h->seq_checked_finite = 0; h->seq_nonfinite = 0; h->owned_cap = NULL;\n\
          \x20   if (expect_kind == 2 && itemsize == 1 && !is_mut && PyBytes_CheckExact(obj)) {{\n\
          \x20       char *_bp = NULL; Py_ssize_t _bn = 0;\n\
          \x20       if (PyBytes_AsStringAndSize(obj, &_bp, &_bn) != 0) return -1;\n\
          \x20       h->ptr = (void *)_bp; h->len = (int64_t)_bn; h->blo = (uintptr_t)_bp; h->blen = (size_t)_bn;\n\
+         \x20   }} else if (!is_mut && (PyList_Check(obj) || PyTuple_Check(obj)) && expect_kind != 5 && expect_kind != 11) {{\n\
+         \x20       /* Zero-allocation abi3 fast-path unboxing for read-only Slice[T] from Python list/tuple */\n\
+         \x20       int _is_list = PyList_Check(obj);\n\
+         \x20       Py_ssize_t _n = _is_list ? PyList_Size(obj) : PyTuple_Size(obj);\n\
+         \x20       if (_n < 0) return -1;\n\
+         \x20       size_t _bytes = 0;\n\
+         \x20       if (pyr_mul_overflow_size((size_t)_n, (size_t)itemsize, &_bytes)) {{\n\
+         \x20           PyErr_Format(PyExc_OverflowError, \"%s: sequence `%s` byte length overflow\", fn_name, arg_name);\n\
+         \x20           return -1;\n\
+         \x20       }}\n\
+         \x20       int _slot = -1;\n\
+         \x20       void *_buf = pyr_seq_arena_acquire(_bytes, &_slot);\n\
+         \x20       if (!_buf) {{ PyErr_NoMemory(); return -1; }}\n\
+         \x20       h->kind = 4; h->arena_slot = _slot; h->ptr = _buf; h->len = (int64_t)_n; h->blo = (uintptr_t)_buf; h->blen = _bytes;\n\
+         \x20       if (expect_kind == 0) {{\n\
+         \x20           double *_dst = (double *)_buf;\n\
+         \x20           uint8_t _nf = 0;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               double _v = PyFloat_AsDouble(_it);\n\
+         \x20               if (_v == -1.0 && PyErr_Occurred()) return -1;\n\
+         \x20               _dst[_i] = _v;\n\
+         \x20               _nf |= (uint8_t)(!isfinite(_v));\n\
+         \x20           }}\n\
+         \x20           h->seq_checked_finite = 1; h->seq_nonfinite = _nf;\n\
+         \x20       }} else if (expect_kind == 3) {{\n\
+         \x20           float *_dst = (float *)_buf;\n\
+         \x20           uint8_t _nf = 0;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               double _v = PyFloat_AsDouble(_it);\n\
+         \x20               if (_v == -1.0 && PyErr_Occurred()) return -1;\n\
+         \x20               float _fv = (float)_v;\n\
+         \x20               _dst[_i] = _fv;\n\
+         \x20               _nf |= (uint8_t)(!isfinite(_fv));\n\
+         \x20           }}\n\
+         \x20           h->seq_checked_finite = 1; h->seq_nonfinite = _nf;\n\
+         \x20       }} else if (expect_kind == 1) {{\n\
+         \x20           int64_t *_dst = (int64_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               long long _v = PyLong_AsLongLong(_it);\n\
+         \x20               if (_v == -1LL && PyErr_Occurred()) return -1;\n\
+         \x20               _dst[_i] = (int64_t)_v;\n\
+         \x20           }}\n\
+         \x20       }} else if (expect_kind == 4) {{\n\
+         \x20           int32_t *_dst = (int32_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               long long _v = PyLong_AsLongLong(_it);\n\
+         \x20               if (_v == -1LL && PyErr_Occurred()) return -1;\n\
+         \x20               if (_v < (long long)INT32_MIN || _v > (long long)INT32_MAX) {{ PyErr_Format(PyExc_OverflowError, \"%s: `%s` element out of i32 range\", fn_name, arg_name); return -1; }}\n\
+         \x20               _dst[_i] = (int32_t)_v;\n\
+         \x20           }}\n\
+         \x20       }} else if (expect_kind == 2) {{\n\
+         \x20           uint8_t *_dst = (uint8_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               long long _v = PyLong_AsLongLong(_it);\n\
+         \x20               if (_v == -1LL && PyErr_Occurred()) return -1;\n\
+         \x20               if (_v < 0 || _v > 255) {{ PyErr_Format(PyExc_OverflowError, \"%s: `%s` element out of u8 range\", fn_name, arg_name); return -1; }}\n\
+         \x20               _dst[_i] = (uint8_t)_v;\n\
+         \x20           }}\n\
+         \x20       }} else if (expect_kind == 6) {{\n\
+         \x20           int8_t *_dst = (int8_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               long long _v = PyLong_AsLongLong(_it);\n\
+         \x20               if (_v == -1LL && PyErr_Occurred()) return -1;\n\
+         \x20               if (_v < -128 || _v > 127) {{ PyErr_Format(PyExc_OverflowError, \"%s: `%s` element out of i8 range\", fn_name, arg_name); return -1; }}\n\
+         \x20               _dst[_i] = (int8_t)_v;\n\
+         \x20           }}\n\
+         \x20       }} else if (expect_kind == 7) {{\n\
+         \x20           int16_t *_dst = (int16_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               long long _v = PyLong_AsLongLong(_it);\n\
+         \x20               if (_v == -1LL && PyErr_Occurred()) return -1;\n\
+         \x20               if (_v < -32768 || _v > 32767) {{ PyErr_Format(PyExc_OverflowError, \"%s: `%s` element out of i16 range\", fn_name, arg_name); return -1; }}\n\
+         \x20               _dst[_i] = (int16_t)_v;\n\
+         \x20           }}\n\
+         \x20       }} else if (expect_kind == 8) {{\n\
+         \x20           uint16_t *_dst = (uint16_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               long long _v = PyLong_AsLongLong(_it);\n\
+         \x20               if (_v == -1LL && PyErr_Occurred()) return -1;\n\
+         \x20               if (_v < 0 || _v > 65535) {{ PyErr_Format(PyExc_OverflowError, \"%s: `%s` element out of u16 range\", fn_name, arg_name); return -1; }}\n\
+         \x20               _dst[_i] = (uint16_t)_v;\n\
+         \x20           }}\n\
+         \x20       }} else if (expect_kind == 9) {{\n\
+         \x20           uint32_t *_dst = (uint32_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               unsigned long long _v = PyLong_AsUnsignedLongLong(_it);\n\
+         \x20               if (_v == (unsigned long long)-1 && PyErr_Occurred()) return -1;\n\
+         \x20               if (_v > (unsigned long long)UINT32_MAX) {{ PyErr_Format(PyExc_OverflowError, \"%s: `%s` element out of u32 range\", fn_name, arg_name); return -1; }}\n\
+         \x20               _dst[_i] = (uint32_t)_v;\n\
+         \x20           }}\n\
+         \x20       }} else if (expect_kind == 10) {{\n\
+         \x20           uint64_t *_dst = (uint64_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               unsigned long long _v = PyLong_AsUnsignedLongLong(_it);\n\
+         \x20               if (_v == (unsigned long long)-1 && PyErr_Occurred()) return -1;\n\
+         \x20               _dst[_i] = (uint64_t)_v;\n\
+         \x20           }}\n\
+         \x20       }} else if (expect_kind == 12) {{\n\
+         \x20           uint8_t *_dst = (uint8_t *)_buf;\n\
+         \x20           for (Py_ssize_t _i = 0; _i < _n; _i++) {{\n\
+         \x20               PyObject *_it = _is_list ? PyList_GetItem(obj, _i) : PyTuple_GetItem(obj, _i);\n\
+         \x20               int _v = PyObject_IsTrue(_it);\n\
+         \x20               if (_v < 0) return -1;\n\
+         \x20               _dst[_i] = (uint8_t)(_v ? 1 : 0);\n\
+         \x20           }}\n\
+         \x20       }}\n\
          \x20   }} else {{\n\
          \x20   int flags = PyBUF_STRIDES | PyBUF_FORMAT | (is_mut ? PyBUF_WRITABLE : 0);\n\
          \x20   /* Fast-path: check PyObject_CheckBuffer first so torch.Tensor goes straight to __dlpack__ with ZERO TypeError exception overhead */\n\
@@ -537,10 +696,6 @@ fn emit_c_abi3_shim_all(
          \x20       h->kind = 1;\n\
          \x20       if (h->view.ndim != 1 || h->view.itemsize != itemsize || !nytro_match_fmt(h->view.format, expect_kind)) {{\n\
          \x20           PyErr_Format(PyExc_TypeError, \"%s: argument `%s` has wrong dtype/ndim\", fn_name, arg_name);\n\
-         \x20           return -1;\n\
-         \x20       }}\n\
-         \x20       if (h->view.shape[0] > 1 && h->view.strides[0] != itemsize) {{\n\
-         \x20           PyErr_Format(PyExc_ValueError, \"%s: argument `%s` must be C-contiguous (strided non-contiguous view rejected)\", fn_name, arg_name);\n\
          \x20           return -1;\n\
          \x20       }}\n\
          \x20       if (h->view.shape[0] < 0) {{\n\
@@ -552,8 +707,27 @@ fn emit_c_abi3_shim_all(
          \x20           PyErr_Format(PyExc_ValueError, \"%s: byte length overflow on `%s`\", fn_name, arg_name);\n\
          \x20           return -1;\n\
          \x20       }}\n\
-         \x20       h->blo = (uintptr_t)h->view.buf; h->blen = _1d_bytes;\n\
-         \x20       h->ptr = h->view.buf; h->len = (int64_t)h->view.shape[0];\n\
+         \x20       if (h->view.shape[0] > 1 && h->view.strides[0] != itemsize) {{\n\
+         \x20           if (!is_mut && g_pyr_allow_strided) {{\n\
+         \x20               int _slot = -1;\n\
+         \x20               void *_pbuf = pyr_seq_arena_acquire(_1d_bytes, &_slot);\n\
+         \x20               if (!_pbuf) {{ PyErr_NoMemory(); return -1; }}\n\
+         \x20               const uint8_t *_src = (const uint8_t *)h->view.buf;\n\
+         \x20               uint8_t *_dst = (uint8_t *)_pbuf;\n\
+         \x20               Py_ssize_t _st = h->view.strides[0];\n\
+         \x20               Py_ssize_t _sn = h->view.shape[0];\n\
+         \x20               for (Py_ssize_t _i = 0; _i < _sn; _i++) memcpy(_dst + (size_t)_i * (size_t)itemsize, _src + _i * _st, (size_t)itemsize);\n\
+         \x20               PyBuffer_Release(&h->view);\n\
+         \x20               h->kind = 4; h->arena_slot = _slot;\n\
+         \x20               h->blo = (uintptr_t)_pbuf; h->blen = _1d_bytes; h->ptr = _pbuf; h->len = (int64_t)_sn;\n\
+         \x20           }} else {{\n\
+         \x20               PyErr_Format(PyExc_ValueError, \"%s: argument `%s` must be C-contiguous (strided non-contiguous view rejected)\", fn_name, arg_name);\n\
+         \x20               return -1;\n\
+         \x20           }}\n\
+         \x20       }} else {{\n\
+         \x20           h->blo = (uintptr_t)h->view.buf; h->blen = _1d_bytes;\n\
+         \x20           h->ptr = h->view.buf; h->len = (int64_t)h->view.shape[0];\n\
+         \x20       }}\n\
          \x20   }} else {{\n\
          \x20       PyObject *saved_err_type = NULL, *saved_err_val = NULL, *saved_err_tb = NULL;\n\
          \x20       if (_has_buf) PyErr_Fetch(&saved_err_type, &saved_err_val, &saved_err_tb);\n\
@@ -667,6 +841,7 @@ fn emit_c_abi3_shim_all(
          static inline void nytro_release_slice(PyrSliceHandle *h) {{\n\
          \x20   if (h->got_borrow) nytro_borrow_release(h->blo, h->blen, h->is_mut);\n\
          \x20   if (h->kind == 1) PyBuffer_Release(&h->view);\n\
+         \x20   else if (h->kind == 4) pyr_seq_arena_release(h->arena_slot, h->ptr);\n\
          \x20   Py_XDECREF(h->owned_cap);\n\
          }}\n\n\
          static int nytro_acquire_slice2d(\n\
@@ -988,6 +1163,13 @@ fn emit_c_abi3_shim_all(
          \x20   PYR_ATTEST_UNLOCK();\n\
          \x20   for (int i = 0; i < freed; i++) PyBuffer_Release(&to_release[i]);\n\
          \x20   return PyLong_FromLong(freed);\n\
+         }}\n\n\
+         static PyObject *nytro_set_allow_strided_fn(PyObject *self, PyObject *obj) {{\n\
+         \x20   (void)self;\n\
+         \x20   int v = PyObject_IsTrue(obj);\n\
+         \x20   if (v < 0) return NULL;\n\
+         \x20   g_pyr_allow_strided = v ? 1 : 0;\n\
+         \x20   return PyBool_FromLong(g_pyr_allow_strided);\n\
          }}\n",
         module.name,
         pyvir_sha256,
@@ -1020,6 +1202,10 @@ fn emit_c_abi3_shim_all(
     let _ = writeln!(
         &mut out,
         "    {{\"__nytro_attest_clear__\", nytro_attest_clear_fn, METH_NOARGS, \"Release all attested read-only buffer pins\"}},"
+    );
+    let _ = writeln!(
+        &mut out,
+        "    {{\"__nytro_set_allow_strided__\", nytro_set_allow_strided_fn, METH_O, \"Toggle opt-in C-level packing for strided 1D read-only buffers\"}},"
     );
     if embedded_metal_objc.is_some() {
         let _ = writeln!(
@@ -1730,8 +1916,16 @@ fn emit_c_requires_check(
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
                              #endif\n\
+                             \x20   }} else if (h_{idx}.seq_checked_finite) {{\n\
+                             \x20       if (h_{idx}.seq_nonfinite) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
                              \x20   }} else if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 2))) {{\n\
-                             \x20       if (pyr_any_nonfinite_f64(h_{idx}.ptr, h_{idx}.len)) {{\n\
+                             \x20       int _nf_{idx} = 0;\n\
+                             \x20       if (h_{idx}.len >= 4096) {{ PyThreadState *_s = PyEval_SaveThread(); _nf_{idx} = pyr_any_nonfinite_f64(h_{idx}.ptr, h_{idx}.len); PyEval_RestoreThread(_s); }}\n\
+                             \x20       else {{ _nf_{idx} = pyr_any_nonfinite_f64(h_{idx}.ptr, h_{idx}.len); }}\n\
+                             \x20       if (_nf_{idx}) {{\n\
                              \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
@@ -1747,8 +1941,16 @@ fn emit_c_requires_check(
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
                              #endif\n\
+                             \x20   }} else if (h_{idx}.seq_checked_finite) {{\n\
+                             \x20       if (h_{idx}.seq_nonfinite) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
+                             \x20           goto cleanup;\n\
+                             \x20       }}\n\
                              \x20   }} else if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_finite(h_{idx}.ptr, h_{idx}.len, 3))) {{\n\
-                             \x20       if (pyr_any_nonfinite_f32(h_{idx}.ptr, h_{idx}.len)) {{\n\
+                             \x20       int _nf_{idx} = 0;\n\
+                             \x20       if (h_{idx}.len >= 4096) {{ PyThreadState *_s = PyEval_SaveThread(); _nf_{idx} = pyr_any_nonfinite_f32(h_{idx}.ptr, h_{idx}.len); PyEval_RestoreThread(_s); }}\n\
+                             \x20       else {{ _nf_{idx} = pyr_any_nonfinite_f32(h_{idx}.ptr, h_{idx}.len); }}\n\
+                             \x20       if (_nf_{idx}) {{\n\
                              \x20           PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: finite({v}) (NaN/Inf rejected)\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\

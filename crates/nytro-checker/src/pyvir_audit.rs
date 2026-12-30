@@ -2742,7 +2742,13 @@ fn audit_expr(
                         }
                         Ok((VTy::U64, Some((lo, hi)), FSign::Any))
                     } else {
-                        let (lo, hi) = bind_overflow_int("mul", alo, ahi, blo, bhi, line, cur)?;
+                        let (mut lo, mut hi) = bind_overflow_int("mul", alo, ahi, blo, bhi, line, cur)?;
+                        if lhs == rhs {
+                            let a2 = alo.saturating_mul(alo);
+                            let b2 = ahi.saturating_mul(ahi);
+                            hi = a2.max(b2);
+                            lo = if alo <= 0 && ahi >= 0 { 0 } else { a2.min(b2) };
+                        }
                         Ok((VTy::I64, Some((lo, hi)), FSign::Any))
                     }
                 }
@@ -2831,6 +2837,16 @@ fn audit_expr(
                     if is_u64_op {
                         let iv = if op == ">>" && alo >= 0 {
                             (alo >> bhi.min(63), ahi >> blo.min(63))
+                        } else if op == "<<" && alo >= 0 && bhi <= 63 {
+                            if let Some(shi) = ahi.checked_shl(bhi as u32) {
+                                if shi <= u64::MAX as i128 {
+                                    (alo << (blo as u32), shi)
+                                } else {
+                                    (0, u64::MAX as i128)
+                                }
+                            } else {
+                                (0, u64::MAX as i128)
+                            }
                         } else {
                             (0, u64::MAX as i128)
                         };
@@ -2838,8 +2854,16 @@ fn audit_expr(
                     } else {
                         let iv = if op == ">>" && alo >= 0 {
                             (alo >> bhi.min(62), ahi >> blo.min(62))
-                        } else if op == "<<" && alo >= 0 && ahi <= 127 && bhi <= 56 {
-                            (alo << blo, ahi << bhi)
+                        } else if op == "<<" && alo >= 0 && bhi <= 62 {
+                            if let Some(shi) = ahi.checked_shl(bhi as u32) {
+                                if shi <= i64::MAX as i128 {
+                                    (alo << (blo as u32), shi)
+                                } else {
+                                    (i64::MIN as i128, i64::MAX as i128)
+                                }
+                            } else {
+                                (i64::MIN as i128, i64::MAX as i128)
+                            }
                         } else {
                             (i64::MIN as i128, i64::MAX as i128)
                         };

@@ -48,6 +48,7 @@ from nytro import (
     exp,
     f16,
     f32,
+    f64,
     finite,
     i64,
     log,
@@ -77,6 +78,10 @@ __all__ = [
     "cfg_combine_rescale_f32",
     "cfg_combine_rescale_2d_f32",
     "cfg_combine_rescale_2d_bf16",
+    "get_l2_norm_scaled_f64",
+    "get_cosine_similarity_scaled_f64",
+    "l2_norm_scaled_f64",
+    "cosine_similarity_scaled_f64",
 ]
 
 
@@ -957,3 +962,88 @@ def cfg_combine_rescale_2d_bf16(
     _sync_if_cuda(fn, ca, ua, dst)
     fn(ca, ua, gs, rf, dd, ep, dst)
     return dst.reshape(orig_shape) if out is None else out
+
+
+@lru_cache(maxsize=1)
+def get_l2_norm_scaled_f64() -> Any:
+    """Verified 2-pass max-abs scaled L2 norm (`f64`): immune to `1e200` overflow and `1e-310` subnormal underflow."""
+
+    @verified
+    def stdlib_l2_norm_scaled_f64(a: Slice[f64]) -> f64:
+        requires(len(a) >= 1)
+        requires(finite(a))
+        ensures(result >= 0.0)
+        n: i64 = len(a)
+        scale: f64 = 0.0
+        for i in range(0, n):
+            av: f64 = abs(a[i])
+            if av > scale:
+                scale = av
+        if scale <= 0.0:
+            return 0.0
+        acc: f64 = 0.0
+        for i in range(0, n):
+            r: f64 = a[i] / scale
+            acc += r * r
+        if acc <= 0.0:
+            return 0.0
+        return scale * sqrt(acc)
+
+    return stdlib_l2_norm_scaled_f64
+
+
+@lru_cache(maxsize=1)
+def get_cosine_similarity_scaled_f64() -> Any:
+    """Verified 2-pass max-abs scaled cosine similarity (`f64`): immune to `1e200` overflow and `1e-310` underflow."""
+
+    @verified
+    def stdlib_cosine_similarity_scaled_f64(a: Slice[f64], b: Slice[f64]) -> f64:
+        requires(len(a) >= 1)
+        requires(len(a) == len(b))
+        requires(finite(a))
+        requires(finite(b))
+        n: i64 = len(a)
+        sa: f64 = 0.0
+        sb: f64 = 0.0
+        for i in range(0, n):
+            av: f64 = abs(a[i])
+            bv: f64 = abs(b[i])
+            if av > sa:
+                sa = av
+            if bv > sb:
+                sb = bv
+        if sa <= 0.0 or sb <= 0.0:
+            return 0.0
+        dot: f64 = 0.0
+        na: f64 = 0.0
+        nb: f64 = 0.0
+        for i in range(0, n):
+            ra: f64 = a[i] / sa
+            rb: f64 = b[i] / sb
+            dot += ra * rb
+            na += ra * ra
+            nb += rb * rb
+        if na <= 0.0 or nb <= 0.0:
+            return 0.0
+        denom: f64 = sqrt(na) * sqrt(nb)
+        if denom <= 0.0:
+            return 0.0
+        return dot / denom
+
+    return stdlib_cosine_similarity_scaled_f64
+
+
+def l2_norm_scaled_f64(a: Any) -> float:
+    """Overflow/underflow-proof scaled L2 norm (accepts `list[float]`, `tuple`, `array('d')`, or `np.ndarray`)."""
+    if isinstance(a, (list, tuple)) and len(a) == 0:
+        return 0.0
+    if hasattr(a, "__len__") and len(a) == 0:
+        return 0.0
+    return float(get_l2_norm_scaled_f64()(a))
+
+
+def cosine_similarity_scaled_f64(a: Any, b: Any) -> float:
+    """Overflow/underflow-proof scaled cosine similarity (accepts `list[float]`, `tuple`, `array('d')`, or `np.ndarray`)."""
+    if hasattr(a, "__len__") and len(a) == 0:
+        return 0.0
+    return float(get_cosine_similarity_scaled_f64()(a, b))

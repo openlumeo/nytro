@@ -1244,6 +1244,8 @@ def verified(
     infer: bool = False,
     autograd: bool = False,
     strict_fp: bool = False,
+    allow_strided: bool = False,
+    strided: bool = False,
 ) -> Any:
     """Compile, formally verify, proof-check, and load a Python function as a native `.abi3.so` kernel.
 
@@ -1297,7 +1299,14 @@ def verified(
         pyvir_path = os.path.join(cdir, f"{mod_key}.pyvir")
         smt2_path = os.path.join(cdir, f"{mod_key}.smt2")
 
+        use_strided = bool(allow_strided or strided)
+
         def _finalize(loaded_fn: Any) -> Any:
+            if use_strided:
+                mod_obj = _REGISTRY[loaded_fn]["mod"]
+                setter = getattr(mod_obj, "__nytro_set_allow_strided__", None)
+                if setter is not None:
+                    setter(True)
             if inferred_preds:
                 _REGISTRY[loaded_fn]["inferred_contracts"] = list(inferred_preds)
             if bwd_name is not None:
@@ -1945,3 +1954,267 @@ def attest_clear(target: Any) -> int:
     """Release all read-only attested buffer pins registered on `target`."""
     mod = _resolve_native_mod(target)
     return int(mod.__nytro_attest_clear__())
+
+
+def Slice2DView(buf: Any, rows: int, cols: int) -> Any:
+    """Zero-copy 2D C-contiguous view over a flat 1D buffer (`array.array`, `bytearray`, `memoryview`, `bytes`, or `ndarray`).
+
+    Validates `rows * cols == len(buf)` once at construction so callers can pass 1D Python buffers
+    directly into verified `Slice2D[T]` / `MutSlice2D[T]` kernels with 100% inner-loop bounds elision.
+    """
+    r = int(rows)
+    c = int(cols)
+    if r < 1 or c < 1:
+        raise ValueError(f"Slice2DView requires rows >= 1 and cols >= 1, got ({r}, {c})")
+    if hasattr(buf, "ndim") and hasattr(buf, "reshape") and hasattr(buf, "flags"):
+        if getattr(buf, "ndim", 0) == 1 and getattr(buf.flags, "c_contiguous", False):
+            if int(buf.shape[0]) != r * c:
+                raise ValueError(f"Slice2DView length mismatch: len(buf)={buf.shape[0]} != {r} * {c}")
+            return buf.reshape((r, c))
+    mv = memoryview(buf)
+    if mv.ndim != 1 or not mv.c_contiguous:
+        raise ValueError("Slice2DView requires a C-contiguous 1D buffer")
+    if len(mv) != r * c:
+        raise ValueError(f"Slice2DView length mismatch: len(buf)={len(mv)} != {r} * {c}")
+    fmt = mv.format
+    if fmt == "B":
+        return mv.cast("B", shape=(r, c))
+    return mv.cast("B").cast(fmt, shape=(r, c))
+
+
+def verified_module(
+    *targets: Any,
+    cache_dir: Optional[str] = None,
+    helpers: Optional[Sequence[Any]] = None,
+    backend: Optional[str] = None,
+    target: Optional[str] = None,
+    strict_fp: bool = False,
+    allow_strided: bool = False,
+    strided: bool = False,
+    module_name: Optional[str] = None,
+) -> Any:
+    """Compile, verify, and link a batch of kernels in a single `.c` translation unit & `.abi3.so` (issue #51 P1).
+
+    Reduces multi-kernel cold-start compilation latency by 6x-10x (1 `nytro` + `nytro-check` + Clang
+    invocation instead of N separate invocations). Usable either as a class decorator:
+
+        @nytro.verified_module
+        class MyKernels:
+            def f1(a: Slice[f64]) -> f64: ...
+            def f2(a: Slice[f64]) -> f64: ...
+
+    or functionally:
+
+        ns = nytro.verified_module(f1, f2, f3)
+    """
+    from types import SimpleNamespace
+
+    use_strided = bool(allow_strided or strided)
+
+    def _compile_batch(fns: List[Any], host_cls: Optional[type] = None) -> Any:
+        if not fns:
+            raise ValueError("verified_module requires at least one kernel function")
+        fn_srcs: List[str] = []
+        fn_names: List[str] = []
+        seen_names: set = set()
+        all_helper_srcs: List[str] = []
+        seen_helpers: set = set()
+        all_struct_srcs: List[str] = []
+        seen_structs: set = set()
+
+        for fn_obj in fns:
+            src = _normalize_fn_source(fn_obj)
+            fn_srcs.append(src)
+            fn_names.append(fn_obj.__name__)
+            seen_names.add(fn_obj.__name__)
+
+        for fn_obj, src in zip(fns, fn_srcs):
+            for h_src in _collect_helper_sources(fn_obj, src, helpers):
+                h_key = hashlib.sha256(h_src.encode("utf-8")).hexdigest()
+                if h_key not in seen_helpers:
+                    # Skip helpers that are already primary functions in this module
+                    hdr = h_src.lstrip().splitlines()[0] if h_src.strip() else ""
+                    if hdr.startswith("def "):
+                        h_name = hdr[4:].split("(", 1)[0].strip()
+                        if h_name in seen_names:
+                            continue
+                    seen_helpers.add(h_key)
+                    all_helper_srcs.append(h_src)
+
+        for fn_obj in fns:
+            for s_src in _collect_struct_sources(fn_obj, all_helper_srcs + fn_srcs):
+                s_key = hashlib.sha256(s_src.encode("utf-8")).hexdigest()
+                if s_key not in seen_structs:
+                    seen_structs.add(s_key)
+                    all_struct_srcs.append(s_src)
+
+        bundle_src = "\n".join(all_struct_srcs + all_helper_srcs + fn_srcs)
+
+        be = (backend or target or os.environ.get("NYTRO_BACKEND") or "c").strip().lower()
+        if be in ("rust", "rs"):
+            be_norm = "rust"
+        elif be in ("metal", "gpu", "mps"):
+            be_norm = "metal"
+        elif be in ("cuda", "ptx", "nvptx"):
+            be_norm = "cuda"
+        elif be in ("rocm", "hip", "amd"):
+            be_norm = "rocm"
+        else:
+            be_norm = "c"
+
+        base_name = module_name or (host_cls.__name__ if host_cls is not None else fn_names[0])
+        base_clean = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in base_name)
+        key_backend = f"{be_norm}_strictfp" if strict_fp else be_norm
+        src_hash = compute_jit_cache_key(bundle_src, key_backend)
+        mod_key = f"pyrmod_{base_clean}_{src_hash}"
+
+        cdir = cache_dir or _default_cache_dir()
+        os.makedirs(cdir, mode=0o700, exist_ok=True)
+        ext_suffix = "pyd" if sys.platform == "win32" else "abi3.so"
+        so_path = os.path.join(cdir, f"{mod_key}.{ext_suffix}")
+        so_sha_path = f"{so_path}.sha256"
+        cert_path = os.path.join(cdir, f"{mod_key}.pyrcert")
+        pyvir_path = os.path.join(cdir, f"{mod_key}.pyvir")
+        smt2_path = os.path.join(cdir, f"{mod_key}.smt2")
+
+        def _bind_all(primary_fn: Any) -> Any:
+            base_meta = _REGISTRY[primary_fn]
+            mod_obj = base_meta["mod"]
+            if use_strided:
+                setter = getattr(mod_obj, "__nytro_set_allow_strided__", None)
+                if setter is not None:
+                    setter(True)
+            bound: Dict[str, Any] = {}
+            for fn_obj, fname, fsrc in zip(fns, fn_names, fn_srcs):
+                nfn = getattr(mod_obj, fname)
+                if nfn not in _REGISTRY:
+                    _REGISTRY[nfn] = dict(base_meta, function=fname, source=fsrc)
+                wrapped = _wrap_struct_abi(fn_obj, nfn)
+                bound[fname] = wrapped
+            if host_cls is not None:
+                for fname, wfn in bound.items():
+                    setattr(host_cls, fname, staticmethod(wfn))
+                host_cls.__nytro_module__ = mod_obj
+                host_cls.__nytro_manifest__ = base_meta
+                return host_cls
+            ns = SimpleNamespace(**bound)
+            ns.__nytro_module__ = mod_obj
+            ns.__nytro_manifest__ = base_meta
+            return ns
+
+        if (
+            os.path.exists(so_path)
+            and os.path.exists(so_sha_path)
+            and os.path.exists(cert_path)
+            and os.path.exists(pyvir_path)
+        ):
+            try:
+                loaded0 = _load_and_verify_so(
+                    mod_key, fn_names[0], fn_srcs[0], so_path, cert_path, pyvir_path, smt2_path, cache_hit=True
+                )
+                return _bind_all(loaded0)
+            except (VerificationError, OSError):
+                pass
+
+        lock_path = os.path.join(cdir, f"{mod_key}.lock")
+        with _cache_file_lock(lock_path):
+            if (
+                os.path.exists(so_path)
+                and os.path.exists(so_sha_path)
+                and os.path.exists(cert_path)
+                and os.path.exists(pyvir_path)
+            ):
+                try:
+                    loaded0 = _load_and_verify_so(
+                        mod_key, fn_names[0], fn_srcs[0], so_path, cert_path, pyvir_path, smt2_path, cache_hit=True
+                    )
+                    return _bind_all(loaded0)
+                except (VerificationError, OSError):
+                    pass
+
+            rt_lib = ""
+            if be_norm == "rust":
+                rt_lib = _runtime_lib_path()
+            else:
+                try:
+                    rt_lib = _runtime_lib_path()
+                except FileNotFoundError:
+                    rt_lib = ""
+            py_inc = _python_include_dir()
+            nytro_bin = _bin_path("nytro")
+
+            py_tmp = os.path.join(cdir, f"{mod_key}.py")
+            py_stage = f"{py_tmp}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(py_stage, "w", encoding="utf-8") as f:
+                f.write(bundle_src)
+            os.replace(py_stage, py_tmp)
+
+            cmd = [
+                nytro_bin,
+                "build",
+                py_tmp,
+                "--out-dir",
+                cdir,
+                "--backend",
+                be_norm,
+            ]
+            if py_inc:
+                cmd.extend(["--python-include", py_inc])
+            if rt_lib:
+                cmd.extend(["--runtime-lib", rt_lib])
+            if strict_fp:
+                cmd.append("--strict-fp")
+
+            cli_env = dict(os.environ)
+            cli_env["NYTRO_PYTHON"] = sys.executable
+            res = subprocess.run(cmd, capture_output=True, text=True, env=cli_env, check=False)
+            if res.returncode != 0:
+                err_txt = (res.stderr or res.stdout).strip()
+                parsed = None
+                for ln in reversed(err_txt.splitlines()):
+                    if ln.startswith("{") and ln.endswith("}"):
+                        try:
+                            parsed = json.loads(ln)
+                            break
+                        except json.JSONDecodeError:
+                            pass
+                if parsed:
+                    raise VerificationError(
+                        parsed.get("message", err_txt),
+                        code=parsed.get("code", "VERIFY_FAIL"),
+                        line=parsed.get("line"),
+                        col=parsed.get("col"),
+                        counterexample=parsed.get("counterexample"),
+                        z3_model=parsed.get("z3_model"),
+                        suggestion=parsed.get("suggestion"),
+                        caret_diagnostic=err_txt,
+                        raw_json=parsed,
+                    )
+                raise VerificationError(err_txt)
+
+            loaded0 = _load_and_verify_so(
+                mod_key, fn_names[0], fn_srcs[0], so_path, cert_path, pyvir_path, smt2_path, cache_hit=False
+            )
+            return _bind_all(loaded0)
+
+    def _decorator(obj: Any) -> Any:
+        if isinstance(obj, type):
+            fns = []
+            for k, v in obj.__dict__.items():
+                if k.startswith("_"):
+                    continue
+                if isinstance(v, staticmethod):
+                    v = v.__func__
+                if inspect.isfunction(v):
+                    fns.append(v)
+            return _compile_batch(fns, host_cls=obj)
+        raise TypeError("@verified_module decorates a class of kernel methods or accepts kernel functions directly")
+
+    if len(targets) == 1 and isinstance(targets[0], type):
+        return _decorator(targets[0])
+    if targets:
+        return _compile_batch(list(targets), host_cls=None)
+    return _decorator
+
+
+from nytro.dispatch import AdaptiveDispatcher, FallbackSignal  # noqa: E402,F401

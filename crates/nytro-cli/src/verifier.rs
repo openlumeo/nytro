@@ -1006,6 +1006,41 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
+            // Refine witness for general nonlinear / bilinear preconditions such as
+            // `len(dp) == (len(a) + 1) * (len(b) + 1)` or `len(buf) >= rows * cols`.
+            for (req, _) in &self.func.requires {
+                if let Expr::BinOp { op, lhs, rhs, .. } = req {
+                    let target_var = match lhs.as_ref() {
+                        Expr::Var(v, _) => Some(v.clone()),
+                        Expr::Len(b, _) => Some(format!("len_{b}")),
+                        Expr::Rows(b, _) => Some(format!("rows_{b}")),
+                        Expr::Cols(b, _) => Some(format!("cols_{b}")),
+                        Expr::Dim0(b, _) => Some(format!("dim0_{b}")),
+                        Expr::Dim1(b, _) => Some(format!("dim1_{b}")),
+                        Expr::Dim2(b, _) => Some(format!("dim2_{b}")),
+                        _ => None,
+                    };
+                    if let (Some(lv_name), Some(rv)) = (target_var, eval_int_in_witness(rhs, &witness)) {
+                        if rv >= i64::MIN as i128 && rv <= i64::MAX as i128 {
+                            if let Some(&lv) = witness.get(&lv_name) {
+                                let should_update = match op {
+                                    BinOp::Eq => lv != rv,
+                                    BinOp::Ge => lv < rv,
+                                    BinOp::Gt => lv <= rv,
+                                    _ => false,
+                                };
+                                if should_update {
+                                    let new_v = if *op == BinOp::Gt { rv.saturating_add(1) } else { rv };
+                                    if new_v <= i64::MAX as i128 {
+                                        witness.insert(lv_name, new_v);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             if changed {
                 propagate_up(&mut witness, &env.graph);
             } else {
@@ -2617,7 +2652,14 @@ impl<'a> FnVerifier<'a> {
                             }
                             Ok((Ty::U64, Some((lo, hi)), F64Sign::Any))
                         } else {
-                            let (lo, hi) = self.check_int_binop("mul", alo, ahi, blo, bhi, *span)?;
+                            let (mut lo, mut hi) = self.check_int_binop("mul", alo, ahi, blo, bhi, *span)?;
+                            // Exact self-squaring rule: `x * x >= 0` whenever lhs and rhs are the same pure expr.
+                            if lhs.format_canonical() == rhs.format_canonical() {
+                                let a2 = alo.saturating_mul(alo);
+                                let b2 = ahi.saturating_mul(ahi);
+                                hi = a2.max(b2);
+                                lo = if alo <= 0 && ahi >= 0 { 0 } else { a2.min(b2) };
+                            }
                             Ok((Ty::I64, Some((lo, hi)), F64Sign::Any))
                         }
                     }
@@ -2704,6 +2746,16 @@ impl<'a> FnVerifier<'a> {
                         if is_u64_op {
                             let (lo, hi) = if *op == BinOp::Shr && alo >= 0 {
                                 (alo >> bhi.min(63), ahi >> blo.min(63))
+                            } else if *op == BinOp::Shl && alo >= 0 && bhi <= 63 {
+                                if let Some(shi) = ahi.checked_shl(bhi as u32) {
+                                    if shi <= u64::MAX as i128 {
+                                        (alo << (blo as u32), shi)
+                                    } else {
+                                        (0, u64::MAX as i128)
+                                    }
+                                } else {
+                                    (0, u64::MAX as i128)
+                                }
                             } else {
                                 (0, u64::MAX as i128)
                             };
@@ -2711,8 +2763,16 @@ impl<'a> FnVerifier<'a> {
                         } else {
                             let (lo, hi) = if *op == BinOp::Shr && alo >= 0 {
                                 (alo >> bhi.min(62), ahi >> blo.min(62))
-                            } else if *op == BinOp::Shl && alo >= 0 && ahi <= 127 && bhi <= 56 {
-                                (alo << blo, ahi << bhi)
+                            } else if *op == BinOp::Shl && alo >= 0 && bhi <= 62 {
+                                if let Some(shi) = ahi.checked_shl(bhi as u32) {
+                                    if shi <= i64::MAX as i128 {
+                                        (alo << (blo as u32), shi)
+                                    } else {
+                                        (i64::MIN as i128, i64::MAX as i128)
+                                    }
+                                } else {
+                                    (i64::MIN as i128, i64::MAX as i128)
+                                }
                             } else {
                                 (i64::MIN as i128, i64::MAX as i128)
                             };

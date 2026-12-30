@@ -731,19 +731,22 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                     true,
                     format!("{{\"status\":\"PARSE_FAIL\",\"message\":\"{}\"}}", json_esc(&e.to_string())),
                 ),
-                Ok(m) => match nytro_cli::verifier::verify_module(&m) {
-                    Ok(v) => (
-                        false,
-                        format!(
-                            "{{\"status\":\"PASS\",\"module\":\"{}\",\"pyvir_sha256\":\"{}\",\"obligations\":{},\"simd_loops\":{}}}",
-                            json_esc(&mod_name),
-                            v.pyvir_sha256,
-                            v.total_obligations,
-                            v.simd_reducible_loops.len()
+                Ok(mut m) => {
+                    let ae_stats = nytro_cli::aegraph::optimize_module(&mut m);
+                    match nytro_cli::verifier::verify_module_with_aegraph(&m, Some(&ae_stats)) {
+                        Ok(v) => (
+                            false,
+                            format!(
+                                "{{\"status\":\"PASS\",\"module\":\"{}\",\"pyvir_sha256\":\"{}\",\"obligations\":{},\"simd_loops\":{}}}",
+                                json_esc(&mod_name),
+                                v.pyvir_sha256,
+                                v.total_obligations,
+                                v.simd_reducible_loops.len()
+                            ),
                         ),
-                    ),
-                    Err(e) => (true, e.to_json()),
-                },
+                        Err(e) => (true, e.to_json()),
+                    }
+                }
             }
         }
         "nytro_audit_spec" => {

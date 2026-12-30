@@ -219,7 +219,8 @@ def main() -> None:
         ("97/99 v97 Pre-Release vLLM-Omni Monte Carlo Edge-Case & Contract Simulation (G.711 audioop/A-law, GBR 0_1+rint)", "benchmarks/test_v97_vllm_omni_montecarlo_pre_release.py"),
         ("98/99 v98 GPU Production Hardening (Multi-GPU, Deterministic PTX, CUDAGraph, Soundness & vLLM-Omni Wave 2 GPU Ops)", "benchmarks/test_v98_gpu_production_hardening.py"),
         ("99/100 v99 Toolchain CAS, Repo Graph Audit, Incremental Affected, Agent Install & Bitemporal Ledger", "benchmarks/test_v99_graph_audit_cas_ledger.py"),
-        ("100/100 v100 Verified Ultralytics Vision (LetterBox, RandomHSV, NMS, ProbIoU OBB) & Tracker (Hungarian, Kalman)", "benchmarks/test_v100_ultralytics_vision_nms_tracker.py"),
+        ("100/101 v100 Verified Ultralytics Vision (LetterBox, RandomHSV, NMS, ProbIoU OBB) & Tracker (Hungarian, Kalman)", "benchmarks/test_v100_ultralytics_vision_nms_tracker.py"),
+        ("101/101 v101 SDK ABI (PyList/PyTuple Unbox, Strided), Verifier (Bilinear, v*v, Shl, Reconciliation), @verified_module & Adaptive SSE Dispatch", "benchmarks/test_v101_sdk_abi_verifier_streaming.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
