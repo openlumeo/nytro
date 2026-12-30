@@ -3571,15 +3571,15 @@ fn emit_ptx_mean_var_reduce_f32(out: &mut String, func: &Function) {
 /// Emits PTX 8.0 128-bit vectorized + coalesced single-pass Post-VAE video export:
 /// `src[B, C, S] (f32/bf16/f16) -> out[B*S, C] (u8)` with hardware `cvt.rni.u32.f32`
 /// round-to-nearest-even and exact NaN->0.0 handling (`v = isnan(v) ? 0.0 : v`).
-/// Emits both `{fname}` (fast 128-bit C==3 path: 16 pixels/thread for bf16/f16 -> 6x `ld.global.cs.v4.u32`
-/// + 3x full 128-bit `st.global.cs.v4.u32`, 4 pixels/thread for f32 -> 3x `st.global.cs.u32`)
+/// Emits both `{fname}` (fast 128-bit C==3 path: 8 pixels/thread for bf16/f16 -> 3x `ld.global.cs.v4.u32`
+/// + 3x `st.global.cs.v2.u32` keeping max Ada sm_89 occupancy, 4 pixels/thread for f32 -> 3x `st.global.cs.u32`)
 /// and `{fname}_scalar` (general fallback).
 fn emit_ptx_video_bcthw_to_bthwc_u8(out: &mut String, func: &Function, elem: ElemTy) {
     let fname = &func.name;
     let is_16 = matches!(elem, ElemTy::BF16 | ElemTy::F16);
-    let shift_vw: u32 = if is_16 { 4 } else { 2 };
+    let shift_vw: u32 = if is_16 { 3 } else { 2 };
     let shift_elem: u32 = if is_16 { 1 } else { 2 };
-    let out_stride_bytes: u32 = if is_16 { 48 } else { 12 };
+    let out_stride_bytes: u32 = if is_16 { 24 } else { 12 };
 
     let emit_quant = |dst: &mut String, vf: &str, qr: &str| {
         let _ = writeln!(
@@ -3645,66 +3645,58 @@ fn emit_ptx_video_bcthw_to_bthwc_u8(out: &mut String, func: &Function, elem: Ele
     );
 
     if is_16 {
-        // Two sequential 8-pixel halves (total 16 pixels = 48 bytes -> 3x full 128-bit `st.global.cs.v4.u32`!)
-        let halves = [
-            (0usize, ("%r30", "%r31", "%r32"), ("%r33", "%r34", "%r35")),
-            (16usize, ("%r42", "%r43", "%r44"), ("%r45", "%r46", "%r47")),
+        let _ = writeln!(
+            &mut body,
+            "    ld.global.cs.v4.u32 {{%r10, %r11, %r12, %r13}}, [%rd10];\n\
+             \x20   ld.global.cs.v4.u32 {{%r14, %r15, %r16, %r17}}, [%rd11];\n\
+             \x20   ld.global.cs.v4.u32 {{%r18, %r19, %r20, %r21}}, [%rd12];"
+        );
+        let chunks = [
+            (["%r10", "%r11"], ["%r14", "%r15"], ["%r18", "%r19"], ("%r30", "%r31", "%r32")),
+            (["%r12", "%r13"], ["%r16", "%r17"], ["%r20", "%r21"], ("%r33", "%r34", "%r35")),
         ];
-        for (byte_off, out_c0, out_c1) in halves {
-            let off_s = if byte_off == 0 { String::new() } else { format!("+{byte_off}") };
-            let _ = writeln!(
-                &mut body,
-                "    ld.global.cs.v4.u32 {{%r10, %r11, %r12, %r13}}, [%rd10{off_s}];\n\
-                 \x20   ld.global.cs.v4.u32 {{%r14, %r15, %r16, %r17}}, [%rd11{off_s}];\n\
-                 \x20   ld.global.cs.v4.u32 {{%r18, %r19, %r20, %r21}}, [%rd12{off_s}];"
-            );
-            let chunks = [
-                (["%r10", "%r11"], ["%r14", "%r15"], ["%r18", "%r19"], out_c0),
-                (["%r12", "%r13"], ["%r16", "%r17"], ["%r20", "%r21"], out_c1),
-            ];
-            for (rw, gw, bw, (ow0, ow1, ow2)) in chunks {
-                let q_r = ["%r22", "%r23", "%r24", "%r25"];
-                let q_g = ["%r26", "%r27", "%r28", "%r29"];
-                let q_b = ["%r36", "%r37", "%r38", "%r39"];
-                for (words, q_dst) in [(rw, q_r), (gw, q_g), (bw, q_b)] {
-                    for (wi, wreg) in words.iter().enumerate() {
-                        let qe = q_dst[wi * 2];
-                        let qo = q_dst[wi * 2 + 1];
-                        if elem == ElemTy::BF16 {
-                            let _ = writeln!(
-                                &mut body,
-                                "    shl.b32 %r41, {wreg}, 16; mov.b32 %f10, %r41;\n\
-                                 \x20   and.b32 %r41, {wreg}, 0xFFFF0000U; mov.b32 %f11, %r41;"
-                            );
-                        } else {
-                            let _ = writeln!(
-                                &mut body,
-                                "    mov.b32 {{%rs0, %rs1}}, {wreg};\n\
-                                 \x20   cvt.f32.f16 %f10, %rs0;\n\
-                                 \x20   cvt.f32.f16 %f11, %rs1;"
-                            );
-                        }
-                        emit_quant(&mut body, "%f10", qe);
-                        emit_quant(&mut body, "%f11", qo);
+        for (rw, gw, bw, (ow0, ow1, ow2)) in chunks {
+            let q_r = ["%r22", "%r23", "%r24", "%r25"];
+            let q_g = ["%r26", "%r27", "%r28", "%r29"];
+            let q_b = ["%r36", "%r37", "%r38", "%r39"];
+            for (words, q_dst) in [(rw, q_r), (gw, q_g), (bw, q_b)] {
+                for (wi, wreg) in words.iter().enumerate() {
+                    let qe = q_dst[wi * 2];
+                    let qo = q_dst[wi * 2 + 1];
+                    if elem == ElemTy::BF16 {
+                        let _ = writeln!(
+                            &mut body,
+                            "    shl.b32 %r41, {wreg}, 16; mov.b32 %f10, %r41;\n\
+                             \x20   and.b32 %r41, {wreg}, 0xFFFF0000U; mov.b32 %f11, %r41;"
+                        );
+                    } else {
+                        let _ = writeln!(
+                            &mut body,
+                            "    mov.b32 {{%rs0, %rs1}}, {wreg};\n\
+                             \x20   cvt.f32.f16 %f10, %rs0;\n\
+                             \x20   cvt.f32.f16 %f11, %rs1;"
+                        );
                     }
+                    emit_quant(&mut body, "%f10", qe);
+                    emit_quant(&mut body, "%f11", qo);
                 }
-                emit_pack4(
-                    &mut body,
-                    q_r[0], q_g[0], q_b[0],
-                    q_r[1], q_g[1], q_b[1],
-                    q_r[2], q_g[2], q_b[2],
-                    q_r[3], q_g[3], q_b[3],
-                    ow0, ow1, ow2,
-                );
             }
+            emit_pack4(
+                &mut body,
+                q_r[0], q_g[0], q_b[0],
+                q_r[1], q_g[1], q_b[1],
+                q_r[2], q_g[2], q_b[2],
+                q_r[3], q_g[3], q_b[3],
+                ow0, ow1, ow2,
+            );
         }
         let _ = writeln!(
             &mut body,
             "    mul.lo.u64 %rd14, %rd4, {out_stride_bytes};\n\
              \x20   add.u64 %rd14, %rd3, %rd14;\n\
-             \x20   st.global.cs.v4.u32 [%rd14], {{%r30, %r31, %r32, %r33}};\n\
-             \x20   st.global.cs.v4.u32 [%rd14+16], {{%r34, %r35, %r42, %r43}};\n\
-             \x20   st.global.cs.v4.u32 [%rd14+32], {{%r44, %r45, %r46, %r47}};\n\
+             \x20   st.global.cs.v2.u32 [%rd14], {{%r30, %r31}};\n\
+             \x20   st.global.cs.v2.u32 [%rd14+8], {{%r32, %r33}};\n\
+             \x20   st.global.cs.v2.u32 [%rd14+16], {{%r34, %r35}};\n\
              L_VID_DONE:\n\
              \x20   ret;"
         );
@@ -11088,9 +11080,9 @@ fn emit_cuda_c_runtime(
             }
             Some(CudaKernelKind::VideoBcthwToBthwcU8 { elem, src_buf, low_var, scale_var, out_buf }) => {
                 let elem_bytes = elem.byte_size();
-                let vw: u64 = if elem_bytes == 2 { 16 } else { 4 };
-                let shift_vw: u32 = if elem_bytes == 2 { 4 } else { 2 };
-                let out_align_mask: u64 = if elem_bytes == 2 { 15 } else { 3 };
+                let vw: u64 = if elem_bytes == 2 { 8 } else { 4 };
+                let shift_vw: u32 = if elem_bytes == 2 { 3 } else { 2 };
+                let out_align_mask: u64 = if elem_bytes == 2 { 7 } else { 3 };
                 let ret_stmt = if is_void_ret {
                     "return;".to_string()
                 } else {
@@ -13579,7 +13571,8 @@ def video_bcthw_bf16_to_bthwc_u8(src: Slice3D[bf16], low: f32, scale: f32, out: 
             "tampered video kernel without isnan must NOT match!"
         );
         let b_vid = emit_cuda_bundle(&m_vid_ok, &HashMap::new(), "deadbeef");
-        assert!(b_vid.ptx_src.contains("st.global.cs.v4.u32"));
+        assert!(b_vid.ptx_src.contains("ld.global.cs.v4.u32"));
+        assert!(b_vid.ptx_src.contains("st.global.cs.v2.u32"));
         assert!(b_vid.ptx_src.contains("cvt.rni.u32.f32"));
 
         // 2. snake1d_bf16 (good vs missing sin)
