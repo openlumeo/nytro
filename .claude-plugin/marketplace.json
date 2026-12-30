@@ -1,0 +1,13 @@
+{
+  "name": "openlumeo-nytro",
+  "owner": {
+    "name": "OpenLumeo"
+  },
+  "plugins": [
+    {
+      "name": "nytro",
+      "source": "./",
+      "description": "Formally verified Python compiler, hotspot auditor (`nytro audit`), incremental verifier (`nytro affected`), and MCP server."
+    }
+  ]
+}

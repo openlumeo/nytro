@@ -50,6 +50,22 @@ def main_cli() -> None:
         from nytro.bench_rt import main as bench_rt_main
 
         raise SystemExit(bench_rt_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "audit":
+        from nytro.repo_graph import main as repo_audit_main
+
+        raise SystemExit(repo_audit_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "affected":
+        from nytro.affected import main as affected_main
+
+        raise SystemExit(affected_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "install":
+        from nytro.agent_install import main as install_main
+
+        raise SystemExit(install_main(sys.argv[2:]))
+    if len(sys.argv) >= 2 and sys.argv[1] == "ledger":
+        from nytro.ledger import main as ledger_main
+
+        raise SystemExit(ledger_main(sys.argv[2:]))
     _exec_bin("nytro")
 
 

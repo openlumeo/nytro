@@ -1,0 +1,11 @@
+{
+  "name": "nytro",
+  "version": "4.2.0",
+  "description": "Formally verified Python-to-C11/Metal/PTX 8.0 compiler, hotspot auditor, and MCP server.",
+  "mcpServers": {
+    "nytro": {
+      "command": "nytro-mcp",
+      "args": []
+    }
+  }
+}

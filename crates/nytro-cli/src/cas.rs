@@ -6,15 +6,127 @@
 //! - On every lookup, replays the cached certificate through the independent
 //!   `nytro-checker` TCB (`~30 us`). Any tampered or corrupted cache entry is rejected!
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use nytro_checker::sha256::sha256_hex;
 use nytro_checker::{CheckReport, verify_certificate};
 
 static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+static TOOLCHAIN_FP_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
+/// Default hard cap (256 MiB) on a single CAS file read before parsing/hashing,
+/// preventing malformed/adversarial multi-GiB cache artifacts from exhausting RAM.
+pub const DEFAULT_MAX_CAS_BYTES: usize = 256 * 1024 * 1024;
+
+/// Resolves the effective CAS file-size cap in bytes (`NYTRO_MAX_CAS_BYTES` supports
+/// plain integers or `KB`/`MB`/`GB` binary suffixes).
+pub fn max_cas_artifact_bytes() -> usize {
+    let Ok(raw) = std::env::var("NYTRO_MAX_CAS_BYTES") else {
+        return DEFAULT_MAX_CAS_BYTES;
+    };
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() {
+        return DEFAULT_MAX_CAS_BYTES;
+    }
+    let (num_str, mult): (&str, usize) = if let Some(p) = s.strip_suffix("GB") {
+        (p.trim(), 1024 * 1024 * 1024)
+    } else if let Some(p) = s.strip_suffix("MB") {
+        (p.trim(), 1024 * 1024)
+    } else if let Some(p) = s.strip_suffix("KB") {
+        (p.trim(), 1024)
+    } else {
+        (s.as_str(), 1)
+    };
+    match num_str.parse::<usize>() {
+        Ok(v) if v > 0 => v.saturating_mul(mult),
+        _ => DEFAULT_MAX_CAS_BYTES,
+    }
+}
+
+fn first_version_line(bin: &str, args: &[&str]) -> String {
+    let Ok(out) = Command::new(bin).args(args).output() else {
+        return "none".to_string();
+    };
+    let text = if !out.stdout.is_empty() {
+        String::from_utf8_lossy(&out.stdout)
+    } else {
+        String::from_utf8_lossy(&out.stderr)
+    };
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("none")
+        .to_string()
+}
+
+fn cuda_driver_version_fast() -> String {
+    // Fast zero-subprocess read on Linux (`/proc/driver/nvidia/version`).
+    if let Ok(txt) = fs::read_to_string("/proc/driver/nvidia/version") {
+        if let Some(line) = txt.lines().next() {
+            return line.trim().to_string();
+        }
+    }
+    "none".to_string()
+}
+
+/// Computes a process-memoized, deterministic toolchain fingerprint covering the
+/// host C compiler version, external Z3 version (if installed), and Linux NVIDIA
+/// driver version (`/proc/driver/nvidia/version`, zero subprocesses).
+///
+/// Prevents serving stale cached binaries when a container upgrades GCC/Clang,
+/// Z3, or the NVIDIA driver over a mounted `~/.cache/nytro` directory.
+pub fn toolchain_fingerprint(cc_bin: &str) -> String {
+    if let Ok(override_fp) = std::env::var("NYTRO_TOOLCHAIN_FINGERPRINT_OVERRIDE") {
+        let trimmed = override_fp.trim();
+        if !trimmed.is_empty() {
+            return format!("{cc_bin}@{trimmed}");
+        }
+    }
+    let cache = TOOLCHAIN_FP_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(cc_bin) {
+            return hit.clone();
+        }
+    }
+    let cc_ver = if cc_bin.eq_ignore_ascii_case("msvc")
+        || cc_bin.to_ascii_lowercase().ends_with("cl.exe")
+    {
+        first_version_line("cl.exe", &[])
+    } else {
+        first_version_line(cc_bin, &["--version"])
+    };
+    let z3_ver = first_version_line("z3", &["--version"]);
+    let nv_ver = cuda_driver_version_fast();
+    let raw = format!("cc={cc_ver}\0z3={z3_ver}\0nv={nv_ver}");
+    let digest = sha256_hex(raw.as_bytes());
+    let fp = format!("{cc_bin}@{}", &digest[..16]);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cc_bin.to_string(), fp.clone());
+    }
+    fp
+}
+
+fn read_bytes_bounded(path: &Path, max_bytes: usize) -> Option<Vec<u8>> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > max_bytes as u64 {
+        return None;
+    }
+    fs::read(path).ok()
+}
+
+fn read_string_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > max_bytes as u64 {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
 
 thread_local! {
     static THREAD_NUM: u64 = NEXT_TID.fetch_add(1, Ordering::Relaxed);
@@ -61,7 +173,7 @@ pub struct BinaryCasHit {
 pub fn binary_cache_key(key: &BinaryCasKey<'_>) -> String {
     let mut preimage = Vec::new();
     for field in [
-        "nytro.binary_cas.v2",
+        "nytro.binary_cas.v3",
         key.nytro_version,
         key.pyvir_sha256,
         key.backend,
@@ -126,10 +238,11 @@ pub fn lookup_verified_binary(
     let cert_path = cache_dir.join(format!("{cache_key}.pyrcert"));
     let smt2_path = cache_dir.join(format!("{cache_key}.smt2"));
 
-    let binary_bytes = fs::read(&bin_path).ok()?;
-    let expected_sha = fs::read_to_string(&sha_path).ok()?;
-    let cert_text = fs::read_to_string(&cert_path).ok()?;
-    let smt2_text = fs::read_to_string(&smt2_path).unwrap_or_default();
+    let max_bytes = max_cas_artifact_bytes();
+    let binary_bytes = read_bytes_bounded(&bin_path, max_bytes)?;
+    let expected_sha = read_string_bounded(&sha_path, 4096)?;
+    let cert_text = read_string_bounded(&cert_path, max_bytes)?;
+    let smt2_text = read_string_bounded(&smt2_path, max_bytes).unwrap_or_default();
 
     // ZERO CACHE TCB: independently replay proof certificate & verify binary SHA-256!
     let report = verify_certificate(&cert_text, Some(pyvir_text)).ok()?;
@@ -176,10 +289,11 @@ pub fn store_verified_binary(
 /// Attempts a zero-TCB cache lookup: reads `<cache_dir>/<sha256>.pyrcert` and
 /// independently replays it against `pyvir_text` using `nytro-checker`.
 pub fn lookup_verified(cache_dir: &Path, pyvir_sha256: &str, pyvir_text: &str) -> Option<CasHit> {
+    let max_bytes = max_cas_artifact_bytes();
     let cert_path = cache_dir.join(format!("{pyvir_sha256}.pyrcert"));
     let smt2_path = cache_dir.join(format!("{pyvir_sha256}.smt2"));
-    let cert_text = fs::read_to_string(&cert_path).ok()?;
-    let smt2_text = fs::read_to_string(&smt2_path).unwrap_or_default();
+    let cert_text = read_string_bounded(&cert_path, max_bytes)?;
+    let smt2_text = read_string_bounded(&smt2_path, max_bytes).unwrap_or_default();
 
     // ZERO CACHE TCB: independently replay & check SHA-256 binding!
     let report = verify_certificate(&cert_text, Some(pyvir_text)).ok()?;
@@ -325,6 +439,56 @@ mod tests {
                 });
             }
         });
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toolchain_fingerprint_is_stable_and_changes_binary_key_on_upgrade() {
+        let fp1 = toolchain_fingerprint("cc");
+        let fp2 = toolchain_fingerprint("cc");
+        assert_eq!(fp1, fp2, "memoized toolchain fingerprint must be deterministic");
+        assert!(fp1.starts_with("cc@") && fp1.len() == "cc@".len() + 16);
+
+        let k_old = binary_cache_key(&BinaryCasKey {
+            nytro_version: env!("CARGO_PKG_VERSION"),
+            pyvir_sha256: "abc123",
+            backend: "c11",
+            artifact_kind: "abi3",
+            target_os: "linux",
+            target_arch: "x86_64",
+            toolchain: "cc@1111111111111111",
+            python_abi: "abi3.so",
+            flags: "",
+            strict_fp: false,
+            portable: false,
+            hard_realtime: false,
+        });
+        let k_new = binary_cache_key(&BinaryCasKey {
+            nytro_version: env!("CARGO_PKG_VERSION"),
+            pyvir_sha256: "abc123",
+            backend: "c11",
+            artifact_kind: "abi3",
+            target_os: "linux",
+            target_arch: "x86_64",
+            toolchain: "cc@2222222222222222",
+            python_abi: "abi3.so",
+            flags: "",
+            strict_fp: false,
+            portable: false,
+            hard_realtime: false,
+        });
+        assert_ne!(k_old, k_new, "upgrading compiler/Z3/driver must invalidate binary CAS key");
+    }
+
+    #[test]
+    fn rejects_oversized_cas_artifact_above_memory_cap() {
+        let dir = std::env::temp_dir().join(format!("nytro_cas_cap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("big.bin");
+        fs::write(&p, vec![0u8; 2048]).unwrap();
+        assert!(read_bytes_bounded(&p, 4096).is_some());
+        assert!(read_bytes_bounded(&p, 1024).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

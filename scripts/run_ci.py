@@ -216,8 +216,9 @@ def main() -> None:
         ("Unicode supplementary text contract", "benchmarks/test_text_supplementary.py"),
         ("Opt-in host text-guard compiler safety", "benchmarks/test_text_guards.py"),
         ("96/97 v96 Hardened PR #41 (Mixed-Radix Whisper rfft400, FP8/INT8/KV/SpecDecode, Letterbox Grid & Compliance)", "benchmarks/test_v96_pr41_rfft400_serving_fp8_int8_compliance.py"),
-        ("97/98 v97 Pre-Release vLLM-Omni Monte Carlo Edge-Case & Contract Simulation (G.711 audioop/A-law, GBR 0_1+rint)", "benchmarks/test_v97_vllm_omni_montecarlo_pre_release.py"),
-        ("98/98 v98 GPU Production Hardening (Multi-GPU, Deterministic PTX, CUDAGraph, Soundness & vLLM-Omni Wave 2 GPU Ops)", "benchmarks/test_v98_gpu_production_hardening.py"),
+        ("97/99 v97 Pre-Release vLLM-Omni Monte Carlo Edge-Case & Contract Simulation (G.711 audioop/A-law, GBR 0_1+rint)", "benchmarks/test_v97_vllm_omni_montecarlo_pre_release.py"),
+        ("98/99 v98 GPU Production Hardening (Multi-GPU, Deterministic PTX, CUDAGraph, Soundness & vLLM-Omni Wave 2 GPU Ops)", "benchmarks/test_v98_gpu_production_hardening.py"),
+        ("99/99 v99 Toolchain CAS, Repo Graph Audit, Incremental Affected, Agent Install & Bitemporal Ledger", "benchmarks/test_v99_graph_audit_cas_ledger.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),

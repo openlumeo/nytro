@@ -386,11 +386,12 @@ pub fn compile_python_file_with_options(
     let portable_mode = env::var("NYTRO_PORTABLE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
-    let toolchain_key = if is_msvc_compiler(&cc_bin) {
+    let toolchain_base = if is_msvc_compiler(&cc_bin) {
         "msvc"
     } else {
         cc_bin.as_str()
     };
+    let toolchain_fp = cas::toolchain_fingerprint(toolchain_base);
     let ext_suffix = python_ext_suffix();
     let bin_cache_key = if !verify_only && matches!(backend, CodegenBackend::C11 | CodegenBackend::Rust)
     {
@@ -401,7 +402,7 @@ pub fn compile_python_file_with_options(
             artifact_kind: "abi3",
             target_os: std::env::consts::OS,
             target_arch: std::env::consts::ARCH,
-            toolchain: toolchain_key,
+            toolchain: &toolchain_fp,
             python_abi: &ext_suffix,
             flags: "",
             strict_fp,
@@ -1302,6 +1303,7 @@ pub fn compile_native_library_with_options(
     } else {
         "cc".to_string()
     };
+    let native_toolchain_fp = cas::toolchain_fingerprint(&native_toolchain_key);
     let bin_cache_key = if gpu_backend == codegen_c_native::NativeGpuBackend::Cpu {
         Some(cas::binary_cache_key(&cas::BinaryCasKey {
             nytro_version: env!("CARGO_PKG_VERSION"),
@@ -1310,7 +1312,7 @@ pub fn compile_native_library_with_options(
             artifact_kind: "native_shared",
             target_os: std::env::consts::OS,
             target_arch: std::env::consts::ARCH,
-            toolchain: &native_toolchain_key,
+            toolchain: &native_toolchain_fp,
             python_abi: "none",
             flags: "",
             strict_fp,
