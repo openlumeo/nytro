@@ -20,7 +20,7 @@ use nytro_cli::{
 };
 
 const SERVER_NAME: &str = "nytro-mcp";
-const SERVER_VERSION: &str = "4.3.0";
+const SERVER_VERSION: &str = "4.4.0";
 const MAX_RPC_LINE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
