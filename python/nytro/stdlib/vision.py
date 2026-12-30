@@ -115,6 +115,118 @@ def get_video_f32_to_gbr_u8() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_video_f32_mode_to_gbr_u8() -> Any:
+    """Verified `prange` configurable float32 RGB HWC -> planar GBR `(3, H, W)` `u8` quantizer.
+
+    Supports both `[-1, 1]` (`input_01=0`) and `[0, 1]` (`input_01=1`, matching
+    `vllm_omni.entrypoints.openai.video_api_utils._PlanarFrameConverter._build_frame`)
+    with either round-half-up (`use_rint=0`) or exact IEEE round-half-to-even (`use_rint=1`).
+    """
+
+    @verified
+    def stdlib_video_f32_mode_to_gbr_u8(
+        src: Slice3D[f32],
+        input_01: i64,
+        use_rint: i64,
+        out: MutSlice3D[u8],
+    ) -> i64:
+        requires(dim0(src) >= 1)
+        requires(dim1(src) >= 1)
+        requires(dim2(src) == 3)
+        requires(dim0(src) <= 65536)
+        requires(dim1(src) <= 65536)
+        requires(dim0(out) == 3)
+        requires(dim1(out) == dim0(src))
+        requires(dim2(out) == dim1(src))
+        requires(input_01 >= 0)
+        requires(input_01 <= 1)
+        requires(use_rint >= 0)
+        requires(use_rint <= 1)
+        requires(finite(src))
+        ensures(result >= 1)
+        h: i64 = dim0(src)
+        w: i64 = dim1(src)
+        one: f32 = f32(1.0)
+        half: f32 = f32(0.5)
+        zero: f32 = f32(0.0)
+        scale255: f32 = f32(255.0)
+        for r in prange(0, h):
+            for c in range(0, w):
+                vr: f32 = src[r, c, 0]
+                vg: f32 = src[r, c, 1]
+                vb: f32 = src[r, c, 2]
+                if input_01 == 0:
+                    vr = (vr + one) * half
+                    vg = (vg + one) * half
+                    vb = (vb + one) * half
+                if vr < zero:
+                    vr = zero
+                if vr > one:
+                    vr = one
+                if vg < zero:
+                    vg = zero
+                if vg > one:
+                    vg = one
+                if vb < zero:
+                    vb = zero
+                if vb > one:
+                    vb = one
+                sr: f32 = vr * scale255
+                sg: f32 = vg * scale255
+                sb: f32 = vb * scale255
+                qr: i64 = 0
+                qg: i64 = 0
+                qb: i64 = 0
+                if use_rint == 1:
+                    qr = i64(sr)
+                    if qr < 0:
+                        qr = 0
+                    if qr > 255:
+                        qr = 255
+                    rr: f32 = sr - f32(qr)
+                    if rr > half or (rr == half and (qr & 1) != 0):
+                        qr = qr + 1
+                    qg = i64(sg)
+                    if qg < 0:
+                        qg = 0
+                    if qg > 255:
+                        qg = 255
+                    rg: f32 = sg - f32(qg)
+                    if rg > half or (rg == half and (qg & 1) != 0):
+                        qg = qg + 1
+                    qb = i64(sb)
+                    if qb < 0:
+                        qb = 0
+                    if qb > 255:
+                        qb = 255
+                    rb: f32 = sb - f32(qb)
+                    if rb > half or (rb == half and (qb & 1) != 0):
+                        qb = qb + 1
+                else:
+                    qr = i64(sr + half)
+                    qg = i64(sg + half)
+                    qb = i64(sb + half)
+                if qr < 0:
+                    qr = 0
+                if qr > 255:
+                    qr = 255
+                if qg < 0:
+                    qg = 0
+                if qg > 255:
+                    qg = 255
+                if qb < 0:
+                    qb = 0
+                if qb > 255:
+                    qb = 255
+                out[0, r, c] = u8(qg)
+                out[1, r, c] = u8(qb)
+                out[2, r, c] = u8(qr)
+        return h * w
+
+    return stdlib_video_f32_mode_to_gbr_u8
+
+
+@lru_cache(maxsize=1)
 def get_patchify_norm_u8() -> Any:
     @verified
     def stdlib_patchify_norm_u8(
@@ -858,19 +970,57 @@ def get_png_pack_stored_deflate_u8() -> Any:
 # ---------------------------------------------------------------------------
 
 
-def video_f32_to_gbr_u8(frame_hwc: Any) -> Any:
-    """Fused `prange` normalize `[-1, 1] -> [0, 1]` + clamp + quantize + GBR planar `(3, H, W)` `u8`."""
+def video_f32_to_gbr_u8(
+    frame_hwc: Any,
+    *,
+    input_range: str = "-1_1",
+    round_mode: str = "half_up",
+    out: Optional[Any] = None,
+) -> Any:
+    """Fused `prange` normalize + clamp + quantize + GBR planar `(3, H, W)` `u8`.
+
+    Parameters:
+      - `input_range`: `"-1_1"` (default, maps `[-1, 1] -> [0, 1]`) or `"0_1"` (clamps `[0, 1]`).
+      - `round_mode`: `"half_up"` (default, `i64(x * 255 + 0.5)`) or `"rint"` (exact IEEE
+        round-half-to-even matching `np.rint` / `vllm-omni` `video_api_utils.py`).
+      - `out`: optional writable C-contiguous `uint8` array of shape `(3, H, W)`.
+    """
     if np is None:
         raise ImportError("video_f32_to_gbr_u8 requires numpy for 3D tensor inputs")
+    if input_range not in ("-1_1", "0_1"):
+        raise ValueError(f"Unsupported input_range {input_range!r}; expected '-1_1' or '0_1'")
+    if round_mode not in ("half_up", "rint"):
+        raise ValueError(f"Unsupported round_mode {round_mode!r}; expected 'half_up' or 'rint'")
     src = np.ascontiguousarray(frame_hwc, dtype=np.float32)
     if src.ndim != 3 or src.shape[2] != 3:
         raise ValueError(f"video_f32_to_gbr_u8 expects shape (H, W, 3), got {src.shape}")
-    h, w, _ = src.shape
+    h, w, _ = int(src.shape[0]), int(src.shape[1]), int(src.shape[2])
+    if out is None:
+        oa = np.empty((3, h, w), dtype=np.uint8)
+    else:
+        if not (
+            isinstance(out, np.ndarray)
+            and out.dtype == np.uint8
+            and out.shape == (3, h, w)
+            and out.flags.c_contiguous
+            and out.flags.writeable
+        ):
+            raise ValueError(
+                f"video_f32_to_gbr_u8: out must be a writable C-contiguous uint8 numpy.ndarray of shape (3, {h}, {w})"
+            )
+        oa = out
     if h == 0 or w == 0:
-        return np.empty((3, h, w), dtype=np.uint8)
-    out = np.empty((3, h, w), dtype=np.uint8)
-    get_video_f32_to_gbr_u8()(src, out)
-    return out
+        return oa
+    if input_range == "-1_1" and round_mode == "half_up":
+        get_video_f32_to_gbr_u8()(src, oa)
+    else:
+        get_video_f32_mode_to_gbr_u8()(
+            src,
+            1 if input_range == "0_1" else 0,
+            1 if round_mode == "rint" else 0,
+            oa,
+        )
+    return oa
 
 
 def patchify_norm_u8(
@@ -3549,6 +3699,7 @@ def video_letterbox_grid_u8(
 
 __all__ = [
     "get_video_f32_to_gbr_u8",
+    "get_video_f32_mode_to_gbr_u8",
     "get_patchify_norm_u8",
     "get_lanczos3_resize_u8",
     "get_mrope_positions_3d_i32",

@@ -549,6 +549,149 @@ def get_g711_ulaw_encode() -> Any:
 
 
 @lru_cache(maxsize=1)
+def get_g711_ulaw_encode_audioop() -> Any:
+    """Verified `prange` CPython `audioop.lin2ulaw` / `vllm-omni` exact G.711 u-law encoder (65,536/65,536)."""
+
+    @verified
+    def stdlib_g711_ulaw_encode_audioop(pcm_le: Slice2D[u8], out_ulaw: MutSlice[u8]) -> i64:
+        requires(rows(pcm_le) >= 1)
+        requires(rows(pcm_le) <= 50000000)
+        requires(cols(pcm_le) == 2)
+        requires(len(out_ulaw) == rows(pcm_le))
+        ensures(result >= 1)
+        n: i64 = rows(pcm_le)
+        for i in prange(0, n):
+            raw: i64 = i64(pcm_le[i, 0]) + i64(pcm_le[i, 1]) * 256
+            s: i64 = raw
+            if s >= 32768:
+                s = s - 65536
+            # Exact arithmetic shift right by 2 (floor division by 4)
+            pcm: i64 = 0
+            if s >= 0:
+                pcm = s >> 2
+            else:
+                pcm = -((-s + 3) >> 2)
+            sign: i64 = 0
+            mag: i64 = pcm
+            if pcm < 0:
+                sign = 128
+                mag = -pcm
+            mag = mag + 33
+            if mag > 8191:
+                if pcm < 0:
+                    out_ulaw[i] = u8(0)
+                else:
+                    out_ulaw[i] = u8(128)
+            else:
+                exp_v: i64 = 0
+                if mag >= 64:
+                    exp_v = 1
+                if mag >= 128:
+                    exp_v = 2
+                if mag >= 256:
+                    exp_v = 3
+                if mag >= 512:
+                    exp_v = 4
+                if mag >= 1024:
+                    exp_v = 5
+                if mag >= 2048:
+                    exp_v = 6
+                if mag >= 4096:
+                    exp_v = 7
+                mant: i64 = (mag >> (exp_v + 1)) & 15
+                out_ulaw[i] = u8((sign | (exp_v << 4) | mant) ^ 255)
+        return n
+
+    return stdlib_g711_ulaw_encode_audioop
+
+
+@lru_cache(maxsize=1)
+def get_g711_alaw_encode() -> Any:
+    """Verified `prange` CPython `audioop.lin2alaw` / ITU-T G.711 A-law encoder (65,536/65,536 exact)."""
+
+    @verified
+    def stdlib_g711_alaw_encode(pcm_le: Slice2D[u8], out_alaw: MutSlice[u8]) -> i64:
+        requires(rows(pcm_le) >= 1)
+        requires(rows(pcm_le) <= 50000000)
+        requires(cols(pcm_le) == 2)
+        requires(len(out_alaw) == rows(pcm_le))
+        ensures(result >= 1)
+        n: i64 = rows(pcm_le)
+        for i in prange(0, n):
+            raw: i64 = i64(pcm_le[i, 0]) + i64(pcm_le[i, 1]) * 256
+            s: i64 = raw
+            if s >= 32768:
+                s = s - 65536
+            sign: i64 = 128
+            mag: i64 = s
+            if s < 0:
+                sign = 0
+                mag = -s - 1
+            exp_v: i64 = 0
+            if mag >= 256:
+                exp_v = 1
+            if mag >= 512:
+                exp_v = 2
+            if mag >= 1024:
+                exp_v = 3
+            if mag >= 2048:
+                exp_v = 4
+            if mag >= 4096:
+                exp_v = 5
+            if mag >= 8192:
+                exp_v = 6
+            if mag >= 16384:
+                exp_v = 7
+            mant: i64 = 0
+            if exp_v == 0:
+                mant = (mag >> 4) & 15
+            else:
+                mant = (mag >> (exp_v + 3)) & 15
+            out_alaw[i] = u8((sign | (exp_v << 4) | mant) ^ 85)
+        return n
+
+    return stdlib_g711_alaw_encode
+
+
+@lru_cache(maxsize=1)
+def get_g711_alaw_decode() -> Any:
+    """Verified `prange` CPython `audioop.alaw2lin` / ITU-T G.711 A-law decoder (256/256 exact)."""
+
+    @verified
+    def stdlib_g711_alaw_decode(alaw: Slice[u8], out_pcm_le: MutSlice2D[u8]) -> i64:
+        requires(len(alaw) >= 1)
+        requires(len(alaw) <= 50000000)
+        requires(rows(out_pcm_le) == len(alaw))
+        requires(cols(out_pcm_le) == 2)
+        ensures(result >= 1)
+        n: i64 = len(alaw)
+        for i in prange(0, n):
+            d: i64 = i64(alaw[i]) ^ 85
+            sign: i64 = d & 128
+            exp_v: i64 = (d >> 4) & 7
+            mant: i64 = d & 15
+            sample: i64 = 0
+            if exp_v == 0:
+                sample = (mant << 4) + 8
+            else:
+                sh: i64 = exp_v - 1
+                if sh < 0:
+                    sh = 0
+                sample = ((mant << 4) + 264) << sh
+            u16v: i64 = sample
+            if sign == 0:
+                if sample > 0:
+                    u16v = 65536 - sample
+                else:
+                    u16v = 0
+            out_pcm_le[i, 0] = u8(u16v & 255)
+            out_pcm_le[i, 1] = u8((u16v >> 8) & 255)
+        return n
+
+    return stdlib_g711_alaw_decode
+
+
+@lru_cache(maxsize=1)
 def get_g711_ulaw_decode() -> Any:
     @verified
     def stdlib_g711_ulaw_decode(ulaw: Slice[u8], out_pcm_le: MutSlice2D[u8]) -> i64:
@@ -1209,8 +1352,16 @@ def float32_to_pcm16_bytes(samples: Any, *, mode: str = "int32_shift") -> bytes:
     return bytes(out_b)
 
 
-def g711_ulaw_encode(pcm16_bytes: Any) -> bytes:
-    """Zero-allocation ITU-T G.711 u-law encoder (`2*N` LE PCM16 bytes -> `N` u-law bytes)."""
+def g711_ulaw_encode(pcm16_bytes: Any, *, mode: str = "itu") -> bytes:
+    """Zero-allocation G.711 u-law encoder (`2*N` LE PCM16 bytes -> `N` u-law bytes).
+
+    Modes:
+      - `"itu"` (default): strict 16-bit ITU-T G.711 (`clip ±32635`, `+0x84`).
+      - `"audioop"`: exact CPython `audioop.lin2ulaw` / `vllm-omni` contract
+        (14-bit arithmetic `pcm >> 2`, `+0x21`, 65,536/65,536 bit-exact).
+    """
+    if mode not in ("itu", "audioop"):
+        raise ValueError(f"Unsupported G.711 u-law mode {mode!r}; expected 'itu' or 'audioop'")
     if np is not None:
         buf = _as_contig_1d_u8(pcm16_bytes)
         if buf.size == 0:
@@ -1220,7 +1371,10 @@ def g711_ulaw_encode(pcm16_bytes: Any) -> bytes:
         n = buf.size // 2
         pcm_le = buf.reshape(n, 2)
         out = np.empty(n, dtype=np.uint8)
-        get_g711_ulaw_encode()(pcm_le, out)
+        if mode == "audioop":
+            get_g711_ulaw_encode_audioop()(pcm_le, out)
+        else:
+            get_g711_ulaw_encode()(pcm_le, out)
         return out.tobytes()
 
     raw = bytes(pcm16_bytes)
@@ -1230,6 +1384,21 @@ def g711_ulaw_encode(pcm16_bytes: Any) -> bytes:
         raise ValueError(f"pcm16_bytes length must be even, got {len(raw)}")
     n = len(raw) // 2
     out_b = bytearray(n)
+    if mode == "audioop":
+        for i in range(n):
+            pcm = struct.unpack_from("<h", raw, 2 * i)[0] >> 2
+            sign = 0x80 if pcm < 0 else 0
+            mag = (-pcm if pcm < 0 else pcm) + 0x21
+            if mag > 8191:
+                out_b[i] = 0x00 if pcm < 0 else 0x80
+            else:
+                exp_v = 0
+                for e in range(7):
+                    if mag > (1 << (6 + e)) - 1:
+                        exp_v = e + 1
+                mant = (mag >> (exp_v + 1)) & 0x0F
+                out_b[i] = (sign | (exp_v << 4) | mant) ^ 0xFF
+        return bytes(out_b)
     for i in range(n):
         pcm = struct.unpack_from("<h", raw, 2 * i)[0]
         sign = 0x80 if pcm < 0 else 0
@@ -1246,6 +1415,65 @@ def g711_ulaw_encode(pcm16_bytes: Any) -> bytes:
             exp_v += 1
         mant = (mag >> (exp_v + 3)) & 0x0F
         out_b[i] = (sign | (exp_v << 4) | mant) ^ 0xFF
+    return bytes(out_b)
+
+
+def g711_alaw_encode(pcm16_bytes: Any) -> bytes:
+    """Zero-allocation ITU-T / CPython `audioop.lin2alaw` G.711 A-law encoder (65,536/65,536 bit-exact)."""
+    if np is not None:
+        buf = _as_contig_1d_u8(pcm16_bytes)
+        if buf.size == 0:
+            return b""
+        if (buf.size & 1) != 0:
+            raise ValueError(f"pcm16_bytes length must be even, got {buf.size}")
+        n = buf.size // 2
+        pcm_le = buf.reshape(n, 2)
+        out = np.empty(n, dtype=np.uint8)
+        get_g711_alaw_encode()(pcm_le, out)
+        return out.tobytes()
+
+    raw = bytes(pcm16_bytes)
+    if len(raw) == 0:
+        return b""
+    if (len(raw) & 1) != 0:
+        raise ValueError(f"pcm16_bytes length must be even, got {len(raw)}")
+    n = len(raw) // 2
+    out_b = bytearray(n)
+    for i in range(n):
+        pcm = struct.unpack_from("<h", raw, 2 * i)[0]
+        sign = 0x80 if pcm >= 0 else 0x00
+        mag = (-pcm - 1) if pcm < 0 else pcm
+        exp_v = 0
+        for e in range(1, 8):
+            if mag >= (1 << (e + 7)):
+                exp_v = e
+        mant = ((mag >> 4) & 0x0F) if exp_v == 0 else ((mag >> (exp_v + 3)) & 0x0F)
+        out_b[i] = (sign | (exp_v << 4) | mant) ^ 0x55
+    return bytes(out_b)
+
+
+def g711_alaw_decode(alaw_bytes: Any) -> bytes:
+    """Zero-allocation ITU-T / CPython `audioop.alaw2lin` G.711 A-law decoder (256/256 bit-exact)."""
+    if np is not None:
+        buf = _as_contig_1d_u8(alaw_bytes)
+        if buf.size == 0:
+            return b""
+        out = np.empty((buf.size, 2), dtype=np.uint8)
+        get_g711_alaw_decode()(buf, out)
+        return out.tobytes()
+
+    raw = bytes(alaw_bytes)
+    if len(raw) == 0:
+        return b""
+    out_b = bytearray(len(raw) * 2)
+    for i, bv in enumerate(raw):
+        d = bv ^ 0x55
+        sign = d & 0x80
+        exp_v = (d >> 4) & 0x07
+        mant = d & 0x0F
+        sample = ((mant << 4) + 8) if exp_v == 0 else (((mant << 4) + 0x108) << (exp_v - 1))
+        pcm = sample if sign else -sample
+        struct.pack_into("<h", out_b, 2 * i, pcm)
     return bytes(out_b)
 
 
@@ -7984,7 +8212,10 @@ __all__ = [
     "get_pcm16_decode_resample_f32",
     "get_pcm16_resample_whisper_mel_pad_f32",
     "get_g711_ulaw_encode",
+    "get_g711_ulaw_encode_audioop",
     "get_g711_ulaw_decode",
+    "get_g711_alaw_encode",
+    "get_g711_alaw_decode",
     "get_wsola_best_offset_f32",
     "get_dtw_align_f32",
     "get_hysteresis_segments_f32",
@@ -8019,6 +8250,8 @@ __all__ = [
     "pcm16_resample_whisper_mel_pad_f32",
     "g711_ulaw_encode",
     "g711_ulaw_decode",
+    "g711_alaw_encode",
+    "g711_alaw_decode",
     "wsola_best_offset_f32",
     "dtw_align_f32",
     "hysteresis_segments_f32",

@@ -157,7 +157,7 @@ def prebuild_stdlib_kernels(
     driver = (
         "import inspect, nytro\n"
         "from nytro import stdlib\n"
-        "mods = [stdlib.ml, stdlib.finance, stdlib.codecs, stdlib.data, stdlib.stats, stdlib.audio, stdlib.vision, stdlib.serving, stdlib.reduce, stdlib.jsonfmt]\n"
+        "mods = [stdlib.ml, stdlib.finance, stdlib.codecs, stdlib.data, stdlib.stats, stdlib.audio, stdlib.vision, stdlib.serving, stdlib.reduce, stdlib.jsonfmt, stdlib.text, stdlib.gguf]\n"
         "built = 0\n"
         "for m in mods:\n"
         "    for name, obj in sorted(vars(m).items()):\n"

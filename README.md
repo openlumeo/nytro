@@ -5,8 +5,8 @@
 </h1>
 
 <p align="center">
-  <strong>Nytro (<code>v4.1.0</code>) compiles Python to C++ and Tensor Core GPU speed, mathematically proven safe before it runs.</strong><br>
-  Zero external Rust crates · Zero CUDA SDK · Zero runtime Python dependencies · 98+ prebuilt AOT stdlib kernels · Independent 384 KiB auditor
+  <strong>Nytro (<code>v4.2.0</code>) compiles Python to C++ and Tensor Core GPU speed, mathematically proven safe before it runs.</strong><br>
+  Dual-licensed Apache-2.0 OR MIT · Zero external Rust crates · Zero CUDA SDK · Zero runtime Python dependencies · Prebuilt AOT stdlib kernels · Independent auditor
 </p>
 
 <p align="center">
@@ -72,7 +72,7 @@ Run Nytro live with zero local setup on free Google Colab or Apple Silicon ([`no
 claude mcp add nytro -- nytro-mcp
 ```
 
-> **Zero dependencies:** Prebuilt wheels (`~2.5 MiB`) require **Python 3.9+** and a C compiler (`clang` or `gcc`). No `rustc`, no NumPy, and no CUDA Toolkit required. Full multi-OS setup (macOS Apple Silicon, Linux `x86_64`/`ARM64`, Windows WSL, NVIDIA GPUs) is in the <a href="https://nytro.openlumeo.com/docs/install" target="_blank" rel="noopener noreferrer"><strong>Install &amp; Agent Setup Guide</strong></a>.
+> **Zero dependencies:** Prebuilt `v4.2.0` wheels include precompiled AOT stdlib `.abi3.so` kernels (**zero C compiler needed** for all `nytro.stdlib` APIs; `clang` or `gcc` is only needed when compiling brand-new custom `@verified` kernels). No `rustc`, no NumPy, and no CUDA Toolkit required. Full multi-OS setup (macOS Apple Silicon, Linux `x86_64`/`ARM64`, Windows WSL, NVIDIA GPUs) is in the <a href="https://nytro.openlumeo.com/docs/install" target="_blank" rel="noopener noreferrer"><strong>Install &amp; Agent Setup Guide</strong></a>.
 
 ---
 
@@ -292,19 +292,19 @@ See [`docs/verification_model.md`](docs/verification_model.md) and [`SECURITY.md
 
 ---
 
-## Downloads & Standalone Artifacts (`v4.1.0`)
+## Downloads & Standalone Artifacts (`v4.2.0`)
 
-Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required), Homebrew CLI tarballs (`nytro` + `nytro-check` + `nytro-mcp`), the VS Code/Cursor `.vsix` extension, CycloneDX SBOM, and `SHA256SUMS.txt` are published on <a href="https://github.com/openlumeo/nytro/releases/tag/v4.1.0" target="_blank" rel="noopener noreferrer"><strong>GitHub Releases</strong></a> and <a href="https://pypi.org/project/nytro/" target="_blank" rel="noopener noreferrer"><strong>PyPI</strong></a> (OIDC Trusted Publishing + PEP 740 attestations):
+Prebuilt wheels (with AOT precompiled `nytro.stdlib` kernels), the standalone `nytro-check` binary (no Python required), Homebrew CLI tarballs (`nytro` + `nytro-check` + `nytro-mcp`), the VS Code/Cursor `.vsix` extension, CycloneDX SBOM, and `SHA256SUMS.txt` are published on <a href="https://github.com/openlumeo/nytro/releases/tag/v4.2.0" target="_blank" rel="noopener noreferrer"><strong>GitHub Releases</strong></a> and <a href="https://pypi.org/project/nytro/" target="_blank" rel="noopener noreferrer"><strong>PyPI</strong></a> (OIDC Trusted Publishing + PEP 740 attestations):
 
 | Artifact | Platform | Link |
 |---|---|---|
-| Python Wheel (`.whl`) | macOS Apple Silicon (`arm64`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.1.0/nytro-4.1.0-py3-none-macosx_11_0_arm64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Python Wheel (`.whl`) | Linux `x86_64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.1.0/nytro-4.1.0-py3-none-manylinux_2_28_x86_64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Python Wheel (`.whl`) | Linux `ARM64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.1.0/nytro-4.1.0-py3-none-manylinux_2_28_aarch64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
-| Homebrew CLI Tarballs (`.tar.gz`) | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v4.1.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
-| Standalone `nytro-check` | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v4.1.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
-| VS Code / Cursor Extension | `.vsix` (`nytro lsp`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.1.0/nytro-vscode-4.1.0.vsix" target="_blank" rel="noopener noreferrer">Download</a> |
-| Source Tarball &amp; Checksums | PEP 625 `.tar.gz` + `SHA256SUMS.txt` | <a href="https://github.com/openlumeo/nytro/releases/download/v4.1.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS</a> |
+| Python Wheel (`.whl`) | macOS Apple Silicon (`arm64`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.2.0/nytro-4.2.0-py3-none-macosx_11_0_arm64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Python Wheel (`.whl`) | Linux `x86_64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.2.0/nytro-4.2.0-py3-none-manylinux_2_28_x86_64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Python Wheel (`.whl`) | Linux `ARM64` (`manylinux_2_28`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.2.0/nytro-4.2.0-py3-none-manylinux_2_28_aarch64.whl" target="_blank" rel="noopener noreferrer">Download</a> |
+| Homebrew CLI Tarballs (`.tar.gz`) | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v4.2.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
+| Standalone `nytro-check` | macOS `arm64` / Linux `x86_64` & `arm64` | <a href="https://github.com/openlumeo/nytro/releases/tag/v4.2.0" target="_blank" rel="noopener noreferrer">Release Assets</a> |
+| VS Code / Cursor Extension | `.vsix` (`nytro lsp`) | <a href="https://github.com/openlumeo/nytro/releases/download/v4.2.0/nytro-vscode-4.2.0.vsix" target="_blank" rel="noopener noreferrer">Download</a> |
+| Source Tarball &amp; Checksums | PEP 625 `.tar.gz` + `SHA256SUMS.txt` | <a href="https://github.com/openlumeo/nytro/releases/download/v4.2.0/SHA256SUMS.txt" target="_blank" rel="noopener noreferrer">SHA256SUMS</a> |
 
 ---
 
@@ -312,7 +312,7 @@ Prebuilt wheels, the standalone 384 KiB `nytro-check` binary (no Python required
 
 | Path | Responsibility |
 |---|---|
-| [`crates/nytro-checker`](crates/nytro-checker) | Zero-dependency independent TCB (`nytro-check`, 7,621 LOC): SHA-256 `PyVIR` binding, lockstep 22-rule witness auditor, `--tv` translation validation, external Z3/cvc5 runner |
+| [`crates/nytro-checker`](crates/nytro-checker) | Zero-dependency independent TCB (`nytro-check`, 8,437 LOC): SHA-256 `PyVIR` binding, lockstep 22-rule witness auditor, `--tv` translation validation, external Z3/cvc5 runner |
 | [`crates/nytro-runtime`](crates/nytro-runtime) | Minimal No-GIL runtime (510 LOC): 64-shard Active Borrow Interval Registry (`3.13t`), N-D strided injectivity guard, persistent `pthread` pool |
 | [`crates/nytro-cli`](crates/nytro-cli) | Compiler frontend, AEgraph, Tier-0 + Z3 `QF_NIA` verifier, safe `PyVIR` VM oracle, C11/Rust/Metal/CUDA PTX 8.0 codegen, `nytro lsp`, `nytro-mcp`, `nytro fix` |
 | [`python/nytro`](python/nytro) | Zero-dep Python API (`@verified`, `@verified_udf`, `cce.py`, `training.py`, `mlx_bridge.py`, `stdlib/{ml,finance,risk,codecs,crypto,data}`, `torch_nn`, `arrow_udf`, `llm/` incl. `gguf_export.py`, `serve.py`) |

@@ -3,7 +3,7 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `nytro` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v4.1.0` (Zero-SDK Verified Ada/Hopper `sm_89` FP8 E4M3 Tensor Core GEMM `141.7 TF` / `1.04x` cuBLASLt + Small-M Decode Split-K `1.02x` cuBLAS + 0-Spill FA2 Forward+Backward+GQA/F16 Autograd + Hopper `sm_90a` WGMMA+`mbarrier`+`cp.async.bulk` + Zero-SDK AMD ROCm/HIP `--backend rocm`) |
+| **Current Version** | `v4.2.0` (Dual-Licensed `Apache-2.0 OR MIT` + Prebuilt AOT Stdlib Wheels + Full vLLM-Omni Host & Multimodal Wave 0/1 Runtime: Mixed-Radix Whisper `rfft400`, 65,536/65,536 Exact G.711 `audioop`/A-law, `[0,1]`+`rint` Planar GBR, Zero-Numba `ngram_lookup`, MRv2 `kv_slot_gather_i64`, Serving FP8/INT8/KV/SpecDecode, Cross-Platform `load_verified_bundle`, plus `v4.1.0` Zero-SDK Tensor Core FP8/BF16/FA2) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`) |
 | **Target Platforms** | macOS (`arm64` Apple Silicon), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Windows (`win_amd64` deferred pending live CI validation), Python `3.9`–`3.13+` (CPython Stable ABI `abi3` + Free-Threaded `3.13t` `Py_MOD_GIL_NOT_USED`) |
 | **Package Footprint** | `~2.3 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `~550 KiB` PEP 625 sdist |
