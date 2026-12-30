@@ -134,6 +134,9 @@ def catalog() -> Dict[str, list[str]]:
             "linear_sum_assignment_f64",
             "kalman_xyah_predict_f64",
             "kalman_xyah_update_f64",
+            "binary_average_precision_u8",
+            "hamming_distance_matrix_u8",
+            "group_advantage_norm_f64",
         ],
         "audio": [
             "pcm_clamp_f32",
@@ -146,6 +149,8 @@ def catalog() -> Dict[str, list[str]]:
             "planar_interleave_pcm16_bytes",
             "float32_to_pcm16_bytes",
             "pcm16_bytes_to_f32",
+            "pcm16_mix_gain_clip_u8",
+            "pcm16_rms_dbfs_u8",
             "pcm16_trim_preemphasis_rms_clamp_f32",
             "pcm16_resample_whisper_mel_pad_f32",
             "g711_ulaw_encode",
@@ -185,6 +190,8 @@ def catalog() -> Dict[str, list[str]]:
             "random_hsv_bgr_u8",
             "nms_xyxy_f32",
             "rotated_nms_probiou_f32",
+            "box_iou_matrix_f32",
+            "polygon_contains_points_f32",
         ],
         "serving": [
             "lora_meta_prep_i32",
@@ -203,6 +210,7 @@ def catalog() -> Dict[str, list[str]]:
             "int8_per_token_quant_f32",
             "spec_decode_reject_sample_f32",
             "prepare_block_tables_i32",
+            "sliding_window_rate_check_i64",
         ],
         "reduce": [
             "rel_l1_stats_f32",

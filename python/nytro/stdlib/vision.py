@@ -4862,7 +4862,14 @@ def box_iou_matrix_f32(boxes_a: Any, boxes_b: Any, out: Optional[Any] = None) ->
         if not (isinstance(out, np.ndarray) and out.dtype == np.float32 and out.shape == (na, nb) and out.flags.c_contiguous and out.flags.writeable):
             raise ValueError(f"out must be writable C-contiguous float32 ({na}, {nb})")
         out_arr = out
-    area_b_buf = np.empty(nb, dtype=np.float32)
+    ws = getattr(_VISION_TLS, "iou_area_b", None)
+    if ws is None or ws.shape[0] < nb:
+        cap = max(nb, 256) if nb <= 16384 else nb
+        ws_new = np.empty(cap, dtype=np.float32)
+        if nb <= 16384:
+            _VISION_TLS.iou_area_b = ws_new
+        ws = ws_new
+    area_b_buf = ws[:nb]
     get_box_iou_matrix_f32()(a, b, area_b_buf, out_arr)
     return out_arr
 

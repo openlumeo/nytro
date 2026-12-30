@@ -3010,12 +3010,13 @@ def get_group_advantage_norm_f64() -> Any:
             if s >= e or s >= n:
                 continue
             cnt: i64 = e - s
-            rmin: f64 = rewards[s]
-            rmax: f64 = rewards[s]
-            rsum: f64 = 0.0
+            r0: f64 = rewards[s]
+            rmin: f64 = r0
+            rmax: f64 = r0
+            dsum: f64 = 0.0
             for i in range(s, e):
                 rv: f64 = rewards[i]
-                rsum += rv
+                dsum += rv - r0
                 if rv < rmin:
                     rmin = rv
                 if rv > rmax:
@@ -3027,10 +3028,11 @@ def get_group_advantage_norm_f64() -> Any:
                 for i in range(s, e):
                     out_adv[i] = 0.0
             else:
-                mean: f64 = rsum / f64(cnt)
+                delta_mean: f64 = dsum / f64(cnt)
+                mean: f64 = r0 + delta_mean
                 vsum: f64 = 0.0
                 for i in range(s, e):
-                    d: f64 = rewards[i] - mean
+                    d: f64 = (rewards[i] - r0) - delta_mean
                     vsum += d * d
                 var: f64 = vsum / f64(cnt)
                 std: f64 = 0.0
