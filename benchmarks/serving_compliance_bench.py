@@ -1,13 +1,13 @@
-"""Reproducible vLLM / vLLM-Omni Design-Partner Benchmark & Compliance Harness.
+"""Reproducible serving compliance & host-path benchmark harness.
 
-Validates the core technical bars requested by vLLM maintainers:
+Validates backend properties commonly required by LLM/VLM serving engines:
   1. Batch invariance (`B=1` vs `B=32` -> bitwise `max_abs_diff == 0.0`).
   2. `torch.compile(fullgraph=True)` compliance (0 graph breaks when `torch` is installed).
-  3. Zero-copy CUDA `__dlpack__` throughput (% peak HBM/GDDR6) when CUDA PyTorch is available.
-  4. Emits a reproducible JSON receipt with hardware metadata and fixed seed.
+  3. Hardware & NVIDIA MIG slice topology inspection (dynamic SM/VRAM awareness).
+  4. Paired CPU host serving microbenchmarks with fixed seed and JSON receipt.
 
 Usage:
-    python benchmarks/vllm_design_partner_bench.py --out vllm_dp_receipt.json
+    python benchmarks/serving_compliance_bench.py --out serving_compliance_receipt.json
 """
 
 from __future__ import annotations
@@ -16,6 +16,8 @@ import argparse
 import json
 import os
 import platform
+import shutil
+import subprocess
 import time
 from typing import Any
 
@@ -36,8 +38,28 @@ def _median_us(fn, warmup: int = 5, iters: int = 30) -> float:
     return samples[len(samples) // 2]
 
 
+def detect_gpu_and_mig() -> dict[str, Any]:
+    """Inspect CUDA/MIG topology via `nvidia-smi` when available (non-fatal)."""
+    nvsmi = shutil.which("nvidia-smi")
+    if not nvsmi:
+        return {"nvidia_smi": False, "gpus": [], "mig_enabled": False}
+    try:
+        out = subprocess.check_output([nvsmi, "-L"], text=True, timeout=5)
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        mig_lines = [line for line in lines if "MIG" in line]
+        return {
+            "nvidia_smi": True,
+            "cuda_visible_devices": os.environ.get("CUDA_VISIBLE_DEVICES", ""),
+            "gpus": lines,
+            "mig_enabled": bool(mig_lines),
+            "mig_instances": mig_lines,
+        }
+    except Exception as exc:
+        return {"nvidia_smi": True, "error": f"{type(exc).__name__}: {exc}"}
+
+
 def check_batch_invariance(seed: int = 20261230) -> dict[str, Any]:
-    """Prove row 0 produces bitwise-identical output at B=1 vs B=32."""
+    """Verify row 0 produces bitwise-identical output at B=1 vs B=32."""
     rng = np.random.default_rng(seed)
     row = rng.standard_normal((1, 1024), dtype=np.float32)
     b1 = np.ascontiguousarray(row)
@@ -88,34 +110,42 @@ def check_torch_compile() -> dict[str, Any]:
 
 
 def run_host_serving_suite(seed: int = 20261230) -> dict[str, Any]:
-    """Paired CPU host serving checks (no PCIe noise)."""
+    """Paired CPU host serving checks (excludes PCIe transfer noise)."""
     rng = np.random.default_rng(seed)
     res: dict[str, Any] = {}
 
-    # 1. check_interleaved_av_u8 (65K)
     t_buf = rng.integers(0, 100000, size=65536, dtype=np.int64)
     a_buf = rng.integers(0, 2, size=65536, dtype=np.uint8)
     ny_us = _median_us(lambda: serving.check_interleaved_av_u8(t_buf, a_buf))
-    np_us = _median_us(lambda: (int(t_buf[a_buf == 0].min()), int(t_buf[a_buf == 0].max()), int(t_buf[a_buf == 1].min()), int(t_buf[a_buf == 1].max())))
+    np_us = _median_us(
+        lambda: (
+            int(t_buf[a_buf == 0].min()),
+            int(t_buf[a_buf == 0].max()),
+            int(t_buf[a_buf == 1].min()),
+            int(t_buf[a_buf == 1].max()),
+        )
+    )
     res["check_interleaved_av_u8_65k"] = {
         "nytro_us": round(ny_us, 2),
         "numpy_us": round(np_us, 2),
         "speedup": round(np_us / ny_us, 2) if ny_us > 0 else 0.0,
     }
 
-    # 2. ml.gelu_f32 (1M, out=)
     x = rng.standard_normal(1_048_576, dtype=np.float32)
     out = np.empty_like(x)
     ny_g = _median_us(lambda: ml.gelu_f32(x, out=out), warmup=3, iters=20)
     c = np.float32(np.sqrt(2.0 / np.pi))
-    np_g = _median_us(lambda: np.float32(0.5) * x * (np.float32(1.0) + np.tanh(c * (x + np.float32(0.044715) * x * x * x))), warmup=3, iters=20)
+    np_g = _median_us(
+        lambda: np.float32(0.5) * x * (np.float32(1.0) + np.tanh(c * (x + np.float32(0.044715) * x * x * x))),
+        warmup=3,
+        iters=20,
+    )
     res["gelu_f32_1m_out"] = {
         "nytro_us": round(ny_g, 2),
         "numpy_us": round(np_g, 2),
         "speedup": round(np_g / ny_g, 2) if ny_g > 0 else 0.0,
     }
 
-    # 3. stats.all_finite_f64 (500K)
     fx = rng.standard_normal(500_000).astype(np.float64)
     ny_f = _median_us(lambda: stats.get_finite_count_f64()(fx), warmup=3, iters=20)
     np_f = _median_us(lambda: bool(np.isfinite(fx).all()), warmup=3, iters=20)
@@ -136,10 +166,10 @@ def main() -> None:
 
     receipt = {
         "platform": platform.platform(),
-        "processor": platform.processor(),
         "python": platform.python_version(),
         "nytro_num_threads": os.environ.get("NYTRO_NUM_THREADS", "default"),
         "seed": args.seed,
+        "gpu_mig": detect_gpu_and_mig(),
         "batch_invariance": check_batch_invariance(args.seed),
         "torch_compile": check_torch_compile(),
         "host_serving_suite": run_host_serving_suite(args.seed),

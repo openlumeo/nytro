@@ -4435,9 +4435,12 @@ def get_pcm16_le_u8_to_f32() -> Any:
             j: i64 = i * 2
             lo: i64 = i64(src[j])
             hi: i64 = i64(src[j + 1])
-            s: i64 = lo | (hi << 8)
-            if s >= 32768:
-                s = s - 65536
+            u: i64 = (lo | (hi << 8)) ^ 32768
+            if u < 0:
+                u = 0
+            if u > 65535:
+                u = 65535
+            s: i64 = u - 32768
             out[i] = f32(s) * scale
         return n
 

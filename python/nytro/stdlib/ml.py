@@ -724,28 +724,35 @@ def bilinear_resize_rgb_u8(img_hwc: np.ndarray, out_h: int, out_w: int) -> np.nd
     return out
 
 
+_LOG10_CLAMP_F32_FN: Any = None
+_DEFAULT_LOG10_MIN_F32: float = float(np.float32(1e-10)) if np is not None else 1e-10
+
+
 def log10_clamp_f32(
     x: np.ndarray,
     min_val: float = 1e-10,
     out: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Verified `f32` `log10(max(x, min_val))`. Optional `out` must be a non-aliasing writable C-contiguous `f32` array."""
-    min_f64 = float(min_val)
-    if not math.isfinite(min_f64):
-        raise ValueError(f"min_val must be finite, got {min_val!r}")
-    min_f32 = np.float32(min_f64)
-    if not math.isfinite(float(min_f32)) or float(min_f32) <= 0.0:
-        raise ValueError(
-            f"min_val={min_val!r} is not strictly positive and finite after narrowing to float32"
-        )
+    global _LOG10_CLAMP_F32_FN
+    if min_val == 1e-10:
+        min_f32_val = _DEFAULT_LOG10_MIN_F32
+    else:
+        min_f64 = float(min_val)
+        if not math.isfinite(min_f64):
+            raise ValueError(f"min_val must be finite, got {min_val!r}")
+        min_f32_val = float(np.float32(min_f64))
+        if not math.isfinite(min_f32_val) or min_f32_val <= 0.0:
+            raise ValueError(
+                f"min_val={min_val!r} is not strictly positive and finite after narrowing to float32"
+            )
     if (
         isinstance(x, np.ndarray)
         and x.dtype == np.float32
-        and x.ndim == 1
         and x.flags.c_contiguous
     ):
         xa = x
-        x_flat = x
+        x_flat = x if x.ndim == 1 else x.ravel()
     else:
         xa = np.ascontiguousarray(x, dtype=np.float32)
         x_flat = xa if xa.ndim == 1 else xa.ravel()
@@ -754,7 +761,11 @@ def log10_clamp_f32(
     else:
         res = _validate_out_f32(out, xa.shape, "log10_clamp_f32")
     res_flat = res if res.ndim == 1 else res.ravel()
-    get_log10_clamp_f32()(x_flat, res_flat, float(min_f32))
+    kfn = _LOG10_CLAMP_F32_FN
+    if kfn is None:
+        kfn = get_log10_clamp_f32()
+        _LOG10_CLAMP_F32_FN = kfn
+    kfn(x_flat, res_flat, min_f32_val)
     return res
 
 
