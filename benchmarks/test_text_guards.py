@@ -179,6 +179,30 @@ class TextGuardsSafetyTests(unittest.TestCase):
         del config.Plugin
         self.assertIsNone(inspect_text("\U0001f642abc", config, 0, 1))
 
+    def test_generator_capture_before_guard_stays_bound_after_rejection(self) -> None:
+        source = POSITIVE_SOURCE.replace(
+            "    left = start\n",
+            "    store.append((values for _ in (1,)))\n    left = start\n",
+        )
+        code = _code(source, True)
+        function = next(value for value in code.co_consts
+                        if hasattr(value, "co_names") and value.co_name == "inspect_text")
+        self.assertNotIn("_can_reject", function.co_names)
+
+        reference_store: list[object] = []
+        reference = _load(source, False, {"store": reference_store})["inspect_text"]
+        reference_result = reference("\U0001f642text", SimpleNamespace(), 0, 1)
+        reference_value = next(reference_store[0])
+
+        optimized_store: list[object] = []
+        optimized = _load(source, True, {"store": optimized_store})["inspect_text"]
+        optimized_result = optimized("\U0001f642text", SimpleNamespace(), 0, 1)
+        optimized_value = next(optimized_store[0])
+
+        self.assertIsNone(reference_result)
+        self.assertIsNone(reference_value)
+        self.assertEqual((optimized_result, optimized_value), (reference_result, reference_value))
+
     def test_exact_pinned_optional_alias_shape_is_rewritten(self) -> None:
         optimized_code = _assert_rewritten(self, PINNED_ALIAS_SOURCE, "pinned")
         scope: dict[str, Any] = {"Atspi": SimpleNamespace()}

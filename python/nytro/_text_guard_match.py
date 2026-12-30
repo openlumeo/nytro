@@ -138,10 +138,14 @@ def _prior_bindings(fn: ast.FunctionDef | ast.AsyncFunctionDef, line: int) -> se
 
 def _captured_names(fn: ast.FunctionDef | ast.AsyncFunctionDef, names: set[str], skipped: set[int]) -> bool:
     """Reject captures except in bodies the exact missing-key guard skips."""
+    lazy_scopes = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda,
+                   ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
+    if hasattr(ast, "TypeAlias"):
+        lazy_scopes += (ast.TypeAlias,)
     for node in ast.walk(fn):
         if id(node) in skipped:
             continue
-        if node is fn or not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if node is fn or not isinstance(node, lazy_scopes):
             continue
         if any(id(child) not in skipped and isinstance(child, ast.Name) and child.id in names
                and isinstance(child.ctx, ast.Load) for child in ast.walk(node)):
