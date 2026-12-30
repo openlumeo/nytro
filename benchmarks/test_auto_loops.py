@@ -203,5 +203,21 @@ class AutoLoopIntegration(unittest.TestCase):
             self.assertIsNone(bind(proof_module, digest, "../..")("sum", [1], None))
 
 
+class OptimizerHardeningTests(unittest.TestCase):
+    def test_runtime_and_builder_hardening_guards(self) -> None:
+        from nytro.optimizer.builder import _compile_combined_c
+        from nytro.optimizer.runtime import _read_bytes_bounded
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "oversized.bin"
+            p.write_bytes(b"A" * 64)
+            self.assertEqual(_read_bytes_bounded(p, 64), b"A" * 64)
+            self.assertIsNone(_read_bytes_bounded(p, 63))
+
+            with mock.patch.dict(os.environ, {"CC": "bad compiler --flag"}):
+                with self.assertRaises(RuntimeError):
+                    _compile_combined_c("int x = 0;\n", Path(tmp) / "out.so")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -22,6 +22,7 @@ from .producer import check_rewrite, transform
 _RESERVED_IDENTIFIERS = frozenset({"__nytro_bind", "__nytro_try_loop", "_nytro_project"})
 _VALID_MODES = frozenset({"direct", "chunk"})
 _MANIFEST_KEYS = frozenset({"mode", "abi", "platform", "files"})
+_MAX_SOURCE_BYTES = 16 * 1024 * 1024
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -153,7 +154,11 @@ def _compile_combined_c(combined_c: str, so_path: Path) -> None:
     if not include_dir:
         raise RuntimeError("Could not locate Python C header include directory")
     plat_include = sysconfig.get_path("platinclude")
-    cc = os.environ.get("CC", "cc")
+    cc = (os.environ.get("CC") or "cc").strip()
+    if not cc or any(ch.isspace() or ch == "\x00" for ch in cc):
+        raise RuntimeError(f"Invalid C compiler executable in CC: {cc!r}")
+    if not os.path.isabs(cc) and shutil.which(cc) is None:
+        raise RuntimeError(f"C compiler not found on PATH: {cc!r}")
 
     with tempfile.TemporaryDirectory(prefix="nytro-cc-") as cc_tmp:
         c_path = Path(cc_tmp) / "_nytro_loops.c"
@@ -195,6 +200,8 @@ def scan(src_dir: str | Path) -> dict[str, Any]:
         if not rel_posix.endswith(".py"):
             continue
         scanned_files += 1
+        if fpath.stat().st_size > _MAX_SOURCE_BYTES:
+            raise ValueError(f"Source file exceeds {_MAX_SOURCE_BYTES} byte limit: {rel_posix}")
         source = fpath.read_bytes().decode("utf-8")
         rewritten, metadata = transform(source, rel_posix)
         if metadata:

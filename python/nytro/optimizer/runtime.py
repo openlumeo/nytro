@@ -7,6 +7,7 @@ raised by a successfully loaded extension's ``run`` method propagate to its call
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib.util
 import json
 import os
@@ -14,6 +15,22 @@ import sys
 import sysconfig
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+
+_MAX_MANIFEST_BYTES = 4 * 1024 * 1024
+_MAX_ARTIFACT_BYTES = 64 * 1024 * 1024
+
+
+def _read_bytes_bounded(path: Path, max_bytes: int) -> bytes | None:
+    try:
+        st = path.stat()
+        if st.st_size > max_bytes:
+            return None
+        data = path.read_bytes()
+        if len(data) > max_bytes:
+            return None
+        return data
+    except OSError:
+        return None
 
 
 def _miss(kind: str, rows: object, arg: object) -> None:
@@ -72,11 +89,10 @@ def _load_manifest(meta: Path, manifest_digest: object) -> tuple[dict[str, Any],
     manifest_path = meta / "manifest.json"
     if not _regular_nonsymlink(manifest_path):
         return None
-    try:
-        raw = manifest_path.read_bytes()
-    except OSError:
+    raw = _read_bytes_bounded(manifest_path, _MAX_MANIFEST_BYTES)
+    if raw is None:
         return None
-    if hashlib.sha256(raw).hexdigest() != manifest_digest:
+    if not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), manifest_digest):
         return None
 
     def reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -130,10 +146,8 @@ def _load_manifest(meta: Path, manifest_digest: object) -> tuple[dict[str, Any],
             or not _regular_nonsymlink(candidate)
         ):
             return None
-        try:
-            if hashlib.sha256(candidate.read_bytes()).hexdigest() != digest:
-                return None
-        except OSError:
+        blob = _read_bytes_bounded(candidate, _MAX_ARTIFACT_BYTES)
+        if blob is None or not hmac.compare_digest(hashlib.sha256(blob).hexdigest(), digest):
             return None
     # The proof index identifies the exact certificate, PyVIR and SMT inputs
     # that replay() will consume. Require each to be manifest-hashed as well.
@@ -182,10 +196,8 @@ def _artifacts_match(meta: Path, manifest: dict[str, Any]) -> bool:
         path = meta.joinpath(*rel.parts)
         if _has_symlink_below(meta, path) or not _regular_nonsymlink(path):
             return False
-        try:
-            if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                return False
-        except OSError:
+        blob = _read_bytes_bounded(path, _MAX_ARTIFACT_BYTES)
+        if blob is None or not hmac.compare_digest(hashlib.sha256(blob).hexdigest(), digest):
             return False
     return True
 
@@ -196,10 +208,15 @@ def _transformed_module_matches(root: Path, module_path: Path, manifest_digest: 
     if _has_symlink_below(root, record_path) or not _regular_nonsymlink(record_path):
         return False
     try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
+        raw_record = _read_bytes_bounded(record_path, _MAX_MANIFEST_BYTES)
+        if raw_record is None:
+            return False
+        record = json.loads(raw_record.decode("utf-8"))
+        recorded_digest = record.get("manifest_digest") if isinstance(record, dict) else None
         if (
             not isinstance(record, dict)
-            or record.get("manifest_digest") != manifest_digest
+            or not isinstance(recorded_digest, str)
+            or not hmac.compare_digest(recorded_digest, manifest_digest)
             or type(record.get("transformed_hashes")) is not dict
         ):
             return False
@@ -213,7 +230,10 @@ def _transformed_module_matches(root: Path, module_path: Path, manifest_digest: 
             return False
         if _has_symlink_below(root, module_path) or not _regular_nonsymlink(module_path):
             return False
-        return hashlib.sha256(module_path.read_bytes()).hexdigest() == expected
+        mod_bytes = _read_bytes_bounded(module_path, _MAX_ARTIFACT_BYTES)
+        if mod_bytes is None:
+            return False
+        return hmac.compare_digest(hashlib.sha256(mod_bytes).hexdigest(), expected)
     except (OSError, UnicodeError, ValueError, TypeError):
         return False
 

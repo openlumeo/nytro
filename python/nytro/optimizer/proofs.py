@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,10 @@ from typing import Dict, List
 import nytro
 
 
-_ROOT = Path(__file__).resolve().parents[3]
+_PARENTS = Path(__file__).resolve().parents
+_ROOT = _PARENTS[3] if len(_PARENTS) > 3 else Path(__file__).resolve().parent
 _KERNELS = Path(__file__).resolve().parent / "kernels"
+_MAX_PROOF_FILE_BYTES = 32 * 1024 * 1024
 _NAMES = ("opt_add", "opt_weighted", "opt_valid", "opt_match")
 _LIMIT_S = 4_000_000_000_000_000_000
 _LIMIT_X = 1_000_000_000
@@ -47,14 +50,20 @@ def _run(args: List[str], *, cwd: Path) -> str:
 
 
 def _sha(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    st = path.stat()
+    if st.st_size > _MAX_PROOF_FILE_BYTES:
+        raise RuntimeError(f"proof artifact exceeds size limit ({_MAX_PROOF_FILE_BYTES} bytes): {path}")
+    data = path.read_bytes()
+    if len(data) > _MAX_PROOF_FILE_BYTES:
+        raise RuntimeError(f"proof artifact exceeds size limit ({_MAX_PROOF_FILE_BYTES} bytes): {path}")
+    return hashlib.sha256(data).hexdigest()
 
 
 def _build_one(name: str, out: Path, nytro: str, checker: str, solver: str) -> Dict[str, str]:
     dest = out / name
     dest.mkdir(parents=True, exist_ok=True)
     source = _KERNELS / f"{name}.py"
-    build_log = _run([nytro, "build", str(source), "--backend", "c", "--out-dir", str(dest)], cwd=_ROOT)
+    build_log = _run([nytro, "build", str(source), "--backend", "c", "--out-dir", str(dest)], cwd=dest)
     cert = dest / f"{name}.pyrcert"
     pyvir = dest / f"{name}.pyvir"
     smt = dest / f"{name}.smt2"
@@ -72,7 +81,7 @@ def _build_one(name: str, out: Path, nytro: str, checker: str, solver: str) -> D
             solver,
             "--require-external",
         ],
-        cwd=_ROOT,
+        cwd=dest,
     )
     if "witnesses_bound=true" not in check_log or "EXTERNAL_SMT OK:" not in check_log:
         raise RuntimeError(
@@ -195,7 +204,7 @@ def replay(out: Path) -> bool:
             if (
                 Path(filename).name != filename
                 or not isinstance(digest, str)
-                or _sha(dest / filename) != digest
+                or not hmac.compare_digest(_sha(dest / filename), digest)
             ):
                 raise RuntimeError(f"proof evidence modified: {kernel}/{filename}")
         log = _run(
@@ -210,12 +219,17 @@ def replay(out: Path) -> bool:
                 str(solver),
                 "--require-external",
             ],
-            cwd=_ROOT,
+            cwd=dest,
         )
         if "witnesses_bound=true" not in log or "EXTERNAL_SMT OK:" not in log:
             raise RuntimeError(f"proof replay failed for {kernel}\n{log}")
     expected = _header(out)
     actual = (out / "optimizer_proved_scalars.h").read_text(encoding="utf-8")
-    if actual != expected or _sha(out / "optimizer_proved_scalars.h") != index.get("aliases_sha256"):
+    expected_alias_sha = index.get("aliases_sha256")
+    if (
+        actual != expected
+        or not isinstance(expected_alias_sha, str)
+        or not hmac.compare_digest(_sha(out / "optimizer_proved_scalars.h"), expected_alias_sha)
+    ):
         raise RuntimeError("generated scalar aliases do not match checked Nytro C bodies")
     return True

@@ -154,6 +154,9 @@ static PyObject *nytro_project(PyObject *self, PyObject *const *args,
         Py_DECREF(instance_dict);
         return staged;
     }
+    /* Re-verify MAX_ROWS in case GC callbacks mutated rows during staging. */
+    if (PyList_GET_SIZE(rows) > MAX_ROWS - usage_len)
+        goto miss;
     /* No guard miss is possible after this single commit operation. */
     if (PyList_SetSlice(rows, PyList_GET_SIZE(rows), PyList_GET_SIZE(rows), staged) < 0)
         goto error;
