@@ -50,6 +50,8 @@ class AdaptiveDispatcher:
         "_fallback_calls",
         "_bypassed_calls",
         "_reprobes",
+        "_early_returns",
+        "_execution_errors",
         "_reasons",
     )
 
@@ -84,6 +86,8 @@ class AdaptiveDispatcher:
         self._fallback_calls = 0
         self._bypassed_calls = 0
         self._reprobes = 0
+        self._early_returns = 0
+        self._execution_errors = 0
         self._reasons: Dict[str, int] = {}
 
     def _record_reason(self, reason: str) -> None:
@@ -125,6 +129,7 @@ class AdaptiveDispatcher:
             sz = sz_fn(args[0]) if sz_fn is not None else len(args[0])
             if sz < self._min_size:
                 self._bypassed_calls += 1
+                self._early_returns += 1
                 self._record_reason("below_min_size")
                 return self._fallback_fn(*args, **kwargs)
 
@@ -136,9 +141,18 @@ class AdaptiveDispatcher:
                 # Re-probe still saw unsupported traffic: re-arm bypass immediately
                 self._bypass_remaining = self._reprobe_every
             return self._fallback_fn(*args, **kwargs)
+        except Exception:
+            self._execution_errors += 1
+            self._record_outcome(True, "execution_error")
+            if rem == 1:
+                self._bypass_remaining = self._reprobe_every
+            raise
 
         if res is None:
             self._record_outcome(True, "returned_none")
+            if rem == 1:
+                # Re-probe still returned None: re-arm bypass immediately
+                self._bypass_remaining = self._reprobe_every
             return self._fallback_fn(*args, **kwargs)
 
         self._record_outcome(False)
@@ -153,6 +167,8 @@ class AdaptiveDispatcher:
         self._fallback_calls = 0
         self._bypassed_calls = 0
         self._reprobes = 0
+        self._early_returns = 0
+        self._execution_errors = 0
         self._reasons.clear()
 
     def stats(self) -> Dict[str, Any]:
@@ -161,6 +177,8 @@ class AdaptiveDispatcher:
             "native_calls": self._native_calls,
             "fallback_calls": self._fallback_calls,
             "bypassed_calls": self._bypassed_calls,
+            "early_returns": self._early_returns,
+            "execution_errors": self._execution_errors,
             "reprobes": self._reprobes,
             "bypass_active": self._bypass_remaining > 0,
             "reasons": dict(self._reasons),

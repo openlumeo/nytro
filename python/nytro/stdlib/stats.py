@@ -2853,6 +2853,219 @@ def kalman_xyah_update_f64(
     return m2, c2.reshape(-1, 8, 8)
 
 
+@lru_cache(maxsize=1)
+def get_binary_average_precision_u8() -> Any:
+    """Verified one-pass binary average precision over `Slice[u8]` labels (`0`=neg, `1`=pos, `255`=missing)."""
+
+    @verified
+    def stdlib_binary_average_precision_u8(labels: Slice[u8], eps: f64) -> f64:
+        requires(len(labels) >= 1)
+        requires(eps >= 0.0 and eps <= 1.0)
+        n: i64 = len(labels)
+        pos_seen: i64 = 0
+        valid_seen: i64 = 0
+        prec_sum: f64 = 0.0
+        for i in range(0, n):
+            v: i64 = i64(labels[i])
+            if v == 255:
+                continue
+            if v != 0 and v != 1:
+                return -1.0
+            valid_seen += 1
+            if v == 1:
+                pos_seen += 1
+                if valid_seen > 0:
+                    prec_sum += f64(pos_seen) / f64(valid_seen)
+        if pos_seen <= 0:
+            return 0.0
+        denom: f64 = f64(pos_seen) + eps
+        if denom <= 0.0:
+            return 0.0
+        ap: f64 = prec_sum / denom
+        if ap > 1.0:
+            return 1.0
+        if ap < 0.0:
+            return 0.0
+        return ap
+
+    return stdlib_binary_average_precision_u8
+
+
+def binary_average_precision_u8(labels: Any, *, eps: float = 0.0) -> float:
+    """One-pass verified binary average precision on compact byte labels (`0`, `1`, `255`=missing)."""
+    eps_f = float(eps)
+    if not (0.0 <= eps_f <= 1.0):
+        raise ValueError(f"eps must be in [0.0, 1.0], got {eps_f}")
+    if isinstance(labels, (bytes, bytearray, memoryview)):
+        if len(labels) == 0:
+            return 0.0
+        buf = labels if isinstance(labels, (bytes, bytearray)) else bytes(labels)
+    elif np is not None and isinstance(labels, np.ndarray) and labels.dtype == np.uint8 and labels.ndim == 1 and labels.flags.c_contiguous:
+        if labels.shape[0] == 0:
+            return 0.0
+        buf = labels
+    else:
+        if len(labels) == 0:
+            return 0.0
+        raw = bytearray(len(labels))
+        for idx, item in enumerate(labels):
+            if item is None:
+                raw[idx] = 255
+            else:
+                iv = int(item)
+                if iv not in (0, 1, 255):
+                    raise ValueError(f"Invalid label byte at index {idx}: {item!r} (expected 0, 1, 255, or None)")
+                raw[idx] = iv
+        buf = raw
+    res = float(get_binary_average_precision_u8()(buf, eps_f))
+    if res < 0.0:
+        raise ValueError("binary_average_precision_u8: labels must contain only 0, 1, or 255 (missing)")
+    return res
+
+
+@lru_cache(maxsize=1)
+def get_hamming_distance_matrix_u8() -> Any:
+    """Verified parallel pairwise exact Hamming distance matrix (`N x N`, `i32`) over `(N, D)` `u8` rows."""
+
+    @verified
+    def stdlib_hamming_distance_matrix_u8(
+        rows_u8: Slice2D[u8],
+        out_dist: MutSlice2D[i32],
+    ) -> i64:
+        requires(rows(rows_u8) >= 1 and rows(rows_u8) <= 65536)
+        requires(cols(rows_u8) >= 1 and cols(rows_u8) <= 65536)
+        requires(rows(out_dist) == rows(rows_u8))
+        requires(cols(out_dist) == rows(rows_u8))
+        n: i64 = rows(rows_u8)
+        d: i64 = cols(rows_u8)
+        for i in prange(0, n):
+            for j in range(0, n):
+                if i == j:
+                    out_dist[i, j] = i32(0)
+                else:
+                    diff: i64 = 0
+                    for k in range(0, d):
+                        if rows_u8[i, k] != rows_u8[j, k]:
+                            diff += 1
+                    out_dist[i, j] = i32(diff)
+        return n
+
+    return stdlib_hamming_distance_matrix_u8
+
+
+def hamming_distance_matrix_u8(rows_u8: Any, out: Optional[Any] = None) -> Any:
+    """Pairwise exact Hamming distance matrix `(N, N)` `int32` over `(N, D)` `uint8` rows."""
+    if np is None:
+        raise ImportError("hamming_distance_matrix_u8 requires numpy")
+    arr = np.ascontiguousarray(rows_u8, dtype=np.uint8)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D uint8 array (N, D), got shape {arr.shape}")
+    n, d = int(arr.shape[0]), int(arr.shape[1])
+    if n == 0 or d == 0:
+        return np.zeros((n, n), dtype=np.int32)
+    if out is None:
+        out_arr = np.empty((n, n), dtype=np.int32)
+    else:
+        if not (isinstance(out, np.ndarray) and out.dtype == np.int32 and out.shape == (n, n) and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError(f"out must be writable C-contiguous int32 ({n}, {n})")
+        out_arr = out
+    get_hamming_distance_matrix_u8()(arr, out_arr)
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_group_advantage_norm_f64() -> Any:
+    """Verified segmented group-relative advantage normalization with exact uniform-group zeroing."""
+
+    @verified
+    def stdlib_group_advantage_norm_f64(
+        rewards: Slice[f64],
+        group_offsets: Slice[i64],
+        eps: f64,
+        out_adv: MutSlice[f64],
+    ) -> i64:
+        requires(len(rewards) >= 1)
+        requires(len(out_adv) == len(rewards))
+        requires(len(group_offsets) >= 2)
+        requires(finite(rewards))
+        requires(eps >= 1e-15 and eps <= 1.0)
+        n: i64 = len(rewards)
+        n_groups: i64 = len(group_offsets) - 1
+        for g in range(0, n_groups):
+            s: i64 = group_offsets[g]
+            e: i64 = group_offsets[g + 1]
+            if s < 0 or e < s or e > n:
+                return -1
+            if s >= e or s >= n:
+                continue
+            cnt: i64 = e - s
+            rmin: f64 = rewards[s]
+            rmax: f64 = rewards[s]
+            rsum: f64 = 0.0
+            for i in range(s, e):
+                rv: f64 = rewards[i]
+                rsum += rv
+                if rv < rmin:
+                    rmin = rv
+                if rv > rmax:
+                    rmax = rv
+            abs_max: f64 = abs(rmax)
+            if abs(rmin) > abs_max:
+                abs_max = abs(rmin)
+            if (rmax - rmin) <= 1e-12 * (1.0 + abs_max):
+                for i in range(s, e):
+                    out_adv[i] = 0.0
+            else:
+                mean: f64 = rsum / f64(cnt)
+                vsum: f64 = 0.0
+                for i in range(s, e):
+                    d: f64 = rewards[i] - mean
+                    vsum += d * d
+                var: f64 = vsum / f64(cnt)
+                std: f64 = 0.0
+                if var > 0.0:
+                    std = sqrt(var)
+                denom: f64 = std + eps
+                inv: f64 = 1.0 / denom
+                for i in range(s, e):
+                    out_adv[i] = (rewards[i] - mean) * inv
+        return n_groups
+
+    return stdlib_group_advantage_norm_f64
+
+
+def group_advantage_norm_f64(
+    rewards: Any,
+    group_offsets: Any,
+    *,
+    eps: float = 1e-8,
+    out: Optional[Any] = None,
+) -> Any:
+    """Segmented group-relative advantage normalization `(r - mean) / (std + eps)` with exact uniform-group zeroing."""
+    if np is None:
+        raise ImportError("group_advantage_norm_f64 requires numpy")
+    r = np.ascontiguousarray(rewards, dtype=np.float64).ravel()
+    offs = np.ascontiguousarray(group_offsets, dtype=np.int64).ravel()
+    n = int(r.shape[0])
+    if offs.shape[0] < 2:
+        raise ValueError("group_offsets must have at least 2 elements")
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    eps_f = float(eps)
+    if not (1e-15 <= eps_f <= 1.0):
+        raise ValueError(f"eps must be in [1e-15, 1.0], got {eps_f}")
+    if out is None:
+        out_arr = np.empty(n, dtype=np.float64)
+    else:
+        if not (isinstance(out, np.ndarray) and out.dtype == np.float64 and out.shape == (n,) and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError(f"out must be writable C-contiguous float64 ({n},)")
+        out_arr = out
+    rc = int(get_group_advantage_norm_f64()(r, offs, eps_f, out_arr))
+    if rc < 0:
+        raise ValueError("group_advantage_norm_f64: invalid group_offsets bounds")
+    return out_arr
+
+
 __all__ = [
     "get_finite_count_f64",
     "get_finite_count_f32",
@@ -2872,6 +3085,9 @@ __all__ = [
     "get_linear_sum_assignment_f64",
     "get_kalman_xyah_predict_f64",
     "get_kalman_xyah_update_f64",
+    "get_binary_average_precision_u8",
+    "get_hamming_distance_matrix_u8",
+    "get_group_advantage_norm_f64",
     "all_finite_f64",
     "percentiles_f64",
     "top_k_f32",
@@ -2887,4 +3103,7 @@ __all__ = [
     "linear_sum_assignment_f64",
     "kalman_xyah_predict_f64",
     "kalman_xyah_update_f64",
+    "binary_average_precision_u8",
+    "hamming_distance_matrix_u8",
+    "group_advantage_norm_f64",
 ]

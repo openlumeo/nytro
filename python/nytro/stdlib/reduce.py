@@ -1013,6 +1013,7 @@ def get_cosine_similarity_scaled_f64() -> Any:
         requires(len(a) == len(b))
         requires(finite(a))
         requires(finite(b))
+        ensures(result >= -1.0 and result <= 1.0)
         n: i64 = len(a)
         sa: f64 = 0.0
         sb: f64 = 0.0
@@ -1039,7 +1040,12 @@ def get_cosine_similarity_scaled_f64() -> Any:
         denom: f64 = sqrt(na) * sqrt(nb)
         if denom <= 0.0:
             return 0.0
-        return dot / denom
+        cos_val: f64 = dot / denom
+        if cos_val > 1.0:
+            return 1.0
+        if cos_val < -1.0:
+            return -1.0
+        return cos_val
 
     return stdlib_cosine_similarity_scaled_f64
 
@@ -1054,9 +1060,14 @@ def l2_norm_scaled_f64(a: Any) -> float:
 
 
 def cosine_similarity_scaled_f64(a: Any, b: Any) -> float:
-    """Overflow/underflow-proof scaled cosine similarity (accepts `list[float]`, `tuple`, `array('d')`, or `np.ndarray`)."""
-    if hasattr(a, "__len__") and len(a) == 0:
-        return 0.0
+    """Overflow/underflow-proof scaled cosine similarity in `[-1.0, 1.0]`."""
+    if hasattr(a, "__len__") and hasattr(b, "__len__"):
+        la = len(a)
+        lb = len(b)
+        if la != lb:
+            raise ValueError(f"cosine_similarity_scaled_f64 length mismatch: {la} != {lb}")
+        if la == 0:
+            return 0.0
     return float(get_cosine_similarity_scaled_f64()(a, b))
 
 
