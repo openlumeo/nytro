@@ -3714,6 +3714,9 @@ def get_yolo_letterbox_bgr2rgb_chw_norm_f32() -> Any:
     def stdlib_yolo_letterbox_bgr2rgb_chw_norm_f32(
         src: Slice3D[u8],
         out: MutSlice3D[f32],
+        sx0_lut: MutSlice[i32],
+        sx1_lut: MutSlice[i32],
+        wx_lut: MutSlice[f32],
         new_unpad_h: i64,
         new_unpad_w: i64,
         top: i64,
@@ -3743,6 +3746,9 @@ def get_yolo_letterbox_bgr2rgb_chw_norm_f32() -> Any:
         requires(new_unpad_w >= 1)
         requires(new_unpad_h <= 16384)
         requires(new_unpad_w <= 16384)
+        requires(len(sx0_lut) == new_unpad_w)
+        requires(len(sx1_lut) == new_unpad_w)
+        requires(len(wx_lut) == new_unpad_w)
         requires(top >= 0)
         requires(left >= 0)
         requires(top + new_unpad_h <= dim1(out))
@@ -3776,6 +3782,33 @@ def get_yolo_letterbox_bgr2rgb_chw_norm_f32() -> Any:
         max_sy: f32 = f32(in_h - 1)
         max_sx: f32 = f32(in_w - 1)
 
+        # Precompute horizontal bilinear LUT once (O(new_unpad_w) instead of O(H*W))
+        for plx in range(0, new_unpad_w):
+            if same_size == 1:
+                scx: i64 = plx
+                if scx >= in_w:
+                    scx = in_w - 1
+                sx0_lut[plx] = i32(scx)
+                sx1_lut[plx] = i32(scx)
+                wx_lut[plx] = zero_f
+            else:
+                sxf: f32 = (f32(plx) + half_f) * sx_scale - half_f
+                if sxf < zero_f:
+                    sxf = zero_f
+                if sxf > max_sx:
+                    sxf = max_sx
+                lsx0: i64 = i64(sxf)
+                if lsx0 < 0:
+                    lsx0 = 0
+                if lsx0 >= in_w:
+                    lsx0 = in_w - 1
+                lsx1: i64 = lsx0 + 1
+                if lsx1 >= in_w:
+                    lsx1 = in_w - 1
+                sx0_lut[plx] = i32(lsx0)
+                sx1_lut[plx] = i32(lsx1)
+                wx_lut[plx] = sxf - f32(lsx0)
+
         for y in prange(0, out_h):
             if y < top or y >= y_end:
                 for x in range(0, out_w):
@@ -3783,104 +3816,126 @@ def get_yolo_letterbox_bgr2rgb_chw_norm_f32() -> Any:
                     out[1, y, x] = pad_g
                     out[2, y, x] = pad_b
             else:
+                for x in range(0, left):
+                    out[0, y, x] = pad_r
+                    out[1, y, x] = pad_g
+                    out[2, y, x] = pad_b
+                for x in range(x_end, out_w):
+                    out[0, y, x] = pad_r
+                    out[1, y, x] = pad_g
+                    out[2, y, x] = pad_b
+
                 ly: i64 = y - top
-                sy0: i64 = ly
-                sy1: i64 = ly
-                wy: f32 = zero_f
-                wy1: f32 = one_f
-                if same_size == 0:
+                if same_size == 1:
+                    sy_c: i64 = ly
+                    if sy_c < 0:
+                        sy_c = 0
+                    if sy_c >= in_h:
+                        sy_c = in_h - 1
+                    if bgr_to_rgb != 0:
+                        for lx in range(0, new_unpad_w):
+                            sx_c: i64 = lx
+                            if sx_c >= in_w:
+                                sx_c = in_w - 1
+                            ox: i64 = left + lx
+                            if ox >= 0 and ox < out_w:
+                                out[0, y, ox] = f32(src[sy_c, sx_c, 2]) * scale_r + bias_r
+                                out[1, y, ox] = f32(src[sy_c, sx_c, 1]) * scale_g + bias_g
+                                out[2, y, ox] = f32(src[sy_c, sx_c, 0]) * scale_b + bias_b
+                    else:
+                        for lx in range(0, new_unpad_w):
+                            sx_c: i64 = lx
+                            if sx_c >= in_w:
+                                sx_c = in_w - 1
+                            ox: i64 = left + lx
+                            if ox >= 0 and ox < out_w:
+                                out[0, y, ox] = f32(src[sy_c, sx_c, 0]) * scale_r + bias_r
+                                out[1, y, ox] = f32(src[sy_c, sx_c, 1]) * scale_g + bias_g
+                                out[2, y, ox] = f32(src[sy_c, sx_c, 2]) * scale_b + bias_b
+                else:
                     syf: f32 = (f32(ly) + half_f) * sy_scale - half_f
                     if syf < zero_f:
                         syf = zero_f
                     if syf > max_sy:
                         syf = max_sy
-                    sy0 = i64(syf)
+                    sy0: i64 = i64(syf)
                     if sy0 < 0:
                         sy0 = 0
                     if sy0 >= in_h:
                         sy0 = in_h - 1
-                    sy1 = sy0 + 1
+                    sy1: i64 = sy0 + 1
                     if sy1 >= in_h:
                         sy1 = in_h - 1
-                    wy = syf - f32(sy0)
-                    wy1 = one_f - wy
-                else:
-                    if sy0 < 0:
-                        sy0 = 0
-                    if sy0 >= in_h:
-                        sy0 = in_h - 1
-                    sy1 = sy0
+                    wy: f32 = syf - f32(sy0)
 
-                for x in range(0, out_w):
-                    if x < left or x >= x_end:
-                        out[0, y, x] = pad_r
-                        out[1, y, x] = pad_g
-                        out[2, y, x] = pad_b
+                    if bgr_to_rgb != 0:
+                        for lx in range(0, new_unpad_w):
+                            sx0: i64 = i64(sx0_lut[lx])
+                            sx1: i64 = i64(sx1_lut[lx])
+                            ox: i64 = left + lx
+                            if sx0 >= 0 and sx0 < in_w and sx1 >= 0 and sx1 < in_w and ox >= 0 and ox < out_w:
+                                wx: f32 = wx_lut[lx]
+                                s00_0: f32 = f32(src[sy0, sx0, 0])
+                                s01_0: f32 = f32(src[sy0, sx1, 0])
+                                s10_0: f32 = f32(src[sy1, sx0, 0])
+                                s11_0: f32 = f32(src[sy1, sx1, 0])
+                                t0: f32 = s00_0 + wx * (s01_0 - s00_0)
+                                b0: f32 = s10_0 + wx * (s11_0 - s10_0)
+                                v0: f32 = t0 + wy * (b0 - t0)
+
+                                s00_1: f32 = f32(src[sy0, sx0, 1])
+                                s01_1: f32 = f32(src[sy0, sx1, 1])
+                                s10_1: f32 = f32(src[sy1, sx0, 1])
+                                s11_1: f32 = f32(src[sy1, sx1, 1])
+                                t1: f32 = s00_1 + wx * (s01_1 - s00_1)
+                                b1: f32 = s10_1 + wx * (s11_1 - s10_1)
+                                v1: f32 = t1 + wy * (b1 - t1)
+
+                                s00_2: f32 = f32(src[sy0, sx0, 2])
+                                s01_2: f32 = f32(src[sy0, sx1, 2])
+                                s10_2: f32 = f32(src[sy1, sx0, 2])
+                                s11_2: f32 = f32(src[sy1, sx1, 2])
+                                t2: f32 = s00_2 + wx * (s01_2 - s00_2)
+                                b2: f32 = s10_2 + wx * (s11_2 - s10_2)
+                                v2: f32 = t2 + wy * (b2 - t2)
+
+                                out[0, y, ox] = v2 * scale_r + bias_r
+                                out[1, y, ox] = v1 * scale_g + bias_g
+                                out[2, y, ox] = v0 * scale_b + bias_b
                     else:
-                        lx: i64 = x - left
-                        if same_size == 1:
-                            sx_c: i64 = lx
-                            if sx_c < 0:
-                                sx_c = 0
-                            if sx_c >= in_w:
-                                sx_c = in_w - 1
-                            c0: f32 = f32(src[sy0, sx_c, 0])
-                            c1: f32 = f32(src[sy0, sx_c, 1])
-                            c2: f32 = f32(src[sy0, sx_c, 2])
-                            if bgr_to_rgb != 0:
-                                out[0, y, x] = c2 * scale_r + bias_r
-                                out[1, y, x] = c1 * scale_g + bias_g
-                                out[2, y, x] = c0 * scale_b + bias_b
-                            else:
-                                out[0, y, x] = c0 * scale_r + bias_r
-                                out[1, y, x] = c1 * scale_g + bias_g
-                                out[2, y, x] = c2 * scale_b + bias_b
-                        else:
-                            sxf: f32 = (f32(lx) + half_f) * sx_scale - half_f
-                            if sxf < zero_f:
-                                sxf = zero_f
-                            if sxf > max_sx:
-                                sxf = max_sx
-                            sx0: i64 = i64(sxf)
-                            if sx0 < 0:
-                                sx0 = 0
-                            if sx0 >= in_w:
-                                sx0 = in_w - 1
-                            sx1: i64 = sx0 + 1
-                            if sx1 >= in_w:
-                                sx1 = in_w - 1
-                            wx: f32 = sxf - f32(sx0)
-                            wx1: f32 = one_f - wx
-                            w00: f32 = wy1 * wx1
-                            w01: f32 = wy1 * wx
-                            w10: f32 = wy * wx1
-                            w11: f32 = wy * wx
-                            v0: f32 = (
-                                w00 * f32(src[sy0, sx0, 0])
-                                + w01 * f32(src[sy0, sx1, 0])
-                                + w10 * f32(src[sy1, sx0, 0])
-                                + w11 * f32(src[sy1, sx1, 0])
-                            )
-                            v1: f32 = (
-                                w00 * f32(src[sy0, sx0, 1])
-                                + w01 * f32(src[sy0, sx1, 1])
-                                + w10 * f32(src[sy1, sx0, 1])
-                                + w11 * f32(src[sy1, sx1, 1])
-                            )
-                            v2: f32 = (
-                                w00 * f32(src[sy0, sx0, 2])
-                                + w01 * f32(src[sy0, sx1, 2])
-                                + w10 * f32(src[sy1, sx0, 2])
-                                + w11 * f32(src[sy1, sx1, 2])
-                            )
-                            if bgr_to_rgb != 0:
-                                out[0, y, x] = v2 * scale_r + bias_r
-                                out[1, y, x] = v1 * scale_g + bias_g
-                                out[2, y, x] = v0 * scale_b + bias_b
-                            else:
-                                out[0, y, x] = v0 * scale_r + bias_r
-                                out[1, y, x] = v1 * scale_g + bias_g
-                                out[2, y, x] = v2 * scale_b + bias_b
+                        for lx in range(0, new_unpad_w):
+                            sx0: i64 = i64(sx0_lut[lx])
+                            sx1: i64 = i64(sx1_lut[lx])
+                            ox: i64 = left + lx
+                            if sx0 >= 0 and sx0 < in_w and sx1 >= 0 and sx1 < in_w and ox >= 0 and ox < out_w:
+                                wx: f32 = wx_lut[lx]
+                                s00_0: f32 = f32(src[sy0, sx0, 0])
+                                s01_0: f32 = f32(src[sy0, sx1, 0])
+                                s10_0: f32 = f32(src[sy1, sx0, 0])
+                                s11_0: f32 = f32(src[sy1, sx1, 0])
+                                t0: f32 = s00_0 + wx * (s01_0 - s00_0)
+                                b0: f32 = s10_0 + wx * (s11_0 - s10_0)
+                                v0: f32 = t0 + wy * (b0 - t0)
+
+                                s00_1: f32 = f32(src[sy0, sx0, 1])
+                                s01_1: f32 = f32(src[sy0, sx1, 1])
+                                s10_1: f32 = f32(src[sy1, sx0, 1])
+                                s11_1: f32 = f32(src[sy1, sx1, 1])
+                                t1: f32 = s00_1 + wx * (s01_1 - s00_1)
+                                b1: f32 = s10_1 + wx * (s11_1 - s10_1)
+                                v1: f32 = t1 + wy * (b1 - t1)
+
+                                s00_2: f32 = f32(src[sy0, sx0, 2])
+                                s01_2: f32 = f32(src[sy0, sx1, 2])
+                                s10_2: f32 = f32(src[sy1, sx0, 2])
+                                s11_2: f32 = f32(src[sy1, sx1, 2])
+                                t2: f32 = s00_2 + wx * (s01_2 - s00_2)
+                                b2: f32 = s10_2 + wx * (s11_2 - s10_2)
+                                v2: f32 = t2 + wy * (b2 - t2)
+
+                                out[0, y, ox] = v0 * scale_r + bias_r
+                                out[1, y, ox] = v1 * scale_g + bias_g
+                                out[2, y, ox] = v2 * scale_b + bias_b
         return out_h * out_w
 
     return stdlib_yolo_letterbox_bgr2rgb_chw_norm_f32
@@ -3938,9 +3993,19 @@ def yolo_letterbox_bgr2rgb_chw_norm_f32(
         ):
             raise ValueError(f"out must be writable C-contiguous float32 ndarray of shape {out_shape}")
         oa = out
+    lws = getattr(_VISION_TLS, "lb_ws", None)
+    if lws is None or lws[0] < uw or uw > 4096:
+        cap = max(uw, 640) if uw <= 4096 else uw
+        lws_new = (cap, np.empty(cap, dtype=np.int32), np.empty(cap, dtype=np.int32), np.empty(cap, dtype=np.float32))
+        if uw <= 4096:
+            _VISION_TLS.lb_ws = lws_new
+        lws = lws_new
     get_yolo_letterbox_bgr2rgb_chw_norm_f32()(
         src,
         oa,
+        lws[1][:uw],
+        lws[2][:uw],
+        lws[3][:uw],
         uh,
         uw,
         tp,
