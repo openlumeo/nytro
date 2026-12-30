@@ -68,13 +68,14 @@ def _ref_probiou_nms(xywhr: np.ndarray, scores: np.ndarray, iou_thr: float) -> n
         asum = a[i] + a[i + 1 :]
         bsum = bv[i] + bv[i + 1 :]
         csum = c[i] + c[i + 1 :]
-        denom = asum * bsum - csum * csum + eps
+        det_raw = np.maximum(asum * bsum - csum * csum, 0.0)
+        denom = det_raw + eps
         t1 = (((asum * dy * dy + bsum * dx * dx) / denom) * 0.25)
-        t2 = (((csum * dx * dy) / denom) * 0.5)
-        det1 = np.maximum(a[i] * bv[i] - c[i] * c[i], 0.0)
-        det2 = np.maximum(a[i + 1 :] * bv[i + 1 :] - c[i + 1 :] * c[i + 1 :], 0.0)
-        t3 = 0.5 * np.log(denom / (4.0 * np.sqrt(np.maximum(det1 * det2, 0.0)) + eps) + eps)
-        bd = np.clip(t1 + t2 + t3, eps, 100.0)
+        t2 = (((csum * dx * dy) / denom) * (-0.5))
+        s1 = np.sqrt(np.maximum(a[i] * bv[i] - c[i] * c[i], 0.0))
+        s2 = np.sqrt(np.maximum(a[i + 1 :] * bv[i + 1 :] - c[i + 1 :] * c[i + 1 :], 0.0))
+        t3 = 0.5 * np.log(det_raw / (4.0 * s1 * s2 + eps) + eps)
+        bd = np.clip(t1 + t2 + t3, eps, 80.0)
         iou = 1.0 - np.sqrt(np.maximum(1.0 - np.exp(-bd) + eps, 0.0))
         keep[i + 1 :] &= ~(iou > float(iou_thr))
     return order[keep]

@@ -4616,12 +4616,16 @@ def get_rotated_nms_probiou_f32() -> Any:
                 dv: f32 = av * bv - cv * cv
                 if dv < f32(0.0):
                     dv = f32(0.0)
+                sd: f32 = f32(0.0)
+                dv_d: f64 = f64(dv)
+                if dv_d > 0.0:
+                    sd = f32(sqrt(dv_d))
                 scx[i] = cx
                 scy[i] = cy
                 sa[i] = av
                 sb[i] = bv
                 sc[i] = cv
-                sdet[i] = dv
+                sdet[i] = sd
             else:
                 scx[i] = f32(0.0)
                 scy[i] = f32(0.0)
@@ -4631,11 +4635,15 @@ def get_rotated_nms_probiou_f32() -> Any:
                 sdet[i] = f32(0.0)
 
         eps: f32 = f32(1e-7)
-        q25: f32 = f32(0.25)
         half_f: f32 = f32(0.5)
         one_f: f32 = f32(1.0)
-        four_f: f32 = f32(4.0)
-        cap100: f32 = f32(100.0)
+        cap80: f32 = f32(80.0)
+        bd_max: f64 = 100.0
+        if iou_threshold > f32(0.0) and iou_threshold < f32(1.0):
+            om: f64 = 1.0 - f64(iou_threshold)
+            arg_e: f64 = 1.0 - om * om + 1e-7
+            if arg_e > 1e-12:
+                bd_max = -log(arg_e) + 0.05
         n_kept: i64 = 0
         for i in range(0, n):
             if suppressed[i] == u8(0):
@@ -4647,7 +4655,7 @@ def get_rotated_nms_probiou_f32() -> Any:
                 a1: f32 = sa[i]
                 b1: f32 = sb[i]
                 c1v: f32 = sc[i]
-                d1: f32 = sdet[i]
+                s1: f32 = sdet[i]
                 for j in range(i + 1, n):
                     if suppressed[j] == u8(0):
                         dx: f32 = x1 - scx[j]
@@ -4655,33 +4663,37 @@ def get_rotated_nms_probiou_f32() -> Any:
                         asum: f32 = a1 + sa[j]
                         bsum: f32 = b1 + sb[j]
                         csum: f32 = c1v + sc[j]
-                        denom_d: f64 = f64(asum * bsum - csum * csum) + 1e-7
+                        det_raw: f32 = asum * bsum - csum * csum
+                        if det_raw < f32(0.0):
+                            det_raw = f32(0.0)
+                        denom_d: f64 = f64(det_raw) + 1e-7
                         if denom_d > 1e-12:
-                            t1: f32 = f32((f64(asum * dy * dy + bsum * dx * dx) / denom_d) * 0.25)
-                            t2: f32 = f32((f64(csum * dx * dy) / denom_d) * 0.5)
-                            prod_d: f64 = f64(d1 * sdet[j])
-                            s_prod: f64 = 0.0
-                            if prod_d > 0.0:
-                                s_prod = sqrt(prod_d)
-                            den3_d: f64 = 4.0 * s_prod + 1e-7
-                            t3_d: f64 = 0.0
-                            if den3_d > 1e-12:
-                                t3_d = denom_d / den3_d + 1e-7
-                            t3: f32 = f32(0.0)
-                            if t3_d > 1e-12:
-                                t3 = half_f * f32(log(t3_d))
-                            bd: f32 = t1 + t2 + t3
-                            if bd < eps:
-                                bd = eps
-                            if bd > cap100:
-                                bd = cap100
-                            hd_d: f64 = 1.0 - exp(f64(-bd)) + 1e-7
-                            hd_s: f32 = f32(0.0)
-                            if hd_d > 0.0:
-                                hd_s = f32(sqrt(hd_d))
-                            iou: f32 = one_f - hd_s
-                            if iou > iou_threshold:
-                                suppressed[j] = u8(1)
+                            t12_d: f64 = (
+                                f64(asum * dy * dy + bsum * dx * dx) * 0.25
+                                - f64(csum * dx * dy) * 0.5
+                            ) / denom_d
+                            if t12_d <= bd_max:
+                                t1: f32 = f32((f64(asum * dy * dy + bsum * dx * dx) / denom_d) * 0.25)
+                                t2: f32 = f32((f64(csum * dx * dy) / denom_d) * (-0.5))
+                                den3_d: f64 = 4.0 * f64(s1 * sdet[j]) + 1e-7
+                                t3_d: f64 = 0.0
+                                if den3_d > 1e-12:
+                                    t3_d = f64(det_raw) / den3_d + 1e-7
+                                t3: f32 = f32(0.0)
+                                if t3_d > 1e-12:
+                                    t3 = half_f * f32(log(t3_d))
+                                bd: f32 = t1 + t2 + t3
+                                if bd < eps:
+                                    bd = eps
+                                if bd > cap80:
+                                    bd = cap80
+                                hd_d: f64 = 1.0 - exp(f64(-bd)) + 1e-7
+                                hd_s: f32 = f32(0.0)
+                                if hd_d > 0.0:
+                                    hd_s = f32(sqrt(hd_d))
+                                iou: f32 = one_f - hd_s
+                                if iou > iou_threshold:
+                                    suppressed[j] = u8(1)
         return n_kept
 
     return stdlib_rotated_nms_probiou_f32
