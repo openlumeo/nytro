@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- **Portable MXFP, plugin registry, benchmark receipts, fixed-order TP reduction (`benchmarks/test_v103_p1_mxfp_plugins_roofline_tp.py`).** CUDA kernels were checked by evaluating their emitted PTX in software and `nytro.testing` against a mock driver; not yet run on a GPU. No change to `crates/nytro-checker`.
+  - **`nytro.stdlib.mxfp`:** OCP MXFP8 (E4M3FN) and MXFP4 (E2M1) quantize / decode with E8M0 block scales, and MXFP8 GEMM / matvec, on CPU and any CUDA device (no `sm_100` instructions). Decode is checked bit for bit for every code at every scale byte. NaN codes, NaN scales and overflow raise by default. `register_mxfp_ops` adds `torch.library` ops.
+  - **`nytro.plugins`:** entry-point groups `nytro.backends` and `nytro.stdlib_packs`. Every kernel is bound to its PyVIR hash, replayed through `nytro-check`, and has its PTX audited by the new `nytro ptx-audit` command, with no opt-out.
+  - **`nytro.testing`:** `paired_bench`, `roofline_bench` (with `CU_LIMIT_STACK_SIZE` before / after) and `write_receipt`. Works without NumPy, torch or a GPU.
+  - **`reduce.tp_fixed_order_sum_rmsnorm_f32`:** sums tensor-parallel partials in rank order and applies RMSNorm, with output bits independent of batch size and arrival order.
 - **GPU P0 hardening: ROCm zero-copy, PTX stack audit, `cuLaunchKernelEx` (`benchmarks/test_v102_gpu_p0_rocm_ptx_launch.py`).** Verified against recording mock drivers only; not yet run on AMD, Hopper or Blackwell hardware.
   - **ROCm:** accepts `kDLROCM` (`dev_type == 10`) tensors and launches them in place on the active HIP stream (`nytro.rocm_set_stream`) with no `hipMalloc` / `hipMemcpy` / `hipDeviceSynchronize`. A failed launch on device tensors raises instead of falling back to the CPU. Adds `gfx950` to the MFMA architectures, per-device state, and HSACO lookup in `NYTRO_ROCM_HSACO_DIR`, then a disk cache (`NYTRO_ROCM_CACHE_DIR`), then `hiprtc`.
   - **ROCm fixes:** the non-MFMA GEMM kernel is written for 16x16 blocks but was launched as 64x1x1, and the wave64 RMSNorm / softmax reductions were launched on wave32 (RDNA) devices. The first now uses the right shape; the second uses the verified CPU kernel.

@@ -77,6 +77,90 @@ raise `nytro.VerificationError`.
 - `nytro.stdlib.codecs`: `crc32`, `validate_utf8`, `tokenize_json`, `deflate_decode_fixed`, `scan_protobuf`.
 - `nytro.stdlib.data`: `nullable_sum_count`, `nullable_zscore`, `string_ascii_upper`.
 - `nytro.stdlib.text`: `has_supplementary`, `has_supplementary_or`, `stem_english`, `stem_english_batch`, `get_porter2_batch_u8`.
+- `nytro.stdlib.mxfp`: `dequant_mxfp8_f32`, `quant_mxfp8_u8`, `dequant_mxfp4_f32`, `quant_mxfp4_u8`, `mxfp8_gemm_f32`, `mxfp8_matvec_f32`, `BlockScale`, `FlexScale`.
+- `nytro.stdlib.reduce.tp_fixed_order_sum_rmsnorm_f32`: see below.
+
+### `nytro.stdlib.mxfp`: MXFP8 and MXFP4
+
+```python
+from nytro.stdlib import mxfp
+
+codes, scales = mxfp.quant_mxfp8_u8(x)            # x: f32 [rows, cols]
+y = mxfp.dequant_mxfp8_f32(codes, scales)         # exact decode
+z = mxfp.mxfp8_gemm_f32(codes, scales, rhs)       # decode(codes) @ rhs
+```
+
+Every 32 elements of a row share one E8M0 scale byte `s`, worth `2**(s - 127)`; `scales` has shape
+`[rows, ceil(cols / 32)]`. MXFP8 codes are E4M3FN bytes. MXFP4 codes are E2M1, two per byte with the even
+element in the low nibble, so `cols` must be even. NumPy arrays and CPU or CUDA `torch.Tensor`s are accepted.
+
+- **Decoding** is exact for every finite result, including `-0.0` and subnormals.
+- **Quantizing** uses the smallest scale that avoids saturation and rounds half to even. It never emits an
+  E4M3FN NaN code. NaN / Inf input raises on host arrays; on live CUDA tensors its block gets scale `0xFF`.
+- **Non-finite results** come from NaN codes (`0x7F`, `0xFF`), the NaN scale (`0xFF`), or f32 overflow:
+
+| `on_nonfinite` | Result | Host sync on CUDA |
+|---|---|---|
+| `"raise"` (default) | `ValueError` | yes |
+| `"propagate"` | IEEE NaN / Inf | no |
+| `"clamp"` (decode only) | NaN becomes 0, overflow becomes +/-FLT_MAX; proved by `ensures(finite(out))` | no |
+
+`nytro.torch_bridge.register_mxfp_ops()` registers `torch.library` custom ops with fake kernels for
+`torch.compile`. They accept `"propagate"` (default) and `"clamp"`.
+
+### `nytro.stdlib.reduce.tp_fixed_order_sum_rmsnorm_f32`
+
+`tp_fixed_order_sum_rmsnorm_f32(partials, weight, eps=1e-6, *, rank_ids=None, out=None, out_status=None)`
+adds tensor-parallel partials `[tp, rows, hidden]` (or `[tp, rows * hidden]`) in rank order `0..tp-1`, then
+applies RMSNorm. On a given backend the output bits of a row do not depend on the batch size, and
+`rank_ids` makes them independent of the order in which partials arrived.
+
+It needs the individual partials, so gather them (all-gather) instead of all-reducing. This costs `tp` times
+the memory of an all-reduce result. A row that leaves the f32 range raises; for CUDA Graph capture pass an i32
+`out_status[rows]` buffer to avoid the host read, and check it later.
+
+## Plugins (`nytro.plugins`)
+
+External packages register a `BackendPlugin` under the entry-point group `nytro.backends`, or a `StdlibPack`
+under `nytro.stdlib_packs`.
+
+```python
+from nytro import plugins
+
+plugins.list_plugins()                                # does not import them; .error explains rejections
+fn = plugins.load_backend_plugin("tileir").compile(my_kernel)
+pack = plugins.load_stdlib_pack("omni")               # pack.kernels["name"]
+```
+
+```python
+# in the pack's own package
+PACK = StdlibPack("omni", {"triple": PackKernel(pyvir_sha256="<64 hex>", bundle="/path/triple.nytro-bundle.json")})
+```
+
+- Core Nytro verifies a kernel before a backend sees it, and replays the certificate with `nytro-check`.
+- The PyVIR, certificate and binary manifest must all match the expected `pyvir_sha256`.
+- PTX text in the binary must pass the zero-`.local` audit (`nytro ptx-audit <file.ptx>`). There is no opt-out.
+- Duplicate, malformed and built-in names are rejected with a `PluginError` whose `code` gives the reason.
+
+Loading a plugin runs its Python code, and a hostile binary can lie about its manifest. These checks catch
+mistakes and unverified kernels; they do not make an untrusted package safe to install.
+
+## Benchmark Receipts (`nytro.testing`)
+
+```python
+from nytro import testing
+
+r = testing.paired_bench(baseline, candidate, rounds=30)        # alternates AB / BA
+s = testing.roofline_bench(step, bytes_moved=n, peak_gbps=300.0, target_kernel=kernel)
+testing.write_receipt([r, s], "receipt.json", "receipt.csv")
+```
+
+- `paired_bench` reports medians, p95, `speedup` (`a / b`) and `delta_pct` (negative means `b` is faster).
+- `roofline_bench` reports GB/s, TFLOP/s, `pct_roofline` against the peaks you pass, and on CUDA
+  `stack_delta_bytes`: the change in `CU_LIMIT_STACK_SIZE` across warmup and all rounds.
+- `device="auto"` selects CUDA only if this process has already initialized it through torch. Pass
+  `device="cpu"` to time host code in such a process.
+- A value that could not be measured is `None`, not 0.
 
 ### `nytro.stdlib.text.has_supplementary`
 
