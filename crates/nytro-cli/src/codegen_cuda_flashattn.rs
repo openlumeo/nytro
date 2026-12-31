@@ -2019,10 +2019,10 @@ pub fn emit_c_dispatch_tensorcore_flashattn(
          \x20                       void *_tc_args[] = {{ {tc_args} }};\n\
          \x20                       unsigned int _gq = (unsigned int)((_fa_sq + 63ULL) >> 6);\n\
          \x20                       PyrCUfunction _kfn = (_fa_d == 64ULL) ? {fn64} : {fn128};\n\
-         \x20                       _lr = p_cuLaunchKernel(_kfn, _gq, (unsigned int)_fa_hq, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _tc_args, NULL);\n\
+         \x20                       _lr = pyr_cuda_launch(_kfn, _gq, (unsigned int)_fa_hq, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _tc_args, NULL);\n\
          \x20                   }} else {{\n\
          \x20                       void *_fb_args[] = {{ {fb_args} }};\n\
-         \x20                       _lr = p_cuLaunchKernel({fnfb}, (unsigned int)_fa_sq, (unsigned int)_fa_hq, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _fb_args, NULL);\n\
+         \x20                       _lr = pyr_cuda_launch({fnfb}, (unsigned int)_fa_sq, (unsigned int)_fa_hq, 1, 32, 1, 1, 0, pyr_cuda_active_stream(), _fb_args, NULL);\n\
          \x20                   }}\n\
          \x20               }}\n\
          \x20               PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);"

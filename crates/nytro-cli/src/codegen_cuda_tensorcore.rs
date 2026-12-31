@@ -2287,13 +2287,13 @@ pub fn emit_c_dispatch_tensorcore_gemm(
              \x20                       if (_dws) {{\n\
              \x20                           void *_sk_args[] = {{ &_da, &_db, &_dws, &_tc_m, &_tc_n, &_tc_k }};\n\
              \x20                           void *_red_args[] = {{ {red_args} }};\n\
-             \x20                           _lr = p_cuLaunchKernel({fn_sk32}, _gn64, _sk_u32, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _sk_args, NULL);\n\
+             \x20                           _lr = pyr_cuda_launch({fn_sk32}, _gn64, _sk_u32, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _sk_args, NULL);\n\
              \x20                           if (_lr == 0) {{\n\
              \x20                               unsigned int _gr = (unsigned int)((_tc_mn + 255ULL) >> 8);\n\
-             \x20                               _lr = p_cuLaunchKernel({fn_skr}, _gr, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _red_args, NULL);\n\
+             \x20                               _lr = pyr_cuda_launch({fn_skr}, _gr, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _red_args, NULL);\n\
              \x20                           }}\n\
              \x20                       }} else {{\n\
-             \x20                           _lr = p_cuLaunchKernel({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                           _lr = pyr_cuda_launch({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
              \x20                       }}\n\
              \x20                   }} else if (({align_cond}) && {fn_sk} && {fn_skr} && _tc_k >= 1024ULL && (_tc_k & 63ULL) == 0ULL && _base_ctas < _target_ctas && _tc_mn <= (1ULL << 20)) {{\n\
              \x20                       unsigned int _sk_u32 = (_target_ctas + _base_ctas - 1u) / _base_ctas;\n\
@@ -2305,24 +2305,24 @@ pub fn emit_c_dispatch_tensorcore_gemm(
              \x20                       if (_dws) {{\n\
              \x20                           void *_sk_args[] = {{ &_da, &_db, &_dws, &_tc_m, &_tc_n, &_tc_k }};\n\
              \x20                           void *_red_args[] = {{ {red_args} }};\n\
-             \x20                           _lr = p_cuLaunchKernel({fn_sk}, _base_ctas, _sk_u32, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _sk_args, NULL);\n\
+             \x20                           _lr = pyr_cuda_launch({fn_sk}, _base_ctas, _sk_u32, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _sk_args, NULL);\n\
              \x20                           if (_lr == 0) {{\n\
              \x20                               unsigned int _gr = (unsigned int)((_tc_mn + 255ULL) >> 8);\n\
-             \x20                               _lr = p_cuLaunchKernel({fn_skr}, _gr, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _red_args, NULL);\n\
+             \x20                               _lr = pyr_cuda_launch({fn_skr}, _gr, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _red_args, NULL);\n\
              \x20                           }}\n\
              \x20                       }} else {{\n\
-             \x20                           _lr = p_cuLaunchKernel({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                           _lr = pyr_cuda_launch({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
              \x20                       }}\n\
              \x20                   }} else if (({align_cond}) && {fn_bk64} && _tc_k >= 128ULL && (_tc_m <= 2048ULL || _tc_n <= 1024ULL)) {{\n\
-             \x20                       _lr = p_cuLaunchKernel({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                       _lr = pyr_cuda_launch({fn_bk64}, _base_ctas, 1, 1, 128, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
              \x20                   }} else if ({align_cond}) {{\n\
              \x20                       unsigned int _gm = (unsigned int)((_tc_m + 127ULL) >> 7);\n\
              \x20                       unsigned int _gn = (unsigned int)((_tc_n + 127ULL) >> 7);\n\
-             \x20                       _lr = p_cuLaunchKernel({fn_cache}, _gm * _gn, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                       _lr = pyr_cuda_launch({fn_cache}, _gm * _gn, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
              \x20                   }} else {{\n\
              \x20                       unsigned int _gx = (unsigned int)((_tc_n + 15ULL) >> 4);\n\
              \x20                       unsigned int _gy = (unsigned int)((_tc_m + 15ULL) >> 4);\n\
-             \x20                       _lr = p_cuLaunchKernel({fn_fb}, _gx, _gy, 1, 16, 16, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                       _lr = pyr_cuda_launch({fn_fb}, _gx, _gy, 1, 16, 16, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
              \x20                   }}\n\
              \x20               }}\n\
              \x20               PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);"
@@ -2335,11 +2335,11 @@ pub fn emit_c_dispatch_tensorcore_gemm(
              \x20                   if ({align_cond}) {{\n\
              \x20                       unsigned int _gm = (unsigned int)((_tc_m + 127ULL) >> 7);\n\
              \x20                       unsigned int _gn = (unsigned int)((_tc_n + 127ULL) >> 7);\n\
-             \x20                       _lr = p_cuLaunchKernel({fn_cache}, _gm * _gn, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                       _lr = pyr_cuda_launch({fn_cache}, _gm * _gn, 1, 1, 256, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
              \x20                   }} else {{\n\
              \x20                       unsigned int _gx = (unsigned int)((_tc_n + 15ULL) >> 4);\n\
              \x20                       unsigned int _gy = (unsigned int)((_tc_m + 15ULL) >> 4);\n\
-             \x20                       _lr = p_cuLaunchKernel({fn_fb}, _gx, _gy, 1, 16, 16, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
+             \x20                       _lr = pyr_cuda_launch({fn_fb}, _gx, _gy, 1, 16, 16, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL);\n\
              \x20                   }}\n\
              \x20               }}\n\
              \x20               PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);"

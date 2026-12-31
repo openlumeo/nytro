@@ -15,6 +15,7 @@ pub mod gpu_passes;
 pub mod inline;
 pub mod lsp;
 pub mod narrow_simd;
+pub mod ptx_entry;
 pub mod pyvir;
 pub mod verifier;
 pub mod vm;
@@ -829,11 +830,12 @@ pub fn compile_python_file_with_options(
                 &verified.simd_reducible_loops,
                 "nytro_cpu_fn_",
             );
-            let cuda_bundle = codegen_cuda::emit_cuda_bundle(
+            let cuda_bundle = codegen_cuda::emit_cuda_bundle_tuned(
                 &module,
                 &verified.fn_var_types,
                 &verified.pyvir_sha256,
-            );
+                &ptx_entry::CudaTuning::from_env()?,
+            )?;
             let ptx_path = out_dir.join(format!("{module_name}.ptx"));
             cas::write_file_atomic(&ptx_path, cuda_bundle.ptx_src.as_bytes())
                 .map_err(|e| e.to_string())?;
@@ -1190,11 +1192,12 @@ pub fn compile_native_library_with_options(
                 effective_simd_loops,
                 "nytro_cpu_fn_",
             );
-            let bundle = codegen_cuda::emit_cuda_bundle(
+            let bundle = codegen_cuda::emit_cuda_bundle_tuned(
                 &module,
                 &verified.fn_var_types,
                 &verified.pyvir_sha256,
-            );
+                &ptx_entry::CudaTuning::from_env()?,
+            )?;
             let ptx_path = out_dir.join(format!("{module_name}.ptx"));
             fs::write(&ptx_path, &bundle.ptx_src).map_err(|e| e.to_string())?;
             (

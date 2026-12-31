@@ -836,11 +836,11 @@ pub fn emit_c_fp8_tensorcore_dispatch(
          \x20               if (_kfn == {fn_cache}_sm89) {{\n\
          \x20                   unsigned int _gx = (unsigned int)((_m64 + 127ull) / 128ull);\n\
          \x20                   unsigned int _gy = (unsigned int)((_n64 + 127ull) / 128ull);\n\
-         \x20                   _lr = p_cuLaunchKernel(_kfn, _gx, _gy, 1u, 256u, 1u, 1u, 0u, pyr_cuda_active_stream(), _args, NULL);\n\
+         \x20                   _lr = pyr_cuda_launch(_kfn, _gx, _gy, 1u, 256u, 1u, 1u, 0u, pyr_cuda_active_stream(), _args, NULL);\n\
          \x20               }} else {{\n\
          \x20                   unsigned int _gx = (unsigned int)((_n64 + 15ull) / 16ull);\n\
          \x20                   unsigned int _gy = (unsigned int)((_m64 + 15ull) / 16ull);\n\
-         \x20                   _lr = p_cuLaunchKernel(_kfn, _gx, _gy, 1u, 16u, 16u, 1u, 0u, pyr_cuda_active_stream(), _args, NULL);\n\
+         \x20                   _lr = pyr_cuda_launch(_kfn, _gx, _gy, 1u, 16u, 16u, 1u, 0u, pyr_cuda_active_stream(), _args, NULL);\n\
          \x20               }}\n\
          \x20           }}\n\
          \x20           PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\

@@ -3300,7 +3300,7 @@ pub fn emit_c_dispatch_general_kernel(
     };
     let _ = writeln!(
         out,
-        "                PyrCUresult _lr = ({ok_expr}) ? p_cuLaunchKernel({fn_cache}, _gx, 1, 1, _bx, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
+        "                PyrCUresult _lr = ({ok_expr}) ? pyr_cuda_launch({fn_cache}, _gx, 1, 1, _bx, 1, 1, 0, pyr_cuda_active_stream(), _cu_args, NULL) : 1;\n\
          \x20               PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);"
     );
 

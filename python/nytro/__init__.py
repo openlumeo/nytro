@@ -1233,6 +1233,35 @@ def _find_prebuilt_artifacts(
     return None
 
 
+def _cuda_tuning_env(
+    backend: str,
+    *,
+    maxnreg: Optional[int],
+    max_occupancy: Optional[int],
+    maxntid: Optional[Sequence[int]],
+    pdl: Optional[bool],
+) -> Tuple[Dict[str, str], str]:
+    """Resolve CUDA launch hints to `(compiler environment, cache-key suffix)`.
+
+    Decorator arguments win over the `NYTRO_CUDA_*` environment. The suffix is empty without hints, so
+    existing cache keys and prebuilt wheels stay valid. Values are validated by the compiler.
+    """
+    args = {
+        "NYTRO_CUDA_MAXNREG": None if maxnreg is None else str(int(maxnreg)),
+        "NYTRO_CUDA_MINNCTAPERSM": None if max_occupancy is None else str(int(max_occupancy)),
+        "NYTRO_CUDA_MAXNTID": None if maxntid is None else ",".join(str(int(d)) for d in maxntid),
+        "NYTRO_CUDA_PDL_DEFAULT": None if pdl is None else str(int(bool(pdl))),
+    }
+    if backend != "cuda":
+        used = [k for k, v in args.items() if v is not None]
+        if used:
+            raise ValueError(f"CUDA launch hints require backend='cuda', got backend={backend!r}")
+        return {}, ""
+    env = {k: os.environ.get(k, "").strip() if v is None else v for k, v in args.items()}
+    tag = "".join(f"_{k[11:].lower()}={v}" for k, v in env.items() if v and (k, v) != ("NYTRO_CUDA_PDL_DEFAULT", "0"))
+    return env, tag
+
+
 def verified(
     fn: Any = None,
     *,
@@ -1246,6 +1275,10 @@ def verified(
     strict_fp: bool = False,
     allow_strided: bool = False,
     strided: bool = False,
+    maxnreg: Optional[int] = None,
+    max_occupancy: Optional[int] = None,
+    maxntid: Optional[Sequence[int]] = None,
+    pdl: Optional[bool] = None,
 ) -> Any:
     """Compile, formally verify, proof-check, and load a Python function as a native `.abi3.so` kernel.
 
@@ -1253,7 +1286,11 @@ def verified(
       before handing the code to `nytro-check` + Z3 (zero TCB weakening).
     - `autograd=True`: Symbolically differentiates the forward kernel into a formally proved
       `<fn>_backward` kernel audited by `nytro-check` + Z3 (retrievable via `nytro.backward(fn)`).
+    - `maxnreg` / `max_occupancy` / `maxntid` (CUDA only): emit the `.maxnreg` / `.minnctapersm` /
+      `.maxntid` PTX entry directives. `pdl=True` makes Programmatic Dependent Launch the default on
+      `sm_90+`; `NYTRO_CUDA_PDL=0|1` overrides it at run time. These never change the verified `PyVIR`.
     """
+    tuning = {"maxnreg": maxnreg, "max_occupancy": max_occupancy, "maxntid": maxntid, "pdl": pdl}
 
     def decorator(target_fn: Any) -> Any:
         single_src = _normalize_fn_source(target_fn)
@@ -1287,6 +1324,8 @@ def verified(
 
         fn_name = target_fn.__name__
         key_backend = f"{be_norm}_strictfp" if strict_fp else be_norm
+        cuda_env, cuda_tag = _cuda_tuning_env(be_norm, **tuning)
+        key_backend += cuda_tag
         src_hash = compute_jit_cache_key(bundle_src, key_backend)
         mod_key = f"pyr_{fn_name}_{src_hash}"
 
@@ -1409,7 +1448,7 @@ def verified(
                         "arguments": req_args,
                     },
                 }
-                mcp_env = dict(os.environ)
+                mcp_env = dict(os.environ, **cuda_env)
                 mcp_env["NYTRO_MCP_ALLOW_CUSTOM_TOOLCHAIN"] = "1"
                 mcp_env["NYTRO_PYTHON"] = sys.executable
                 if strict_fp:
@@ -1455,7 +1494,7 @@ def verified(
                 py_inc = _python_include_dir()
                 if py_inc:
                     cmd.extend(["--python-include", py_inc])
-                cli_env = dict(os.environ)
+                cli_env = dict(os.environ, **cuda_env)
                 cli_env["NYTRO_PYTHON"] = sys.executable
                 res = subprocess.run(cmd, capture_output=True, text=True, env=cli_env)
                 if res.returncode != 0:
@@ -1992,6 +2031,10 @@ def verified_module(
     allow_strided: bool = False,
     strided: bool = False,
     module_name: Optional[str] = None,
+    maxnreg: Optional[int] = None,
+    max_occupancy: Optional[int] = None,
+    maxntid: Optional[Sequence[int]] = None,
+    pdl: Optional[bool] = None,
 ) -> Any:
     """Compile, verify, and link a batch of kernels in a single `.c` translation unit & `.abi3.so` (issue #51 P1).
 
@@ -2009,6 +2052,7 @@ def verified_module(
     """
     from types import SimpleNamespace
 
+    tuning = {"maxnreg": maxnreg, "max_occupancy": max_occupancy, "maxntid": maxntid, "pdl": pdl}
     use_strided = bool(allow_strided or strided)
 
     def _compile_batch(fns: List[Any], host_cls: Optional[type] = None) -> Any:
@@ -2065,6 +2109,8 @@ def verified_module(
         base_name = module_name or (host_cls.__name__ if host_cls is not None else fn_names[0])
         base_clean = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in base_name)
         key_backend = f"{be_norm}_strictfp" if strict_fp else be_norm
+        cuda_env, cuda_tag = _cuda_tuning_env(be_norm, **tuning)
+        key_backend += cuda_tag
         src_hash = compute_jit_cache_key(bundle_src, key_backend)
         mod_key = f"pyrmod_{base_clean}_{src_hash}"
 
@@ -2165,7 +2211,7 @@ def verified_module(
             if strict_fp:
                 cmd.append("--strict-fp")
 
-            cli_env = dict(os.environ)
+            cli_env = dict(os.environ, **cuda_env)
             cli_env["NYTRO_PYTHON"] = sys.executable
             res = subprocess.run(cmd, capture_output=True, text=True, env=cli_env, check=False)
             if res.returncode != 0:

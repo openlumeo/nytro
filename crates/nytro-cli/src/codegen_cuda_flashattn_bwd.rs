@@ -1700,20 +1700,20 @@ pub fn emit_c_dispatch_tensorcore_flashattn_bwd(
          \x20               if (_dq_i && _dk_i && _dv_i && _do_i && _ddo_i && _dlse && _ddq && _ddk && _ddv && _ddelta) {{\n\
          \x20                   PyrCUstream _st = pyr_cuda_active_stream();\n\
          \x20                   void *_prep_args[] = {{ &_do_i, &_ddo_i, &_ddelta, &_b_sq, &_b_d }};\n\
-         \x20                   _lr = p_cuLaunchKernel({fn_prep}, (unsigned int)_b_sq, (unsigned int)_b_hq, 1, 32, 1, 1, 0, _st, _prep_args, NULL);\n\
+         \x20                   _lr = pyr_cuda_launch({fn_prep}, (unsigned int)_b_sq, (unsigned int)_b_hq, 1, 32, 1, 1, 0, _st, _prep_args, NULL);\n\
          \x20                   int _aligned = (((_dq_i | _dk_i | _dv_i | _ddo_i) & 15ULL) == 0ULL) && (((_ddq | _ddk | _ddv) & {out_align_mask}) == 0ULL);\n\
          \x20                   if (_lr == 0 && _aligned && (_b_d == 64ULL || _b_d == 128ULL)) {{\n\
          \x20                       void *_dq_args[] = {{ &_dq_i, &_dk_i, &_dv_i, &_ddo_i, &_dlse, &_ddelta, &_ddq, &_b_sq, &_b_sk, &_b_scale }};\n\
          \x20                       void *_dkv_args[] = {{ &_dq_i, &_dk_i, &_dv_i, &_ddo_i, &_dlse, &_ddelta, &_ddk, &_ddv, &_b_sq, &_b_sk, &_b_scale }};\n\
          \x20                       unsigned int _gq = (unsigned int)((_b_sq + 63ULL) >> 6);\n\
          \x20                       unsigned int _gk = (unsigned int)((_b_sk + 63ULL) >> 6);\n\
-         \x20                       _lr = p_cuLaunchKernel((_b_d == 64ULL) ? {fn_dq64} : {fn_dq128}, _gq, (unsigned int)_b_hq, 1, 128, 1, 1, 0, _st, _dq_args, NULL);\n\
-         \x20                       if (_lr == 0) _lr = p_cuLaunchKernel((_b_d == 64ULL) ? {fn_dkv64} : {fn_dkv128}, _gk, (unsigned int)_b_hq, 1, 128, 1, 1, 0, _st, _dkv_args, NULL);\n\
+         \x20                       _lr = pyr_cuda_launch((_b_d == 64ULL) ? {fn_dq64} : {fn_dq128}, _gq, (unsigned int)_b_hq, 1, 128, 1, 1, 0, _st, _dq_args, NULL);\n\
+         \x20                       if (_lr == 0) _lr = pyr_cuda_launch((_b_d == 64ULL) ? {fn_dkv64} : {fn_dkv128}, _gk, (unsigned int)_b_hq, 1, 128, 1, 1, 0, _st, _dkv_args, NULL);\n\
          \x20                   }} else if (_lr == 0) {{\n\
          \x20                       void *_dq_args[] = {{ &_dq_i, &_dk_i, &_dv_i, &_ddo_i, &_dlse, &_ddelta, &_ddq, &_b_sq, &_b_sk, &_b_d, &_b_scale }};\n\
          \x20                       void *_dkv_args[] = {{ &_dq_i, &_dk_i, &_dv_i, &_ddo_i, &_dlse, &_ddelta, &_ddk, &_ddv, &_b_sq, &_b_sk, &_b_d, &_b_scale }};\n\
-         \x20                       _lr = p_cuLaunchKernel({fn_dqfb}, (unsigned int)_b_sq, (unsigned int)_b_hq, 1, 32, 1, 1, 0, _st, _dq_args, NULL);\n\
-         \x20                       if (_lr == 0) _lr = p_cuLaunchKernel({fn_dkvfb}, (unsigned int)_b_sk, (unsigned int)_b_hq, 1, 32, 1, 1, 0, _st, _dkv_args, NULL);\n\
+         \x20                       _lr = pyr_cuda_launch({fn_dqfb}, (unsigned int)_b_sq, (unsigned int)_b_hq, 1, 32, 1, 1, 0, _st, _dq_args, NULL);\n\
+         \x20                       if (_lr == 0) _lr = pyr_cuda_launch({fn_dkvfb}, (unsigned int)_b_sk, (unsigned int)_b_hq, 1, 32, 1, 1, 0, _st, _dkv_args, NULL);\n\
          \x20                   }}\n\
          \x20               }}\n\
          \x20               PyrCUresult _sr = pyr_cuda_maybe_sync(_lr);\n\
