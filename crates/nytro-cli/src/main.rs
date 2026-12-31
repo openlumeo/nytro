@@ -5,6 +5,7 @@
 //!   nytro build       <file.py> --out-dir <dir> [--runtime-lib <path>] [--python-include <dir>]
 //!   nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]
 //!   nytro bundle      <build_dir>/<module_name>
+//!   nytro ptx-audit   <file.ptx>
 
 use std::env;
 use std::fs;
@@ -19,6 +20,26 @@ use nytro_cli::{
     detect_python_include, detect_runtime_lib, frontend, vm,
 };
 
+/// Runs the checker's zero-`.local` audit on external PTX. There is deliberately no opt-out flag.
+fn run_ptx_audit(path: &str) {
+    let audit = fs::read_to_string(path)
+        .map_err(|e| format!("cannot read `{path}`: {e}"))
+        .and_then(|ptx| nytro_checker::ptx_audit::require_zero_local_stack(&ptx, &[]));
+    match audit {
+        Ok(a) if !a.entries.is_empty() => {
+            println!("[nytro] ptx-audit OK entries={} zero_local_stack_proved=true", a.entries.len());
+        }
+        Ok(_) => {
+            eprintln!("[nytro] ptx-audit FAILED: no `.entry` found");
+            process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("[nytro] ptx-audit FAILED: {e}");
+            process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if !args.is_empty() && args[0] == "lsp" {
@@ -26,7 +47,7 @@ fn main() {
     }
     if args.len() < 2 || args[0] == "-h" || args[0] == "--help" {
         eprintln!(
-            "Usage:\n  nytro verify <file.py> [--out-dir <dir>]\n  nytro build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda|rocm] [--strict-fp] [--emit-c-lib] [--emit-rust-crate] [--hard-realtime] [--emit-header-only] [--runtime-lib <path>] [--python-include <dir>]\n  nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  nytro bundle <build_dir>/<module>\n  nytro lsp"
+            "Usage:\n  nytro verify <file.py> [--out-dir <dir>]\n  nytro build <file.py> --out-dir <dir> [--backend c|rust|metal|cuda|rocm] [--strict-fp] [--emit-c-lib] [--emit-rust-crate] [--hard-realtime] [--emit-header-only] [--runtime-lib <path>] [--python-include <dir>]\n  nytro fuzz-oracle <file.py> --fn <name> [--cases <N>]\n  nytro bundle <build_dir>/<module>\n  nytro ptx-audit <file.ptx>\n  nytro lsp"
         );
         process::exit(1);
     }
@@ -40,6 +61,10 @@ fn main() {
         run_bundle(&args[1]);
         return;
     }
+    if cmd == "ptx-audit" {
+        run_ptx_audit(&args[1]);
+        return;
+    }
     if cmd == "gpu-build" {
         run_gpu_build(&args[1..]);
         return;
@@ -49,7 +74,7 @@ fn main() {
         "verify" => true,
         "build" => false,
         other => {
-            eprintln!("Unknown subcommand `{other}` (expected verify|build|fuzz-oracle|bundle)");
+            eprintln!("Unknown subcommand `{other}` (expected verify|build|fuzz-oracle|bundle|ptx-audit)");
             process::exit(2);
         }
     };

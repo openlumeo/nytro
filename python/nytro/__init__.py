@@ -2276,3 +2276,9 @@ def verified_module(
 
 
 from nytro.dispatch import AdaptiveDispatcher, FallbackSignal  # noqa: E402,F401
+
+
+def __getattr__(name: str) -> Any:
+    if name == "plugins":
+        return importlib.import_module(f"nytro.{name}")
+    raise AttributeError(f"module 'nytro' has no attribute {name!r}")
