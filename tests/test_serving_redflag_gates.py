@@ -192,7 +192,11 @@ def test_torch_custom_op_opcheck_and_batch_invariance() -> None:
     if not hasattr(torch.library, "custom_op") or not hasattr(torch.library, "opcheck"):
         pytest.skip("torch.library.custom_op/opcheck requires PyTorch >= 2.4")
 
-    @torch.library.custom_op("nytro_gate::row_softmax_f32", mutates_args=())
+    # Explicit schema: under `from __future__ import annotations` the hints below are strings, and
+    # PyTorch cannot resolve "torch.Tensor" when torch is imported inside the function (#67).
+    @torch.library.custom_op(
+        "nytro_gate::row_softmax_f32", mutates_args=(), schema="(Tensor x) -> Tensor"
+    )
     def _nytro_row_softmax(x: torch.Tensor) -> torch.Tensor:
         arr = np.ascontiguousarray(x.detach().cpu().numpy(), dtype=np.float32)
         out = np.empty_like(arr)

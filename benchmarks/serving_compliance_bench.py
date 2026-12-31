@@ -101,7 +101,10 @@ def _get_nytro_bench_softmax_op(torch: Any) -> Any:
         return _NYTRO_BENCH_SOFTMAX_OP
     softmax_k = ml.get_row_softmax_2d_f32()
 
-    @torch.library.custom_op("nytro_bench::row_softmax_f32", mutates_args=())
+    # Explicit schema: PyTorch cannot infer one from the `Any` hints below.
+    @torch.library.custom_op(
+        "nytro_bench::row_softmax_f32", mutates_args=(), schema="(Tensor t) -> Tensor"
+    )
     def _nytro_row_softmax(t: Any) -> Any:
         arr = np.ascontiguousarray(t.detach().cpu().numpy(), dtype=np.float32)
         out = np.empty_like(arr)
