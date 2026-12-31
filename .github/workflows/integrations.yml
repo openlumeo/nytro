@@ -28,15 +28,23 @@ jobs:
           python-version: "3.11"
       - name: Build nytro CLI & TCB checker
         run: cargo build --release --locked --workspace
-      - name: Install NumPy & CPU PyTorch 2.x
+      - name: Install NumPy, pytest & CPU PyTorch 2.x
         run: |
-          python -m pip install --upgrade pip numpy
+          python -m pip install --upgrade pip numpy pytest
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
       - name: Run live PyTorch verified op & autograd suites (fail if torch missing)
         run: |
           python benchmarks/test_v17_pytorch_live.py --require-torch
           python benchmarks/test_v18_torch_nn.py --require-torch
           python benchmarks/test_v26_hf_serve_cuda2d.py --require-torch
+      # The two suites below skip their torch checks when torch is missing. Keep them after the
+      # `--require-torch` step, which fails the job in that case.
+      - name: Run serving red-flag gates (torch.library.opcheck)
+        env:
+          PYTHONPATH: python
+        run: pytest -v tests/test_serving_redflag_gates.py
+      - name: Run MXFP custom-op opcheck, torch.compile(fullgraph=True) & P1 gates
+        run: python benchmarks/test_v103_p1_mxfp_plugins_roofline_tp.py
 
   arrow-polars-duckdb:
     name: Apache Arrow, Polars & DuckDB Verified UDFs (ubuntu-latest)
