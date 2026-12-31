@@ -1120,6 +1120,90 @@ def get_tp_fixed_order_sum_rmsnorm_f32(backend: str = "c") -> Any:
     return tp_fixed_order_sum_rmsnorm_f32
 
 
+@lru_cache(maxsize=8)
+def get_tp_fixed_order_sum_flat_f32(backend: str = "c") -> Any:
+    """Coalesced 1D fixed-rank-order sum over flat `[tp * n_elems]` -> `[n_elems]` (1 thread/elem)."""
+    be = _normalize_backend(backend)
+
+    @verified(backend=be, strict_fp=True)
+    def tp_fixed_order_sum_flat_f32(
+        partials: Slice[f32],
+        tp: i64,
+        n_elems: i64,
+        out: MutSlice[f32],
+    ) -> i64:
+        requires(tp >= 1)
+        requires(n_elems >= 1)
+        requires(len(out) == n_elems)
+        requires(len(partials) == tp * n_elems)
+        requires(finite(partials))
+        ensures(result >= 1)
+        n_total: i64 = len(partials)
+        for idx in prange(0, n_elems):
+            s: f32 = f32(0.0)
+            if idx < n_total:
+                s = partials[idx]
+            for r in range(1, tp):
+                pos: i64 = r * n_elems + idx
+                if pos >= 0 and pos < n_total:
+                    s += partials[pos]
+            out[idx] = s
+        return n_elems
+
+    return tp_fixed_order_sum_flat_f32
+
+
+@lru_cache(maxsize=8)
+def get_rmsnorm_coop_row_f32(backend: str = "c") -> Any:
+    """Cooperative CTA-per-row (`grid=rows, block=256`) RMSNorm with `f64` sum-of-squares and status."""
+    be = _normalize_backend(backend)
+
+    @verified(backend=be, strict_fp=True)
+    def rmsnorm_coop_row_f32(
+        x: MutSlice2D[f32],
+        weight: Slice[f32],
+        eps: f32,
+        status: MutSlice[i32],
+    ) -> i64:
+        requires(rows(x) >= 1)
+        requires(cols(x) >= 1)
+        requires(len(weight) == cols(x))
+        requires(len(status) == rows(x))
+        requires(eps > 0.0)
+        requires(finite(weight))
+        ensures(batch_invariant(x))
+        ensures(result >= 1)
+        n_rows: i64 = rows(x)
+        hidden: i64 = cols(x)
+        fmax: f32 = f32(3.4028234663852886e38)
+        fmin: f32 = f32(-3.4028234663852886e38)
+        for i in prange(0, n_rows):
+            ss: f64 = 0.0
+            for j in range(0, hidden):
+                v: f32 = x[i, j]
+                ss += f64(v) * f64(v)
+            inv: f32 = f32(0.0)
+            bad: i64 = 1
+            if isfinite(ss):
+                inv = f32(1.0 / sqrt(ss / f64(hidden) + f64(eps)))
+                bad = 0
+            max_abs: f64 = 0.0
+            for j in range(0, hidden):
+                a: f64 = abs(f64(x[i, j]) * f64(inv) * f64(weight[j]))
+                if a > max_abs:
+                    max_abs = a
+            if max_abs > 3.4028234663852886e38 or not isfinite(max_abs):
+                inv = f32(0.0)
+                bad = 1
+            for j in range(0, hidden):
+                vx: f32 = min(max(x[i, j], fmin), fmax)
+                x[i, j] = vx * inv * weight[j]
+            status[i] = i32(bad)
+        return n_rows
+
+    return rmsnorm_coop_row_f32
+
+
 def tp_fixed_order_sum_rmsnorm_f32(
     partials: Any,
     weight: Any,
@@ -1180,9 +1264,18 @@ def tp_fixed_order_sum_rmsnorm_f32(
         contiguous = dst.flags.c_contiguous
     if tuple(dst.shape) != shape[1:] or not contiguous:
         raise ValueError(f"out must be contiguous with shape {shape[1:]}, got {tuple(dst.shape)}")
-    fn = get_tp_fixed_order_sum_rmsnorm_f32(_normalize_backend(backend, is_cuda=bool(getattr(pa, "is_cuda", False))))
-    _sync_if_cuda(fn, pa)
-    fn(pa, wa, ep, dst.reshape(n_rows, hidden), st)
+    be = _normalize_backend(backend, is_cuda=bool(getattr(pa, "is_cuda", False)))
+    if be == "cuda":
+        sum_fn = get_tp_fixed_order_sum_flat_f32(be)
+        rms_fn = get_rmsnorm_coop_row_f32(be)
+        _sync_if_cuda(sum_fn, pa)
+        sum_fn(pa.reshape(-1), tp, n_rows * hidden, dst.reshape(-1))
+        _sync_if_cuda(rms_fn, pa)
+        rms_fn(dst.reshape(n_rows, hidden), wa, ep, st)
+    else:
+        fn = get_tp_fixed_order_sum_rmsnorm_f32(be)
+        _sync_if_cuda(fn, pa)
+        fn(pa, wa, ep, dst.reshape(n_rows, hidden), st)
     if out_status is None and bool(st.any()):
         raise ValueError("tp_fixed_order_sum_rmsnorm_f32: a rank sum or scaled output left the f32 range")
     return dst

@@ -36,6 +36,7 @@ except ImportError:
     np = None  # type: ignore[assignment]
 
 from nytro import (
+    MutSlice,
     MutSlice2D,
     Slice,
     Slice2D,
@@ -297,6 +298,161 @@ def get_dequant_mxfp4_clamp_f32(backend: str = "c") -> Any:
         return n_rows
 
     return stdlib_dequant_mxfp4_clamp_f32
+
+
+@lru_cache(maxsize=8)
+def get_dequant_mxfp8_flat_f32(backend: str = "c") -> Any:
+    """Coalesced 1D MXFP8 decode for `cols % 32 == 0` (1 CUDA thread/element, zero division)."""
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def stdlib_dequant_mxfp8_flat_f32(
+        codes: Slice[u8],
+        scales: Slice[u8],
+        code_lut: Slice[f32],
+        scale_lut: Slice[f32],
+        out: MutSlice[f32],
+    ) -> i64:
+        requires(len(codes) >= 32)
+        requires(len(out) == len(codes))
+        requires(len(scales) * 32 == len(codes))
+        requires(len(code_lut) == 256)
+        requires(len(scale_lut) == 256)
+        ensures(result >= 32)
+        n: i64 = len(codes)
+        n_scales: i64 = len(scales)
+        for idx in prange(0, n):
+            sb: i64 = idx // 32
+            if sb >= 0 and sb < n_scales:
+                sc: f32 = scale_lut[i64(scales[sb])]
+                out[idx] = code_lut[i64(codes[idx])] * sc
+        return n
+
+    return stdlib_dequant_mxfp8_flat_f32
+
+
+@lru_cache(maxsize=8)
+def get_dequant_mxfp8_clamp_flat_f32(backend: str = "c") -> Any:
+    """Coalesced 1D MXFP8 clamped decode (`ensures(finite(out))`) for `cols % 32 == 0`."""
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def stdlib_dequant_mxfp8_clamp_flat_f32(
+        codes: Slice[u8],
+        scales: Slice[u8],
+        code_lut: Slice[f32],
+        scale_lut: Slice[f32],
+        out: MutSlice[f32],
+    ) -> i64:
+        requires(len(codes) >= 32)
+        requires(len(out) == len(codes))
+        requires(len(scales) * 32 == len(codes))
+        requires(len(code_lut) == 256)
+        requires(len(scale_lut) == 256)
+        requires(finite(code_lut))
+        requires(finite(scale_lut))
+        ensures(finite(out))
+        ensures(result >= 32)
+        n: i64 = len(codes)
+        n_scales: i64 = len(scales)
+        fmax: f32 = f32(3.4028234663852886e38)
+        fmin: f32 = f32(-3.4028234663852886e38)
+        for idx in prange(0, n):
+            sb: i64 = idx // 32
+            v: f32 = f32(0.0)
+            if sb >= 0 and sb < n_scales:
+                v = code_lut[i64(codes[idx])] * scale_lut[i64(scales[sb])]
+            if v > fmax:
+                v = fmax
+            if v < fmin:
+                v = fmin
+            out[idx] = v
+        return n
+
+    return stdlib_dequant_mxfp8_clamp_flat_f32
+
+
+@lru_cache(maxsize=8)
+def get_dequant_mxfp4_flat_f32(backend: str = "c") -> Any:
+    """Coalesced 1D MXFP4 decode for `cols % 32 == 0` (1 CUDA thread/output element)."""
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def stdlib_dequant_mxfp4_flat_f32(
+        codes: Slice[u8],
+        scales: Slice[u8],
+        code_lut: Slice[f32],
+        scale_lut: Slice[f32],
+        out: MutSlice[f32],
+    ) -> i64:
+        requires(len(codes) >= 16)
+        requires(len(out) >= 32)
+        requires(len(out) == len(codes) * 2)
+        requires(len(scales) * 32 == len(out))
+        requires(len(code_lut) == 16)
+        requires(len(scale_lut) == 256)
+        ensures(result >= 32)
+        n: i64 = len(out)
+        n_codes: i64 = len(codes)
+        n_scales: i64 = len(scales)
+        for idx in prange(0, n):
+            sb: i64 = idx // 32
+            cb: i64 = idx // 2
+            if sb >= 0 and sb < n_scales and cb >= 0 and cb < n_codes:
+                sc: f32 = scale_lut[i64(scales[sb])]
+                b: i64 = i64(codes[cb])
+                nib: i64 = (b >> ((idx & 1) * 4)) & 15
+                out[idx] = code_lut[nib] * sc
+        return n
+
+    return stdlib_dequant_mxfp4_flat_f32
+
+
+@lru_cache(maxsize=8)
+def get_dequant_mxfp4_clamp_flat_f32(backend: str = "c") -> Any:
+    """Coalesced 1D MXFP4 clamped decode (`ensures(finite(out))`) for `cols % 32 == 0`."""
+    be = _normalize_backend(backend)
+
+    @verified(backend=be)
+    def stdlib_dequant_mxfp4_clamp_flat_f32(
+        codes: Slice[u8],
+        scales: Slice[u8],
+        code_lut: Slice[f32],
+        scale_lut: Slice[f32],
+        out: MutSlice[f32],
+    ) -> i64:
+        requires(len(codes) >= 16)
+        requires(len(out) >= 32)
+        requires(len(out) == len(codes) * 2)
+        requires(len(scales) * 32 == len(out))
+        requires(len(code_lut) == 16)
+        requires(len(scale_lut) == 256)
+        requires(finite(code_lut))
+        requires(finite(scale_lut))
+        ensures(finite(out))
+        ensures(result >= 32)
+        n: i64 = len(out)
+        n_codes: i64 = len(codes)
+        n_scales: i64 = len(scales)
+        fmax: f32 = f32(3.4028234663852886e38)
+        fmin: f32 = f32(-3.4028234663852886e38)
+        for idx in prange(0, n):
+            sb: i64 = idx // 32
+            cb: i64 = idx // 2
+            v: f32 = f32(0.0)
+            if sb >= 0 and sb < n_scales and cb >= 0 and cb < n_codes:
+                sc: f32 = scale_lut[i64(scales[sb])]
+                b: i64 = i64(codes[cb])
+                nib: i64 = (b >> ((idx & 1) * 4)) & 15
+                v = code_lut[nib] * sc
+            if v > fmax:
+                v = fmax
+            if v < fmin:
+                v = fmin
+            out[idx] = v
+        return n
+
+    return stdlib_dequant_mxfp4_clamp_flat_f32
 
 
 @lru_cache(maxsize=8)
@@ -662,16 +818,28 @@ def _dequant(fmt: str, codes: Any, scales: Any, out: Any, on_nonfinite: str, bac
     sa, flex = _scales(scales, n_rows, n_cols, ca)
     dst = _out(out, shape[:-1] + (n_cols,), "float32", ca, "out")
     clamp = on_nonfinite == "clamp"
-    getter = {
-        ("mxfp8", False): get_dequant_mxfp8_f32,
-        ("mxfp8", True): get_dequant_mxfp8_clamp_f32,
-        ("mxfp4", False): get_dequant_mxfp4_f32,
-        ("mxfp4", True): get_dequant_mxfp4_clamp_f32,
-    }[(fmt, clamp)]
+    be = _backend_for(backend, ca)
     code_lut, scale_lut = _luts_for(ca, fmt, clamp, flex)
-    fn = getter(_backend_for(backend, ca))
-    _sync_if_cuda(fn, ca)
-    fn(ca, sa, code_lut, scale_lut, _row_view(dst))
+    if be == "cuda" and n_cols % BLOCK_SIZE == 0:
+        flat_getter = {
+            ("mxfp8", False): get_dequant_mxfp8_flat_f32,
+            ("mxfp8", True): get_dequant_mxfp8_clamp_flat_f32,
+            ("mxfp4", False): get_dequant_mxfp4_flat_f32,
+            ("mxfp4", True): get_dequant_mxfp4_clamp_flat_f32,
+        }[(fmt, clamp)]
+        fn = flat_getter(be)
+        _sync_if_cuda(fn, ca)
+        fn(ca.reshape(-1), sa.reshape(-1), code_lut, scale_lut, dst.reshape(-1))
+    else:
+        getter = {
+            ("mxfp8", False): get_dequant_mxfp8_f32,
+            ("mxfp8", True): get_dequant_mxfp8_clamp_f32,
+            ("mxfp4", False): get_dequant_mxfp4_f32,
+            ("mxfp4", True): get_dequant_mxfp4_clamp_f32,
+        }[(fmt, clamp)]
+        fn = getter(be)
+        _sync_if_cuda(fn, ca)
+        fn(ca, sa, code_lut, scale_lut, _row_view(dst))
     if on_nonfinite == "raise":
         _raise_if_nonfinite(dst, name)
     return dst
