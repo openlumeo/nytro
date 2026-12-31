@@ -5,7 +5,7 @@
 </h1>
 
 <p align="center">
-  <strong>Nytro (<code>v4.4.0</code>) compiles Python to native C11, Apple Metal, and zero-SDK NVIDIA PTX GPU speed, mathematically proven safe before it runs.</strong><br>
+  <strong>Nytro (<code>v4.5.0</code>) compiles Python to native C11, Apple Metal, and zero-SDK NVIDIA PTX GPU speed, mathematically proven safe before it runs.</strong><br>
   Dual-licensed Apache-2.0 OR MIT · Zero external Rust crates · Zero CUDA SDK · Zero runtime Python dependencies · Prebuilt AOT CPU + PTX stdlib wheels
 </p>
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## `v4.5.0` (2026-12-31)
+- **Verified Graph & Text Kernel Pack (PR #61, `nytro.stdlib.graph`, `nytro.stdlib.text`, `tests/test_stdlib_graph_and_text_graphify.py`):**
+  - Added new `nytro.stdlib.graph` vertical with formally verified, NumPy-optional C11/SIMD kernels (`array.array` / `memoryview` or `np.ndarray`):
+    - `louvain_one_level_csr_f64` & `louvain_modularity_csr_f64` (`@verified(strict_fp=True)`): Bit-exact NetworkX >= 3.7 Louvain community detection on CSR arrays (**6.59x** on ERPNext-scale `V=22.6k, E=48k`, exact community parity across 469/469 Graphify parity tests).
+    - `brandes_betweenness_csr_f64` (`@verified(strict_fp=True)`): Zero-allocation FIFO singly-linked predecessor Brandes betweenness on CSR (**26.4x-28.4x** on real `httpx`/`karpathy-repos` graphs, **7.86x** on `rsl-siege-manager`, **2.42x** on ERPNext-scale `V=22.6k, k=100`, **0 bit diffs** vs NetworkX 3.7, zero NumPy required).
+    - `minhash_batch_shingles_u32` (`prange` + `MutSlice2D[u64]`, statically data-race-free): Single-pass RFC 3174 SHA-1 `<I` + wrapping uint64 Mersenne-prime folding (**32.43x** on 20k labels x 128 perm, **0 bit mismatches** vs `datasketch`/NumPy, zero NumPy required).
+  - Extended `nytro.stdlib.text` with zero-allocation UTF-8 word counting (`count_words_utf8_u8`: **2.88x-3.04x** on 20 MB UTF-8, **141.7 MB -> 19.5 MB** file-buffer-only heap, **0** failures across 5,017 adversarial UTF-8/surrogate/control-char cases) and RapidFuzz-exact `jaro_similarity`, `jaro_winkler_similarity`, parallel `jaro_winkler_batch` (**1.84x-2.76x** vs RapidFuzz C++), and `damerau_levenshtein_le1` (`max_err <= 1.11e-16`, `0` diffs across 20k ASCII+Unicode pairs).
+
 ## `v4.4.0` (2026-12-31)
 - **Verified Ultralytics Vision, NMS, ProbIoU OBB & Tracker Suite (PR #49, `nytro.stdlib.vision`, `nytro.stdlib.stats`, `benchmarks/test_v100_ultralytics_vision_nms_tracker.py`):**
   - Added 7 formally verified C11 kernels (`yolo_letterbox_bgr2rgb_chw_norm_f32` with precomputed horizontal bilinear LUT, in-place single-pass `random_hsv_bgr_u8`, 4-pass LSD radix + branchless greedy `nms_xyxy_f32`, $O(N)$-memory Bhattacharyya early-reject `rotated_nms_probiou_f32`, Crouse 2016 dense + sparse `+inf` `linear_sum_assignment_f64`, and BLAS-free inline 4×4 Cholesky `kalman_xyah_{predict,update}_f64`).

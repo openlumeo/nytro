@@ -3,7 +3,7 @@
 | Metadata | Details |
 |---|---|
 | **Product Name** | `nytro` — Formally Verified Everyday Python Compiler, TCB & Runtime |
-| **Current Version** | `v4.4.0` (Dual-Licensed `Apache-2.0 OR MIT` + Prebuilt AOT CPU & Zero-SDK CUDA PTX 8.0 Wheels + Verified Ultralytics Vision/NMS/ProbIoU/Hungarian/Kalman Pack + Zero-Alloc `PyList`/`PyTuple` `abi3` Unboxing + `@verified_module` Single-TU Batch Compile + Bilinear/`v*v`/Shift Verifier Rules + `AdaptiveDispatcher` & Incremental SSE Scanner) |
+| **Current Version** | `v4.5.0` (Dual-Licensed `Apache-2.0 OR MIT` + Prebuilt AOT CPU & Zero-SDK CUDA PTX 8.0 Wheels + Verified Ultralytics Vision/NMS/ProbIoU/Hungarian/Kalman Pack + Zero-Alloc `PyList`/`PyTuple` `abi3` Unboxing + `@verified_module` Single-TU Batch Compile + Bilinear/`v*v`/Shift Verifier Rules + `AdaptiveDispatcher` & Incremental SSE Scanner) |
 | **License** | Dual-licensed `Apache-2.0 OR MIT` (`LICENSE`, `LICENSE-APACHE`, `LICENSE-MIT`) |
 | **Target Platforms** | macOS (`arm64` Apple Silicon), Linux (`manylinux_2_28_x86_64`, `manylinux_2_28_aarch64`), Windows (`win_amd64` deferred pending live CI validation), Python `3.9`–`3.13+` (CPython Stable ABI `abi3` + Free-Threaded `3.13t` `Py_MOD_GIL_NOT_USED`) |
 | **Package Footprint** | `~2.3 MiB` PEP 427 self-contained wheel (`zero` external Rust crate deps, `zero` `rustc` required on end-user machines), `~550 KiB` PEP 625 sdist |
