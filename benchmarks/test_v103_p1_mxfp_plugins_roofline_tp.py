@@ -500,17 +500,17 @@ def gate_testing(td: Path) -> None:
         return fn
 
     with mock.patch.object(testing.time, "perf_counter_ns", lambda: now[0]):
-        r = testing.paired_bench(step("a", 3000), step("b", 1500), rounds=4, inner=2, warmup=1)
+        r = testing.paired_bench(step("a", 3000), step("b", 1500), rounds=4, inner=2, warmup=1, device="cpu")
         assert "".join(trace) == "aabb" + "bbaa" + "aabb" + "bbaa" + "aabb"
         assert (r["a_med_us"], r["b_med_us"], r["a_p95_us"], r["speedup"], r["delta_pct"]) == (3.0, 1.5, 3.0, 2.0, -50.0)
         assert len(r["a_samples_us"]) == 4 and r["device"] == "cpu" and r["timer"] == "perf_counter_ns"
         # 8000 B in 2 us = 4 GB/s; 4000 flops in 2 us = 0.002 TFLOP/s.
-        roof = testing.roofline_bench(step("r", 2000), bytes_moved=8000, flops=4000, peak_gbps=8.0, peak_tflops=0.02)
+        roof = testing.roofline_bench(step("r", 2000), bytes_moved=8000, flops=4000, peak_gbps=8.0, peak_tflops=0.02, device="cpu")
     assert (roof["med_us"], roof["gbps"], roof["tflops"], roof["bound"], roof["pct_roofline"]) == (2.0, 4.0, 0.002, "memory", 50.0)
     assert roof["stack_delta_bytes"] is None, "an unmeasured stack must not be reported as 0"
-    free = testing.roofline_bench(lambda: None, bytes_moved=8, rounds=2)
+    free = testing.roofline_bench(lambda: None, bytes_moved=8, rounds=2, device="cpu")
     assert free["pct_roofline"] is None and free["bound"] is None
-    assert testing.paired_bench(lambda: None, lambda: None, rounds=2, warmup=0, flush_l2=True)["flush_l2"] is True
+    assert testing.paired_bench(lambda: None, lambda: None, rounds=2, warmup=0, flush_l2=True, device="cpu")["flush_l2"] is True
     for kw in ({"rounds": 0}, {"inner": 0}, {"warmup": -1}, {"device": "tpu"}):
         _rejects(ValueError, testing.paired_bench, step("x", 1), step("x", 1), **kw)
     _rejects(ValueError, testing.roofline_bench, step("x", 1), bytes_moved=1, peak_gbps=0.0)
