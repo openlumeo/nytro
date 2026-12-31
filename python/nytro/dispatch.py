@@ -160,7 +160,16 @@ class AdaptiveDispatcher:
             self._record_outcome(True, "returned_none", reprobed=reprobed)
             return self._fallback_fn(*args, **kwargs)
 
-        self._record_outcome(False)
+        with self._lock:
+            self._native_calls += 1
+            wt = self._win_total + 1
+            if wt >= self._window:
+                rate = self._win_fallbacks / wt
+                self._win_total = 0
+                self._win_fallbacks = 0
+                self._bypass_remaining = self._reprobe_every if rate >= self._max_fallback_rate else 0
+            else:
+                self._win_total = wt
         return res
 
     def reset(self) -> None:

@@ -21,20 +21,55 @@ Every kernel is compiled once, cached with `.abi3.so.sha256`, and independently 
 
 from __future__ import annotations
 
-from typing import Dict
+import importlib
+from typing import Any, Dict
 
-from . import audio, byteops, codecs, data, finance, gguf, gpu_ops, graph, jsonfmt, ml, mxfp, reduce, risk, serving, stats, text, vision
+_SUBMODULES = (
+    "audio",
+    "byteops",
+    "codecs",
+    "data",
+    "finance",
+    "gguf",
+    "gpu_ops",
+    "graph",
+    "jsonfmt",
+    "ml",
+    "mxfp",
+    "reduce",
+    "risk",
+    "serving",
+    "stats",
+    "text",
+    "vision",
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SUBMODULES:
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_SUBMODULES))
 
 
 def verify_stdlib() -> Dict[str, str]:
     """Return verified `pyvir_sha256` digests for representative kernels across all 4 verticals."""
     import nytro
 
+    ml_mod = __getattr__("ml")
+    fin_mod = __getattr__("finance")
+    cod_mod = __getattr__("codecs")
+    data_mod = __getattr__("data")
     return {
-        "ml.rmsnorm": nytro.manifest(ml.get_rmsnorm())["pyvir_sha256"],
-        "finance.sharpe_ratio": nytro.manifest(finance.get_sharpe_ratio())["pyvir_sha256"],
-        "codecs.crc32": nytro.manifest(codecs.get_crc32())["pyvir_sha256"],
-        "data.nullable_sum_count": nytro.manifest(data.get_nullable_sum_count())["pyvir_sha256"],
+        "ml.rmsnorm": nytro.manifest(ml_mod.get_rmsnorm())["pyvir_sha256"],
+        "finance.sharpe_ratio": nytro.manifest(fin_mod.get_sharpe_ratio())["pyvir_sha256"],
+        "codecs.crc32": nytro.manifest(cod_mod.get_crc32())["pyvir_sha256"],
+        "data.nullable_sum_count": nytro.manifest(data_mod.get_nullable_sum_count())["pyvir_sha256"],
     }
 
 

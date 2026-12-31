@@ -8407,11 +8407,10 @@ def get_pcm16_rms_peak_u8() -> Any:
         n_bytes: i64 = cols(pcm)
         n_samp: i64 = n_bytes >> 1
         for c in prange(0, n_chunks):
-            sum_sq0: f64 = 0.0
-            sum_sq1: f64 = 0.0
+            sum_sq0: i64 = 0
+            sum_sq1: i64 = 0
             peak: i64 = 0
             b0: i64 = 0
-            inv32k: f64 = 1.0 / 32768.0
             while b0 + 4 <= n_bytes:
                 u0: i64 = i64(pcm[c, b0]) | (i64(pcm[c, b0 + 1]) << 8)
                 s0: i64 = u0 - ((u0 & 32768) << 1)
@@ -8420,8 +8419,7 @@ def get_pcm16_rms_peak_u8() -> Any:
                     av0 = -s0
                 if av0 > peak:
                     peak = av0
-                sf0: f64 = f64(s0) * inv32k
-                sum_sq0 += sf0 * sf0
+                sum_sq0 += s0 * s0
 
                 u1: i64 = i64(pcm[c, b0 + 2]) | (i64(pcm[c, b0 + 3]) << 8)
                 s1: i64 = u1 - ((u1 & 32768) << 1)
@@ -8430,8 +8428,7 @@ def get_pcm16_rms_peak_u8() -> Any:
                     av1 = -s1
                 if av1 > peak:
                     peak = av1
-                sf1: f64 = f64(s1) * inv32k
-                sum_sq1 += sf1 * sf1
+                sum_sq1 += s1 * s1
                 b0 += 4
             while b0 + 2 <= n_bytes:
                 u: i64 = i64(pcm[c, b0]) | (i64(pcm[c, b0 + 1]) << 8)
@@ -8441,10 +8438,9 @@ def get_pcm16_rms_peak_u8() -> Any:
                     av = -s
                 if av > peak:
                     peak = av
-                sf: f64 = f64(s) * inv32k
-                sum_sq0 += sf * sf
+                sum_sq0 += s * s
                 b0 += 2
-            out_sum_sq[c] = sum_sq0 + sum_sq1
+            out_sum_sq[c] = f64(sum_sq0 + sum_sq1) / 1073741824.0
             out_peak[c] = peak
         return n_chunks * (n_bytes >> 1)
 
