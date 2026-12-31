@@ -18,6 +18,23 @@
   - `nytro.patch_huggingface(model)` — 1-line No-Proof-No-Patch HuggingFace hardener.
   - `nytro.load_verified_bundle(bundle_path, *, timeout=2.0)` — Cross-platform PEP 740 verified bundle rechecker & loader.
 
+## GPU Launch Controls
+
+CUDA hints on `@verified(backend="cuda")` / `@verified_module` (they do not change the verified `PyVIR`):
+
+| Argument | Environment | PTX / effect |
+|---|---|---|
+| `maxnreg=16..255` | `NYTRO_CUDA_MAXNREG` | `.maxnreg` |
+| `max_occupancy=1..32` | `NYTRO_CUDA_MINNCTAPERSM` | `.minnctapersm` (adds `.maxntid 256, 1, 1` if unset) |
+| `maxntid=(x, y, z)`, product 256..1024 | `NYTRO_CUDA_MAXNTID` | `.maxntid` |
+| `pdl=True` | `NYTRO_CUDA_PDL=0\|1` (run time, wins) | Programmatic Dependent Launch on `sm_90+` |
+
+- `nytro.cuda_info(fn)["zero_local_stack_proved"]`: `nytro-checker` found no `.local` memory in the PTX. Kernels that declare a `LocalArray` report `False`.
+- `nytro.cuda_info(fn)["max_local_bytes_per_thread"]`: per-thread local memory after driver JIT, including register spills. A tight `maxnreg` can make this non-zero even when the PTX audit passes. `-1` means unknown.
+- `nytro.rocm_set_stream(fn, stream)`: thread-local HIP stream for live `kDLROCM` tensors (`0` = default stream, `None` = clear).
+- `NYTRO_ROCM_HSACO_DIR`: prebuilt code objects named `<hip_sha256>-<arch>.hsaco`, with `:`, `+` and `-` in the arch written as `_`, `P` and `M`. These files are trusted, so point it only at a directory you control. `NYTRO_ROCM_CACHE_DIR` moves the compile cache (default `~/.cache/nytro/hsaco`).
+- `NYTRO_ROCM_STRICT_FINITE=1`: reject `requires(finite(x))` on live ROCm tensors, which is otherwise not checked on the device (as with `NYTRO_CUDA_STRICT_FINITE`).
+
 ## Loading a Prebuilt Verified Bundle (`load_verified_bundle`)
 
 `nytro.load_verified_bundle(bundle_path, *, timeout=2.0)` re-verifies and loads

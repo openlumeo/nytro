@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+- **GPU P0 hardening: ROCm zero-copy, PTX stack audit, `cuLaunchKernelEx` (`benchmarks/test_v102_gpu_p0_rocm_ptx_launch.py`).** Verified against recording mock drivers only; not yet run on AMD, Hopper or Blackwell hardware.
+  - **ROCm:** accepts `kDLROCM` (`dev_type == 10`) tensors and launches them in place on the active HIP stream (`nytro.rocm_set_stream`) with no `hipMalloc` / `hipMemcpy` / `hipDeviceSynchronize`. A failed launch on device tensors raises instead of falling back to the CPU. Adds `gfx950` to the MFMA architectures, per-device state, and HSACO lookup in `NYTRO_ROCM_HSACO_DIR`, then a disk cache (`NYTRO_ROCM_CACHE_DIR`), then `hiprtc`.
+  - **ROCm fixes:** the non-MFMA GEMM kernel is written for 16x16 blocks but was launched as 64x1x1, and the wave64 RMSNorm / softmax reductions were launched on wave32 (RDNA) devices. The first now uses the right shape; the second uses the verified CPU kernel.
+  - **CUDA launch hints:** `@verified(maxnreg=, max_occupancy=, maxntid=)` emit `.maxnreg` / `.minnctapersm` / `.maxntid`. PTX is byte-identical when no hint is given.
+  - **Zero-`.local` audit (`nytro-checker::ptx_audit`):** the CUDA build fails if an entry uses `.local` memory, unless its source declares a `LocalArray`. `cuda_info` reports `zero_local_stack_proved` and `max_local_bytes_per_thread`; the latter includes register spills added by the driver JIT, which the static audit cannot see.
+  - **Programmatic Dependent Launch:** opt in with `NYTRO_CUDA_PDL=1` or `@verified(pdl=True)` on `sm_90+`. Loaded PTX gets `griddepcontrol.wait` at the start of every entry, because a PDL launch may otherwise read its predecessor's output early. Falls back to `cuLaunchKernel` on older drivers or devices.
+
 ## `v4.5.0` (2026-12-31)
 - **Verified Graph & Text Kernel Pack (PR #61, `nytro.stdlib.graph`, `nytro.stdlib.text`, `tests/test_stdlib_graph_and_text_graphify.py`):**
   - Added new `nytro.stdlib.graph` vertical with formally verified, NumPy-optional C11/SIMD kernels (`array.array` / `memoryview` or `np.ndarray`):

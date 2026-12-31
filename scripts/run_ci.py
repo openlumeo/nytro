@@ -221,6 +221,7 @@ def main() -> None:
         ("99/100 v99 Toolchain CAS, Repo Graph Audit, Incremental Affected, Agent Install & Bitemporal Ledger", "benchmarks/test_v99_graph_audit_cas_ledger.py"),
         ("100/101 v100 Verified Ultralytics Vision (LetterBox, RandomHSV, NMS, ProbIoU OBB) & Tracker (Hungarian, Kalman)", "benchmarks/test_v100_ultralytics_vision_nms_tracker.py"),
         ("101/101 v101 SDK ABI (PyList/PyTuple Unbox, Strided), Verifier (Bilinear, v*v, Shl, Reconciliation), @verified_module & Adaptive SSE Dispatch", "benchmarks/test_v101_sdk_abi_verifier_streaming.py"),
+        ("v102 GPU P0: Zero-Copy kDLROCM + gfx950, Zero-`.local` PTX Audit, cuLaunchKernelEx + PDL (mock drivers)", "benchmarks/test_v102_gpu_p0_rocm_ptx_launch.py"),
         # Security hardening suites (SECURITY.md findings)
         ("sec1 HIGH-1 Constant-Time Hash Compare (timing attack)", "benchmarks/test_security_timing_attack.py"),
         ("sec2 MEDIUM-1 MCP Path-Traversal Blocked", "benchmarks/test_mcp_path_traversal_blocked.py"),
