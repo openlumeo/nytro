@@ -31,6 +31,12 @@ int cuDeviceGetAttribute(int *v, int a, int d) { (void)d; *v = a == 16 ? 8 : a =
 int cuCtxCreate_v2(void **c, unsigned f, int d) { (void)f; (void)d; *c = &g_dev; return 0; }
 int cuCtxGetCurrent(void **c) { *c = &g_dev; return 0; }
 int cuCtxSetCurrent(void *c) { (void)c; return 0; }
+static size_t g_launches;
+int cuCtxGetLimit(size_t *v, int limit) {
+    if (limit != 1) return 215;
+    *v = 1024 + g_launches * (size_t)env_int("MOCK_STACK_GROW", 0);
+    return env_int("MOCK_LIMIT_ERROR", 0);
+}
 int cuModuleLoadDataEx(void **m, const void *src, unsigned n, int *o, void **v) {
     (void)n; (void)o; (void)v;
     const char *s = (const char *)src;
@@ -51,6 +57,7 @@ int cuMemcpyDtoH_v2(void *d, dptr_t s, size_t n) { rec("memcpy\n"); memcpy(d, (v
 int cuCtxSynchronize(void) { rec("sync\n"); return 0; }
 int cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sh, void *st, void **a, void **x) {
     (void)sh; (void)x;
+    g_launches++;
     rec("launch %s %u,%u,%u %u,%u,%u stream=%zu arg0=%zu\n", (char *)f, gx, gy, gz, bx, by, bz, (size_t)st, *(size_t *)a[0]);
     return 0;
 }
