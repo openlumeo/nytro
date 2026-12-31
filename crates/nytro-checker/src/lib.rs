@@ -24,6 +24,7 @@
 //! - `AEGRAPH_REWRITE`: exact-identity rewrite rule table check
 
 pub mod ffi;
+pub mod ptx_audit;
 pub mod pyvir_audit;
 pub mod sha256;
 
