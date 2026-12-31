@@ -13,6 +13,8 @@ and `sglang-omni` Whisper / Speculative Decode:
   - `cfg_combine_rescale_2d_f32` / `cfg_combine_rescale_2d_bf16` — batched `[B, S]`
     per-row fused CFG + numerically stable two-pass shifted variance with configurable
     `ddof` (`1` matching PyTorch `.std()` default, or `0` matching population `std`)
+  - `tp_fixed_order_sum_rmsnorm_f32` — sum tensor-parallel rank partials in rank order `0..tp-1`,
+    then RMSNorm, with output bits independent of batch size and rank arrival order
 
 All wrappers accept **both NumPy arrays and live CUDA `torch.Tensor`s** directly
 (zero-copy `__dlpack__`, automatic `torch.cuda.current_stream()` sync, optional
@@ -24,7 +26,7 @@ from __future__ import annotations
 from array import array
 from functools import lru_cache
 import math
-from typing import Any, Optional, Tuple as PyTuple
+from typing import Any, Optional, Sequence, Tuple as PyTuple
 
 try:
     import numpy as np
@@ -42,15 +44,22 @@ from nytro import (
     MutSlice2D,
     Slice,
     Slice2D,
+    Slice3D,
+    batch_invariant,
     bf16,
     cols,
+    dim0,
+    dim1,
+    dim2,
     ensures,
     exp,
     f16,
     f32,
     f64,
     finite,
+    i32,
     i64,
+    isfinite,
     log,
     prange,
     requires,
@@ -82,6 +91,8 @@ __all__ = [
     "get_cosine_similarity_scaled_f64",
     "l2_norm_scaled_f64",
     "cosine_similarity_scaled_f64",
+    "get_tp_fixed_order_sum_rmsnorm_f32",
+    "tp_fixed_order_sum_rmsnorm_f32",
 ]
 
 
@@ -1047,3 +1058,131 @@ def cosine_similarity_scaled_f64(a: Any, b: Any) -> float:
     if hasattr(a, "__len__") and len(a) == 0:
         return 0.0
     return float(get_cosine_similarity_scaled_f64()(a, b))
+
+
+@lru_cache(maxsize=8)
+def get_tp_fixed_order_sum_rmsnorm_f32(backend: str = "c") -> Any:
+    """Fixed-rank-order partial sum fused with RMSNorm over `[tp, rows, hidden]`.
+
+    `strict_fp` forbids reassociation and FMA contraction, and `batch_invariant(out)` proves that a row's
+    output reads nothing that depends on the number of rows. The mean square is accumulated in f64, where
+    the square of an f32 is exact and cannot overflow. `status[i] = 1` marks a row whose rank sum or
+    scaled output left the f32 range; its non-finite elements are written as 0.
+    """
+    be = _normalize_backend(backend)
+
+    @verified(backend=be, strict_fp=True)
+    def tp_fixed_order_sum_rmsnorm_f32(
+        partials: Slice3D[f32],
+        weight: Slice[f32],
+        eps: f32,
+        out: MutSlice2D[f32],
+        status: MutSlice[i32],
+    ) -> i64:
+        requires(dim0(partials) >= 1)
+        requires(dim1(partials) >= 1)
+        requires(dim2(partials) >= 1)
+        requires(rows(out) == dim1(partials))
+        requires(cols(out) == dim2(partials))
+        requires(len(weight) == dim2(partials))
+        requires(len(status) == dim1(partials))
+        requires(eps > 0.0)
+        requires(finite(partials))
+        requires(finite(weight))
+        ensures(batch_invariant(out))
+        ensures(finite(out))
+        ensures(result >= 1)
+        tp: i64 = dim0(partials)
+        n_rows: i64 = rows(out)
+        hidden: i64 = cols(out)
+        for i in prange(0, n_rows):
+            ss: f64 = 0.0
+            for j in range(0, hidden):
+                s: f32 = partials[0, i, j]
+                for r in range(1, tp):
+                    s += partials[r, i, j]
+                out[i, j] = s
+                ss = ss + f64(s) * f64(s)
+            inv: f32 = f32(1.0 / sqrt(ss / f64(hidden) + f64(eps)))
+            bad: i64 = 1
+            if isfinite(ss):
+                bad = 0
+            for j in range(0, hidden):
+                y: f32 = out[i, j] * inv * weight[j]
+                if isfinite(y):
+                    out[i, j] = y
+                else:
+                    out[i, j] = f32(0.0)
+                    bad = 1
+            status[i] = i32(bad)
+        return n_rows
+
+    return tp_fixed_order_sum_rmsnorm_f32
+
+
+def tp_fixed_order_sum_rmsnorm_f32(
+    partials: Any,
+    weight: Any,
+    eps: float = 1e-6,
+    *,
+    rank_ids: Optional[Sequence[int]] = None,
+    out: Optional[Any] = None,
+    out_status: Optional[Any] = None,
+    backend: str = "auto",
+) -> Any:
+    """`x = p[0] + p[1] + ... + p[tp-1]` (left to right in f32), then `x / sqrt(mean(x**2) + eps) * weight`.
+
+    `partials` is `[tp, rows, hidden]`, `[tp, rows * hidden]`, or `[tp, ..., hidden]`; the result has the
+    shape without the leading `tp`. If the stack is in arrival order, pass `rank_ids[i]` = rank of
+    `partials[i]`; it is put back in rank order first. Feed it an all-gather of the partials: a sum
+    already produced by all-reduce has lost the order.
+
+    A row that leaves the f32 range raises `ValueError`. That check reads `status` on the host, so for
+    CUDA Graph capture pass an i32 `out_status[rows]` and check it yourself (0 = ok, 1 = out of range).
+    """
+    ep = float(eps)
+    if not math.isfinite(ep) or ep <= 0.0:
+        raise ValueError(f"tp_fixed_order_sum_rmsnorm_f32 requires a finite eps > 0, got {eps!r}")
+    is_torch = _is_torch_tensor(partials)
+    if is_torch:
+        import torch  # type: ignore
+
+        pa = partials.detach().to(torch.float32)
+        wa = weight.detach().to(device=pa.device, dtype=torch.float32).contiguous().reshape(-1)
+    elif np is not None:
+        pa = np.asarray(partials, dtype=np.float32)
+        wa = np.ascontiguousarray(weight, dtype=np.float32).reshape(-1)
+    else:
+        raise ImportError("tp_fixed_order_sum_rmsnorm_f32 requires torch or numpy")
+    hidden = int(wa.shape[0])
+    shape = tuple(int(d) for d in pa.shape)
+    n_rows = math.prod(shape[1:]) // hidden if hidden else 0
+    flat = len(shape) == 2
+    if len(shape) < 2 or 0 in shape or n_rows == 0 or n_rows * hidden != math.prod(shape[1:]) or not (flat or shape[-1] == hidden):
+        raise ValueError(f"partials must be [tp, rows, hidden] or [tp, rows * hidden] with hidden={hidden}, got {shape}")
+    tp = shape[0]
+    if rank_ids is not None:
+        ids = [int(r) for r in rank_ids]
+        if sorted(ids) != list(range(tp)):
+            raise ValueError(f"rank_ids must be a permutation of 0..{tp - 1}, got {ids}")
+        if ids != list(range(tp)):
+            order = sorted(range(tp), key=ids.__getitem__)
+            pa = pa[order]
+    if is_torch:
+        pa = pa.contiguous().reshape(tp, n_rows, hidden)
+        dst = torch.empty(shape[1:], dtype=torch.float32, device=pa.device) if out is None else out
+        st = torch.empty((n_rows,), dtype=torch.int32, device=pa.device) if out_status is None else out_status
+        contiguous = dst.is_contiguous()
+    else:
+        pa = np.ascontiguousarray(pa).reshape(tp, n_rows, hidden)
+        dst = np.empty(shape[1:], dtype=np.float32) if out is None else out
+        st = np.empty(n_rows, dtype=np.int32) if out_status is None else out_status
+        contiguous = dst.flags.c_contiguous
+    if tuple(dst.shape) != shape[1:] or not contiguous:
+        raise ValueError(f"out must be contiguous with shape {shape[1:]}, got {tuple(dst.shape)}")
+    fn = get_tp_fixed_order_sum_rmsnorm_f32(_normalize_backend(backend, is_cuda=bool(getattr(pa, "is_cuda", False))))
+    _sync_if_cuda(fn, pa)
+    fn(pa, wa, ep, dst.reshape(n_rows, hidden), st)
+    if out_status is None and bool(st.any()):
+        raise ValueError("tp_fixed_order_sum_rmsnorm_f32: a rank sum or scaled output left the f32 range")
+    return dst
