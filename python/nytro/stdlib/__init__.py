@@ -10,6 +10,7 @@ Zero-proof Level-1 drop-in verified kernels across all 4 Nytro verticals:
   - `nytro.stdlib.vision`  — `video_f32_to_gbr_u8`, `patchify_norm_u8`, `lanczos3_resize_u8`, `mrope_positions_3d_i32`, `bicubic_resize_u8`, `encode_png_uncompressed_u8`, `rgba_composite_bilinear_patchify_norm_u8`, `qwen_vl_bicubic_merge_patchify_norm_u8`, `nv12_bilinear_patchify_norm_u8`, `exif_lanczos_multicrop_norm_f32`, `video_letterbox_grid_u8`
   - `nytro.stdlib.serving` — `lora_meta_prep_i32`, `check_interleaved_av_u8`, `apply_grammar_bitmask_f32`, `bitmask_to_csr_i32`, `radix_match_prefix_i64`, `radix_match_batch_i64`, `completion_head_i32`, `token_budget_partition_i64`, `gguf_q4_0_requant_f32`, `ngram_lookup`, `kv_slot_gather_i64`, `fp8_e4m3fn_quant_f32`, `fp8_e4m3fn_dequant_u8`, `int8_per_token_quant_f32`, `spec_decode_reject_sample_f32`, `prepare_block_tables_i32`
   - `nytro.stdlib.reduce`  — `rel_l1_stats_f32`, `cosine_l2_stats_f32`, `mean_var_f32`, `row_logsumexp_max_f32`, `cfg_combine_rescale_f32`
+  - `nytro.stdlib.mxfp`    — OCP Microscaling `dequant_mxfp8_f32`, `quant_mxfp8_u8`, `dequant_mxfp4_f32`, `quant_mxfp4_u8`, `mxfp8_gemm_f32`, `mxfp8_matvec_f32`
   - `nytro.stdlib.jsonfmt` — `format_i64_ascii`, `format_i64_json_array`, `format_f64_json`, `format_f64_json_array`, `render_tito_logprobs_json`
   - `nytro.stdlib.gguf`    — bit-exact verified GGUF encoders & CPU dequantizers (`Q4_0`, `Q4_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`: `quantize_rows`, `dequantize_rows`)
   - `nytro.stdlib.text`    — verified zero-allocation English Porter2 (Snowball) batch stemmer (`stem_english`, `stem_english_batch`)
@@ -22,7 +23,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import audio, byteops, codecs, data, finance, gguf, gpu_ops, graph, jsonfmt, ml, reduce, risk, serving, stats, text, vision
+from . import audio, byteops, codecs, data, finance, gguf, gpu_ops, graph, jsonfmt, ml, mxfp, reduce, risk, serving, stats, text, vision
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -214,6 +215,14 @@ def catalog() -> Dict[str, list[str]]:
             "cfg_combine_rescale_2d_f32",
             "cfg_combine_rescale_2d_bf16",
         ],
+        "mxfp": [
+            "dequant_mxfp8_f32",
+            "quant_mxfp8_u8",
+            "dequant_mxfp4_f32",
+            "quant_mxfp4_u8",
+            "mxfp8_gemm_f32",
+            "mxfp8_matvec_f32",
+        ],
         "gpu_ops": [
             "video_bcthw_to_bthwc_u8",
             "snake1d",
@@ -263,6 +272,7 @@ __all__ = [
     "vision",
     "serving",
     "reduce",
+    "mxfp",
     "gpu_ops",
     "jsonfmt",
     "gguf",

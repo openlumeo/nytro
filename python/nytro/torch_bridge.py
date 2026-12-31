@@ -548,3 +548,68 @@ def register_vllm_omni_ops(
             torch_mod=torch,
         ),
     }
+
+
+def register_mxfp_ops(
+    *,
+    namespace: str = "nytro_mxfp",
+    backend: str = "auto",
+    torch_mod: Any = None,
+) -> Dict[str, RegisteredOpSpec]:
+    """Register `nytro.stdlib.mxfp` as `<ns>::{dequant,quant}_{mxfp8,mxfp4}` custom ops with fake kernels.
+
+    `on_nonfinite` accepts `"propagate"` or `"clamp"`. `"raise"` is refused because it reads the result
+    back to the host, which a compiled or captured graph cannot do.
+    """
+    import nytro
+    from nytro.stdlib import mxfp
+
+    torch = _ensure_torch(torch_mod)
+    has_cuda = bool(getattr(torch, "cuda", None) and torch.cuda.is_available())
+    be = ("cuda" if has_cuda else "c") if backend == "auto" else backend
+
+    def _dequant_op(name: str, impl: Any, getter: Any, codes_per_byte: int) -> RegisteredOpSpec:
+        def _fwd(codes: Any, scales: Any, on_nonfinite: str = "propagate") -> Any:
+            if on_nonfinite == "raise":
+                raise ValueError(f"{namespace}::{name} supports on_nonfinite='propagate' or 'clamp'")
+            return impl(codes, scales, on_nonfinite=on_nonfinite, backend=backend)
+
+        def _fake(codes: Any, scales: Any, on_nonfinite: str = "propagate") -> Any:
+            shape = (*codes.shape[:-1], codes.shape[-1] * codes_per_byte)
+            return torch.empty(shape, dtype=torch.float32, device=codes.device)
+
+        return register_custom_op(
+            f"{namespace}::{name}",
+            nytro._REGISTRY[getter(be)]["mod"],
+            _fwd,
+            fake_impl=_fake,
+            schema='(Tensor codes, Tensor scales, str on_nonfinite="propagate") -> Tensor',
+            torch_mod=torch,
+        )
+
+    def _quant_op(name: str, impl: Any, getter: Any, codes_per_byte: int) -> RegisteredOpSpec:
+        def _fwd(x: Any) -> Any:
+            return impl(x, backend=backend)
+
+        def _fake(x: Any) -> Any:
+            lead, n = x.shape[:-1], x.shape[-1]
+            return (
+                torch.empty((*lead, n // codes_per_byte), dtype=torch.uint8, device=x.device),
+                torch.empty((*lead, (n + mxfp.BLOCK_SIZE - 1) // mxfp.BLOCK_SIZE), dtype=torch.uint8, device=x.device),
+            )
+
+        return register_custom_op(
+            f"{namespace}::{name}",
+            nytro._REGISTRY[getter(be)]["mod"],
+            _fwd,
+            fake_impl=_fake,
+            schema="(Tensor x) -> (Tensor, Tensor)",
+            torch_mod=torch,
+        )
+
+    return {
+        "dequant_mxfp8": _dequant_op("dequant_mxfp8", mxfp.dequant_mxfp8_f32, mxfp.get_dequant_mxfp8_f32, 1),
+        "dequant_mxfp4": _dequant_op("dequant_mxfp4", mxfp.dequant_mxfp4_f32, mxfp.get_dequant_mxfp4_f32, 2),
+        "quant_mxfp8": _quant_op("quant_mxfp8", mxfp.quant_mxfp8_u8, mxfp.get_quant_mxfp8_u8, 1),
+        "quant_mxfp4": _quant_op("quant_mxfp4", mxfp.quant_mxfp4_u8, mxfp.get_quant_mxfp4_u8, 2),
+    }
