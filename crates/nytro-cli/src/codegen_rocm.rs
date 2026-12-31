@@ -3,16 +3,17 @@
 //! Lowers formally-verified frozen `PyVIR` (`prange` race-free LLM & ML kernels) into:
 //! 1. **Strictly 7-bit ASCII AMD HIP C++ (`<module>.hip`)** covering:
 //!    - **CDNA2/CDNA3 MFMA Matrix Core GEMM** (`__builtin_amdgcn_mfma_f32_16x16x16bf16_1k` /
-//!      `__builtin_amdgcn_mfma_f32_16x16x16f16` on `gfx90a`/`gfx940`/`gfx941`/`gfx942` + portable
-//!      LDS-tiled fallback on RDNA3/other `gfx*`, with fused Bias + `ReLU`/`SiLU` epilogues).
+//!      `__builtin_amdgcn_mfma_f32_16x16x16f16` on `MFMA_ARCHES` (CDNA2-CDNA4) + portable
+//!      LDS-tiled fallback on RDNA/unknown `gfx*`, with fused Bias + `ReLU`/`SiLU` epilogues).
 //!    - **64-lane AMD Wavefront Reductions (`__shfl_xor`)** for verified 2D `RMSNorm` and `RowSoftmax`.
 //!    - **General 1D `prange` Elementwise Kernels** (`f32`/`f64`/`i64`/`i32`/`u8` arithmetic, math, casts).
 //! 2. **Zero-ROCm-SDK Dynamic `libamdhip64.so` + `libhiprtc.so` C11 Runtime (`<dlfcn.h>`)** fused into
 //!    the CPython `abi3` extension:
 //!    - Probes `NYTRO_ROCM_LIB` -> `libamdhip64.so` -> `libamdhip64.so.6` -> `libamdhip64.so.5` and
 //!      `NYTRO_HIPRTC_LIB` -> `libhiprtc.so` -> `libhiprtc.so.6` -> `libhiprtc.so.5` at runtime.
-//!    - Compiles embedded verified HIP source to HSACO code object via `hiprtc` on AMD GPU hosts,
+//!    - Resolves an HSACO code object from `NYTRO_ROCM_HSACO_DIR`, then the disk cache, then `hiprtc`;
 //!      loads via `hipModuleLoadData`, and launches via `hipModuleLaunchKernel`.
+//!    - Launches live `kDLROCM` tensors in place on the active HIP stream (no copy, no sync).
 //!    - Falls back transparently to the identically-verified C11 CPU kernel (`nytro_cpu_fn_*`) on
 //!      non-AMD hosts (macOS, x86 CPU, NVIDIA GPU) with zero external build dependencies.
 
@@ -25,6 +26,12 @@ use crate::codegen_cuda::tensorcore::{
     EpAct, TcLayout, TensorCoreGemmPlan, detect_cuda_tensorcore_gemm,
 };
 use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Stmt, Ty, UnaryOp};
+
+/// CDNA architectures with the 16x16x16 MFMA builtins used below. This list drives the HIP
+/// source guard, the runtime probe and therefore the launch shape, so they cannot disagree.
+const MFMA_ARCHES: [&str; 5] = ["gfx90a", "gfx940", "gfx941", "gfx942", "gfx950"];
+
+const RUNTIME_C: &str = include_str!("codegen_rocm_runtime.c");
 
 #[derive(Clone, Debug)]
 pub struct RocmBundle {
@@ -469,13 +476,13 @@ fn emit_hip_mfma_gemm(out: &mut String, func: &Function, plan: &TensorCoreGemmPl
 
     let _ = writeln!(
         out,
-        "// Verified AMD ROCm MFMA Matrix Core GEMM (CDNA2/CDNA3 gfx90a/gfx94x + portable wavefront fallback)\n\
+        "// Verified AMD ROCm MFMA Matrix Core GEMM (CDNA2-CDNA4 + portable LDS fallback)\n\
          extern \"C\" __global__ void {fname}(\n\
          \x20   const unsigned short* A, const unsigned short* B, {out_cty}* C{bias_param},\n\
          \x20   unsigned long long M, unsigned long long N, unsigned long long K\n\
          ) {{\n\
-         #if defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__)\n\
-         \x20   // CDNA2/CDNA3 64-lane wavefront hardware MFMA (16x16x16 -> 4 FP32 accumulators/lane)\n\
+         #if NYTRO_HIP_MFMA\n\
+         \x20   // CDNA 64-lane wavefront hardware MFMA (16x16x16 -> 4 FP32 accumulators/lane)\n\
          \x20   typedef short pyr_h4 __attribute__((ext_vector_type(4)));\n\
          \x20   typedef float pyr_f4 __attribute__((ext_vector_type(4)));\n\
          \x20   unsigned int lane = threadIdx.x & 63u;\n\
@@ -508,7 +515,7 @@ fn emit_hip_mfma_gemm(out: &mut String, func: &Function, plan: &TensorCoreGemmPl
          \x20       }}\n\
          \x20   }}\n\
          #else\n\
-         \x20   // Portable AMD HIP LDS-tiled 16x16 GEMM (RDNA2/RDNA3/generic gfx*)\n\
+         \x20   // Portable AMD HIP LDS-tiled 16x16 GEMM (launched as 16x16 blocks)\n\
          \x20   unsigned long long row = (unsigned long long)blockIdx.x * 16ull + threadIdx.y;\n\
          \x20   unsigned long long col = (unsigned long long)blockIdx.y * 16ull + threadIdx.x;\n\
          \x20   if (row >= M || col >= N) return;\n\
@@ -590,16 +597,120 @@ fn emit_hip_row_softmax_2d(out: &mut String, func: &Function) {
     );
 }
 
+/// C fragments for one kernel's `pyr_rocm_dispatch` call.
+struct RocmDispatch {
+    cond: String,
+    locals: String,
+    /// `(pointer, byte count, is_mut)`
+    bufs: Vec<(String, String, bool)>,
+    args: Vec<String>,
+    /// `grid_x, grid_y, block_x, block_y`
+    shape: String,
+    ret_len: String,
+}
+
+impl RocmDispatch {
+    fn new(func: &Function, kind: &RocmKernelKind) -> Self {
+        let dptr = |i: usize| format!("&_b[{i}].dptr");
+        // The wavefront reductions shuffle across 64 lanes, which wave32 (RDNA) cannot do.
+        let wave64 = "g_rocm_devs[g_rocm_cur_dev].wave64";
+        match kind {
+            RocmKernelKind::MfmaGemm(plan) => {
+                let (a, b, o) = (&plan.a_buf, &plan.b_buf, &plan.out_buf);
+                let out_sz = if plan.out_elem == ElemTy::F32 { 4 } else { 2 };
+                let mut bufs = vec![
+                    (a.clone(), format!("{a}_rows * {a}_cols * 2u"), false),
+                    (b.clone(), format!("{b}_rows * {b}_cols * 2u"), false),
+                    (o.clone(), format!("{o}_rows * {o}_cols * {out_sz}u"), true),
+                ];
+                if let Some(bias) = &plan.bias_buf {
+                    bufs.push((bias.clone(), format!("{bias}_len * sizeof(float)"), false));
+                }
+                let mut args: Vec<String> = (0..bufs.len()).map(dptr).collect();
+                args.extend(["&_m64", "&_n64", "&_k64"].map(String::from));
+                Self {
+                    cond: format!("{a}_rows > 0 && {o}_cols > 0 && {a}_cols > 0"),
+                    locals: format!(
+                        "unsigned long long _m64 = {a}_rows, _n64 = {o}_cols, _k64 = {a}_cols; int _mfma = g_rocm_devs[g_rocm_cur_dev].mfma;"
+                    ),
+                    bufs,
+                    args,
+                    shape: "(unsigned int)((_m64 + 15ull) / 16ull), (unsigned int)((_n64 + 15ull) / 16ull), _mfma ? 64u : 16u, _mfma ? 1u : 16u".into(),
+                    ret_len: "_m64".into(),
+                }
+            }
+            RocmKernelKind::RmsNorm2D { x_buf, w_buf, out_buf, eps_var } => {
+                let bytes = format!("{x_buf}_rows * {x_buf}_cols * sizeof(float)");
+                Self {
+                    cond: format!("{wave64} && {x_buf}_rows > 0 && {x_buf}_cols > 0"),
+                    locals: format!("unsigned long long _r64 = {x_buf}_rows, _c64 = {x_buf}_cols;"),
+                    bufs: vec![
+                        (x_buf.clone(), bytes.clone(), false),
+                        (w_buf.clone(), format!("{w_buf}_len * sizeof(float)"), false),
+                        (out_buf.clone(), bytes, true),
+                    ],
+                    args: vec![dptr(0), dptr(1), dptr(2), format!("&{eps_var}"), "&_r64".into(), "&_c64".into()],
+                    shape: "(unsigned int)_r64, 1u, 256u, 1u".into(),
+                    ret_len: "_r64".into(),
+                }
+            }
+            RocmKernelKind::RowSoftmax2D { x_buf, out_buf } => {
+                let bytes = format!("{x_buf}_rows * {x_buf}_cols * sizeof(float)");
+                Self {
+                    cond: format!("{wave64} && {x_buf}_rows > 0 && {x_buf}_cols > 0"),
+                    locals: format!("unsigned long long _r64 = {x_buf}_rows, _c64 = {x_buf}_cols;"),
+                    bufs: vec![(x_buf.clone(), bytes.clone(), false), (out_buf.clone(), bytes, true)],
+                    args: vec![dptr(0), dptr(1), "&_r64".into(), "&_c64".into()],
+                    shape: "(unsigned int)_r64, 1u, 256u, 1u".into(),
+                    ret_len: "_r64".into(),
+                }
+            }
+            RocmKernelKind::Kernel1D { len_buf } => {
+                let (mut bufs, mut args, mut locals) = (Vec::new(), Vec::new(), String::new());
+                for p in &func.params {
+                    let n = &p.name;
+                    match p.ty {
+                        Ty::Slice(e) | Ty::MutSlice(e) => {
+                            args.push(dptr(bufs.len()));
+                            args.push(format!("&_l_{n}"));
+                            let _ = write!(&mut locals, "unsigned long long _l_{n} = {n}_len; ");
+                            let is_mut = matches!(p.ty, Ty::MutSlice(_));
+                            bufs.push((n.clone(), format!("{n}_len * sizeof({})", c_elem_ty(e)), is_mut));
+                        }
+                        _ => args.push(format!("&{n}")),
+                    }
+                }
+                Self {
+                    cond: format!("{len_buf}_len > 0"),
+                    locals,
+                    bufs,
+                    args,
+                    shape: format!("(unsigned int)(({len_buf}_len + 255u) / 256u), 1u, 256u, 1u"),
+                    ret_len: format!("{len_buf}_len"),
+                }
+            }
+        }
+    }
+}
+
 pub fn emit_rocm_bundle(
     module: &Module,
     fn_var_types: &HashMap<String, HashMap<String, Ty>>,
     pyvir_sha256: &str,
 ) -> RocmBundle {
     let mut hip = String::with_capacity(4096);
+    let mfma_guard = MFMA_ARCHES.map(|a| format!("defined(__{a}__)")).join(" || ");
     let _ = writeln!(
         &mut hip,
         "// Auto-generated by Nytro v4.0.0 Phase 4D - Formally Verified Race-Free AMD ROCm / HIP\n\
          // Module: {} | PyVIR SHA-256: {pyvir_sha256}\n\
+         #ifndef NYTRO_HIP_MFMA\n\
+         #if {mfma_guard}\n\
+         #define NYTRO_HIP_MFMA 1\n\
+         #else\n\
+         #define NYTRO_HIP_MFMA 0\n\
+         #endif\n\
+         #endif\n\
          __device__ static inline float pyr_bf16_bits_to_f32(unsigned short b) {{\n\
          \x20   unsigned int u = ((unsigned int)b) << 16;\n\
          \x20   return __uint_as_float(u);\n\
@@ -666,366 +777,98 @@ fn emit_rocm_c_runtime(
     gpu_kernel_names: &[String],
     gpu_kinds: &HashMap<String, RocmKernelKind>,
 ) -> String {
-    let mut out = String::with_capacity(8192);
-    let escaped_hip = c_escape_string_literal(hip_src);
-    let hip_len = hip_src.len();
+    let mut out = RUNTIME_C
+        .replace("@HIP_LEN@", &hip_src.len().to_string())
+        .replace("@HIP_SHA@", hip_sha256)
+        .replace("@MFMA_ARCHES@", &MFMA_ARCHES.map(|a| format!("\"{a}\"")).join(", "))
+        .replace("@HIP_SRC@", &c_escape_string_literal(hip_src));
 
-    let _ = writeln!(
-        &mut out,
-        "/*\n\
-         * Nytro v4.0.0 Phase 4D - Zero-SDK Dynamic AMD ROCm / HIP Runtime (`libamdhip64.so` + `libhiprtc.so`)\n\
-         * Loads ROCm driver + HIPRTC via `dlopen` (zero ROCm SDK build dependency) and transparently falls\n\
-         * back to identically-verified C11 CPU kernels on non-AMD hosts.\n\
-         */\n\
-         #ifdef _WIN32\n\
-         #define WIN32_LEAN_AND_MEAN\n\
-         #include <windows.h>\n\
-         #define pyr_rocm_dlopen(p) ((void *)LoadLibraryA(p))\n\
-         #define pyr_rocm_dlsym(h, s) ((void *)GetProcAddress((HMODULE)(h), (s)))\n\
-         #else\n\
-         #include <dlfcn.h>\n\
-         #define pyr_rocm_dlopen(p) dlopen((p), RTLD_LAZY)\n\
-         #define pyr_rocm_dlsym(h, s) dlsym((h), (s))\n\
-         #endif\n\
-         #include <stdio.h>\n\
-         #include <stdlib.h>\n\n\
-         typedef int PyrHipError;\n\
-         typedef void *PyrHipModule;\n\
-         typedef void *PyrHipFunction;\n\
-         typedef void *PyrHiprtcProgram;\n\
-         typedef PyrHipError (*pyr_hipInit_t)(unsigned int);\n\
-         typedef PyrHipError (*pyr_hipGetDeviceCount_t)(int *);\n\
-         typedef PyrHipError (*pyr_hipSetDevice_t)(int);\n\
-         typedef PyrHipError (*pyr_hipDeviceGetName_t)(char *, int, int);\n\
-         typedef PyrHipError (*pyr_hipMalloc_t)(void **, size_t);\n\
-         typedef PyrHipError (*pyr_hipFree_t)(void *);\n\
-         typedef PyrHipError (*pyr_hipMemcpy_t)(void *, const void *, size_t, int);\n\
-         typedef PyrHipError (*pyr_hipModuleLoadData_t)(PyrHipModule *, const void *);\n\
-         typedef PyrHipError (*pyr_hipModuleGetFunction_t)(PyrHipFunction *, PyrHipModule, const char *);\n\
-         typedef PyrHipError (*pyr_hipModuleLaunchKernel_t)(PyrHipFunction, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, unsigned int, void *, void **, void **);\n\
-         typedef PyrHipError (*pyr_hipDeviceSynchronize_t)(void);\n\
-         typedef int (*pyr_hiprtcCreateProgram_t)(PyrHiprtcProgram *, const char *, const char *, int, const char **, const char **);\n\
-         typedef int (*pyr_hiprtcCompileProgram_t)(PyrHiprtcProgram, int, const char **);\n\
-         typedef int (*pyr_hiprtcGetCodeSize_t)(PyrHiprtcProgram, size_t *);\n\
-         typedef int (*pyr_hiprtcGetCode_t)(PyrHiprtcProgram, char *);\n\
-         typedef int (*pyr_hiprtcDestroyProgram_t)(PyrHiprtcProgram *);\n\n\
-         static const char PYR_HIP_SRC[] =\n{escaped_hip};\n\
-         static const size_t PYR_HIP_BYTES = {hip_len};\n\
-         static const char PYR_HIP_SHA256[] = \"{hip_sha256}\";\n\n\
-         static int g_rocm_inited = 0;\n\
-         static int g_rocm_avail = 0;\n\
-         static char g_rocm_dev_name[128] = \"none\";\n\
-         static char g_rocm_last_err[256] = \"\";\n\
-         static uint64_t g_rocm_dispatches = 0;\n\
-         static uint64_t g_rocm_cpu_fallbacks = 0;\n\
-         static void *g_rocm_hip_dl = NULL;\n\
-         static void *g_rocm_rtc_dl = NULL;\n\
-         static PyrHipModule g_rocm_mod = NULL;\n\
-         static pyr_hipInit_t p_hipInit = NULL;\n\
-         static pyr_hipGetDeviceCount_t p_hipGetDeviceCount = NULL;\n\
-         static pyr_hipSetDevice_t p_hipSetDevice = NULL;\n\
-         static pyr_hipDeviceGetName_t p_hipDeviceGetName = NULL;\n\
-         static pyr_hipMalloc_t p_hipMalloc = NULL;\n\
-         static pyr_hipFree_t p_hipFree = NULL;\n\
-         static pyr_hipMemcpy_t p_hipMemcpy = NULL;\n\
-         static pyr_hipModuleLoadData_t p_hipModuleLoadData = NULL;\n\
-         static pyr_hipModuleGetFunction_t p_hipModuleGetFunction = NULL;\n\
-         static pyr_hipModuleLaunchKernel_t p_hipModuleLaunchKernel = NULL;\n\
-         static pyr_hipDeviceSynchronize_t p_hipDeviceSynchronize = NULL;\n\
-         static pyr_hiprtcCreateProgram_t p_hiprtcCreateProgram = NULL;\n\
-         static pyr_hiprtcCompileProgram_t p_hiprtcCompileProgram = NULL;\n\
-         static pyr_hiprtcGetCodeSize_t p_hiprtcGetCodeSize = NULL;\n\
-         static pyr_hiprtcGetCode_t p_hiprtcGetCode = NULL;\n\
-         static pyr_hiprtcDestroyProgram_t p_hiprtcDestroyProgram = NULL;\n\n\
-         static int pyr_rocm_init(void) {{\n\
-         \x20   if (g_rocm_inited) return g_rocm_avail;\n\
-         \x20   g_rocm_inited = 1;\n\
-         \x20   const char *hip_libs[] = {{ getenv(\"NYTRO_ROCM_LIB\"), \"libamdhip64.so\", \"libamdhip64.so.6\", \"libamdhip64.so.5\", \"amdhip64.dll\" }};\n\
-         \x20   for (int i = 0; i < 5 && !g_rocm_hip_dl; i++) {{\n\
-         \x20       if (hip_libs[i] && hip_libs[i][0]) g_rocm_hip_dl = pyr_rocm_dlopen(hip_libs[i]);\n\
-         \x20   }}\n\
-         \x20   if (!g_rocm_hip_dl) {{\n\
-         \x20       snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"libamdhip64.so not found (using verified C11 CPU fallback)\");\n\
-         \x20       return 0;\n\
-         \x20   }}\n\
-         \x20   const char *rtc_libs[] = {{ getenv(\"NYTRO_HIPRTC_LIB\"), \"libhiprtc.so\", \"libhiprtc.so.6\", \"libhiprtc.so.5\", \"hiprtc.dll\" }};\n\
-         \x20   for (int i = 0; i < 5 && !g_rocm_rtc_dl; i++) {{\n\
-         \x20       if (rtc_libs[i] && rtc_libs[i][0]) g_rocm_rtc_dl = pyr_rocm_dlopen(rtc_libs[i]);\n\
-         \x20   }}\n\
-         \x20   if (!g_rocm_rtc_dl) {{\n\
-         \x20       snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"libhiprtc.so not found (using verified C11 CPU fallback)\");\n\
-         \x20       return 0;\n\
-         \x20   }}\n\
-         \x20   p_hipInit = (pyr_hipInit_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipInit\");\n\
-         \x20   p_hipGetDeviceCount = (pyr_hipGetDeviceCount_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipGetDeviceCount\");\n\
-         \x20   p_hipSetDevice = (pyr_hipSetDevice_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipSetDevice\");\n\
-         \x20   p_hipDeviceGetName = (pyr_hipDeviceGetName_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipDeviceGetName\");\n\
-         \x20   p_hipMalloc = (pyr_hipMalloc_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipMalloc\");\n\
-         \x20   p_hipFree = (pyr_hipFree_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipFree\");\n\
-         \x20   p_hipMemcpy = (pyr_hipMemcpy_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipMemcpy\");\n\
-         \x20   p_hipModuleLoadData = (pyr_hipModuleLoadData_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipModuleLoadData\");\n\
-         \x20   p_hipModuleGetFunction = (pyr_hipModuleGetFunction_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipModuleGetFunction\");\n\
-         \x20   p_hipModuleLaunchKernel = (pyr_hipModuleLaunchKernel_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipModuleLaunchKernel\");\n\
-         \x20   p_hipDeviceSynchronize = (pyr_hipDeviceSynchronize_t)pyr_rocm_dlsym(g_rocm_hip_dl, \"hipDeviceSynchronize\");\n\
-         \x20   p_hiprtcCreateProgram = (pyr_hiprtcCreateProgram_t)pyr_rocm_dlsym(g_rocm_rtc_dl, \"hiprtcCreateProgram\");\n\
-         \x20   p_hiprtcCompileProgram = (pyr_hiprtcCompileProgram_t)pyr_rocm_dlsym(g_rocm_rtc_dl, \"hiprtcCompileProgram\");\n\
-         \x20   p_hiprtcGetCodeSize = (pyr_hiprtcGetCodeSize_t)pyr_rocm_dlsym(g_rocm_rtc_dl, \"hiprtcGetCodeSize\");\n\
-         \x20   p_hiprtcGetCode = (pyr_hiprtcGetCode_t)pyr_rocm_dlsym(g_rocm_rtc_dl, \"hiprtcGetCode\");\n\
-         \x20   p_hiprtcDestroyProgram = (pyr_hiprtcDestroyProgram_t)pyr_rocm_dlsym(g_rocm_rtc_dl, \"hiprtcDestroyProgram\");\n\
-         \x20   if (!p_hipInit || !p_hipGetDeviceCount || !p_hipMalloc || !p_hipFree || !p_hipMemcpy ||\n\
-         \x20       !p_hipModuleLoadData || !p_hipModuleGetFunction || !p_hipModuleLaunchKernel || !p_hipDeviceSynchronize ||\n\
-         \x20       !p_hiprtcCreateProgram || !p_hiprtcCompileProgram || !p_hiprtcGetCodeSize || !p_hiprtcGetCode || !p_hiprtcDestroyProgram) {{\n\
-         \x20       snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"ROCm/HIPRTC symbol lookup incomplete\");\n\
-         \x20       return 0;\n\
-         \x20   }}\n\
-         \x20   if (p_hipInit(0) != 0) {{ snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"hipInit failed\"); return 0; }}\n\
-         \x20   int ndev = 0;\n\
-         \x20   if (p_hipGetDeviceCount(&ndev) != 0 || ndev <= 0) {{ snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"no AMD ROCm GPU found\"); return 0; }}\n\
-         \x20   if (p_hipSetDevice) p_hipSetDevice(0);\n\
-         \x20   if (p_hipDeviceGetName) p_hipDeviceGetName(g_rocm_dev_name, (int)sizeof(g_rocm_dev_name), 0);\n\
-         \x20   PyrHiprtcProgram prog = NULL;\n\
-         \x20   if (p_hiprtcCreateProgram(&prog, PYR_HIP_SRC, \"nytro_verified.hip\", 0, NULL, NULL) != 0) {{\n\
-         \x20       snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"hiprtcCreateProgram failed\");\n\
-         \x20       return 0;\n\
-         \x20   }}\n\
-         \x20   const char *opts[1] = {{ \"-O3\" }};\n\
-         \x20   if (p_hiprtcCompileProgram(prog, 1, opts) != 0) {{\n\
-         \x20       p_hiprtcDestroyProgram(&prog);\n\
-         \x20       snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"hiprtcCompileProgram failed\");\n\
-         \x20       return 0;\n\
-         \x20   }}\n\
-         \x20   size_t code_sz = 0;\n\
-         \x20   if (p_hiprtcGetCodeSize(prog, &code_sz) != 0 || code_sz == 0) {{\n\
-         \x20       p_hiprtcDestroyProgram(&prog);\n\
-         \x20       return 0;\n\
-         \x20   }}\n\
-         \x20   char *hsaco = (char *)malloc(code_sz);\n\
-         \x20   if (!hsaco || p_hiprtcGetCode(prog, hsaco) != 0) {{\n\
-         \x20       free(hsaco); p_hiprtcDestroyProgram(&prog); return 0;\n\
-         \x20   }}\n\
-         \x20   p_hiprtcDestroyProgram(&prog);\n\
-         \x20   PyrHipError lrc = p_hipModuleLoadData(&g_rocm_mod, hsaco);\n\
-         \x20   free(hsaco);\n\
-         \x20   if (lrc != 0 || !g_rocm_mod) {{\n\
-         \x20       snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"hipModuleLoadData failed (rc=%d)\", lrc);\n\
-         \x20       return 0;\n\
-         \x20   }}\n\
-         \x20   g_rocm_avail = 1;\n\
-         \x20   return 1;\n\
-         }}\n"
-    );
-
-    // Emit dispatch wrappers `nytro_fn_<name>` -> HIP GPU when available, else verified C11 CPU fallback
+    // Dispatch wrappers `nytro_fn_<name>`: HIP GPU when available, else verified C11 CPU fallback.
+    // A failed dispatch on live device tensors raises instead: the CPU cannot read those pointers.
     for func in &module.functions {
         let (sig, call_args) = c_param_sig_and_args(func);
         let is_void_ret = !func.ret_tuple.is_empty() || func.ret_ty == Ty::Void;
         let ret = if is_void_ret { "void" } else { c_ret_ty(func.ret_ty) };
-        let fn_cache = format!("g_hip_fn_{}", func.name);
-        let kind_opt = gpu_kinds.get(&func.name);
-        if kind_opt.is_some() {
-            let _ = writeln!(&mut out, "static PyrHipFunction {fn_cache} = NULL;");
+        let name = &func.name;
+        let gpu = gpu_kinds.get(name).map(|k| RocmDispatch::new(func, k));
+        if gpu.is_some() {
+            let _ = writeln!(&mut out, "static PyrHipFunction g_hip_fn_{name}[PYR_ROCM_MAX_DEVS];");
         }
-        let _ = writeln!(&mut out, "static {ret} nytro_fn_{}({sig}) {{", func.name);
-        match kind_opt {
-            Some(RocmKernelKind::MfmaGemm(plan)) => {
-                let a = &plan.a_buf;
-                let b = &plan.b_buf;
-                let o = &plan.out_buf;
-                let out_sz = if plan.out_elem == ElemTy::F32 { 4usize } else { 2usize };
-                let ret_stmt = if is_void_ret {
-                    "return;".to_string()
-                } else {
-                    format!("return ({ret})_m64;")
-                };
-                let (bias_alloc, bias_arg, bias_free) = if let Some(ref bb) = plan.bias_buf {
-                    (
-                        format!(
-                            "void *_dbi = NULL; size_t _bbi = {bb}_len * sizeof(float);\n\
-                             if (p_hipMalloc(&_dbi, _bbi) == 0) p_hipMemcpy(_dbi, {bb}, _bbi, 1);"
-                        ),
-                        "&_dbi, ",
-                        "if (_dbi) p_hipFree(_dbi);",
-                    )
-                } else {
-                    (String::new(), "", "")
-                };
-                let _ = writeln!(
-                    &mut out,
-                    "    if (pyr_rocm_init() && {a}_rows > 0 && {o}_cols > 0 && {a}_cols > 0) {{\n\
-                     \x20       if (!{fn_cache}) p_hipModuleGetFunction(&{fn_cache}, g_rocm_mod, \"{}\");\n\
-                     \x20       if ({fn_cache}) {{\n\
-                     \x20           unsigned long long _m64 = (unsigned long long){a}_rows, _n64 = (unsigned long long){o}_cols, _k64 = (unsigned long long){a}_cols;\n\
-                     \x20           size_t _ba = (size_t)(_m64 * _k64) * 2u, _bb = (size_t)({b}_rows * {b}_cols) * 2u, _bo = (size_t)(_m64 * _n64) * {out_sz}u;\n\
-                     \x20           void *_da = NULL, *_db = NULL, *_do = NULL;\n\
-                     \x20           {bias_alloc}\n\
-                     \x20           if (p_hipMalloc(&_da, _ba) == 0 && p_hipMalloc(&_db, _bb) == 0 && p_hipMalloc(&_do, _bo) == 0) {{\n\
-                     \x20               p_hipMemcpy(_da, {a}, _ba, 1); p_hipMemcpy(_db, {b}, _bb, 1);\n\
-                     \x20               void *_args[] = {{ &_da, &_db, &_do, {bias_arg}&_m64, &_n64, &_k64 }};\n\
-                     \x20               unsigned int _gx = (unsigned int)((_m64 + 15ull) / 16ull);\n\
-                     \x20               unsigned int _gy = (unsigned int)((_n64 + 15ull) / 16ull);\n\
-                     \x20               int _rc = p_hipModuleLaunchKernel({fn_cache}, _gx, _gy, 1u, 64u, 1u, 1u, 0u, NULL, _args, NULL);\n\
-                     \x20               if (_rc == 0 && p_hipDeviceSynchronize() == 0) {{\n\
-                     \x20                   p_hipMemcpy({o}, _do, _bo, 2);\n\
-                     \x20                   p_hipFree(_da); p_hipFree(_db); p_hipFree(_do); {bias_free}\n\
-                     \x20                   g_rocm_dispatches++; {ret_stmt}\n\
-                     \x20               }}\n\
-                     \x20           }}\n\
-                     \x20           if (_da) p_hipFree(_da); if (_db) p_hipFree(_db); if (_do) p_hipFree(_do); {bias_free}\n\
-                     \x20       }}\n\
-                     \x20   }}",
-                    func.name
-                );
-            }
-            Some(RocmKernelKind::RmsNorm2D { x_buf, w_buf, out_buf, eps_var }) => {
-                let ret_stmt = if is_void_ret { "return;".to_string() } else { format!("return ({ret})_r64;") };
-                let _ = writeln!(
-                    &mut out,
-                    "    if (pyr_rocm_init() && {x_buf}_rows > 0 && {x_buf}_cols > 0) {{\n\
-                     \x20       if (!{fn_cache}) p_hipModuleGetFunction(&{fn_cache}, g_rocm_mod, \"{}\");\n\
-                     \x20       if ({fn_cache}) {{\n\
-                     \x20           unsigned long long _r64 = (unsigned long long){x_buf}_rows, _c64 = (unsigned long long){x_buf}_cols;\n\
-                     \x20           size_t _bx = (size_t)(_r64 * _c64) * sizeof(float), _bw = {w_buf}_len * sizeof(float);\n\
-                     \x20           void *_dx = NULL, *_dw = NULL, *_do = NULL;\n\
-                     \x20           if (p_hipMalloc(&_dx, _bx) == 0 && p_hipMalloc(&_dw, _bw) == 0 && p_hipMalloc(&_do, _bx) == 0) {{\n\
-                     \x20               p_hipMemcpy(_dx, {x_buf}, _bx, 1); p_hipMemcpy(_dw, {w_buf}, _bw, 1);\n\
-                     \x20               void *_args[] = {{ &_dx, &_dw, &_do, &{eps_var}, &_r64, &_c64 }};\n\
-                     \x20               if (p_hipModuleLaunchKernel({fn_cache}, (unsigned int)_r64, 1u, 1u, 256u, 1u, 1u, 0u, NULL, _args, NULL) == 0 && p_hipDeviceSynchronize() == 0) {{\n\
-                     \x20                   p_hipMemcpy({out_buf}, _do, _bx, 2);\n\
-                     \x20                   p_hipFree(_dx); p_hipFree(_dw); p_hipFree(_do);\n\
-                     \x20                   g_rocm_dispatches++; {ret_stmt}\n\
-                     \x20               }}\n\
-                     \x20           }}\n\
-                     \x20           if (_dx) p_hipFree(_dx); if (_dw) p_hipFree(_dw); if (_do) p_hipFree(_do);\n\
-                     \x20       }}\n\
-                     \x20   }}",
-                    func.name
-                );
-            }
-            Some(RocmKernelKind::RowSoftmax2D { x_buf, out_buf }) => {
-                let ret_stmt = if is_void_ret { "return;".to_string() } else { format!("return ({ret})_r64;") };
-                let _ = writeln!(
-                    &mut out,
-                    "    if (pyr_rocm_init() && {x_buf}_rows > 0 && {x_buf}_cols > 0) {{\n\
-                     \x20       if (!{fn_cache}) p_hipModuleGetFunction(&{fn_cache}, g_rocm_mod, \"{}\");\n\
-                     \x20       if ({fn_cache}) {{\n\
-                     \x20           unsigned long long _r64 = (unsigned long long){x_buf}_rows, _c64 = (unsigned long long){x_buf}_cols;\n\
-                     \x20           size_t _bx = (size_t)(_r64 * _c64) * sizeof(float);\n\
-                     \x20           void *_dx = NULL, *_do = NULL;\n\
-                     \x20           if (p_hipMalloc(&_dx, _bx) == 0 && p_hipMalloc(&_do, _bx) == 0) {{\n\
-                     \x20               p_hipMemcpy(_dx, {x_buf}, _bx, 1);\n\
-                     \x20               void *_args[] = {{ &_dx, &_do, &_r64, &_c64 }};\n\
-                     \x20               if (p_hipModuleLaunchKernel({fn_cache}, (unsigned int)_r64, 1u, 1u, 256u, 1u, 1u, 0u, NULL, _args, NULL) == 0 && p_hipDeviceSynchronize() == 0) {{\n\
-                     \x20                   p_hipMemcpy({out_buf}, _do, _bx, 2);\n\
-                     \x20                   p_hipFree(_dx); p_hipFree(_do);\n\
-                     \x20                   g_rocm_dispatches++; {ret_stmt}\n\
-                     \x20               }}\n\
-                     \x20           }}\n\
-                     \x20           if (_dx) p_hipFree(_dx); if (_do) p_hipFree(_do);\n\
-                     \x20       }}\n\
-                     \x20   }}",
-                    func.name
-                );
-            }
-            Some(RocmKernelKind::Kernel1D { len_buf }) => {
-                let mut allocs = String::new();
-                let mut k_args = Vec::new();
-                let mut frees = String::new();
-                let mut copy_outs = String::new();
-                for p in &func.params {
-                    match p.ty {
-                        Ty::Slice(e) => {
-                            let es = c_elem_ty(e);
-                            let _ = writeln!(
-                                &mut allocs,
-                                "            void *_d_{n} = NULL; size_t _b_{n} = {n}_len * sizeof({es}); unsigned long long _l_{n} = (unsigned long long){n}_len;\n\
-                                 \x20           if (_b_{n} > 0 && p_hipMalloc(&_d_{n}, _b_{n}) == 0) p_hipMemcpy(_d_{n}, {n}, _b_{n}, 1); else _ok = 0;",
-                                n = p.name
-                            );
-                            k_args.push(format!("&_d_{}", p.name));
-                            k_args.push(format!("&_l_{}", p.name));
-                            let _ = writeln!(&mut frees, "            if (_d_{n}) p_hipFree(_d_{n});", n = p.name);
-                        }
-                        Ty::MutSlice(e) => {
-                            let es = c_elem_ty(e);
-                            let _ = writeln!(
-                                &mut allocs,
-                                "            void *_d_{n} = NULL; size_t _b_{n} = {n}_len * sizeof({es}); unsigned long long _l_{n} = (unsigned long long){n}_len;\n\
-                                 \x20           if (_b_{n} > 0 && p_hipMalloc(&_d_{n}, _b_{n}) == 0) p_hipMemcpy(_d_{n}, {n}, _b_{n}, 1); else _ok = 0;",
-                                n = p.name
-                            );
-                            k_args.push(format!("&_d_{}", p.name));
-                            k_args.push(format!("&_l_{}", p.name));
-                            let _ = writeln!(
-                                &mut copy_outs,
-                                "                p_hipMemcpy({n}, _d_{n}, _b_{n}, 2);",
-                                n = p.name
-                            );
-                            let _ = writeln!(&mut frees, "            if (_d_{n}) p_hipFree(_d_{n});", n = p.name);
-                        }
-                        _ => k_args.push(format!("&{}", p.name)),
-                    }
-                }
-                let ret_stmt = if is_void_ret {
-                    "return;".to_string()
-                } else {
-                    format!("return ({ret}){len_buf}_len;")
-                };
-                let _ = writeln!(
-                    &mut out,
-                    "    if (pyr_rocm_init() && {len_buf}_len > 0) {{\n\
-                     \x20       if (!{fn_cache}) p_hipModuleGetFunction(&{fn_cache}, g_rocm_mod, \"{}\");\n\
-                     \x20       if ({fn_cache}) {{\n\
-                     \x20           int _ok = 1;\n\
-                     {allocs}\
-                     \x20           void *_args[] = {{ {} }};\n\
-                     \x20           unsigned int _gx = (unsigned int)(({len_buf}_len + 255u) / 256u);\n\
-                     \x20           if (_ok && p_hipModuleLaunchKernel({fn_cache}, _gx, 1u, 1u, 256u, 1u, 1u, 0u, NULL, _args, NULL) == 0 && p_hipDeviceSynchronize() == 0) {{\n\
-                     {copy_outs}\
-                     {frees}\
-                     \x20               g_rocm_dispatches++; {ret_stmt}\n\
-                     \x20           }}\n\
-                     {frees}\
-                     \x20       }}\n\
-                     \x20   }}",
-                    func.name,
-                    k_args.join(", ")
-                );
-            }
-            None => {}
-        }
-        // Always fall back transparently to identically-verified C11 CPU kernel!
-        if is_void_ret {
+        let _ = writeln!(&mut out, "static {ret} nytro_fn_{name}({sig}) {{");
+        if let Some(d) = &gpu {
+            let bufs: Vec<String> = d
+                .bufs
+                .iter()
+                .map(|(p, n, m)| format!("{{ (void *){p}, (size_t)({n}), {}, NULL, 0 }}", i32::from(*m)))
+                .collect();
+            let ret_stmt = if is_void_ret { "return;".into() } else { format!("return ({ret}){};", d.ret_len) };
             let _ = writeln!(
                 &mut out,
-                "    g_rocm_cpu_fallbacks++;\n    nytro_cpu_fn_{}({call_args});\n}}\n",
-                func.name
-            );
-        } else {
-            let _ = writeln!(
-                &mut out,
-                "    g_rocm_cpu_fallbacks++;\n    return nytro_cpu_fn_{}({call_args});\n}}\n",
-                func.name
+                "    if (pyr_rocm_init() && {cond}) {{\n\
+                 \x20       {locals}\n\
+                 \x20       PyrRocmBuf _b[] = {{ {bufs} }};\n\
+                 \x20       void *_args[] = {{ {args} }};\n\
+                 \x20       if (pyr_rocm_dispatch(&g_hip_fn_{name}[g_rocm_cur_dev], \"{name}\", _b, {nb}, _args, {shape})) {{ {ret_stmt} }}\n\
+                 \x20   }}",
+                cond = d.cond,
+                locals = d.locals,
+                bufs = bufs.join(", "),
+                args = d.args.join(", "),
+                nb = d.bufs.len(),
+                shape = d.shape,
             );
         }
+        let zero = match (is_void_ret, func.ret_ty) {
+            (true, _) => String::new(),
+            (_, Ty::F16) => " pyr_f32_to_f16(0.0f)".into(),
+            (_, Ty::BF16) => " pyr_f32_to_bf16(0.0f)".into(),
+            _ => format!(" ({ret})0"),
+        };
+        let _ = writeln!(
+            &mut out,
+            "    if (g_rocm_live_dev_id >= 0) {{\n\
+             \x20       if (!g_rocm_last_err[0]) snprintf(g_rocm_last_err, sizeof(g_rocm_last_err), \"no HIP path for {name} on this device or shape\");\n\
+             \x20       g_rocm_live_dev_failed = 1; return{zero};\n\
+             \x20   }}\n\
+             \x20   g_rocm_cpu_fallbacks++;\n\
+             \x20   {}nytro_cpu_fn_{name}({call_args});\n}}\n",
+            if is_void_ret { "" } else { "return " },
+        );
     }
 
     // Telemetry function `nytro_rocm_info_fn`
     let _ = writeln!(
         &mut out,
         "#ifndef NYTRO_NATIVE_NO_PYTHON\n\
+         static PyObject *nytro_rocm_set_stream_fn(PyObject *self, PyObject *stream_obj) {{\n\
+         \x20   (void)self;\n\
+         \x20   if (stream_obj == Py_None) {{ g_rocm_active_stream = NULL; g_rocm_active_stream_set = 0; Py_RETURN_NONE; }}\n\
+         \x20   unsigned long long s_val = PyLong_AsUnsignedLongLong(stream_obj);\n\
+         \x20   if (s_val == (unsigned long long)-1 && PyErr_Occurred()) return NULL;\n\
+         \x20   pyr_rocm_set_stream((uint64_t)s_val);\n\
+         \x20   Py_RETURN_NONE;\n\
+         }}\n\n\
          static PyObject *nytro_rocm_info_fn(PyObject *self, PyObject *Py_UNUSED(ignored)) {{\n\
          \x20   (void)self;\n\
          \x20   pyr_rocm_init();\n\
          \x20   PyObject *d = PyDict_New();\n\
          \x20   if (!d) return NULL;\n\
-         \x20   PyObject *v_av = PyBool_FromLong(g_rocm_avail);\n\
+         \x20   PyrRocmDevState *ds = &g_rocm_devs[g_rocm_cur_dev];\n\
+         \x20   PyObject *v_av = PyBool_FromLong(ds->avail);\n\
          \x20   PyObject *v_be = PyUnicode_FromString(\"rocm\");\n\
-         \x20   PyObject *v_dev = PyUnicode_FromString(g_rocm_dev_name);\n\
+         \x20   PyObject *v_dev = PyUnicode_FromString(ds->name[0] ? ds->name : \"none\");\n\
          \x20   PyObject *v_err = PyUnicode_FromString(g_rocm_last_err);\n\
          \x20   PyObject *v_hb = PyLong_FromUnsignedLongLong((unsigned long long)PYR_HIP_BYTES);\n\
          \x20   PyObject *v_sha = PyUnicode_FromString(PYR_HIP_SHA256);\n\
          \x20   PyObject *v_disp = PyLong_FromUnsignedLongLong((unsigned long long)g_rocm_dispatches);\n\
          \x20   PyObject *v_fb = PyLong_FromUnsignedLongLong((unsigned long long)g_rocm_cpu_fallbacks);\n\
+         \x20   PyObject *v_zc = PyLong_FromUnsignedLongLong((unsigned long long)g_rocm_zero_copy_dispatches);\n\
+         \x20   PyObject *v_as = PyLong_FromUnsignedLongLong((unsigned long long)pyr_rocm_active_stream_u64());\n\
+         \x20   PyObject *v_ar = PyUnicode_FromString(ds->arch);\n\
+         \x20   PyObject *v_mf = PyBool_FromLong(ds->mfma);\n\
+         \x20   PyObject *v_hs = PyUnicode_FromString(ds->source ? ds->source : \"\");\n\
+         \x20   PyObject *v_rc = PyLong_FromUnsignedLongLong((unsigned long long)g_rocm_rtc_compiles);\n\
+         \x20   PyObject *v_fu = PyLong_FromUnsignedLongLong((unsigned long long)g_rocm_device_finite_unchecked);\n\
          \x20   PyObject *v_ks = PyList_New({});",
         gpu_kernel_names.len()
     );
@@ -1045,6 +888,13 @@ fn emit_rocm_c_runtime(
          \x20   PyDict_SetItemString(d, \"hip_sha256\", v_sha); Py_DECREF(v_sha);\n\
          \x20   PyDict_SetItemString(d, \"dispatches\", v_disp); Py_DECREF(v_disp);\n\
          \x20   PyDict_SetItemString(d, \"cpu_fallbacks\", v_fb); Py_DECREF(v_fb);\n\
+         \x20   PyDict_SetItemString(d, \"zero_copy_device_dispatches\", v_zc); Py_DECREF(v_zc);\n\
+         \x20   PyDict_SetItemString(d, \"active_stream\", v_as); Py_DECREF(v_as);\n\
+         \x20   PyDict_SetItemString(d, \"gcn_arch\", v_ar); Py_DECREF(v_ar);\n\
+         \x20   PyDict_SetItemString(d, \"mfma\", v_mf); Py_DECREF(v_mf);\n\
+         \x20   PyDict_SetItemString(d, \"hsaco_source\", v_hs); Py_DECREF(v_hs);\n\
+         \x20   PyDict_SetItemString(d, \"hiprtc_compiles\", v_rc); Py_DECREF(v_rc);\n\
+         \x20   PyDict_SetItemString(d, \"device_finite_unchecked_count\", v_fu); Py_DECREF(v_fu);\n\
          \x20   PyDict_SetItemString(d, \"gpu_kernels\", v_ks); Py_DECREF(v_ks);\n\
          \x20   return d;\n\
          }}\n\
@@ -1107,6 +957,29 @@ def vec_scale_relu(x: Slice[f32], out: MutSlice[f32], s: f32) -> i64:
         assert!(bundle.c_runtime_and_dispatch.contains("libamdhip64.so"));
         assert!(bundle.c_runtime_and_dispatch.contains("libhiprtc.so"));
         assert!(bundle.c_runtime_and_dispatch.contains("nytro_rocm_info_fn"));
-        assert!(bundle.c_runtime_and_dispatch.contains("nytro_cpu_fn_mfma_gemm_silu"));
+        let c = &bundle.c_runtime_and_dispatch;
+        assert!(c.contains("nytro_cpu_fn_mfma_gemm_silu"));
+
+        // The source guard and the runtime probe share one architecture list, including CDNA4.
+        for arch in ["gfx90a", "gfx942", "gfx950"] {
+            assert!(bundle.hip_src.contains(&format!("defined(__{arch}__)")));
+            assert!(c.contains(&format!("\"{arch}\"")));
+        }
+        assert!(!bundle.hip_src.contains("gfx1200"));
+        // Each path is launched with the block shape its kernel was written for.
+        assert!(c.contains("_mfma ? 64u : 16u, _mfma ? 1u : 16u"));
+
+        // Live tensors launch in place on the active stream; only the host path synchronizes.
+        assert!(c.contains("if (pyr_rocm_is_live_dev_ptr(b[i].host)) { b[i].dptr = b[i].host; continue; }"));
+        assert!(c.contains("0u, pyr_rocm_active_stream(), args, NULL)"));
+        assert_eq!(c.matches("p_hipDeviceSynchronize()").count(), 1);
+        assert!(c.contains("NYTRO_ROCM_HSACO_DIR") && !c.contains("@HIP_"));
+
+        let abi3 = crate::codegen_c_abi3::emit_c_abi3_shim_with_rocm(&module, "cafebabe", "m.pyrcert", "", c);
+        assert!(abi3.contains("#define PYR_ACCEPT_ROCM_DLPACK 1"));
+        assert!(abi3.contains("#define PYR_ACCEPT_CUDA_DLPACK 0"));
+        assert!(abi3.contains("if (dev_type == 10) return 1; /* kDLROCM */"));
+        assert!(abi3.contains("__nytro_set_rocm_stream__"));
+        assert!(abi3.contains("pyr_rocm_live_dev_register"));
     }
 }

@@ -1773,6 +1773,18 @@ def cuda_set_stream(target: Any, stream: Optional[int]) -> None:
         fn(None if stream is None else int(stream))
 
 
+def rocm_set_stream(target: Any, stream: Optional[int]) -> None:
+    """Bind the thread-local active HIP `hipStream_t` (e.g. `torch.cuda.current_stream().cuda_stream` on ROCm).
+
+    `0` is the HIP default stream; `None` clears the binding.
+    """
+    if target in _REGISTRY:
+        target = _REGISTRY[target].get("mod")
+    fn = getattr(target, "__nytro_set_rocm_stream__", None)
+    if fn is not None:
+        fn(None if stream is None else int(stream))
+
+
 def cuda_warmup(target: Any, scratch_bytes: int = 0, device_id: int = -1) -> bool:
     """Pre-initialize CUDA context, PTX module & scratch buffers before `torch.cuda.CUDAGraph()` capture."""
     if target in _REGISTRY:

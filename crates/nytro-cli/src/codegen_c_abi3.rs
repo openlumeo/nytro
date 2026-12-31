@@ -134,8 +134,19 @@ fn emit_c_abi3_shim_all(
     let _ = writeln!(&mut out, "#include <math.h>");
     let _ = writeln!(
         &mut out,
-        "#define PYR_ACCEPT_CUDA_DLPACK {}",
-        if embedded_cuda_c.is_some() { 1 } else { 0 }
+        "#define PYR_ACCEPT_CUDA_DLPACK {}\n#define PYR_ACCEPT_ROCM_DLPACK {}",
+        i32::from(embedded_cuda_c.is_some()),
+        i32::from(embedded_rocm_c.is_some())
+    );
+    let _ = writeln!(
+        &mut out,
+        "#if PYR_ACCEPT_CUDA_DLPACK\n\
+         #define PYR_GPU_LABEL \"CUDA\"\n\
+         #define PYR_GPU_NOTE_FINITE_UNCHECKED() pyr_cuda_note_device_finite_unchecked()\n\
+         #elif PYR_ACCEPT_ROCM_DLPACK\n\
+         #define PYR_GPU_LABEL \"ROCM\"\n\
+         #define PYR_GPU_NOTE_FINITE_UNCHECKED() pyr_rocm_note_device_finite_unchecked()\n\
+         #endif"
     );
     let _ = writeln!(
         &mut out,
@@ -534,18 +545,29 @@ fn emit_c_abi3_shim_all(
          #if PYR_ACCEPT_CUDA_DLPACK\n\
          \x20   if (dev_type == 2) return 1;\n\
          #endif\n\
+         #if PYR_ACCEPT_ROCM_DLPACK\n\
+         \x20   if (dev_type == 10) return 1; /* kDLROCM */\n\
+         #endif\n\
          \x20   return 0;\n\
-         }}\n\n\
+         }}\n\
+         static inline int nytro_dlpack_is_gpu(int32_t dev_type) {{ return dev_type != 1; }} /* after nytro_dlpack_dev_ok */\n\n\
          static inline int pyr_attest_match_bounds(const void *ptr, int64_t len, int64_t lo, int64_t hi);\n\
          static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind);\n\n\
          static inline PyObject *nytro_call_dlpack(PyObject *obj) {{\n\
+         #if PYR_ACCEPT_CUDA_DLPACK || PYR_ACCEPT_ROCM_DLPACK\n\
          #if PYR_ACCEPT_CUDA_DLPACK\n\
-         \x20   if (pyr_cuda_active_stream_is_set()) {{\n\
+         \x20   int _st_set = pyr_cuda_active_stream_is_set();\n\
+         \x20   /* DLPack CUDA: stream=1 denotes the legacy default stream (0), else raw CUstream */\n\
+         \x20   uint64_t _st_u = pyr_cuda_active_stream_u64();\n\
+         \x20   if (_st_u == 0) _st_u = 1;\n\
+         #else\n\
+         \x20   int _st_set = pyr_rocm_active_stream_is_set();\n\
+         \x20   uint64_t _st_u = pyr_rocm_active_stream_u64(); /* DLPack ROCm: 0 is the default stream; 1 and 2 are disallowed */\n\
+         #endif\n\
+         \x20   if (_st_set) {{\n\
          \x20       PyObject *dl_fn = PyObject_GetAttrString(obj, \"__dlpack__\");\n\
          \x20       if (dl_fn) {{\n\
-         \x20           uint64_t _st_u = pyr_cuda_active_stream_u64();\n\
-         \x20           /* DLPack CUDA spec: stream=1 denotes legacy default stream (0), else raw CUstream */\n\
-         \x20           PyObject *st_obj = PyLong_FromUnsignedLongLong((unsigned long long)(_st_u == 0 ? 1ULL : _st_u));\n\
+         \x20           PyObject *st_obj = PyLong_FromUnsignedLongLong((unsigned long long)_st_u);\n\
          \x20           PyObject *empty_args = PyTuple_New(0);\n\
          \x20           PyObject *kw = PyDict_New();\n\
          \x20           PyObject *c = NULL;\n\
@@ -745,7 +767,7 @@ fn emit_c_abi3_shim_all(
          \x20           Py_XDECREF(saved_err_type); Py_XDECREF(saved_err_val); Py_XDECREF(saved_err_tb);\n\
          \x20           PyrDLManagedTensor *mt = (PyrDLManagedTensor *)PyCapsule_GetPointer(dl_cap, \"dltensor\");\n\
          \x20           if (!mt || !nytro_dlpack_dev_ok(mt->dl_tensor.device.device_type) || mt->dl_tensor.ndim != 1) {{\n\
-         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 1D CPU/CUDA tensor\", fn_name, arg_name);\n\
+         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 1D CPU/CUDA/ROCm tensor\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           if (!nytro_match_dlpack_dtype(mt->dl_tensor.dtype, expect_kind)) {{\n\
@@ -771,7 +793,7 @@ fn emit_c_abi3_shim_all(
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           h->kind = 2;\n\
-         \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
+         \x20           h->is_device = (uint8_t)nytro_dlpack_is_gpu(mt->dl_tensor.device.device_type);\n\
          \x20           h->device_id = h->is_device ? mt->dl_tensor.device.device_id : -1;\n\
          \x20           h->ptr = (n > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->len = n;\n\
@@ -885,7 +907,7 @@ fn emit_c_abi3_shim_all(
          \x20           Py_XDECREF(saved_err_type); Py_XDECREF(saved_err_val); Py_XDECREF(saved_err_tb);\n\
          \x20           PyrDLManagedTensor *mt = (PyrDLManagedTensor *)PyCapsule_GetPointer(dl_cap, \"dltensor\");\n\
          \x20           if (!mt || !nytro_dlpack_dev_ok(mt->dl_tensor.device.device_type) || mt->dl_tensor.ndim != 2) {{\n\
-         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 2D CPU/CUDA tensor\", fn_name, arg_name);\n\
+         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 2D CPU/CUDA/ROCm tensor\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           if (!nytro_match_dlpack_dtype(mt->dl_tensor.dtype, expect_kind)) {{\n\
@@ -909,7 +931,7 @@ fn emit_c_abi3_shim_all(
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           h->kind = 2;\n\
-         \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
+         \x20           h->is_device = (uint8_t)nytro_dlpack_is_gpu(mt->dl_tensor.device.device_type);\n\
          \x20           h->device_id = h->is_device ? mt->dl_tensor.device.device_id : -1;\n\
          \x20           h->ptr = (total2 > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->rows = r; h->cols = c; h->len = total2;\n\
@@ -971,7 +993,7 @@ fn emit_c_abi3_shim_all(
          \x20           Py_XDECREF(saved_err_type); Py_XDECREF(saved_err_val); Py_XDECREF(saved_err_tb);\n\
          \x20           PyrDLManagedTensor *mt = (PyrDLManagedTensor *)PyCapsule_GetPointer(dl_cap, \"dltensor\");\n\
          \x20           if (!mt || !nytro_dlpack_dev_ok(mt->dl_tensor.device.device_type) || mt->dl_tensor.ndim != 3) {{\n\
-         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 3D CPU/CUDA tensor\", fn_name, arg_name);\n\
+         \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack `%s` must be 3D CPU/CUDA/ROCm tensor\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           if (!nytro_match_dlpack_dtype(mt->dl_tensor.dtype, expect_kind)) {{\n\
@@ -999,7 +1021,7 @@ fn emit_c_abi3_shim_all(
          \x20               return -1;\n\
          \x20           }}\n\
          \x20           h->kind = 2;\n\
-         \x20           h->is_device = (mt->dl_tensor.device.device_type == 2) ? 1 : 0;\n\
+         \x20           h->is_device = (uint8_t)nytro_dlpack_is_gpu(mt->dl_tensor.device.device_type);\n\
          \x20           h->device_id = h->is_device ? mt->dl_tensor.device.device_id : -1;\n\
          \x20           h->ptr = (total3 > 0) ? (void *)((uint8_t *)mt->dl_tensor.data + mt->dl_tensor.byte_offset) : NULL;\n\
          \x20           h->d0 = d0; h->d1 = d1; h->d2 = d2; h->len = total3;\n\
@@ -1022,9 +1044,13 @@ fn emit_c_abi3_shim_all(
 
     // Emit each METH_FASTCALL wrapper
     let is_rust_extern = embedded_c_kernels.is_none();
-    let has_cuda = embedded_cuda_c.is_some();
+    let gpu = if embedded_cuda_c.is_some() {
+        Some("cuda")
+    } else {
+        embedded_rocm_c.map(|_| "rocm")
+    };
     for f in &module.functions {
-        emit_c_wrapper(&mut out, f, is_rust_extern, has_cuda);
+        emit_c_wrapper(&mut out, f, is_rust_extern, gpu);
     }
 
     // Emit `__nytro_manifest__()` exposing cryptographic PyVIR SHA-256 binding
@@ -1237,7 +1263,8 @@ fn emit_c_abi3_shim_all(
     if embedded_rocm_c.is_some() {
         let _ = writeln!(
             &mut out,
-            "    {{\"__nytro_rocm_info__\", nytro_rocm_info_fn, METH_NOARGS, \"Return dynamic libamdhip64/hiprtc ROCm runtime telemetry\"}},"
+            "    {{\"__nytro_rocm_info__\", nytro_rocm_info_fn, METH_NOARGS, \"Return dynamic libamdhip64/hiprtc ROCm runtime telemetry\"}},\n\
+             \x20   {{\"__nytro_set_rocm_stream__\", nytro_rocm_set_stream_fn, METH_O, \"Set thread-local active hipStream_t pointer (None resets to the default stream)\"}},"
         );
     }
     if embedded_cuda_c.is_some() {
@@ -1413,7 +1440,7 @@ fn fmt_kind_for(e: ElemTy) -> i32 {
     }
 }
 
-fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda: bool) {
+fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, gpu: Option<&str>) {
     let _ = writeln!(
         out,
         "static PyObject *pywrap_{}(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {{",
@@ -1700,37 +1727,38 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda
         }
     }
 
-    // Wire zero-copy live CUDA device pointers & multi-GPU device_id when CUDA backend is enabled
-    if has_cuda && !slice_indices.is_empty() {
-        let _ = writeln!(out, "    int _any_cuda_dev = 0, _all_cuda_dev = 1, _cuda_dev_id = -1;");
-        let _ = writeln!(out, "    pyr_cuda_live_dev_reset();");
+    // Wire zero-copy live device pointers & multi-GPU device_id when a DLPack GPU backend is enabled
+    let gpu = gpu.filter(|_| !slice_indices.is_empty());
+    let label = if gpu == Some("cuda") { "CUDA" } else { "ROCm" };
+    if let Some(g) = gpu {
+        let _ = writeln!(out, "    int _any_{g}_dev = 0, _all_{g}_dev = 1, _{g}_dev_id = -1;");
+        let _ = writeln!(out, "    pyr_{g}_live_dev_reset();");
         for &(idx, _, _, _) in &slice_indices {
             let _ = writeln!(
                 out,
                 "    if (h_{idx}.is_device) {{\n\
-                 \x20       _any_cuda_dev = 1;\n\
-                 \x20       if (_cuda_dev_id < 0) _cuda_dev_id = h_{idx}.device_id;\n\
-                 \x20       else if (h_{idx}.device_id != _cuda_dev_id) {{\n\
-                 \x20           pyr_cuda_live_dev_reset();\n\
-                 \x20           PyErr_Format(PyExc_ValueError, \"Nytro CUDA: mixed GPU devices in {} (cuda:%d vs cuda:%d)\", _cuda_dev_id, h_{idx}.device_id);\n\
+                 \x20       _any_{g}_dev = 1;\n\
+                 \x20       if (_{g}_dev_id < 0) _{g}_dev_id = h_{idx}.device_id;\n\
+                 \x20       else if (h_{idx}.device_id != _{g}_dev_id) {{\n\
+                 \x20           pyr_{g}_live_dev_reset();\n\
+                 \x20           PyErr_Format(PyExc_ValueError, \"Nytro {label}: mixed GPU devices in {} ({g}:%d vs {g}:%d)\", _{g}_dev_id, h_{idx}.device_id);\n\
                  \x20           goto cleanup;\n\
                  \x20       }}\n\
-                 \x20       pyr_cuda_live_dev_register(h_{idx}.ptr);\n\
-                 \x20   }} else {{ _all_cuda_dev = 0; }}",
+                 \x20       pyr_{g}_live_dev_register(h_{idx}.ptr);\n\
+                 \x20   }} else {{ _all_{g}_dev = 0; }}",
                 f.name
             );
         }
         let _ = writeln!(
             out,
-            "    if (_any_cuda_dev) {{ pyr_cuda_live_dev_set_all_device(_all_cuda_dev); pyr_cuda_live_dev_set_device(_cuda_dev_id); }}"
+            "    if (_any_{g}_dev) {{ pyr_{g}_live_dev_set_all_device(_all_{g}_dev); pyr_{g}_live_dev_set_device(_{g}_dev_id); }}"
         );
     }
 
     // Release GIL only when payload >= 64 KiB (avoids GIL drop/reacquire overhead on tiny prange calls!)
-    let gil_cond = if has_cuda && !slice_indices.is_empty() {
-        "total_bytes >= 65536 && !_any_cuda_dev"
-    } else {
-        "total_bytes >= 65536"
+    let gil_cond = match gpu {
+        Some(g) => format!("total_bytes >= 65536 && !_any_{g}_dev"),
+        None => "total_bytes >= 65536".to_string(),
     };
     if !f.ret_tuple.is_empty() {
         for (idx, &rt) in f.ret_tuple.iter().enumerate() {
@@ -1760,11 +1788,11 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda
             f.name,
             call_args.join(", ")
         );
-        if has_cuda && !slice_indices.is_empty() {
+        if let Some(g) = gpu {
             let _ = writeln!(
                 out,
-                "    {{ int _derr = pyr_cuda_live_dev_take_error(); pyr_cuda_live_dev_reset();\n\
-                 \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro CUDA dispatch failed on live GPU device tensor(s) in {}: %s\", g_cuda_last_err); goto cleanup; }} }}",
+                "    {{ int _derr = pyr_{g}_live_dev_take_error(); pyr_{g}_live_dev_reset();\n\
+                 \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro {label} dispatch failed on live GPU device tensor(s) in {}: %s\", g_{g}_last_err); goto cleanup; }} }}",
                 f.name
             );
         }
@@ -1812,11 +1840,11 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda
                 f.name,
                 call_args.join(", ")
             );
-            if has_cuda && !slice_indices.is_empty() {
+            if let Some(g) = gpu {
                 let _ = writeln!(
                     out,
-                    "    {{ int _derr = pyr_cuda_live_dev_take_error(); pyr_cuda_live_dev_reset();\n\
-                     \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro CUDA dispatch failed on live GPU device tensor(s) in {}: %s\", g_cuda_last_err); goto cleanup; }} }}",
+                    "    {{ int _derr = pyr_{g}_live_dev_take_error(); pyr_{g}_live_dev_reset();\n\
+                     \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro {label} dispatch failed on live GPU device tensor(s) in {}: %s\", g_{g}_last_err); goto cleanup; }} }}",
                     f.name
                 );
             }
@@ -1839,11 +1867,11 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, has_cuda
                 f.name,
                 call_args.join(", ")
             );
-            if has_cuda && !slice_indices.is_empty() {
+            if let Some(g) = gpu {
                 let _ = writeln!(
                     out,
-                    "    {{ int _derr = pyr_cuda_live_dev_take_error(); pyr_cuda_live_dev_reset();\n\
-                     \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro CUDA dispatch failed on live GPU device tensor(s) in {}: %s\", g_cuda_last_err); goto cleanup; }} }}",
+                    "    {{ int _derr = pyr_{g}_live_dev_take_error(); pyr_{g}_live_dev_reset();\n\
+                     \x20     if (_derr) {{ PyErr_Format(PyExc_RuntimeError, \"Nytro {label} dispatch failed on live GPU device tensor(s) in {}: %s\", g_{g}_last_err); goto cleanup; }} }}",
                     f.name
                 );
             }
@@ -1911,9 +1939,9 @@ fn emit_c_requires_check(
                         let _ = writeln!(
                             out,
                             "    if (h_{idx}.is_device) {{\n\
-                             #if PYR_ACCEPT_CUDA_DLPACK\n\
-                             \x20       if (pyr_cuda_note_device_finite_unchecked()) {{\n\
-                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_CUDA_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live CUDA device tensor\");\n\
+                             #ifdef PYR_GPU_LABEL\n\
+                             \x20       if (PYR_GPU_NOTE_FINITE_UNCHECKED()) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_\" PYR_GPU_LABEL \"_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live \" PYR_GPU_LABEL \" device tensor\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
                              #endif\n\
@@ -1936,9 +1964,9 @@ fn emit_c_requires_check(
                         let _ = writeln!(
                             out,
                             "    if (h_{idx}.is_device) {{\n\
-                             #if PYR_ACCEPT_CUDA_DLPACK\n\
-                             \x20       if (pyr_cuda_note_device_finite_unchecked()) {{\n\
-                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_CUDA_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live CUDA device tensor\");\n\
+                             #ifdef PYR_GPU_LABEL\n\
+                             \x20       if (PYR_GPU_NOTE_FINITE_UNCHECKED()) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_\" PYR_GPU_LABEL \"_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live \" PYR_GPU_LABEL \" device tensor\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
                              #endif\n\
@@ -1961,9 +1989,9 @@ fn emit_c_requires_check(
                         let _ = writeln!(
                             out,
                             "    if (h_{idx}.is_device) {{\n\
-                             #if PYR_ACCEPT_CUDA_DLPACK\n\
-                             \x20       if (pyr_cuda_note_device_finite_unchecked()) {{\n\
-                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_CUDA_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live CUDA device tensor\");\n\
+                             #ifdef PYR_GPU_LABEL\n\
+                             \x20       if (PYR_GPU_NOTE_FINITE_UNCHECKED()) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_\" PYR_GPU_LABEL \"_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live \" PYR_GPU_LABEL \" device tensor\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
                              #endif\n\
@@ -1976,9 +2004,9 @@ fn emit_c_requires_check(
                         let _ = writeln!(
                             out,
                             "    if (h_{idx}.is_device) {{\n\
-                             #if PYR_ACCEPT_CUDA_DLPACK\n\
-                             \x20       if (pyr_cuda_note_device_finite_unchecked()) {{\n\
-                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_CUDA_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live CUDA device tensor\");\n\
+                             #ifdef PYR_GPU_LABEL\n\
+                             \x20       if (PYR_GPU_NOTE_FINITE_UNCHECKED()) {{\n\
+                             \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_\" PYR_GPU_LABEL \"_STRICT_FINITE=1 rejects unchecked requires(finite({v})) on live \" PYR_GPU_LABEL \" device tensor\");\n\
                              \x20           goto cleanup;\n\
                              \x20       }}\n\
                              #endif\n\
@@ -2013,7 +2041,7 @@ fn emit_c_requires_check(
                     let _ = writeln!(
                         out,
                         "    if (h_{idx}.is_device) {{\n\
-                         \x20       PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: requires(all_in({buf}, {lo}, {hi})) cannot be skipped on live CUDA device tensor; enforce explicit bounds inside the kernel\");\n\
+                         \x20       PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: requires(all_in({buf}, {lo}, {hi})) cannot be skipped on live GPU device tensor; enforce explicit bounds inside the kernel\");\n\
                          \x20       goto cleanup;\n\
                          \x20   }}"
                     );
