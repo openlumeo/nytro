@@ -29,11 +29,16 @@ except ImportError:
     np = None  # type: ignore[assignment]
 
 from nytro import (
+    LocalArray,
     MutSlice,
     Slice,
     Tuple as NytroTuple,
     ensures,
+    f64,
+    i32,
     i64,
+    local_array,
+    prange,
     requires,
     u8,
     verified,
@@ -1031,16 +1036,734 @@ def scan_sse_lf_batch_u8(
     return int(st), int(consumed), int(cnt)
 
 
+# ---------------------------------------------------------------------------
+# Zero-Allocation UTF-8 Word Counter (Exact Python `decode('utf-8','ignore').split()`)
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def get_count_words_utf8_u8() -> Any:
+    """Verified zero-allocation UTF-8 word counter matching `len(b.decode('utf-8','ignore').split())`.
+
+    Handles all 10 ASCII Python whitespace bytes (`0x09..0x0D`, `0x1C..0x20`), full
+    RFC 3629 UTF-8 decoding (silently skipping invalid bytes without altering word
+    state), and all 20 non-ASCII Unicode whitespace codepoints.
+    """
+
+    @verified
+    def stdlib_count_words_utf8_u8(src: Slice[u8]) -> i64:
+        requires(len(src) >= 0)
+        requires(len(src) <= 1000000000)
+        ensures(result >= 0)
+        ensures(result <= len(src))
+
+        n: i64 = len(src)
+        words: i64 = 0
+        in_word: i64 = 0
+        pos: i64 = 0
+
+        for _step in range(0, n):
+            if pos >= n:
+                break
+            b0: i64 = i64(src[pos])
+            if b0 < 128:
+                # ASCII fast path: Python `chr(b).isspace()` is True for 9..13, 28..32
+                if b0 == 32 or (b0 >= 9 and b0 <= 13) or (b0 >= 28 and b0 <= 31):
+                    in_word = 0
+                else:
+                    if in_word == 0:
+                        words = words + 1
+                        in_word = 1
+                pos = pos + 1
+            elif b0 >= 0xC2 and b0 <= 0xDF:
+                # 2-byte UTF-8 sequence
+                if pos + 1 < n:
+                    b1: i64 = i64(src[pos + 1])
+                    if (b1 & 0xC0) == 0x80:
+                        cp: i64 = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
+                        if cp == 0x85 or cp == 0xA0:
+                            in_word = 0
+                        else:
+                            if in_word == 0:
+                                words = words + 1
+                                in_word = 1
+                        pos = pos + 2
+                    else:
+                        pos = pos + 1
+                else:
+                    pos = pos + 1
+            elif b0 >= 0xE0 and b0 <= 0xEF:
+                # 3-byte UTF-8 sequence (RFC 3629: no overlongs, no UTF-16 surrogates)
+                if pos + 2 < n:
+                    b1_3: i64 = i64(src[pos + 1])
+                    b2_3: i64 = i64(src[pos + 2])
+                    valid3: i64 = 0
+                    if (b1_3 & 0xC0) == 0x80 and (b2_3 & 0xC0) == 0x80:
+                        if b0 == 0xE0:
+                            if b1_3 >= 0xA0:
+                                valid3 = 1
+                        elif b0 == 0xED:
+                            if b1_3 <= 0x9F:
+                                valid3 = 1
+                        else:
+                            valid3 = 1
+                    if valid3 == 1:
+                        cp3: i64 = ((b0 & 0x0F) << 12) | ((b1_3 & 0x3F) << 6) | (b2_3 & 0x3F)
+                        if (
+                            cp3 == 0x1680
+                            or (cp3 >= 0x2000 and cp3 <= 0x200A)
+                            or cp3 == 0x2028
+                            or cp3 == 0x2029
+                            or cp3 == 0x202F
+                            or cp3 == 0x205F
+                            or cp3 == 0x3000
+                        ):
+                            in_word = 0
+                        else:
+                            if in_word == 0:
+                                words = words + 1
+                                in_word = 1
+                        pos = pos + 3
+                    else:
+                        pos = pos + 1
+                else:
+                    pos = pos + 1
+            elif b0 >= 0xF0 and b0 <= 0xF4:
+                # 4-byte UTF-8 sequence (no Unicode whitespace exists in U+10000..U+10FFFF)
+                if pos + 3 < n:
+                    b1_4: i64 = i64(src[pos + 1])
+                    b2_4: i64 = i64(src[pos + 2])
+                    b3_4: i64 = i64(src[pos + 3])
+                    valid4: i64 = 0
+                    if (b1_4 & 0xC0) == 0x80 and (b2_4 & 0xC0) == 0x80 and (b3_4 & 0xC0) == 0x80:
+                        if b0 == 0xF0:
+                            if b1_4 >= 0x90:
+                                valid4 = 1
+                        elif b0 == 0xF4:
+                            if b1_4 <= 0x8F:
+                                valid4 = 1
+                        else:
+                            valid4 = 1
+                    if valid4 == 1:
+                        if in_word == 0:
+                            words = words + 1
+                            in_word = 1
+                        pos = pos + 4
+                    else:
+                        pos = pos + 1
+                else:
+                    pos = pos + 1
+            else:
+                # Invalid lead/continuation byte: ignored under errors="ignore"
+                pos = pos + 1
+
+        return words
+
+    return stdlib_count_words_utf8_u8
+
+
+def count_words_utf8_u8(data: Any) -> int:
+    """Count whitespace-delimited words in raw UTF-8 bytes with zero allocations.
+
+    100% exact parity with `len(data.decode("utf-8", errors="ignore").split())`.
+    Accepts `bytes`, `bytearray`, `memoryview`, or `numpy.ndarray(uint8)`.
+    """
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        mv = memoryview(data).cast("B")
+        if len(mv) == 0:
+            return 0
+        return int(get_count_words_utf8_u8()(mv))
+    if np is not None:
+        arr = np.ascontiguousarray(data, dtype=np.uint8).ravel()
+        if arr.size == 0:
+            return 0
+        return int(get_count_words_utf8_u8()(arr))
+    b = bytes(data)
+    if not b:
+        return 0
+    return int(get_count_words_utf8_u8()(memoryview(b)))
+
+
+# ---------------------------------------------------------------------------
+# Jaro, Jaro-Winkler & Damerau-Levenshtein <= 1 (Zero-rapidfuzz Exact Metrics)
+# ---------------------------------------------------------------------------
+
+
+@lru_cache(maxsize=1)
+def get_jaro_winkler_pair_u8() -> Any:
+    """Verified Jaro / Jaro-Winkler normalized similarity on ASCII byte slices (len <= 512)."""
+
+    @verified
+    def stdlib_jaro_winkler_pair_u8(
+        a: Slice[u8],
+        b: Slice[u8],
+        winkler: i64,
+    ) -> f64:
+        requires(len(a) >= 0)
+        requires(len(a) <= 512)
+        requires(len(b) >= 0)
+        requires(len(b) <= 512)
+        requires(winkler >= 0)
+        requires(winkler <= 1)
+        ensures(result >= 0.0)
+        ensures(result <= 1.0)
+
+        la: i64 = len(a)
+        lb: i64 = len(b)
+        if la == 0 and lb == 0:
+            return 1.0
+        if la == 0 or lb == 0:
+            return 0.0
+
+        max_len: i64 = la
+        if lb > max_len:
+            max_len = lb
+        match_dist: i64 = (max_len // 2) - 1
+        if match_dist < 0:
+            match_dist = 0
+
+        a_m: LocalArray[u8, 512] = local_array(u8, 512)
+        b_m: LocalArray[u8, 512] = local_array(u8, 512)
+        for i in range(0, la):
+            a_m[i] = u8(0)
+        for j in range(0, lb):
+            b_m[j] = u8(0)
+
+        matches: i64 = 0
+        for i in range(0, la):
+            lo: i64 = i - match_dist
+            if lo < 0:
+                lo = 0
+            hi: i64 = i + match_dist + 1
+            if hi > lb:
+                hi = lb
+            ci: u8 = a[i]
+            for j in range(lo, hi):
+                if b_m[j] == u8(0) and b[j] == ci:
+                    a_m[i] = u8(1)
+                    b_m[j] = u8(1)
+                    matches = matches + 1
+                    break
+
+        if matches == 0:
+            return 0.0
+
+        t: i64 = 0
+        k: i64 = 0
+        for i in range(0, la):
+            if a_m[i] != u8(0):
+                for _scan in range(0, lb):
+                    if k >= lb:
+                        break
+                    if b_m[k] != u8(0):
+                        break
+                    k = k + 1
+                if k < lb:
+                    if a[i] != b[k]:
+                        t = t + 1
+                    k = k + 1
+
+        laf: f64 = f64(la)
+        lbf: f64 = f64(lb)
+        mf: f64 = f64(matches)
+        if laf <= 0.0 or lbf <= 0.0 or mf <= 0.0:
+            return 0.0
+        half_t: f64 = f64(t // 2)
+        jaro: f64 = (mf / laf + mf / lbf + (mf - half_t) / mf) / 3.0
+        if jaro < 0.0:
+            jaro = 0.0
+        if jaro > 1.0:
+            jaro = 1.0
+
+        if winkler == 1 and jaro >= 0.7:
+            pref: i64 = 0
+            plim: i64 = la
+            if lb < plim:
+                plim = lb
+            if plim > 4:
+                plim = 4
+            for pi in range(0, plim):
+                if a[pi] == b[pi]:
+                    pref = pref + 1
+                else:
+                    break
+            jw: f64 = jaro + f64(pref) * 0.1 * (1.0 - jaro)
+            if jw < 0.0:
+                jw = 0.0
+            if jw > 1.0:
+                jw = 1.0
+            return jw
+
+        return jaro
+
+    return stdlib_jaro_winkler_pair_u8
+
+
+@lru_cache(maxsize=1)
+def get_jaro_winkler_pair_i32() -> Any:
+    """Verified Jaro / Jaro-Winkler normalized similarity on Unicode codepoint slices (len <= 512)."""
+
+    @verified
+    def stdlib_jaro_winkler_pair_i32(
+        a: Slice[i32],
+        b: Slice[i32],
+        winkler: i64,
+    ) -> f64:
+        requires(len(a) >= 0)
+        requires(len(a) <= 512)
+        requires(len(b) >= 0)
+        requires(len(b) <= 512)
+        requires(winkler >= 0)
+        requires(winkler <= 1)
+        ensures(result >= 0.0)
+        ensures(result <= 1.0)
+
+        la: i64 = len(a)
+        lb: i64 = len(b)
+        if la == 0 and lb == 0:
+            return 1.0
+        if la == 0 or lb == 0:
+            return 0.0
+
+        max_len: i64 = la
+        if lb > max_len:
+            max_len = lb
+        match_dist: i64 = (max_len // 2) - 1
+        if match_dist < 0:
+            match_dist = 0
+
+        a_m: LocalArray[u8, 512] = local_array(u8, 512)
+        b_m: LocalArray[u8, 512] = local_array(u8, 512)
+        for i in range(0, la):
+            a_m[i] = u8(0)
+        for j in range(0, lb):
+            b_m[j] = u8(0)
+
+        matches: i64 = 0
+        for i in range(0, la):
+            lo: i64 = i - match_dist
+            if lo < 0:
+                lo = 0
+            hi: i64 = i + match_dist + 1
+            if hi > lb:
+                hi = lb
+            ci: i32 = a[i]
+            for j in range(lo, hi):
+                if b_m[j] == u8(0) and b[j] == ci:
+                    a_m[i] = u8(1)
+                    b_m[j] = u8(1)
+                    matches = matches + 1
+                    break
+
+        if matches == 0:
+            return 0.0
+
+        t: i64 = 0
+        k: i64 = 0
+        for i in range(0, la):
+            if a_m[i] != u8(0):
+                for _scan in range(0, lb):
+                    if k >= lb:
+                        break
+                    if b_m[k] != u8(0):
+                        break
+                    k = k + 1
+                if k < lb:
+                    if a[i] != b[k]:
+                        t = t + 1
+                    k = k + 1
+
+        laf: f64 = f64(la)
+        lbf: f64 = f64(lb)
+        mf: f64 = f64(matches)
+        if laf <= 0.0 or lbf <= 0.0 or mf <= 0.0:
+            return 0.0
+        half_t: f64 = f64(t // 2)
+        jaro: f64 = (mf / laf + mf / lbf + (mf - half_t) / mf) / 3.0
+        if jaro < 0.0:
+            jaro = 0.0
+        if jaro > 1.0:
+            jaro = 1.0
+
+        if winkler == 1 and jaro >= 0.7:
+            pref: i64 = 0
+            plim: i64 = la
+            if lb < plim:
+                plim = lb
+            if plim > 4:
+                plim = 4
+            for pi in range(0, plim):
+                if a[pi] == b[pi]:
+                    pref = pref + 1
+                else:
+                    break
+            jw: f64 = jaro + f64(pref) * 0.1 * (1.0 - jaro)
+            if jw < 0.0:
+                jw = 0.0
+            if jw > 1.0:
+                jw = 1.0
+            return jw
+
+        return jaro
+
+    return stdlib_jaro_winkler_pair_i32
+
+
+@lru_cache(maxsize=1)
+def get_jaro_winkler_batch_u8() -> Any:
+    """Verified parallel batch Jaro / Jaro-Winkler over packed ASCII string pairs."""
+
+    @verified
+    def stdlib_jaro_winkler_batch_u8(
+        data: Slice[u8],
+        starts: Slice[i64],
+        lengths: Slice[i64],
+        pair_a: Slice[i64],
+        pair_b: Slice[i64],
+        pair_winkler: Slice[u8],
+        out_scores: MutSlice[f64],
+    ) -> i64:
+        requires(len(data) >= 1)
+        requires(len(data) <= 500000000)
+        requires(len(starts) >= 1)
+        requires(len(starts) <= 2000000)
+        requires(len(lengths) == len(starts))
+        requires(len(pair_a) >= 1)
+        requires(len(pair_a) <= 10000000)
+        requires(len(pair_b) == len(pair_a))
+        requires(len(pair_winkler) == len(pair_a))
+        requires(len(out_scores) == len(pair_a))
+        ensures(result == len(pair_a))
+
+        n_pairs: i64 = len(pair_a)
+        n_strs: i64 = len(starts)
+        n_data: i64 = len(data)
+
+        for pi in prange(0, n_pairs):
+            ia: i64 = pair_a[pi]
+            ib: i64 = pair_b[pi]
+            if ia < 0 or ia >= n_strs or ib < 0 or ib >= n_strs:
+                out_scores[pi] = 0.0
+                continue
+            sa: i64 = starts[ia]
+            la: i64 = lengths[ia]
+            sb: i64 = starts[ib]
+            lb: i64 = lengths[ib]
+            if la == 0 and lb == 0:
+                out_scores[pi] = 1.0
+                continue
+            if la <= 0 or lb <= 0:
+                out_scores[pi] = 0.0
+                continue
+            if la > 512 or lb > 512:
+                out_scores[pi] = -1.0
+                continue
+            if sa < 0 or sa > n_data or sb < 0 or sb > n_data:
+                out_scores[pi] = 0.0
+                continue
+            if sa + la > n_data or sb + lb > n_data:
+                out_scores[pi] = 0.0
+                continue
+
+            max_len: i64 = la
+            if lb > max_len:
+                max_len = lb
+            match_dist: i64 = (max_len // 2) - 1
+            if match_dist < 0:
+                match_dist = 0
+
+            a_m: LocalArray[u8, 512] = local_array(u8, 512)
+            b_m: LocalArray[u8, 512] = local_array(u8, 512)
+            for i in range(0, la):
+                a_m[i] = u8(0)
+            for j in range(0, lb):
+                b_m[j] = u8(0)
+
+            matches: i64 = 0
+            for i in range(0, la):
+                lo: i64 = i - match_dist
+                if lo < 0:
+                    lo = 0
+                hi: i64 = i + match_dist + 1
+                if hi > lb:
+                    hi = lb
+                ci: u8 = data[sa + i]
+                for j in range(lo, hi):
+                    if b_m[j] == u8(0) and data[sb + j] == ci:
+                        a_m[i] = u8(1)
+                        b_m[j] = u8(1)
+                        matches = matches + 1
+                        break
+
+            if matches == 0:
+                out_scores[pi] = 0.0
+                continue
+
+            t: i64 = 0
+            k: i64 = 0
+            for i in range(0, la):
+                if a_m[i] != u8(0):
+                    for _scan in range(0, lb):
+                        if k >= lb:
+                            break
+                        if b_m[k] != u8(0):
+                            break
+                        k = k + 1
+                    if k < lb:
+                        if data[sa + i] != data[sb + k]:
+                            t = t + 1
+                        k = k + 1
+
+            laf: f64 = f64(la)
+            lbf: f64 = f64(lb)
+            mf: f64 = f64(matches)
+            if laf <= 0.0 or lbf <= 0.0 or mf <= 0.0:
+                out_scores[pi] = 0.0
+                continue
+            jaro: f64 = (mf / laf + mf / lbf + (mf - f64(t // 2)) / mf) / 3.0
+            if jaro < 0.0:
+                jaro = 0.0
+            if jaro > 1.0:
+                jaro = 1.0
+
+            if pair_winkler[pi] != u8(0) and jaro >= 0.7:
+                pref: i64 = 0
+                plim: i64 = la
+                if lb < plim:
+                    plim = lb
+                if plim > 4:
+                    plim = 4
+                for pk in range(0, plim):
+                    if data[sa + pk] == data[sb + pk]:
+                        pref = pref + 1
+                    else:
+                        break
+                jw: f64 = jaro + f64(pref) * 0.1 * (1.0 - jaro)
+                if jw > 1.0:
+                    jw = 1.0
+                out_scores[pi] = jw
+            else:
+                out_scores[pi] = jaro
+
+        return n_pairs
+
+    return stdlib_jaro_winkler_batch_u8
+
+
+@lru_cache(maxsize=1)
+def get_damerau_levenshtein_le1_u8() -> Any:
+    """Verified O(L) exact check for Damerau-Levenshtein distance <= 1 on equal-length ASCII."""
+
+    @verified
+    def stdlib_damerau_levenshtein_le1_u8(a: Slice[u8], b: Slice[u8]) -> i64:
+        requires(len(a) >= 0)
+        requires(len(a) <= 1000000)
+        requires(len(b) >= 0)
+        requires(len(b) <= 1000000)
+        ensures(result >= 0)
+        ensures(result <= 1)
+
+        la: i64 = len(a)
+        lb: i64 = len(b)
+        if la != lb:
+            return 0
+        mismatches: i64 = 0
+        first_idx: i64 = -1
+        second_idx: i64 = -1
+        for i in range(0, la):
+            if a[i] != b[i]:
+                mismatches = mismatches + 1
+                if mismatches == 1:
+                    first_idx = i
+                elif mismatches == 2:
+                    second_idx = i
+                else:
+                    return 0
+        if mismatches <= 1:
+            return 1
+        if second_idx == first_idx + 1 and first_idx >= 0 and second_idx < la:
+            if a[first_idx] == b[second_idx] and a[second_idx] == b[first_idx]:
+                return 1
+        return 0
+
+    return stdlib_damerau_levenshtein_le1_u8
+
+
+def _jaro_winkler_py_fallback(a: str, b: str, winkler: bool) -> float:
+    la, lb = len(a), len(b)
+    if la == 0 and lb == 0:
+        return 1.0
+    if la == 0 or lb == 0:
+        return 0.0
+    match_dist = max(0, max(la, lb) // 2 - 1)
+    a_m = [False] * la
+    b_m = [False] * lb
+    matches = 0
+    for i in range(la):
+        lo = max(0, i - match_dist)
+        hi = min(lb, i + match_dist + 1)
+        ci = a[i]
+        for j in range(lo, hi):
+            if not b_m[j] and b[j] == ci:
+                a_m[i] = True
+                b_m[j] = True
+                matches += 1
+                break
+    if matches == 0:
+        return 0.0
+    t = 0
+    k = 0
+    for i in range(la):
+        if a_m[i]:
+            while not b_m[k]:
+                k += 1
+            if a[i] != b[k]:
+                t += 1
+            k += 1
+    jaro = (matches / la + matches / lb + (matches - (t // 2)) / matches) / 3.0
+    if winkler and jaro >= 0.7:
+        pref = 0
+        for ca, cb in zip(a[:4], b[:4]):
+            if ca == cb:
+                pref += 1
+            else:
+                break
+        return min(1.0, jaro + pref * 0.1 * (1.0 - jaro))
+    return jaro
+
+
+def jaro_similarity(a: str, b: str) -> float:
+    """Normalized Jaro similarity in `[0.0, 1.0]` (exact parity with `rapidfuzz.distance.Jaro`)."""
+    la, lb = len(a), len(b)
+    if la == 0 and lb == 0:
+        return 1.0
+    if la == 0 or lb == 0:
+        return 0.0
+    if la > 512 or lb > 512:
+        return _jaro_winkler_py_fallback(a, b, False)
+    if a.isascii() and b.isascii():
+        return float(get_jaro_winkler_pair_u8()(memoryview(a.encode("ascii")), memoryview(b.encode("ascii")), 0))
+    arr_a = array("i", (ord(ch) for ch in a))
+    arr_b = array("i", (ord(ch) for ch in b))
+    return float(get_jaro_winkler_pair_i32()(memoryview(arr_a), memoryview(arr_b), 0))
+
+
+def jaro_winkler_similarity(a: str, b: str) -> float:
+    """Normalized Jaro-Winkler similarity in `[0.0, 1.0]` (exact parity with `rapidfuzz.distance.JaroWinkler`)."""
+    la, lb = len(a), len(b)
+    if la == 0 and lb == 0:
+        return 1.0
+    if la == 0 or lb == 0:
+        return 0.0
+    if la > 512 or lb > 512:
+        return _jaro_winkler_py_fallback(a, b, True)
+    if a.isascii() and b.isascii():
+        return float(get_jaro_winkler_pair_u8()(memoryview(a.encode("ascii")), memoryview(b.encode("ascii")), 1))
+    arr_a = array("i", (ord(ch) for ch in a))
+    arr_b = array("i", (ord(ch) for ch in b))
+    return float(get_jaro_winkler_pair_i32()(memoryview(arr_a), memoryview(arr_b), 1))
+
+
+def damerau_levenshtein_le1(a: str, b: str) -> bool:
+    """Return True iff `len(a) == len(b)` and Damerau-Levenshtein distance <= 1."""
+    if len(a) != len(b):
+        return False
+    if a == b:
+        return True
+    if a.isascii() and b.isascii():
+        return bool(get_damerau_levenshtein_le1_u8()(memoryview(a.encode("ascii")), memoryview(b.encode("ascii"))))
+    mismatches: list[int] = []
+    for i, (ca, cb) in enumerate(zip(a, b)):
+        if ca != cb:
+            mismatches.append(i)
+            if len(mismatches) > 2:
+                return False
+    if len(mismatches) <= 1:
+        return True
+    i0, i1 = mismatches
+    return i1 == i0 + 1 and a[i0] == b[i1] and a[i1] == b[i0]
+
+
+def jaro_winkler_batch(
+    strings: Sequence[str],
+    pair_a: Sequence[int],
+    pair_b: Sequence[int],
+    pair_winkler: Sequence[int],
+) -> Any:
+    """Batch Jaro / Jaro-Winkler over indexed string pairs (parallel C11 for ASCII <= 512)."""
+    n_pairs = len(pair_a)
+    if n_pairs == 0:
+        return np.empty(0, dtype=np.float64) if np is not None else array("d")
+    all_ascii = all(s.isascii() for s in strings)
+    if all_ascii:
+        encoded = [s.encode("ascii") for s in strings]
+        buf = b"".join(encoded)
+        if len(buf) > 0:
+            starts = array("q")
+            lengths = array("q")
+            off = 0
+            for bs in encoded:
+                starts.append(off)
+                lengths.append(len(bs))
+                off += len(bs)
+            if np is not None:
+                out = np.empty(n_pairs, dtype=np.float64)
+                get_jaro_winkler_batch_u8()(
+                    np.frombuffer(buf, dtype=np.uint8),
+                    np.frombuffer(starts, dtype=np.int64),
+                    np.frombuffer(lengths, dtype=np.int64),
+                    np.ascontiguousarray(pair_a, dtype=np.int64),
+                    np.ascontiguousarray(pair_b, dtype=np.int64),
+                    np.ascontiguousarray(pair_winkler, dtype=np.uint8),
+                    out,
+                )
+                for i in range(n_pairs):
+                    if out[i] < 0.0:
+                        out[i] = _jaro_winkler_py_fallback(
+                            strings[int(pair_a[i])], strings[int(pair_b[i])], bool(pair_winkler[i])
+                        )
+                return out
+            pa = array("q", pair_a)
+            pb = array("q", pair_b)
+            pw = bytearray(1 if x else 0 for x in pair_winkler)
+            out_a = array("d", [0.0]) * n_pairs
+            get_jaro_winkler_batch_u8()(
+                memoryview(buf), memoryview(starts), memoryview(lengths),
+                memoryview(pa), memoryview(pb), memoryview(pw), memoryview(out_a),
+            )
+            for i in range(n_pairs):
+                if out_a[i] < 0.0:
+                    out_a[i] = _jaro_winkler_py_fallback(
+                        strings[int(pair_a[i])], strings[int(pair_b[i])], bool(pair_winkler[i])
+                    )
+            return out_a
+    res = [
+        (jaro_winkler_similarity if pair_winkler[i] else jaro_similarity)(strings[int(pair_a[i])], strings[int(pair_b[i])])
+        for i in range(n_pairs)
+    ]
+    return np.asarray(res, dtype=np.float64) if np is not None else array("d", res)
+
+
 __all__ = [
     "SSE_CAPACITY_FULL",
     "SSE_COMPLETE",
     "SSE_INCOMPLETE",
     "SSE_UNSUPPORTED_CRLF",
     "SSE_UNSUPPORTED_META",
+    "count_words_utf8_u8",
+    "damerau_levenshtein_le1",
+    "get_count_words_utf8_u8",
+    "get_damerau_levenshtein_le1_u8",
+    "get_jaro_winkler_batch_u8",
+    "get_jaro_winkler_pair_i32",
+    "get_jaro_winkler_pair_u8",
     "get_porter2_batch_u8",
     "get_scan_sse_lf_batch_u8",
     "has_supplementary",
     "has_supplementary_or",
+    "jaro_similarity",
+    "jaro_winkler_batch",
+    "jaro_winkler_similarity",
     "scan_sse_lf_batch_u8",
     "stem_english",
     "stem_english_batch",

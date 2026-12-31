@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Dict
 
-from . import audio, byteops, codecs, data, finance, gguf, gpu_ops, jsonfmt, ml, reduce, risk, serving, stats, text, vision
+from . import audio, byteops, codecs, data, finance, gguf, gpu_ops, graph, jsonfmt, ml, reduce, risk, serving, stats, text, vision
 
 
 def verify_stdlib() -> Dict[str, str]:
@@ -233,9 +233,20 @@ def catalog() -> Dict[str, list[str]]:
             "quantize_rows",
             "dequantize_rows",
         ],
+        "graph": [
+            "louvain_one_level_csr_f64",
+            "brandes_betweenness_csr_f64",
+            "minhash_batch_shingles_u32",
+        ],
         "text": [
             "stem_english",
             "stem_english_batch",
+            "scan_sse_lf_batch_u8",
+            "count_words_utf8_u8",
+            "jaro_similarity",
+            "jaro_winkler_similarity",
+            "jaro_winkler_batch",
+            "damerau_levenshtein_le1",
         ],
     }
 
@@ -255,6 +266,7 @@ __all__ = [
     "gpu_ops",
     "jsonfmt",
     "gguf",
+    "graph",
     "text",
     "verify_stdlib",
     "catalog",
