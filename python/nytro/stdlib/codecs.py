@@ -134,37 +134,15 @@ def get_validate_utf8() -> Any:
             invariant(cps >= 0)
             invariant(cps <= pos)
             decreases(n - pos)
-            if pos + 32 <= n:
-                o0: u8 = src[pos] | src[pos + 1] | src[pos + 2] | src[pos + 3] | src[pos + 4] | src[pos + 5] | src[pos + 6] | src[pos + 7]
-                o1: u8 = src[pos + 8] | src[pos + 9] | src[pos + 10] | src[pos + 11] | src[pos + 12] | src[pos + 13] | src[pos + 14] | src[pos + 15]
-                o2: u8 = src[pos + 16] | src[pos + 17] | src[pos + 18] | src[pos + 19] | src[pos + 20] | src[pos + 21] | src[pos + 22] | src[pos + 23]
-                o3: u8 = src[pos + 24] | src[pos + 25] | src[pos + 26] | src[pos + 27] | src[pos + 28] | src[pos + 29] | src[pos + 30] | src[pos + 31]
-                if ((o0 | o1 | o2 | o3) & u8(128)) == u8(0):
-                    pos += 32
-                    cps += 32
-                    continue
-            if pos + 16 <= n:
-                ored16: u8 = (
-                    src[pos] | src[pos + 1] | src[pos + 2] | src[pos + 3]
-                    | src[pos + 4] | src[pos + 5] | src[pos + 6] | src[pos + 7]
-                    | src[pos + 8] | src[pos + 9] | src[pos + 10] | src[pos + 11]
-                    | src[pos + 12] | src[pos + 13] | src[pos + 14] | src[pos + 15]
-                )
-                if (ored16 & u8(128)) == u8(0):
-                    pos += 16
-                    cps += 16
-                    continue
-            if pos + 8 <= n:
-                ored8: u8 = (
-                    src[pos] | src[pos + 1] | src[pos + 2] | src[pos + 3]
-                    | src[pos + 4] | src[pos + 5] | src[pos + 6] | src[pos + 7]
-                )
-                if (ored8 & u8(128)) == u8(0):
-                    pos += 8
-                    cps += 8
-                    continue
             b0: i64 = i64(src[pos])
             if b0 < 128:
+                if pos + 16 <= n:
+                    o0: u8 = src[pos] | src[pos + 1] | src[pos + 2] | src[pos + 3] | src[pos + 4] | src[pos + 5] | src[pos + 6] | src[pos + 7]
+                    o1: u8 = src[pos + 8] | src[pos + 9] | src[pos + 10] | src[pos + 11] | src[pos + 12] | src[pos + 13] | src[pos + 14] | src[pos + 15]
+                    if ((o0 | o1) & u8(128)) == u8(0):
+                        pos += 16
+                        cps += 16
+                        continue
                 pos += 1
                 cps += 1
             elif b0 >= 194 and b0 <= 223:
@@ -180,7 +158,7 @@ def get_validate_utf8() -> Any:
                     return -1, pos
                 b1 = i64(src[pos + 1])
                 b2: i64 = i64(src[pos + 2])
-                if (b1 & 192) != 128 or (b2 & 192) != 128:
+                if ((b1 ^ 128) | (b2 ^ 128)) >= 64:
                     return -1, pos
                 if (b0 == 224 and b1 < 160) or (b0 == 237 and b1 >= 160):
                     return -1, pos
@@ -192,7 +170,7 @@ def get_validate_utf8() -> Any:
                 b1 = i64(src[pos + 1])
                 b2 = i64(src[pos + 2])
                 b3: i64 = i64(src[pos + 3])
-                if (b1 & 192) != 128 or (b2 & 192) != 128 or (b3 & 192) != 128:
+                if ((b1 ^ 128) | (b2 ^ 128) | (b3 ^ 128)) >= 64:
                     return -1, pos
                 if (b0 == 240 and b1 < 144) or (b0 == 244 and b1 > 143):
                     return -1, pos
