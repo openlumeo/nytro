@@ -857,6 +857,7 @@ def get_png_pack_stored_deflate_u8() -> Any:
         requires(rows(src_rows) <= 65536)
         requires(cols(src_rows) <= 262144)
         requires(rows(full_blocks) >= 1)
+        requires(rows(full_blocks) <= 100000000)
         requires(cols(full_blocks) == 65540)
         requires(n_full >= 0)
         requires(n_full <= rows(full_blocks))

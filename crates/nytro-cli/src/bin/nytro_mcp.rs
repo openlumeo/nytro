@@ -279,7 +279,7 @@ fn read_resource(uri: &str) -> Option<(&'static str, &'static str)> {
 
 ## Contracts
 - `requires(cond)`: entry precondition (checked at CPython boundary + assumed in proof)
-- `ensures(cond)`: postcondition on `result`
+- `ensures(cond)`: postcondition on `result`. Integers: linear comparisons with parameters, lengths and constants, such as `ensures(result <= len(x))`. Every clause is proved or rejected
 - `all_in(slice, lo, hi)`: every element lies in `[lo, hi]` (integer, `f32` and `f64` slices; also excludes NaN)
 - `finite(x)` / `finite(slice)`: IEEE-754 non-NaN, non-Inf (RULE FP_FINITE). `ensures(finite(out))` needs bounds: `x * x` can overflow for finite `x`, so use `all_in`, `requires(x <= c)`, a clamp, f64, or `isfinite`
 - `decreases(expr)`: strict termination variant for `while` loops (RULE WHILE_TERM)

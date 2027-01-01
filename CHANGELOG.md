@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- **Every `ensures` clause is proved or rejected, including integer clauses such as `ensures(result <= len(x))` (#78).** The prover and `nytro-check` skipped integer clauses unless they compared a result with a constant on the right, so a kernel returning `len(x) + 5` was certified. Constant clauses could be wrong too: facts from before a loop or a `break` were still trusted after it. Both now use one integer analysis in the checker (`int_range.rs`).
+  - **Supported:** `==`, `!=`, `<`, `<=`, `>`, `>=` and `and` between linear expressions of results, tuple elements, integer parameters, lengths, `rows` / `cols` / `dim0..2` and constants. A parameter means the value the caller passed.
+  - **Breaking:** rejected with `POSTCONDITION`: clauses in any other form (`or`, buffer elements, no result), `ensures` inside a nested block, `finite` on a read-only buffer, and functions that promise a result but can end without `return`. Values that may wrap are unknown, and no default length limit is assumed, so `rows(a) * cols(a)` needs `requires` limits on both.
+  - **Certificates:** `POST_INT` may end in `OF <expression>` and knows `eq` and `ne`. Some certificates from earlier versions do not verify; rebuild them.
+  - **Shipped kernels:** the PNG stored-block packer in `stdlib.vision` limits `rows(full_blocks)` to 1e8, because its returned byte count could overflow.
 - **Faster CUDA kernels for MXFP decode and the tensor-parallel RMSNorm, and scripts to measure them.** Output bits were checked by running the emitted PTX in software; speed has not been measured on a GPU yet.
   - **MXFP decode (`cols % 32 == 0`):** computes each value from its bits instead of loading two lookup tables. A thread decodes 4 elements with one load of codes, one load of their shared scale byte and one 128-bit store. Results are bit-identical for every code and scale byte. A `FlexScale` is now rounded to f32 first, so CPU and CUDA agree; values that round to 0 are rejected.
   - **`reduce.tp_fixed_order_sum_rmsnorm_f32`:** one kernel launch with two passes per row instead of two launches with four, and no intermediate buffer.
