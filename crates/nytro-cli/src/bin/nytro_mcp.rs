@@ -618,6 +618,14 @@ fn probe_cmd_version(bin: &str, flag: &str) -> Option<String> {
     }
 }
 
+/// The error payload of a failed build: the toolchain's own record, or `status` with the message.
+fn build_error(e: &str, status: &str) -> String {
+    match nytro_cli::toolchain_record(e) {
+        Some(record) => record.replacen("\"status\":\"FAIL\"", "\"status\":\"TOOLCHAIN_ERROR\"", 1),
+        None => format!("{{\"status\":\"{status}\",\"message\":\"{}\"}}", json_esc(e)),
+    }
+}
+
 fn run_doctor_json() -> String {
     let cc = ["clang", "cc", "gcc"]
         .iter()
@@ -1005,7 +1013,7 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                     }
                     Err(e) => (
                         true,
-                        format!("{{\"status\":\"REJECTED\",\"message\":\"{}\"}}", json_esc(&e)),
+                        build_error(&e, "REJECTED"),
                     ),
                 };
             }
@@ -1036,7 +1044,7 @@ fn dispatch_tool(name: &str, args: &HashMap<String, JsonVal>) -> (bool, String) 
                 ),
                 Err(e) => (
                     true,
-                    format!("{{\"status\":\"BUILD_FAIL\",\"message\":\"{}\"}}", json_esc(&e)),
+                    build_error(&e, "BUILD_FAIL"),
                 ),
             }
         }
