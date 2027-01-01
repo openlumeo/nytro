@@ -200,7 +200,7 @@ fn domains_cover_every_subexpression() {
     assert_eq!(report(pos, "(x / d)").divisors, Ok("STRICT_POS"));
     assert_eq!(report("", "max(x, (x / d))").divisors, Err("d".to_string()));
     assert_eq!(report(pos, "((x / d) / x)").divisors, Err("x".to_string()));
-    assert_eq!(report(pos, "sqrt((d - 1.00000000000000000e0))").sqrt_args, Err("(d - 1)".to_string()));
+    assert_eq!(report(pos, "sqrt((d - 1.00000000000000000e0))").sqrt_args, Err("(d - 1.0)".to_string()));
     assert_eq!(report(pos, "log(d)").log_args, Ok("STRICT_POS"));
     assert_eq!(report("", "log((1.00000000000000000e0 + (x * x)))").log_args, Ok("STRICT_POS_OR_NAN"));
     assert!(report(pos, "log(exp(x))").log_args.is_err());

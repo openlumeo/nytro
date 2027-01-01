@@ -3,6 +3,7 @@
 //! Float range analysis behind `RULE FP_FINITE`, `POST_F64`, `DIV_NONZERO_F64` and `LOG_DOMAIN_F64`.
 //!
 //! Integer clauses are proved by `int_range`. A clause that neither analysis can prove is an error.
+//! This analysis runs first and tells `int_range` what each float cast to an integer can hold (`Casts`).
 //!
 //! This is the only source of facts about floats: the compiler asks it for proofs and error messages,
 //! and the checker repeats it. It walks canonical PyVIR with an interval and a may-be-NaN flag per
@@ -24,7 +25,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::CheckError;
-use crate::int_range::{self, IntPosts, IntReport, IntResult};
+use crate::int_range::{self, IntReport, IntResult, type_range};
 use crate::pyvir_audit::{VElem, VExpr, VFn, VStmt, VTy, float_binop_vty, parse_pyvir_module};
 
 /// The weakest sign witness that holds for every operand of one kind in a statement, or the operand
@@ -88,14 +89,7 @@ pub fn analyze_pyvir(text: &str) -> Result<HashMap<String, FnReport>, CheckError
 
 /// With `vcs`, integer obligations also carry their SMT problems.
 pub(crate) fn analyze_fn(f: &VFn, vcs: bool) -> FnReport {
-    let IntResult { reports: ints, posts: int_posts, end_reachable: int_end, vacuous } = int_range::analyze(f, vcs);
-    let mut a = Analyzer {
-        func: Some(f),
-        types: f.params.iter().cloned().collect(),
-        recording: true,
-        int_posts,
-        ..Default::default()
-    };
+    let mut a = Analyzer { func: Some(f), types: f.params.iter().cloned().collect(), recording: true, entry: true, ..Default::default() };
     a.number(&f.body);
     while a.find_products(&f.body) {}
     let mut st = State::default();
@@ -108,10 +102,18 @@ pub(crate) fn analyze_fn(f: &VFn, vcs: bool) -> FnReport {
             a.refine(&mut st, req, true);
         }
     }
-    let falls_through = a.block(&f.body, st).is_some() && int_end;
+    a.entry = false;
+    let fp_end = a.block(&f.body, st).is_some();
+    let IntResult { reports: ints, posts, end_reachable, vacuous } = int_range::analyze(f, vcs, &a.casts);
     for (r, ints) in a.reports.iter_mut().zip(ints) {
         r.ints = ints;
+        // No entry for this line means that it cannot run.
+        match posts.get(&r.line) {
+            Some(found) => r.posts.iter_mut().filter(|p| p.rule == "POST_INT").for_each(|p| *p = found.iter().find(|q| q.clause == p.clause).unwrap_or(p).clone()),
+            None => r.posts.retain(|p| p.rule != "POST_INT"),
+        }
     }
+    let falls_through = fp_end && end_reachable;
     FnReport { stmts: a.reports, unchecked: unchecked_clauses(f, falls_through), vacuous, reused: int_range::reused_name(f) }
 }
 
@@ -151,7 +153,10 @@ fn returns_nothing(stmts: &[VStmt]) -> bool {
     })
 }
 
-const INT_TOP: R = R { lo: -9.3e18, hi: 1.9e19, nan: false };
+const TWO_63: f64 = 9223372036854775808.0;
+const INT_TOP: R = R { lo: -TWO_63, hi: 2.0 * TWO_63, nan: false };
+/// Up to here every integer is an `f64`, and so are sums and differences with 1.
+const EXACT: f64 = 9e15;
 const MAX_LEN: f64 = int_range::MAX_DIM as f64;
 /// `exp` is accepted up to here on every backend, including those that evaluate it in `f32`.
 const EXP_MAX_ARG: f64 = 80.0;
@@ -209,6 +214,75 @@ impl R {
     }
 }
 
+/// What `int_range` needs to know about casts from floats to integers.
+#[derive(Default)]
+pub(crate) struct Casts {
+    /// `x op e` of `x op= e`, or the element that is written. Both analyses use these copies, so that the
+    /// same address means the same expression.
+    pub(crate) whole: HashMap<*const VStmt, VExpr>,
+    /// Every value that the operand of a cast can have, by the address of the cast.
+    operands: HashMap<*const VExpr, R>,
+    /// Statements that can run as far as this analysis knows.
+    seen: HashSet<*const VStmt>,
+}
+
+impl Casts {
+    fn collect(&mut self, stmts: &[VStmt]) {
+        for s in stmts {
+            match s {
+                VStmt::AugAssign { name, op, value, .. } => {
+                    self.whole.insert(s, VExpr::BinOp { op: op.clone(), lhs: Box::new(VExpr::Var(name.clone())), rhs: Box::new(value.clone()) });
+                }
+                VStmt::IndexAssign { .. } | VStmt::Index2DAssign { .. } | VStmt::Index3DAssign { .. } => {
+                    self.whole.insert(s, write_target(s));
+                }
+                VStmt::ForRange { body, .. } | VStmt::While { body, .. } => self.collect(body),
+                VStmt::If { then_body, else_body, .. } => {
+                    self.collect(then_body);
+                    self.collect(else_body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// The results of the cast `e` to `ty`, if C defines all of them.
+    pub(crate) fn proved(&self, e: &VExpr, ty: VTy) -> Option<(i128, i128)> {
+        truncated(*self.operands.get(&(e as *const VExpr))?, ty)
+    }
+
+    /// True if this analysis has shown that `s` never runs.
+    pub(crate) fn dead(&self, s: &VStmt) -> bool {
+        !self.seen.contains(&(s as *const VStmt))
+    }
+
+    pub(crate) fn may_be_nan(&self, e: &VExpr) -> bool {
+        self.operands.get(&(e as *const VExpr)).is_none_or(|r| r.nan)
+    }
+
+    pub(crate) fn show_operand(&self, e: &VExpr) -> String {
+        self.operands.get(&(e as *const VExpr)).map_or("unknown".into(), |r| show_range(*r))
+    }
+}
+
+/// Converts `r` to the integer type `ty`: drops the fraction, as C does. `None` if that may be undefined,
+/// which C11 6.3.1.4 says for NaN and for every value whose integral part `ty` cannot hold.
+fn truncated(r: R, ty: VTy) -> Option<(i128, i128)> {
+    if !r.finite() {
+        return None;
+    }
+    // Exact below 2^127, and saturated, so outside every type, above that.
+    let (lo, hi) = (r.lo.trunc() as i128, r.hi.trunc() as i128);
+    let (min, max) = type_range(ty);
+    (min <= lo && lo <= hi && hi <= max).then_some((lo, hi))
+}
+
+/// True for the calls that convert a float to an integer type by value.
+pub(crate) fn int_cast(name: &str) -> Option<VTy> {
+    // `f32_to_u32` reads the bits of its argument.
+    cast_ty(name).filter(|t| !t.is_float() && name != "f32_to_u32")
+}
+
 #[derive(Clone, Default)]
 struct State {
     /// Scalars, buffer elements (by buffer name) and lengths (by `dim_key`).
@@ -259,7 +333,9 @@ struct Frame {
 struct Analyzer<'f> {
     func: Option<&'f VFn>,
     types: HashMap<String, VTy>,
-    int_posts: IntPosts,
+    casts: Casts,
+    /// True while reading preconditions. The wrapper leaves casts out of them.
+    entry: bool,
     reports: Vec<StmtReport>,
     ids: HashMap<*const VStmt, usize>,
     /// Variables assigned from a product. Contraction may fuse `x * y - m`, so `x * y <= m` gives no sign.
@@ -275,6 +351,11 @@ struct Analyzer<'f> {
 
 impl Analyzer<'_> {
     fn number(&mut self, stmts: &[VStmt]) {
+        self.casts.collect(stmts);
+        self.number_block(stmts);
+    }
+
+    fn number_block(&mut self, stmts: &[VStmt]) {
         for s in stmts {
             self.ids.insert(s as *const VStmt, self.reports.len());
             self.reports.push(StmtReport {
@@ -289,10 +370,10 @@ impl Analyzer<'_> {
                 ints: IntReport::default(),
             });
             match s {
-                VStmt::ForRange { body, .. } | VStmt::While { body, .. } => self.number(body),
+                VStmt::ForRange { body, .. } | VStmt::While { body, .. } => self.number_block(body),
                 VStmt::If { then_body, else_body, .. } => {
-                    self.number(then_body);
-                    self.number(else_body);
+                    self.number_block(then_body);
+                    self.number_block(else_body);
                 }
                 _ => {}
             }
@@ -346,8 +427,8 @@ impl Analyzer<'_> {
             VTy::U16 => R::of(0.0, 65535.0),
             VTy::U8 => R::of(0.0, 255.0),
             VTy::Bool => R::of(0.0, 1.0),
-            VTy::I64 => R::of(-9.3e18, 9.3e18),
-            VTy::U64 => R::of(0.0, 1.9e19),
+            VTy::I64 => R::of(-TWO_63, TWO_63),
+            VTy::U64 => R::of(0.0, 2.0 * TWO_63),
             _ => R::TOP,
         }
     }
@@ -385,6 +466,12 @@ impl Analyzer<'_> {
         R { lo, hi, nan: r.nan }
     }
 
+    /// Like `fit`, for a value of type `from`. The top of the `i64` range is rounded to 2^63, which is a
+    /// possible `u64` but wraps in `i64`.
+    fn convert(&self, from: VTy, ty: VTy, r: R) -> R {
+        if (from == VTy::U64 && ty == VTy::I64 && r.hi >= TWO_63) || (from.is_float() && !ty.is_float()) { self.top(ty) } else { self.fit(ty, r) }
+    }
+
     fn var(&self, st: &State, name: &str) -> R {
         st.vars.get(name).copied().unwrap_or_else(|| match self.types.get(name) {
             Some(t) => self.top(t.elem().map(elem_ty).unwrap_or(*t)),
@@ -416,13 +503,13 @@ impl Analyzer<'_> {
                 if !matches!(op.as_str(), "+" | "-" | "*" | "/" | "//" | "%" | "<<" | ">>" | "&" | "|" | "^" | "**") {
                     return (VTy::Bool, R::of(0.0, 1.0));
                 }
-                if !(lt.is_float() || rt.is_float() || op == "/") {
+                if !(lt.is_float() || rt.is_float()) {
                     // Unsigned operands may wrap, so their results must stay inside the operand type.
                     let r = int_op(op, a, b);
                     let fits = [lt, rt].iter().all(|t| r.within(self.top(if self.top(*t).lo == 0.0 { *t } else { VTy::I64 })));
-                    return (VTy::I64, if fits { r } else { INT_TOP });
+                    return (if lt == VTy::U64 || rt == VTy::U64 { VTy::U64 } else { VTy::I64 }, if fits { r } else { INT_TOP });
                 }
-                let ty = if lt.is_float() || rt.is_float() { float_binop_vty(lt, rt, lhs, rhs) } else { VTy::F64 };
+                let ty = float_binop_vty(lt, rt, lhs, rhs);
                 // A product at the largest finite value may be larger before rounding, which a sum can see.
                 let side = |e: &VExpr, r: R| {
                     let r = self.fit(ty, r);
@@ -504,14 +591,14 @@ impl Analyzer<'_> {
             "sin" | "cos" => (ft, R { lo: -1.001, hi: 1.001, nan: !a.finite() }),
             "abs" => {
                 let r = R { lo: if a.has_zero() { 0.0 } else { a.lo.abs().min(a.hi.abs()) }, hi: a.mag(), nan: a.nan };
-                if t.is_float() { (if t == VTy::F64 { t } else { VTy::F32 }, r) } else { (VTy::I64, self.fit(VTy::I64, r)) }
+                if t.is_float() { (if t == VTy::F64 { t } else { VTy::F32 }, r) } else { (VTy::I64, if a.lo <= -TWO_63 { INT_TOP } else { self.convert(t, VTy::I64, r) }) }
             }
             // With one NaN operand, scalar min/max return the other one, and vector or GPU code either.
             "min" | "max" if args.len() == 2 => {
                 let (u, b) = self.eval(st, &args[1]);
                 let float = t.is_float() || u.is_float();
                 let ty = if float { float_binop_vty(t, u, &args[0], &args[1]) } else { VTy::I64 };
-                let (a, b) = (self.fit(ty, a), self.fit(ty, b));
+                let (a, b) = (self.convert(t, ty, a), self.convert(u, ty, b));
                 let nan = a.nan || b.nan;
                 let mut r = if name == "min" { R { lo: a.lo.min(b.lo), hi: a.hi.min(b.hi), nan } } else { R { lo: a.lo.max(b.lo), hi: a.hi.max(b.hi), nan } };
                 if a.nan {
@@ -526,19 +613,61 @@ impl Analyzer<'_> {
             "u32_to_f32" => (VTy::F32, R::TOP),
             "isfinite" | "isnan" | "isinf" => (VTy::Bool, R::of(0.0, 1.0)),
             _ => match cast_ty(name) {
-                // A float cast to an integer can give any value of the target type.
-                Some(ty) => (ty, if t.is_float() && !ty.is_float() { self.top(ty) } else { self.fit(ty, a) }),
-                None if matches!(name, "ushr" | "popcount" | "ctz" | "bitrev") => (VTy::I64, R::of(0.0, INT_TOP.hi)),
+                Some(_) if self.entry => (t, a),
+                Some(ty) => match int_cast(name).filter(|_| t.is_float()).and_then(|ty| truncated(a, ty)) {
+                    Some((lo, hi)) => (ty, R::of(lo as f64, hi as f64)),
+                    // A cast that is not proved can give any value of the target type.
+                    None => (ty, self.convert(t, ty, a)),
+                },
+                // Shifting by zero keeps the sign.
+                None if name == "ushr" => (VTy::I64, if a.lo >= 0.0 { R::of(0.0, a.hi.min(TWO_63)) } else { INT_TOP }),
+                None if matches!(name, "popcount" | "ctz" | "bitrev") => (VTy::I64, R::of(0.0, 65536.0)),
                 None => (VTy::F64, R::TOP),
             },
         }
     }
 
-    /// Records the sign witnesses for the operands of `/`, `sqrt` and `log` in `exprs`.
+    /// Records the operands of casts to integers in `e`, for one state in which `s` evaluates it.
+    fn note_casts(&mut self, st: &State, e: &VExpr) {
+        let mut found = vec![];
+        self.find_casts(st, e, &mut found);
+        for (e, r) in found {
+            self.casts.operands.entry(e).and_modify(|old| *old = old.join(r)).or_insert(r);
+        }
+    }
+
+    fn find_casts(&self, st: &State, e: &VExpr, found: &mut Vec<(*const VExpr, R)>) {
+        children(e).into_iter().for_each(|x| self.find_casts(st, x, found));
+        if let VExpr::Call { name, args } = e {
+            if let (Some(_), [x]) = (int_cast(name), &args[..]) {
+                let (ty, r) = self.eval(st, x);
+                if ty.is_float() {
+                    // CUDA keeps an `f16` variable in an `f32` register, where it can be a little above 65504.
+                    let far = |x: f64| if ty == VTy::F16 && x.abs() >= 65504.0 { x * 1.0003 } else { x };
+                    found.push((e, R { lo: far(r.lo), hi: far(r.hi), nan: r.nan }));
+                }
+            }
+        }
+    }
+
+    /// Records the sign witnesses for the operands of `/`, `sqrt` and `log` in `exprs`, and its casts.
     fn report_domains(&mut self, s: &VStmt, st: &State, exprs: &[&VExpr]) {
         if !self.recording {
             return;
         }
+        self.casts.seen.insert(s);
+        let whole = std::mem::take(&mut self.casts.whole);
+        match (s, whole.get(&(s as *const VStmt))) {
+            // Only the condition: `exprs` also has the measure, which the loop head evaluates in other states.
+            (VStmt::While { cond, .. }, _) => self.note_casts(st, cond),
+            (VStmt::IndexAssign { value, .. } | VStmt::Index2DAssign { value, .. } | VStmt::Index3DAssign { value, .. }, Some(e)) => {
+                self.note_casts(st, e);
+                self.note_casts(st, value);
+            }
+            (_, Some(e)) => self.note_casts(st, e),
+            _ => exprs.iter().for_each(|e| self.note_casts(st, e)),
+        }
+        self.casts.whole = whole;
         let mut found: [Option<Domain>; 3] = [None, None, None];
         for e in exprs {
             self.domains(st, e, &mut found);
@@ -577,7 +706,7 @@ impl Analyzer<'_> {
     // ---------------------------------------------------------------- postconditions
 
     /// Checks the `ensures` clauses about floats for the returned `values`.
-    fn posts(&self, line: usize, st: &State, values: &[(VTy, R)]) -> Vec<Post> {
+    fn posts(&self, st: &State, values: &[(VTy, R)]) -> Vec<Post> {
         let Some(f) = self.func else { return Vec::new() };
         let names: Vec<[String; 2]> = if f.ret.len() == 1 {
             vec![["result".into(), "ret".into()]]
@@ -603,10 +732,8 @@ impl Analyzer<'_> {
                 VExpr::BinOp { op, lhs, rhs } if value.is_some() && flip(op).is_some() => {
                     let (a, b) = (spec.eval(&at, lhs), spec.eval(&at, rhs));
                     if !a.0.is_float() && !b.0.is_float() {
-                        // No entry for this line means that it cannot run.
-                        let Some(posts) = self.int_posts.get(&line) else { continue };
-                        let missing = Post { rule: "POST_INT", clause, value: value.unwrap_or(0), witness: Err(unsupported()) };
-                        out.push(posts.iter().find(|p| p.clause == clause).cloned().unwrap_or(missing));
+                        // `analyze_fn` puts in the result of `int_range`.
+                        out.push(Post { rule: "POST_INT", clause, value: value.unwrap_or(0), witness: Err(unsupported()) });
                         continue;
                     }
                     if vars.iter().any(|v| index(v).is_none()) {
@@ -662,6 +789,10 @@ impl Analyzer<'_> {
                         return r.lo <= r.hi;
                     }
                 }
+                // C compares these as unsigned numbers, so a negative one counts as large.
+                if !self.entry && !a.0.is_float() && !b.0.is_float() && ((a.0 == VTy::U64 && b.1.lo < 0.0) || (b.0 == VTy::U64 && a.1.lo < 0.0)) {
+                    return true;
+                }
                 let op = match (op.as_str(), truth) {
                     ("<", true) | (">=", false) => "<",
                     ("<=", true) | (">", false) => "<=",
@@ -715,11 +846,16 @@ impl Analyzer<'_> {
         let limit = |x: f64, up: bool| -> f64 {
             let strict = op == "<" || op == ">";
             if !ty.is_float() && !oty.is_float() {
-                return if strict { if up { x + 1.0 } else { x - 1.0 } } else { x };
+                return if strict && x.abs() < EXACT { if up { x + 1.0 } else { x - 1.0 } } else { x };
+            }
+            if !ty.is_float() {
+                // `e` was rounded to the type of the float before the comparison.
+                let off = if x.abs() < 16777216.0 { 0.0 } else { x.abs() * 1.2e-7 };
+                return if up { x - off } else { x + off };
             }
             let f32ish = ty != VTy::F64;
             let y = if f32ish { x as f32 as f64 } else { x };
-            if !ty.is_float() || !y.is_finite() {
+            if !y.is_finite() {
                 return x;
             }
             if y != x {
@@ -775,7 +911,7 @@ impl Analyzer<'_> {
                 let (ety, r) = self.eval(&st, value);
                 let ty = ty.or_else(|| self.types.get(name).copied()).unwrap_or(ety);
                 let delta = self.added(&st, &VExpr::Var(name.clone()), value);
-                let r = self.fit(ty, r);
+                let r = self.convert(ety, ty, r);
                 self.note_origin(&st, name, value, ty, r, delta.is_some());
                 self.types.insert(name.clone(), ty);
                 self.assign(&mut st, name, r, r, delta);
@@ -791,20 +927,25 @@ impl Analyzer<'_> {
             }
             VStmt::AugAssign { name, op, value, .. } => {
                 let target = VExpr::Var(name.clone());
-                let full = VExpr::BinOp { op: op.clone(), lhs: Box::new(target.clone()), rhs: Box::new(value.clone()) };
-                let (ty, r) = self.eval(&st, &full);
-                let ty = self.types.get(name).copied().unwrap_or(ty);
+                let (vty, v) = self.eval(&st, value);
+                let ty = self.types.get(name).copied().unwrap_or(vty);
+                // The backends convert the value first. An `f64` can become infinite there, or be rounded up.
+                let narrowed = ty.is_float() && ty != VTy::F64 && vty == VTy::F64;
+                let rhs = if narrowed { VExpr::Call { name: "f32".into(), args: vec![value.clone()] } } else { value.clone() };
+                let full = VExpr::BinOp { op: op.clone(), lhs: Box::new(target.clone()), rhs: Box::new(rhs) };
+                let (ety, r) = self.eval(&st, &full);
                 let delta = self.added(&st, &target, &full);
-                let nonneg = op == "+" && self.eval(&st, value).1.lo >= 0.0;
+                let nonneg = op == "+" && v.lo >= 0.0;
                 self.report(s, |rep| rep.addend_nonneg = nonneg);
-                let r = self.fit(ty, r);
+                let r = self.convert(ety, ty, r);
                 self.note_origin(&st, name, &full, ty, r, delta.is_some());
                 self.assign(&mut st, name, r, r, delta);
             }
             VStmt::IndexAssign { buf, value, .. } | VStmt::Index2DAssign { buf, value, .. } | VStmt::Index3DAssign { buf, value, .. } => {
                 let target = write_target(s);
                 let ty = self.types.get(buf).and_then(|t| t.elem()).map(elem_ty).unwrap_or(VTy::F64);
-                let r = self.fit(ty, self.eval(&st, value).1);
+                let (ety, r) = self.eval(&st, value);
+                let r = self.convert(ety, ty, r);
                 if ty.is_float() && !r.finite() {
                     let why = self.explain(&st, value, ty);
                     self.report(s, |rep| rep.non_finite = vec![(0, why)]);
@@ -828,7 +969,7 @@ impl Analyzer<'_> {
                 let writes = collect_writes(body);
                 let mut n = ((b.hi - a.lo) / step.unwrap_or(1) as f64).ceil().max(0.0);
                 self.types.insert(var.clone(), VTy::I64);
-                let mut range = R::of(a.lo, b.hi - 1.0);
+                let mut range = R::of(a.lo, if b.hi.abs() < EXACT { b.hi - 1.0 } else { b.hi });
                 let any = self.top(VTy::I64);
                 if writes.contains(var) && n > 0.0 {
                     // The body moves `var`, so its values and the number of iterations are unknown.
@@ -870,7 +1011,7 @@ impl Analyzer<'_> {
         for (i, v) in values.iter().enumerate() {
             let (ety, r) = self.eval(st, v);
             let ty = self.func.and_then(|f| f.ret.get(i)).copied().unwrap_or(ety);
-            let r = self.fit(ty, r);
+            let r = self.convert(ety, ty, r);
             if ty.is_float() && !r.finite() {
                 let why = self.explain(st, v, ty);
                 self.report(s, |rep| rep.non_finite.push((i, why)));
@@ -878,7 +1019,7 @@ impl Analyzer<'_> {
             returned.push((ty, r));
         }
         if self.recording && !values.is_empty() {
-            let posts = self.posts(stmt_line(s), st, &returned);
+            let posts = self.posts(st, &returned);
             self.report(s, |rep| rep.posts = posts);
         }
     }
@@ -1207,16 +1348,17 @@ pub(crate) fn stmt_exprs(s: &VStmt) -> Vec<&VExpr> {
 }
 
 fn int_op(op: &str, a: R, b: R) -> R {
-    let pad = |r: R| R::of(r.lo - r.lo.abs() * 1e-15, r.hi + r.hi.abs() * 1e-15);
+    let pad = |r: R| if r.mag() < EXACT { r } else { R::of(r.lo - r.lo.abs() * 1e-15, r.hi + r.hi.abs() * 1e-15) };
     match op {
         "+" => pad(R::of(a.lo + b.lo, a.hi + b.hi)),
         "-" => pad(R::of(a.lo - b.hi, a.hi - b.lo)),
         "*" => pad(a.corners(b, false, |x, y| x * y)),
-        "//" if b.lo >= 1.0 => a.corners(b, false, |x, y| (x / y).floor()),
+        // C rounds towards zero.
+        "//" | "/" if b.lo >= 1.0 => pad(a.corners(b, false, |x, y| (x / y).trunc())),
         "%" if b.lo >= 1.0 => R::of(if a.lo >= 0.0 { 0.0 } else { -b.hi }, b.hi),
         ">>" if a.lo >= 0.0 => R::of(0.0, a.hi),
         "&" if a.lo >= 0.0 || b.lo >= 0.0 => R::of(0.0, if a.lo < 0.0 { b.hi } else if b.lo < 0.0 { a.hi } else { a.hi.min(b.hi) }),
-        "|" | "^" if a.lo >= 0.0 && b.lo >= 0.0 => R::of(0.0, a.hi + b.hi),
+        "|" | "^" if a.lo >= 0.0 && b.lo >= 0.0 => pad(R::of(0.0, a.hi + b.hi)),
         _ => INT_TOP,
     }
 }
@@ -1400,7 +1542,7 @@ pub(crate) fn show_expr(e: &VExpr) -> String {
     let list = |v: &[&VExpr]| v.iter().map(|x| show_expr(x)).collect::<Vec<_>>().join(", ");
     match e {
         VExpr::Int(v) => v.to_string(),
-        VExpr::Float(v) => v.to_string(),
+        VExpr::Float(v) => format!("{v:?}"),
         VExpr::Bool(v) => v.to_string(),
         VExpr::Var(v) => v.clone(),
         VExpr::Index { buf, index } => format!("{buf}[{}]", show_expr(index)),

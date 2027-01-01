@@ -22,7 +22,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::fp_range::{Post, cast_ty, elem_ty, checked_at_entry, children, collect_writes, conjuncts, dim_key, flip, name_results, result_index, show_expr, stmt_exprs, write_target};
+use crate::fp_range::{Casts, Post, cast_ty, elem_ty, checked_at_entry, children, collect_writes, conjuncts, dim_key, flip, int_cast, name_results, result_index, show_expr, stmt_exprs};
 use crate::pyvir_audit::{VExpr, VFn, VStmt, VTy};
 
 const INF: i128 = 1 << 100;
@@ -137,9 +137,10 @@ pub(crate) fn reused_name(f: &VFn) -> Option<(usize, String)> {
     walk(&f.body, &mut 0, &mut f.params.iter().map(|(n, t)| (n.as_str(), *t)).collect(), &mut f.params.iter().map(|(n, _)| n.as_str()).collect())
 }
 
-/// Analyzes `f`. With `vcs`, every obligation also carries its SMT problem.
-pub(crate) fn analyze(f: &VFn, vcs: bool) -> IntResult {
-    let mut a = Analyzer::new(f);
+/// Analyzes `f`. With `vcs`, every obligation also carries its SMT problem. `casts` has what the analysis
+/// of floats found out about casts from them.
+pub(crate) fn analyze(f: &VFn, vcs: bool, casts: &Casts) -> IntResult {
+    let mut a = Analyzer::new(f, casts);
     a.vcs = vcs;
     a.number(&f.body);
     let mut st = a.initial_state();
@@ -267,7 +268,7 @@ fn few(ls: Vec<Lin>) -> Vec<Lin> {
 }
 
 /// Every value that a variable of type `ty` can hold. Floats have no range here.
-fn type_range(ty: VTy) -> (i128, i128) {
+pub(crate) fn type_range(ty: VTy) -> (i128, i128) {
     match ty {
         VTy::I64 => (i64::MIN as i128, i64::MAX as i128),
         VTy::I32 => (i32::MIN as i128, i32::MAX as i128),
@@ -795,6 +796,7 @@ enum Head<'s> {
 
 struct Analyzer<'f> {
     func: &'f VFn,
+    casts: &'f Casts,
     types: HashMap<String, VTy>,
     /// Tracked variables: integer scalars, lengths, parameters on entry (`old n`), loop limits that the
     /// body can change (`limit i`), and copies for termination measures. Products are kept in `products`.
@@ -838,9 +840,10 @@ struct Found {
 }
 
 impl<'f> Analyzer<'f> {
-    fn new(f: &'f VFn) -> Self {
+    fn new(f: &'f VFn, casts: &'f Casts) -> Self {
         let mut a = Analyzer {
             func: f,
+            casts,
             types: f.params.iter().cloned().collect(),
             names: HashMap::from([("0".to_string(), 0)]),
             shown: vec!["0".into()],
@@ -1066,7 +1069,7 @@ impl<'f> Analyzer<'f> {
                 // A square is not negative. `arith` gives the full range of the type if it may wrap.
                 if op == "*" && lhs == rhs && v.r != type_range(v.ty) { Val { r: (v.r.0.max(0), v.r.1), lo: [v.lo, vec![Lin::num(0)]].concat(), ..v } } else { v }
             }
-            VExpr::Call { name, args } => self.call(st, name, args),
+            VExpr::Call { name, args } => self.call(st, e, name, args),
             _ => Val::top(VTy::F64),
         }
     }
@@ -1235,7 +1238,7 @@ impl<'f> Analyzer<'f> {
         }
     }
 
-    fn call(&self, st: &State, name: &str, args: &[VExpr]) -> Val {
+    fn call(&self, st: &State, e: &VExpr, name: &str, args: &[VExpr]) -> Val {
         let Some(a) = args.first().map(|x| self.eval(st, x)) else { return Val::top(VTy::F64) };
         let word = |v: &Val| self.fit(v.clone(), VTy::I64);
         match name {
@@ -1293,6 +1296,7 @@ impl<'f> Analyzer<'f> {
             _ => match cast_ty(name) {
                 // The wrapper leaves casts out.
                 Some(_) if self.entry => a,
+                Some(ty) if !is_int(a.ty) && is_int(ty) => Val::range(ty, self.casts.proved(e, ty).filter(|_| int_cast(name).is_some()).unwrap_or(type_range(ty))),
                 Some(ty) => self.fit(a, ty),
                 None => Val::top(VTy::F64),
             },
@@ -1434,13 +1438,63 @@ impl<'f> Analyzer<'f> {
                 let (a, b) = (self.eval(st, lhs), self.eval(st, rhs));
                 if is_int(a.ty) && is_int(b.ty) {
                     self.check_op(s, st, op, &a, &b, None, e, rhs);
+                } else if !matches!(op.as_str(), "+" | "-" | "*" | "/") {
+                    for (v, x) in [(&a, lhs), (&b, rhs)] {
+                        self.check_int(s, v, x, &format!("`{op}` needs integers"));
+                    }
                 }
             }
             VExpr::Call { name, args } if name == "ushr" && args.len() == 2 => {
                 let k = self.eval(st, &args[1]);
                 self.check_shift(s, &k, &args[1]);
+                self.need_ints(s, st, name, args);
+            }
+            VExpr::Call { name, args } if matches!(name.as_str(), "popcount" | "ctz" | "bitrev") => self.need_ints(s, st, name, args),
+            VExpr::Call { name, args } if args.len() == 1 => {
+                if let Some(ty) = int_cast(name).filter(|_| !is_int(self.eval(st, &args[0]).ty)) {
+                    self.check_cast(s, e, name, ty, &args[0]);
+                }
             }
             _ => {}
+        }
+    }
+
+    /// C11 leaves the conversion undefined unless the integer type can hold the integral part.
+    fn check_cast(&mut self, s: &VStmt, e: &VExpr, name: &str, ty: VTy, x: &VExpr) {
+        let (min, max) = type_range(ty);
+        let t = format!("{ty:?}").to_lowercase();
+        let proved = self.casts.proved(e, ty).or(self.casts.dead(s).then_some((min, max)));
+        let rule = match proved {
+            Some((lo, hi)) => Ok(format!("CAST_FLOAT_INT {t} LO {lo} HI {hi}")),
+            None => {
+                let x = show_expr(x);
+                let (least, most) = float_limits(ty);
+                let nan = if self.casts.may_be_nan(e) { format!(". That keeps NaN, so also replace it with `if isnan(...)`, or add `requires(finite(...))` or `requires(all_in(buf, lo, hi))` for the input") } else { String::new() };
+                Err(Failure {
+                    code: "CAST_OUT_OF_RANGE",
+                    message: format!("`{name}({x})` may be undefined: `{x}` is not proved to be a number that fits {t}"),
+                    detail: format!("`{x}` is in {}; {t} holds [{min}, {max}]", self.casts.show_operand(e)),
+                    values: vec![],
+                    hint: format!("limit `{x}` before the cast, e.g. with `min(max({x}, {least:?}), {most:?})`{nan}"),
+                    buf: None,
+                })
+            }
+        };
+        let vc = proved.filter(|_| self.vcs).map(|r| ranges_vc(&[("r.x", r)], &format!("(and (<= {} r.x) (<= r.x {}))", smt_num(min), smt_num(max))));
+        self.push(s, rule, vc);
+    }
+
+    /// Rejects a float where an integer is needed. Only a cast converts one.
+    fn check_int(&mut self, s: &VStmt, v: &Val, e: &VExpr, what: &str) {
+        if self.recording && !is_int(v.ty) {
+            let e = show_expr(e);
+            self.push(s, Err(Failure { code: "TYPE_MISMATCH", message: format!("{what}, but `{e}` is a float"), detail: String::new(), values: vec![], hint: format!("convert it with a cast, e.g. `i64({e})`"), buf: None }), None);
+        }
+    }
+
+    fn need_ints(&mut self, s: &VStmt, st: &State, name: &str, args: &[VExpr]) {
+        for x in args {
+            self.check_int(s, &self.eval(st, x), x, &format!("`{name}` needs integers"));
         }
     }
 
@@ -1693,18 +1747,26 @@ impl<'f> Analyzer<'f> {
         match s {
             VStmt::Let { name, value, .. } => {
                 self.check_expr(s, &st, value);
+                if self.types.get(name).is_some_and(|t| t.is_int()) {
+                    self.check_int(s, &self.eval(&st, value), value, &format!("`{name}` is an integer"));
+                }
                 self.assign(&mut st, name, value);
             }
-            VStmt::AugAssign { name, op, value, .. } => {
-                self.check_expr(s, &st, value);
-                let full = VExpr::BinOp { op: op.clone(), lhs: Box::new(VExpr::Var(name.clone())), rhs: Box::new(value.clone()) };
+            VStmt::AugAssign { name, .. } => {
+                let casts = self.casts;
+                let Some(full @ VExpr::BinOp { op, lhs, rhs }) = casts.whole.get(&(s as *const VStmt)) else { return None };
+                self.check_expr(s, &st, rhs);
                 if self.recording {
-                    let (a, b) = (self.eval(&st, &VExpr::Var(name.clone())), self.eval(&st, value));
+                    let (a, b) = (self.eval(&st, lhs), self.eval(&st, rhs));
                     if is_int(a.ty) && is_int(b.ty) {
-                        self.check_op(s, &st, op, &a, &b, Some(a.ty), &full, value);
+                        self.check_op(s, &st, op, &a, &b, Some(a.ty), full, rhs);
+                    } else if is_int(a.ty) {
+                        self.check_int(s, &b, rhs, &format!("`{name}` is an integer"));
+                    } else if !matches!(op.as_str(), "+" | "-" | "*" | "/") {
+                        self.check_int(s, &a, lhs, &format!("`{op}` needs integers"));
                     }
                 }
-                self.assign(&mut st, name, &full);
+                self.assign(&mut st, name, full);
             }
             VStmt::LocalArray { name, len, .. } => {
                 if let Some(&x) = self.names.get(&format!("len {name}")) {
@@ -1715,10 +1777,11 @@ impl<'f> Analyzer<'f> {
                 }
             }
             VStmt::IndexAssign { buf, value, .. } | VStmt::Index2DAssign { buf, value, .. } | VStmt::Index3DAssign { buf, value, .. } => {
-                let target = write_target(s);
-                self.check_expr(s, &st, &target);
+                let casts = self.casts;
+                self.check_expr(s, &st, casts.whole.get(&(s as *const VStmt))?);
                 self.check_expr(s, &st, value);
                 if let Some(&i) = self.buffers.get(buf) {
+                    self.check_int(s, &self.eval(&st, value), value, &format!("`{buf}` holds integers"));
                     let ty = self.types[buf].elem().map_or(VTy::I64, elem_ty);
                     st.elems[i] = hull(st.elems[i], self.fit(self.eval(&st, value), ty).r);
                 }
@@ -1732,8 +1795,10 @@ impl<'f> Analyzer<'f> {
                 return join_opt(t, e);
             }
             VStmt::ForRange { var, start, end, step, parallel, body, .. } => {
-                self.check_expr(s, &st, start);
-                self.check_expr(s, &st, end);
+                for e in [start, end] {
+                    self.check_expr(s, &st, e);
+                    self.check_int(s, &self.eval(&st, e), e, "`range` needs integers");
+                }
                 return self.for_range(s, st, var, start, end, step.unwrap_or(1) as i128, *parallel, body);
             }
             VStmt::While { cond, invariants, decreases, body, .. } => {
@@ -2199,6 +2264,9 @@ impl<'f> Analyzer<'f> {
             return;
         }
         let f = self.func;
+        for (v, _) in values.iter().zip(&f.ret).filter(|(_, t)| t.is_int()) {
+            self.check_int(s, &self.eval(st, v), v, &format!("`{}` returns an integer", f.name));
+        }
         let returned: Vec<Val> = values.iter().zip(&f.ret).map(|(v, t)| self.fit(self.eval(st, v), *t)).collect();
         let mut out = Vec::new();
         for (clause, e) in f.ensures.iter().flat_map(|(e, _)| conjuncts(e)).enumerate().filter(|(_, e)| is_int_clause(f, e)) {
@@ -2355,6 +2423,18 @@ fn overflow(op: &str, a: (i128, i128), b: (i128, i128), result: Option<(i128, i1
 
 fn smt_num(v: i128) -> String {
     if v < 0 { format!("(- {})", -v) } else { v.to_string() }
+}
+
+/// Limits to suggest: safe to cast to `ty` in `f32` and `f64` alike.
+fn float_limits(ty: VTy) -> (f64, f64) {
+    match ty {
+        VTy::I64 => (-9e18, 9e18),
+        VTy::U64 => (0.0, 1.8e19),
+        // The largest `f32` below 2^31 and 2^32.
+        VTy::I32 => (i32::MIN as f64, 2147483520.0),
+        VTy::U32 => (0.0, 4294967040.0),
+        _ => (type_range(ty).0 as f64, type_range(ty).1 as f64),
+    }
 }
 
 /// An SMT problem about variables of which only the ranges matter.
