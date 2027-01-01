@@ -1999,6 +1999,8 @@ def collapse_ascii_ws_u8(data: bytes | bytearray | memoryview, *, mode: int = 0)
     n = len(data)
     if n == 0:
         return b""
+    if n > 100_000_000:
+        raise ValueError(f"collapse_ascii_ws_u8: input length {n} exceeds verified limit 100,000,000")
     if n < 64:
         raw_b = bytes(data)
         if mode == 0:
@@ -2076,11 +2078,11 @@ def get_json_object_span_u8() -> Any:
                     if depth < 1000000000:
                         depth += 1
                 elif c == 125:
-                    if depth > -1000000000:
+                    if depth > 0:
                         depth -= 1
-                    if depth == 0 and start != -1:
-                        end = i + 1
-                        break
+                        if depth == 0 and start != -1:
+                            end = i + 1
+                            break
             i += 1
         if end < 0:
             return -1, -1
@@ -2091,9 +2093,13 @@ def get_json_object_span_u8() -> Any:
 
 def json_object_span_u8(data: bytes | bytearray | memoryview, *, mode: int = 1) -> tuple[int, int]:
     """Return `(start, end)` byte offsets of first balanced `{...}` object, or `(-1, -1)`."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"json_object_span_u8 expects bytes-like object, got {type(data).__name__}")
     n = len(data)
     if n == 0:
         return -1, -1
+    if n > 1_000_000_000:
+        raise ValueError(f"json_object_span_u8: input length {n} exceeds verified limit 1,000,000,000")
     mv = memoryview(data)
     if not mv.c_contiguous:
         mv = memoryview(mv.tobytes())

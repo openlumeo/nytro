@@ -1474,8 +1474,10 @@ def verified(
                     ve = payload.get("verify_error") or {}
                     err_msg = first.get("message") or ve.get("message") or payload.get("message") or str(payload)
                     err_code = first.get("code") or ve.get("code") or payload.get("status", "VERIFY_FAIL")
+                    err_code_up = str(err_code).upper()
                     err_low = f"{err_code} {err_msg}".lower()
-                    _is_toolchain = any(
+                    _is_proof_err = err_code_up.startswith(("VERIFY", "PARSE", "Z3", "PROOF", "CERT", "TYPE", "BOUNDS", "OVERFLOW"))
+                    _is_toolchain = (not _is_proof_err) and any(
                         tok in err_low
                         for tok in (
                             "toolchain",

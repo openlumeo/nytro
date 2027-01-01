@@ -114,3 +114,26 @@ def test_issue68_71_json_object_span():
     assert text.json_object_span_u8(b"no json here", mode=1) == (-1, -1)
     assert text.json_object_span_u8(b"", mode=0) == (-1, -1)
     assert text.json_object_span_u8(b'{"truncated": 1', mode=1) == (-1, -1)
+    # Leading unmatched closing brace must not poison depth or hide the real object
+    leading_close = b'} junk {"ok": 1} tail'
+    s2, e2 = text.json_object_span_u8(leading_close, mode=1)
+    assert leading_close[s2:e2] == b'{"ok": 1}'
+    # Non-bytes input fails explicitly with TypeError
+    try:
+        text.json_object_span_u8('{"a":1}')  # type: ignore[arg-type]
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("expected TypeError for str input")
+    # Early-hit inside >512B buffer
+    early = b'{"ok": 1}' + (b" " * 2048)
+    s3, e3 = text.json_object_span_u8(early, mode=1)
+    assert early[s3:e3] == b'{"ok": 1}'
+
+
+def test_issue71_toolchain_error_hierarchy():
+    import nytro
+
+    err = nytro.ToolchainError("cc not found", code="TOOLCHAIN_MISSING")
+    assert isinstance(err, nytro.VerificationError)
+    assert err.code == "TOOLCHAIN_MISSING"
