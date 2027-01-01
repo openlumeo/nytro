@@ -3,8 +3,9 @@
 Demonstrates the bounded `exp(x)` finiteness lemma (`finite(x) AND x <= 80.0 => finite(exp(x))`)
 proved in lockstep by both `verifier.rs` and the independent `nytro-check` TCB:
   1. `black_scholes_discount_finite`: `notional * exp(-(rate * maturity))` for `rate >= 0, maturity >= 0`.
-  2. `clamped_softmax_denom_finite`:  `sum_i exp(min(x[i] - max_val, 0.0))` proved strictly positive & finite.
-  3. `bounded_exp_scalar_finite`:     `exp(x)` under explicit `requires(x <= 80.0)`.
+  2. `clamped_softmax_denom_finite`:  `sum_i exp(min(x[i] - max_val, 0.0))` proved strictly positive & finite
+     for logits within +-40 (beyond about 87 of spread, `exp` may underflow to 0.0).
+  3. `bounded_exp_scalar_finite`:     `exp(x)` under explicit `requires(x >= -80.0)` and `requires(x <= 80.0)`.
 """
 
 from nytro import (
@@ -45,8 +46,9 @@ def clamped_softmax_denom_finite(
 ) -> f64:
     """Numerically-stable Softmax denominator `sum(exp(min(x[i] - max_val, 0.0)))` proved `> 0` & finite."""
     requires(len(x) >= 1)
-    requires(finite(x))
+    requires(all_in(x, -40.0, 40.0))
     requires(finite(max_val))
+    requires(max_val <= 40.0)
     ensures(finite(result))
     ensures(result > 0.0)
 
@@ -62,6 +64,7 @@ def clamped_softmax_denom_finite(
 def bounded_exp_scalar_finite(x: f64) -> f64:
     """Scalar `exp(x)` proved finite under explicit `requires(x <= 80.0)` upper bound."""
     requires(finite(x))
+    requires(x >= -80.0)
     requires(x <= 80.0)
     ensures(finite(result))
     ensures(result > 0.0)

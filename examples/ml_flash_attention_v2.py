@@ -84,7 +84,7 @@ def flash_attn_gqa_causal_f32(
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[kv_h, j, d]
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 
@@ -149,7 +149,7 @@ def flash_attn_gqa_kvcache_f32(
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[kv_h, j, d]
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 
@@ -213,7 +213,7 @@ def flash_attn_gqa_decode_f32(
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[kv_h, j, d]
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 

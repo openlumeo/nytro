@@ -282,6 +282,17 @@ fn eval_requires_pred(expr: &Expr, env: &HashMap<String, VmVal>) -> Result<bool,
                 Err("VM: invalid all_in".into())
             }
         }
+        Expr::Call { name, args, .. } if name == "finite" && args.len() == 1 => {
+            let target = match &args[0] {
+                Expr::Var(buf, _) => env.get(buf),
+                _ => None,
+            };
+            Ok(match target {
+                Some(VmVal::SliceF64(v)) | Some(VmVal::Slice2DF64(v, _, _)) | Some(VmVal::Slice3DF64(v, _, _, _)) => v.iter().all(|x| x.is_finite()),
+                Some(VmVal::SliceF32(v)) | Some(VmVal::Slice2DF32(v, _, _)) | Some(VmVal::Slice3DF32(v, _, _, _)) => v.iter().all(|x| x.is_finite()),
+                _ => eval_expr(&args[0], env)?.as_f64()?.is_finite(),
+            })
+        }
         _ => eval_expr(expr, env)?.as_bool(),
     }
 }

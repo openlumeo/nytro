@@ -41,7 +41,9 @@ def fused_energy_scale(x: Slice[f64], out: MutSlice[f64], eps: f64) -> f64:
     requires(len(x) >= 1)
     requires(len(x) <= 1000000)
     requires(len(out) == len(x))
+    requires(all_in(x, -1e150, 1e150))
     requires(eps > 0.0)
+    requires(eps <= 1e300)
     requires(fp_reassoc_tol(1e-10))
     ensures(result > 0.0)
 

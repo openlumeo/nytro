@@ -57,6 +57,8 @@ def rmsnorm_f32(
     requires(len(x) <= 1000000)
     requires(len(weight) == len(x))
     requires(len(out) == len(x))
+    requires(finite(x))
+    requires(finite(eps))
     requires(eps > 0.0)
     requires(fp_reassoc_tol(1e-10))
     ensures(result > 0.0)

@@ -143,7 +143,7 @@ def stage1_build_and_audit(require_gpu: bool) -> Tuple[Any, Any, Any, Any, Any]:
     for rule in (
         "RULE DIV_BOUND byte_idx NUM_LO 0 DEN_LO 2 NUM_CAP len_x QUOT_CAP cols_w_q4",
         "RULE DIV_BOUND blk_idx NUM_LO 0 DEN_LO 32 NUM_CAP len_x QUOT_CAP cols_scales",
-        "RULE DIV_NONZERO_F64 SIGN STRICT_POS",
+        "RULE DIV_NONZERO_F64 SIGN NONZERO",
         "RULE BOUNDS_3D",
         "RULE PAR_RACE_FREE out",
     ):

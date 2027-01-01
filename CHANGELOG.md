@@ -1,6 +1,11 @@
 # Changelog
 
 ## Unreleased
+- **Float comparisons in `ensures` are proved by the range analysis (#76).** The prover and `nytro-check` each tracked float signs separately, with the same two errors: NaN counted as non-negative (`ensures(result >= 0.0)` on `x[0] * x[0]`), and a sign from before a loop was still trusted after it. Both trackers are gone. `fp_range` now decides postconditions and the operands of `/`, `sqrt` and `log`.
+  - **Breaking:** NaN satisfies no comparison, so most sign postconditions need `requires(finite(x))`. Products, quotients and `exp` can underflow to 0.0, which no longer counts as `> 0.0` or as a safe divisor.
+  - Every comparison of a float result with constants or lengths is proved or rejected, including `<=`, `<`, `==`, `!=`, `0.0 <= result`, `and` and tuple elements. Before, all but `>= 0.0` and `> 0.0` were ignored without a message. Division inside an index expression is checked too.
+  - **Certificates:** `POST_F64` now reads `OP <op> BOUND <c> RET <lo> <hi>`, and `LOG_DOMAIN_F64` may say `STRICT_POS_OR_NAN`. Certificates from earlier versions with these rules do not verify; rebuild them.
+  - **Shipped kernels:** `stdlib.ml.softmax` rejects NaN and Inf, and `stdlib.ml.rmsnorm` needs inputs within 1e150 and `eps` up to 1e300 (beyond that it returned 0.0 for a result proved positive). Softmax and attention denominators are clamped to at least 1, which changes no result for finite inputs. Black-Scholes kernels use `log(max(s / k, 1e-300))`.
 - **`ensures(finite(...))` accounts for overflow (#66).** The prover and `nytro-check` treated any arithmetic on finite inputs as finite, so `x * x` was certified although `1e30f` squared is `inf`. Facts from before a loop also survived it. Both now use one range analysis (`nytro-checker::fp_range`), and the error names the expression that can overflow.
   - **Breaking:** kernels that claim finite results without bounds are rejected with `FP_NON_FINITE`. Add `all_in`, a clamp, `f64` or an `isfinite` guard. Other kernels are unaffected.
   - `all_in(buf, lo, hi)` works on `f32` and `f64` buffers and is checked at run time in the Python and native C APIs. `attest_finite` covers it.

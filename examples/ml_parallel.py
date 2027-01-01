@@ -82,6 +82,8 @@ def par_row_softmax_f32(x: Slice2D[f32], out: MutSlice2D[f32]) -> i64:
             e: f32 = exp(x[r, c] - mx)
             out[r, c] = e
             denom += e
+        if denom < f32(1.0):
+            denom = f32(1.0)
         for c in range(0, n):
             out[r, c] = out[r, c] / denom
     return m

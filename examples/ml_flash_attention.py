@@ -10,9 +10,9 @@ with foundational lockstep witness binding (`witnesses_bound=true`):
      data-race freedom across heads (`RULE PAR_RACE_FREE out AXIS d0 VAR h`).
   2. `gelu_tanh_f32`: Multi-core GPT/LLaMA tanh-GELU activation (`tanh` + `prange`).
   3. `log_softmax_2d_f32`: Multi-core numerically-stable 2D log-softmax with formally
-     proved `log(s)` domain safety (`RULE LOG_DOMAIN_F64 SIGN STRICT_POS`).
+     proved `log(s)` domain safety (`RULE LOG_DOMAIN_F64`).
   4. `relu_safe_f32`: IEEE-754 NaN-safe ReLU with formally proved postcondition
-     `ensures(result >= 0.0)` (`RULE POST_F64 PROP NON_NEG`).
+     `ensures(result >= 0.0)` (`RULE POST_F64 OP ge`).
 """
 
 from nytro import (
@@ -69,7 +69,7 @@ def flash_attn_causal_f32(
     for h in prange(0, heads):
         for i in range(0, seq_len):
             # Base step j = 0: exact Milakov-Gimelshein / Dao FlashAttention init
-            # Proves l_i = 1.0 > 0.0 (StrictPos) with zero O(T^2) score buffer!
+            # Starts from l_i = 1.0 with zero O(T^2) score buffer
             s0: f32 = f32(0.0)
             for d in range(0, head_dim):
                 s0 += q[h, i, d] * k[h, 0, d]
@@ -87,14 +87,14 @@ def flash_attn_causal_f32(
                 m_new: f32 = max(m_i, s)
                 alpha: f32 = exp(m_i - m_new)
                 p: f32 = exp(s - m_new)
-                # StrictPos * StrictPos + StrictPos -> StrictPos (loop invariant!)
+                # alpha or p is exp(0) = 1, so l_i stays at least 1
                 l_i = l_i * alpha + p
                 m_i = m_new
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[h, j, d]
 
-            # Final normalization: l_i is inductively proved StrictPos (div-by-zero impossible!)
-            inv_l: f32 = f32(1.0) / l_i
+            # max() changes nothing (l_i >= 1) and proves that the divisor is not zero
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 
@@ -133,11 +133,13 @@ def log_softmax_2d_f32(x: Slice2D[f32], out: MutSlice2D[f32]) -> i64:
             v: f32 = x[i, j]
             if v > mx:
                 mx = v
-        # Base step j = 0 proves s = exp(...) > 0.0 (StrictPos), preserved across j = 1..c!
         s: f32 = exp(x[i, 0] - mx)
         for j in range(1, c):
             s = s + exp(x[i, j] - mx)
-        # Formally proved `s > 0.0` -> `RULE LOG_DOMAIN_F64 SIGN STRICT_POS`!
+        # The largest term is exp(0) = 1, so this changes nothing; it proves `log(s)` is in its domain
+        # (`exp` underflows to 0.0, so the sum alone does not).
+        if s < f32(1.0):
+            s = f32(1.0)
         lse: f32 = mx + log(s)
         for j in range(0, c):
             out[i, j] = x[i, j] - lse

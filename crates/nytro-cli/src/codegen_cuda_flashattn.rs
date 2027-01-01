@@ -80,6 +80,11 @@ fn is_one_float(expr: &Expr) -> bool {
     }
 }
 
+/// `l` or `max(l, 1.0)`. A softmax denominator is at least 1, because its largest term is `exp(0)`.
+fn is_denominator(expr: &Expr, l: &str) -> bool {
+    is_var(expr, l) || matches!(expr, Expr::Call { name, args, .. } if name == "max" && args.len() == 2 && is_var(&args[0], l) && is_one_float(&args[1]))
+}
+
 fn is_neg_huge_float(expr: &Expr) -> bool {
     match unwrap_f32_cast(expr) {
         Expr::Float(v, _) => *v <= -1e20,
@@ -572,7 +577,7 @@ pub fn detect_cuda_tensorcore_flashattn(
                 let ok_inv = matches!(
                     inv_e,
                     Expr::BinOp { op: BinOp::Div, lhs, rhs, .. }
-                        if is_one_float(lhs) && is_var(rhs, l_var)
+                        if is_one_float(lhs) && is_denominator(rhs, l_var)
                 );
                 if !ok_inv {
                     return None;
@@ -687,7 +692,7 @@ pub fn detect_cuda_tensorcore_flashattn(
                 None => matches!(
                     inner,
                     Expr::BinOp { op: BinOp::Div, lhs, rhs, .. }
-                        if is_var(lhs, acc_var) && is_var(rhs, l_var)
+                        if is_var(lhs, acc_var) && is_denominator(rhs, l_var)
                 ),
             };
             if ok_norm { Some(causal) } else { None }
@@ -885,7 +890,7 @@ pub fn detect_cuda_tensorcore_flashattn(
             let Stmt::Let { name: inv_v, value: inv_e, .. } = i_stmts[6] else {
                 return None;
             };
-            if !matches!(inv_e, Expr::BinOp { op: BinOp::Div, lhs, rhs, .. } if is_one_float(lhs) && is_var(rhs, l_var))
+            if !matches!(inv_e, Expr::BinOp { op: BinOp::Div, lhs, rhs, .. } if is_one_float(lhs) && is_denominator(rhs, l_var))
             {
                 return None;
             }

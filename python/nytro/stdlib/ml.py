@@ -47,10 +47,10 @@ def get_rmsnorm() -> Any:
         requires(len(w) == len(x))
         requires(len(out) == len(x))
         requires(len(x) <= 10000000)
-        requires(finite(x))
+        requires(all_in(x, -1e150, 1e150))
         requires(finite(w))
-        requires(finite(eps))
         requires(eps > 0.0)
+        requires(eps <= 1e300)
         ensures(result > 0.0)
         ensures(finite(result))
         ss: f64 = 0.0
@@ -137,6 +137,7 @@ def get_softmax() -> Any:
         requires(len(x) >= 1)
         requires(len(out) == len(x))
         requires(len(x) <= 10000000)
+        requires(finite(x))
         ensures(result > 0.0)
         mx: f64 = x[0]
         for i in range(1, len(x)):
@@ -147,6 +148,8 @@ def get_softmax() -> Any:
             e: f64 = exp(x[i] - mx)
             out[i] = e
             se += e
+        if se < 1.0:
+            se = 1.0
         inv: f64 = 1.0 / se
         for i in range(0, len(x)):
             out[i] = out[i] * inv
@@ -173,6 +176,8 @@ def get_softmax_f32() -> Any:
             e: f32 = exp(x[i] - mx)
             out[i] = e
             se += e
+        if se < f32(1.0):
+            se = f32(1.0)
         inv: f32 = f32(1.0) / se
         for i in range(0, len(x)):
             out[i] = out[i] * inv
@@ -206,6 +211,8 @@ def get_row_softmax_2d_f32() -> Any:
                 e: f32 = exp(x[r, c] - mx)
                 out[r, c] = e
                 se += e
+            if se < f32(1.0):
+                se = f32(1.0)
             inv: f32 = f32(1.0) / se
             for c in range(0, n_cols):
                 out[r, c] = out[r, c] * inv

@@ -193,10 +193,10 @@ def test_build_tcb_and_lean4(tmp: Path):
     assert "RULE BOUNDS_3D k " in cert_txt
     assert "RULE BOUNDS_3D v " in cert_txt
     assert "RULE BOUNDS_3D out " in cert_txt
-    assert "RULE DIV_NONZERO_F64 SIGN STRICT_POS" in cert_txt
+    assert "RULE DIV_NONZERO_F64 SIGN NONZERO" in cert_txt
     assert "RULE PAR_RACE_FREE out AXIS d0 VAR h" in cert_txt
     assert "RULE LOG_DOMAIN_F64 SIGN STRICT_POS" in cert_txt
-    assert "RULE POST_F64 PROP NON_NEG SIGN NON_NEG" in cert_txt
+    assert "RULE POST_F64 OP ge BOUND 0.00000000000000000e0 RET " in cert_txt
     assert "theorem flash_attn_causal_f32_bounds3d_q_" in lean_txt
     assert "3D Axis-0 Disjointness Theorem" in lean_txt
     assert "theorem log_softmax_2d_f32_log_domain_" in lean_txt
@@ -508,7 +508,7 @@ def racy_3d(q: Slice3D[f32], out: MutSlice3D[f32]) -> i64:
         cert_txt,
         count=1,
     )
-    tamp1 = tamp1.replace("RULE LOG_DOMAIN_F64 SIGN STRICT_POS\n", "")
+    tamp1 = tamp1.replace("RULE LOG_DOMAIN_F64 SIGN STRICT_POS_OR_NAN\n", "")
     t1_path = tmp / "tamper_omit_log.pyrcert"
     t1_path.write_text(tamp1, encoding="utf-8")
     r1 = subprocess.run([str(CHECKER), str(t1_path), "--pyvir", str(pyvir_path)], capture_output=True, text=True)
