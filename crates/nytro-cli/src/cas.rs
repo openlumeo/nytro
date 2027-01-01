@@ -212,15 +212,31 @@ pub fn write_file_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     #[cfg(windows)]
     {
-        if dst.exists() {
-            let _ = fs::remove_file(dst);
+        let mut last_err = None;
+        for attempt in 0..16u32 {
+            match fs::rename(&tmp, dst) {
+                Ok(()) => return Ok(()),
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                    last_err = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(1 << attempt.min(4)));
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err);
+                }
+            }
         }
-    }
-    if let Err(err) = fs::rename(&tmp, dst) {
         let _ = fs::remove_file(&tmp);
-        return Err(err);
+        return Err(last_err.unwrap());
     }
-    Ok(())
+    #[cfg(not(windows))]
+    {
+        if let Err(err) = fs::rename(&tmp, dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
+        }
+        Ok(())
+    }
 }
 
 /// Attempts a zero-TCB binary cache lookup:
