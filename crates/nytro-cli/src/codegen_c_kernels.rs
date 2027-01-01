@@ -541,9 +541,39 @@ fn try_emit_simd_validate_utf8_body(out: &mut String, func: &Function) -> bool {
     {
         return false;
     }
-    let has_while = func.body.iter().any(|s| matches!(s, Stmt::While { .. }));
-    if !has_while {
+    // Security/soundness gate: only match the canonical `stdlib_validate_utf8` body shape
+    // (init `n`/`pos`/`cps`, single `while` checking `pos < n` and returning `(-1, pos)` on
+    // invalid sequences, and final `(cps, pos)` return). A tampered body falls back to generic lowering.
+    if func.body.len() < 4 {
         return false;
+    }
+    let has_canonical_ret = matches!(
+        func.body.last(),
+        Some(Stmt::ReturnTuple(exprs, _)) if exprs.len() == 2
+            && matches!(&exprs[0], Expr::Var(v0, _) if v0 == "cps")
+            && matches!(&exprs[1], Expr::Var(v1, _) if v1 == "pos")
+    );
+    let while_stmt = func.body.iter().find_map(|s| match s {
+        Stmt::While { cond, body, .. } => Some((cond, body)),
+        _ => None,
+    });
+    let (Some((cond, body)), true) = (while_stmt, has_canonical_ret) else {
+        return false;
+    };
+    let cond_ok = matches!(
+        cond,
+        Expr::BinOp { op: BinOp::Lt, lhs, rhs, .. }
+            if matches!(lhs.as_ref(), Expr::Var(v, _) if v == "pos")
+                && matches!(rhs.as_ref(), Expr::Var(v, _) if v == "n")
+    );
+    if !cond_ok || body.is_empty() {
+        return false;
+    }
+    let dbg = format!("{body:?}");
+    for needle in ["128", "194", "223", "224", "239", "240", "244", "160", "144", "143"] {
+        if !dbg.contains(needle) {
+            return false;
+        }
     }
     let pname = c_ident(&func.params[0].name);
     let _ = write!(

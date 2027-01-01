@@ -780,7 +780,12 @@ def cosine_sim_f32(a: np.ndarray, b: np.ndarray) -> float:
     ba = np.ascontiguousarray(b, dtype=np.float32).ravel()
     if aa.size != ba.size:
         raise ValueError(f"cosine_sim_f32 expects equal-length arrays, got {aa.size} and {ba.size}")
-    return float(get_cosine_sim_f32()(aa, ba))
+    r = float(get_cosine_sim_f32()(aa, ba))
+    if r > 1.0:
+        return 1.0
+    if r < -1.0:
+        return -1.0
+    return r
 
 
 from nytro.cce import (  # noqa: E402
