@@ -635,13 +635,33 @@ def gate_tp() -> None:
     assert (f(p.reshape(tp, -1), w).reshape(batch, hidden) == full).all()
     assert (f(p.reshape(tp, 4, 8, hidden), w).reshape(batch, hidden) == full).all()
 
-    ptx = _ptx(reduce.get_tp_fixed_order_sum_rmsnorm_f32)
-    for rows_ in (slice(0, 8), slice(5, 6)):
-        part = np.ascontiguousarray(p[:, rows_])
-        n = part.shape[1]
-        out, status = np.empty((n, hidden), np.float32), np.full(n, 9, np.int32)
-        run_ptx(ptx, n, partials=part, weight=w, eps=1e-6, out=out, status=status)
-        assert (out == full[rows_]).all() and not status.any(), "PTX must match the C backend bit for bit"
+    # CUDA runs one kernel: both passes over a row in one thread block.
+    ptx = _ptx(reduce.get_tp_fixed_order_sum_rmsnorm_coop_f32)
+    assert ptx.count(".entry") == 1 and ".local" not in ptx
+    for needle in ("shfl.sync.bfly.b32", ".shared", "ld.global.v4.f32", "st.global.v4.f32"):
+        assert needle in ptx, needle
+
+    def on_gpu(part: np.ndarray, weight: np.ndarray, offset: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+        n, h = part.shape[1:]
+        out, status = _aligned_to(np.empty((n, h), np.float32), offset), np.full(n, 9, np.int32)
+        run_ptx(ptx, n, partials=_aligned_to(part, offset), weight=_aligned_to(weight, offset), eps=1e-6, out=out, status=status)
+        return out, status
+
+    for rows_ in (slice(0, 32), slice(5, 6)):
+        for offset in (0, 4):
+            out, status = on_gpu(p[:, rows_], w, offset)
+            assert (out == full[rows_]).all() and not status.any(), "PTX must match the C backend bit for bit"
+    # Row lengths that are not a multiple of 4 leave most rows misaligned; the sum must not depend on that.
+    for tp_, h in ((1, 1), (2, 1027), (5, 2050), (3, 4096)):
+        q = (rng.standard_normal((tp_, 5, h)) * 10.0 ** rng.integers(-3, 4, (tp_, 5, h))).astype(np.float32)
+        q[:, 1, 0] = 3e38 if tp_ > 1 else 1.0
+        wh = rng.standard_normal(h).astype(np.float32)
+        st = np.zeros(5, np.int32)
+        ref_c = f(q, wh, out_status=st)
+        out, status = on_gpu(q, wh)
+        assert (out == ref_c).all() and (status == st).all() and st.tolist() == [0, int(tp_ > 1), 0, 0, 0], (tp_, h, st)
+        for i in range(5):
+            assert (on_gpu(q[:, i:i + 1], wh)[0][0] == out[i]).all(), "B=1 must equal the same row of B=5"
 
     # Leaving the f32 range is reported per row and never written as NaN / Inf.
     hot = np.ones((2, 3, 4), np.float32)

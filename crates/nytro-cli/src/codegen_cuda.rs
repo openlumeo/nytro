@@ -12037,6 +12037,23 @@ def vec_scale(x: Slice[f32], out: MutSlice[f32], s: f32) -> i64:
     }
 
     const MXFP_PY: &str = include_str!("../../../python/nytro/stdlib/mxfp.py");
+    const REDUCE_PY: &str = include_str!("../../../python/nytro/stdlib/reduce.py");
+
+    #[test]
+    fn fused_tp_rmsnorm_is_one_cooperative_vector_kernel() {
+        let b = stdlib_bundle(REDUCE_PY, "tp_fixed_order_sum_rmsnorm_coop_f32");
+        let ptx = &b.ptx_src;
+        assert_eq!(b.gpu_kernel_names.len(), 1);
+        assert_eq!(ptx.matches(".entry ").count(), 1);
+        for needle in ["shfl.sync.bfly.b32", ".shared .align 8", "ld.global.v4.f32", "st.global.v4.f32", "coop_reduce width=4"] {
+            assert!(ptx.contains(needle), "{needle}");
+        }
+        assert!(!ptx.contains(".local") && b.zero_local_stack_proved);
+        // The sum over ranks stays a loop around one vector load shared by the 4 lanes.
+        assert!(ptx.contains("LANES_FOR"));
+        // Consecutive block reductions use different shared slots.
+        assert!(ptx.contains("[coop_smem]") && ptx.contains("[coop_smem+128]"));
+    }
 
     #[test]
     fn flat_mxfp_decode_uses_packed_loads_and_no_tables() {
