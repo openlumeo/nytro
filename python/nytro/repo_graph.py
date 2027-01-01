@@ -502,12 +502,14 @@ def _detect_file_hotspots(
                 )
             )
 
-        # Collect call names & loop-nested calls
+        # Collect call names, loop-nested calls, and uint8 marker in one pass (no ast.dump)
         all_calls: List[Tuple[str, int]] = []
         loop_syncs: List[Tuple[str, int]] = []
         nested_loops: List[int] = []
+        has_uint8 = False
 
         def _walk_body(node: ast.AST, loop_depth: int) -> None:
+            nonlocal has_uint8
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and node is not fn_node:
                 for child in ast.iter_child_nodes(node):
                     _walk_body(child, 0)
@@ -519,6 +521,12 @@ def _detect_file_hotspots(
                 for child in ast.iter_child_nodes(node):
                     _walk_body(child, next_depth)
                 return
+            if isinstance(node, ast.Name) and "uint8" in node.id:
+                has_uint8 = True
+            elif isinstance(node, ast.Attribute) and "uint8" in node.attr:
+                has_uint8 = True
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and "uint8" in node.value:
+                has_uint8 = True
             if isinstance(node, ast.Call):
                 cname = _call_name(node)
                 all_calls.append((cname, node.lineno))
@@ -553,7 +561,7 @@ def _detect_file_hotspots(
             )
 
         # 3. Unfused Post-VAE BCTHW->BTHWC u8 export
-        if "permute" in bare_set and ("uint8" in ast.dump(fn_node) or "round" in bare_set or "round_" in bare_set) and (
+        if "permute" in bare_set and (has_uint8 or "round" in bare_set or "round_" in bare_set) and (
             "clamp" in bare_set or "clamp_" in bare_set
         ):
             findings.append(

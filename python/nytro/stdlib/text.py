@@ -1914,7 +1914,7 @@ def jaro_winkler_cdist_u8(
 @lru_cache(maxsize=1)
 def get_collapse_ascii_ws_u8() -> Any:
     """Verified ASCII whitespace collapse kernel (`mode=0` display, `mode=1` matching)."""
-    from nytro import MutSlice, i32, requires, u8, verified
+    from nytro import MutSlice, decreases, i32, invariant, requires, u8, u64, verified
 
     @verified
     def stdlib_collapse_ascii_ws_u8(
@@ -1930,13 +1930,40 @@ def get_collapse_ascii_ws_u8() -> Any:
         w: i32 = 0
         in_ws: i32 = 0
         seen_nonws: i32 = 0
-        for i in range(n):
+        ws_mask: u64 = u64(4294981120)
+        if mode != 0:
+            ws_mask = u64(8321515008)
+        i: i32 = 0
+        while i < n:
+            invariant(i >= 0)
+            invariant(i <= n)
+            invariant(w >= 0)
+            invariant(w <= n)
+            decreases(n - i)
+            if i + 4 <= n:
+                b0: u8 = src[i]
+                b1: u8 = src[i + 1]
+                b2: u8 = src[i + 2]
+                b3: u8 = src[i + 3]
+                if b0 > u8(32) and b1 > u8(32) and b2 > u8(32) and b3 > u8(32):
+                    if in_ws != 0 and w < n:
+                        if mode != 0 or seen_nonws != 0:
+                            out[w] = u8(32)
+                            w += 1
+                    in_ws = 0
+                    if w + 4 <= n:
+                        out[w] = b0
+                        out[w + 1] = b1
+                        out[w + 2] = b2
+                        out[w + 3] = b3
+                        w += 4
+                        seen_nonws = 1
+                        i += 4
+                        continue
             b: u8 = src[i]
             is_ws: i32 = 0
-            if b == u8(32) or b == u8(9) or b == u8(10) or b == u8(12) or b == u8(13):
-                is_ws = 1
-            elif mode != 0:
-                if b == u8(11) or (b >= u8(28) and b <= u8(31)):
+            if b <= u8(32):
+                if ((ws_mask >> (u64(b) & u64(63))) & u64(1)) != u64(0):
                     is_ws = 1
             if is_ws != 0:
                 in_ws = 1
@@ -1950,6 +1977,7 @@ def get_collapse_ascii_ws_u8() -> Any:
                     out[w] = b
                     w += 1
                     seen_nonws = 1
+            i += 1
         if mode != 0 and in_ws != 0 and w < n:
             out[w] = u8(32)
             w += 1
@@ -1977,7 +2005,7 @@ def collapse_ascii_ws_u8(data: bytes | bytearray | memoryview, *, mode: int = 0)
 @lru_cache(maxsize=1)
 def get_json_object_span_u8() -> Any:
     """Verified bytes-first first-JSON-object span scanner with explicit escape policy."""
-    from nytro import Tuple, i64, requires, u8, verified
+    from nytro import LocalArray, Tuple, decreases, i64, invariant, local_array, requires, u8, verified
 
     @verified
     def stdlib_json_object_span_u8(
@@ -1986,13 +2014,38 @@ def get_json_object_span_u8() -> Any:
     ) -> Tuple[i64, i64]:
         requires(len(src) >= 0)
         requires(len(src) <= 1000000000)
+        lut: LocalArray[u8, 256] = local_array(u8, 256)
+        for k in range(256):
+            lut[k] = u8(0)
+        lut[34] = u8(1)
+        lut[92] = u8(1)
+        lut[123] = u8(1)
+        lut[125] = u8(1)
         start: i64 = -1
         end: i64 = -1
         depth: i64 = 0
         quoted: i64 = 0
         esc: i64 = 0
         n: i64 = len(src)
-        for i in range(n):
+        i: i64 = 0
+        while i < n:
+            invariant(i >= 0)
+            invariant(i <= n)
+            decreases(n - i)
+            if esc == 0 and i + 8 <= n:
+                sp: u8 = (
+                    lut[i64(src[i])]
+                    | lut[i64(src[i + 1])]
+                    | lut[i64(src[i + 2])]
+                    | lut[i64(src[i + 3])]
+                    | lut[i64(src[i + 4])]
+                    | lut[i64(src[i + 5])]
+                    | lut[i64(src[i + 6])]
+                    | lut[i64(src[i + 7])]
+                )
+                if sp == u8(0):
+                    i += 8
+                    continue
             c: i64 = i64(src[i])
             if esc == 1:
                 esc = 0
@@ -2015,6 +2068,7 @@ def get_json_object_span_u8() -> Any:
                     if depth == 0 and start != -1:
                         end = i + 1
                         break
+            i += 1
         if end < 0:
             return -1, -1
         return start, end
