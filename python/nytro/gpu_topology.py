@@ -374,11 +374,72 @@ def estimate_decode_toks_roofline(
     )
 
 
+@dataclass(frozen=True)
+class ClusterSavingsPlan:
+    target_gbps: float
+    target_gbs: float
+    per_gpu_effective_gbs: float
+    baseline_gpus_needed: int
+    optimized_gpus_needed: int
+    gpus_saved: int
+    hourly_cost_baseline_usd: float
+    hourly_cost_optimized_usd: float
+    annual_savings_usd: float
+    cost_reduction_pct: float
+
+
+def estimate_cluster_bandwidth_and_savings(
+    topo: GPUTopology,
+    *,
+    target_gbps: float = 100_000.0,
+    bytes_per_param_baseline: float = 2.0,
+    bytes_per_param_opt: float = 0.5,
+    gpu_hourly_usd: float = 1.15,
+    bw_efficiency_baseline: float = 0.72,
+    bw_efficiency_opt: float = 0.88,
+    hours_per_year: float = 8760.0,
+) -> ClusterSavingsPlan:
+    """Compute exact GPU count and annual dollar savings for a target aggregate bandwidth SLA.
+
+    Note: ``100,000 Gbps`` == ``12,500 GB/s`` (``12.5 TB/s``). Quantization + fusion
+    reduces bytes read per token by ``bpp_base / bpp_opt``, multiplying effective
+    token-serving bandwidth per GPU without violating silicon physics.
+    """
+    import math
+
+    target_gbs = float(target_gbps) / 8.0
+    per_gpu_base_gbs = max(1.0, topo.peak_bandwidth_gbs * bw_efficiency_baseline)
+    quant_factor = max(1.0, float(bytes_per_param_baseline) / max(0.25, float(bytes_per_param_opt)))
+    per_gpu_opt_gbs = max(1.0, topo.peak_bandwidth_gbs * bw_efficiency_opt * quant_factor)
+
+    n_base = int(math.ceil(target_gbs / per_gpu_base_gbs))
+    n_opt = int(math.ceil(target_gbs / per_gpu_opt_gbs))
+    saved = max(0, n_base - n_opt)
+    cost_base_hr = n_base * float(gpu_hourly_usd)
+    cost_opt_hr = n_opt * float(gpu_hourly_usd)
+    annual_saved = (cost_base_hr - cost_opt_hr) * float(hours_per_year)
+    pct = ((cost_base_hr - cost_opt_hr) / cost_base_hr * 100.0) if cost_base_hr > 0 else 0.0
+    return ClusterSavingsPlan(
+        target_gbps=float(target_gbps),
+        target_gbs=round(target_gbs, 1),
+        per_gpu_effective_gbs=round(per_gpu_opt_gbs, 1),
+        baseline_gpus_needed=n_base,
+        optimized_gpus_needed=n_opt,
+        gpus_saved=saved,
+        hourly_cost_baseline_usd=round(cost_base_hr, 2),
+        hourly_cost_optimized_usd=round(cost_opt_hr, 2),
+        annual_savings_usd=round(annual_saved, 2),
+        cost_reduction_pct=round(pct, 1),
+    )
+
+
 __all__ = [
+    "ClusterSavingsPlan",
     "GPUTopology",
     "HardwareEngines",
     "LaunchPlan",
     "ToksRoofline",
+    "estimate_cluster_bandwidth_and_savings",
     "estimate_decode_toks_roofline",
     "plan_mig_slices",
     "probe_gpu_topology",

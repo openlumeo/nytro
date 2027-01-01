@@ -61,3 +61,13 @@ def test_toks_roofline_quant_lift():
     bf16 = gt.estimate_decode_toks_roofline(h100, active_params_b=8.0, bytes_per_param=2.0, batch_size=1)
     q4 = gt.estimate_decode_toks_roofline(h100, active_params_b=8.0, bytes_per_param=0.5, batch_size=1)
     assert q4.ideal_decode_toks_per_sec > bf16.ideal_decode_toks_per_sec * 3.9
+
+
+def test_cluster_100tbps_savings():
+    l40s = _mock_topo("NVIDIA L40S", 8, 9, 142, 96, 48, 864.0)
+    plan = gt.estimate_cluster_bandwidth_and_savings(l40s, target_gbps=100_000.0, gpu_hourly_usd=1.15)
+    assert plan.target_gbs == 12500.0
+    assert plan.baseline_gpus_needed == 21
+    assert plan.optimized_gpus_needed == 5
+    assert plan.gpus_saved == 16
+    assert plan.annual_savings_usd > 150_000.0
