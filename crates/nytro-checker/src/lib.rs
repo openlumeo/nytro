@@ -15,9 +15,9 @@
 //!   omitted-obligation hole (`OBLIGATION_OMITTED`) AND the fabricated-witness / rule-swapping
 //!   hole (`WITNESS_FABRICATED` / `WITNESS_MISMATCH` / `EXTRA_UNBOUND_RULE`)
 //! - `NON_VACUOUS`: concrete witness satisfies every integer precondition (`requires`) in `.pyvir`
-//! - `BOUNDS_REL` / `BOUNDS_INT` / `BOUNDS_2D`: independently entailed by `PyVIR` difference logic
-//! - `OVERFLOW_INT` / `OVERFLOW_LOOP`: exact `i128` interval/loop arithmetic entailed by `PyVIR`
-//! - `DIV_NONZERO_INT` / `DIV_NONZERO_F64`: divisor strictly separated from zero, entailed by `PyVIR`
+//! - `BOUNDS_*` / `OVERFLOW_*` / `DIV_NONZERO_INT` / `WHILE_TERM`: must equal what `int_range` derives
+//!   from `PyVIR` with loop invariants (`BOUNDS_SMT`: an SMT solver proves the condition that it derives)
+//! - `DIV_NONZERO_F64`: divisor strictly separated from zero, entailed by `PyVIR`
 //! - `POST_INT` / `POST_F64`: return value entails exact `ensures` clause in `PyVIR`
 //! - `FLOAT_REASSOC_HIGHAM`: Higham IEEE-754 binary64 tree-reduction bound entailed by `PyVIR`
 //! - `GPU_RACE_FREE`: injective per-thread GPU write safety verified directly on `PyVIR`
@@ -25,7 +25,7 @@
 
 pub mod ffi;
 pub mod fp_range;
-mod int_range;
+pub mod int_range;
 pub mod ptx_audit;
 pub mod pyvir_audit;
 pub mod sha256;
@@ -214,23 +214,15 @@ fn verify_inner(
                         saw_non_vacuous_in_fn = true;
                         r
                     }
-                    "BOUNDS_REL" => check_bounds_rel(&tokens[2..], line_no)?,
-                    "BOUNDS_INT" => check_bounds_int(&tokens[2..], line_no)?,
-                    "OVERFLOW_INT" => check_overflow_int(&tokens[2..], line_no)?,
-                    "OVERFLOW_LOOP" => check_overflow_loop(&tokens[2..], line_no)?,
-                    "DIV_NONZERO_INT" => check_div_nonzero_int(&tokens[2..], line_no)?,
+                    "BOUNDS_REL" | "BOUNDS_INT" | "BOUNDS_2D" | "BOUNDS_3D" | "OVERFLOW_INT" | "OVERFLOW_REL" | "DIV_NONZERO_INT" | "WHILE_TERM" => check_int_rule(rule_kind, &tokens[2..], line_no)?,
                     "DIV_NONZERO_F64" => check_div_nonzero_f64(&tokens[2..], line_no)?,
                     "POST_INT" => check_post_int(&tokens[2..], line_no)?,
                     "POST_F64" => check_post_f64(&tokens[2..], line_no)?,
                     "FLOAT_REASSOC_HIGHAM" => check_float_reassoc_higham(&tokens[2..], line_no)?,
                     "AEGRAPH_REWRITE" => check_aegraph_rewrite(&tokens[2..], line_no)?,
-                    "BOUNDS_2D" => check_bounds_2d(&tokens[2..], line_no)?,
-                    "BOUNDS_3D" => check_bounds_3d(&tokens[2..], line_no)?,
                     "LOG_DOMAIN_F64" => check_log_domain_f64(&tokens[2..], line_no)?,
-                    "DIV_BOUND" => check_div_bound(&tokens[2..], line_no)?,
                     "GPU_RACE_FREE" => check_gpu_race_free(&tokens[2..], line_no)?,
                     "PAR_RACE_FREE" => check_par_race_free(&tokens[2..], line_no)?,
-                    "WHILE_TERM" => check_while_term(&tokens[2..], line_no)?,
                     "BOUNDS_SMT" => check_bounds_smt(&tokens[2..], line_no)?,
                     "FP_FINITE" => check_fp_finite(&tokens[2..], line_no)?,
                     "BATCH_INVARIANT" => check_batch_invariant(&tokens[2..], line_no)?,
@@ -391,181 +383,64 @@ fn eval_atom(tok: &str, env: &HashMap<&str, i128>, line: usize) -> Result<i128, 
         .ok_or_else(|| err(line, format!("unbound witness variable `{tok}`")))
 }
 
-/// RULE BOUNDS_REL <buf> IDX_LO <i128> OFF <i128> UPPER_SLACK <i128>
-fn check_bounds_rel(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    let buf = req_tok(args, 0, line)?;
-    if req_tok(args, 1, line)? != "IDX_LO"
-        || req_tok(args, 3, line)? != "OFF"
-        || req_tok(args, 5, line)? != "UPPER_SLACK"
-    {
-        return Err(err(line, "malformed BOUNDS_REL witness"));
-    }
-    let idx_lo = parse_i128(req_tok(args, 2, line)?, line)?;
-    let off = parse_i128(req_tok(args, 4, line)?, line)?;
-    let upper_slack = parse_i128(req_tok(args, 6, line)?, line)?;
-    if idx_lo.checked_add(off).map(|v| v >= 0).unwrap_or(false) && upper_slack >= 1 {
-        Ok(CertRule::BoundsRel {
-            buf: buf.to_string(),
-            idx_lo,
-            off,
-            upper_slack,
-            line,
-        })
-    } else {
-        Err(err(
-            line,
-            format!("BOUNDS_REL failed: idx_lo={idx_lo}, off={off}, slack={upper_slack}"),
-        ))
-    }
-}
-
-/// RULE BOUNDS_INT <buf> LO <i128> HI <i128> LEN_MIN <i128>
-fn check_bounds_int(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    let buf = req_tok(args, 0, line)?;
-    if req_tok(args, 1, line)? != "LO"
-        || req_tok(args, 3, line)? != "HI"
-        || req_tok(args, 5, line)? != "LEN_MIN"
-    {
-        return Err(err(line, "malformed BOUNDS_INT witness"));
-    }
-    let lo = parse_i128(req_tok(args, 2, line)?, line)?;
-    let hi = parse_i128(req_tok(args, 4, line)?, line)?;
-    let len_min = parse_i128(req_tok(args, 6, line)?, line)?;
-    if lo >= 0 && lo <= hi && hi < len_min {
-        Ok(CertRule::BoundsInt {
-            buf: buf.to_string(),
-            lo,
-            hi,
-            len_min,
-            line,
-        })
-    } else {
-        Err(err(
-            line,
-            format!("BOUNDS_INT failed: [{lo}, {hi}] not strictly within [0, {len_min})"),
-        ))
-    }
-}
-
-/// RULE OVERFLOW_INT <op:add|sub|mul> A <lo> <hi> B <lo> <hi> TARGET <lo> <hi>
-fn check_overflow_int(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    let op = req_tok(args, 0, line)?;
-    if req_tok(args, 1, line)? != "A"
-        || req_tok(args, 4, line)? != "B"
-        || req_tok(args, 7, line)? != "TARGET"
-    {
-        return Err(err(line, "malformed OVERFLOW_INT witness"));
-    }
-    let a_lo = parse_i128(req_tok(args, 2, line)?, line)?;
-    let a_hi = parse_i128(req_tok(args, 3, line)?, line)?;
-    let b_lo = parse_i128(req_tok(args, 5, line)?, line)?;
-    let b_hi = parse_i128(req_tok(args, 6, line)?, line)?;
-    let t_lo = parse_i128(req_tok(args, 8, line)?, line)?;
-    let t_hi = parse_i128(req_tok(args, 9, line)?, line)?;
-    if a_lo > a_hi || b_lo > b_hi || t_lo > t_hi {
-        return Err(err(line, "inverted interval in OVERFLOW_INT"));
-    }
-
-    let (res_lo, res_hi) = match op {
-        "add" => (
-            a_lo.checked_add(b_lo).ok_or_else(|| err(line, "i128 add underflow"))?,
-            a_hi.checked_add(b_hi).ok_or_else(|| err(line, "i128 add overflow"))?,
-        ),
-        "sub" => (
-            a_lo.checked_sub(b_hi).ok_or_else(|| err(line, "i128 sub underflow"))?,
-            a_hi.checked_sub(b_lo).ok_or_else(|| err(line, "i128 sub overflow"))?,
-        ),
-        "mul" => {
-            let p1 = a_lo.checked_mul(b_lo).ok_or_else(|| err(line, "i128 mul overflow"))?;
-            let p2 = a_lo.checked_mul(b_hi).ok_or_else(|| err(line, "i128 mul overflow"))?;
-            let p3 = a_hi.checked_mul(b_lo).ok_or_else(|| err(line, "i128 mul overflow"))?;
-            let p4 = a_hi.checked_mul(b_hi).ok_or_else(|| err(line, "i128 mul overflow"))?;
-            (p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4))
+/// Matches `args` with `form`, in which `_` is a word and `#` an integer. Returns the rule text and the integers.
+fn read_rule(kind: &str, args: &[&str], form: &str, line: usize) -> Result<(String, Vec<i128>), CheckError> {
+    let (mut text, mut nums) = (kind.to_string(), vec![]);
+    for (i, want) in form.split(' ').enumerate() {
+        let got = req_tok(args, i, line)?;
+        match want {
+            "_" => {}
+            "#" => nums.push(parse_i128(got, line)?),
+            _ if got != want => return Err(err(line, format!("malformed {kind} witness"))),
+            _ => {}
         }
-        other => return Err(err(line, format!("unknown OVERFLOW_INT op `{other}`"))),
-    };
-
-    if res_lo >= t_lo && res_hi <= t_hi {
-        Ok(CertRule::OverflowInt {
-            op: op.to_string(),
-            a_lo,
-            a_hi,
-            b_lo,
-            b_hi,
-            t_lo,
-            t_hi,
-            line,
-        })
-    } else {
-        Err(err(
-            line,
-            format!("OVERFLOW_INT failed: result [{res_lo}, {res_hi}] exceeds target [{t_lo}, {t_hi}]"),
-        ))
+        text = text + " " + got;
     }
+    Ok((text, nums))
 }
 
-/// RULE OVERFLOW_LOOP INIT <lo> <hi> STEP <lo> <hi> MAX_ITERS <i128> TARGET <lo> <hi>
-fn check_overflow_loop(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    if req_tok(args, 0, line)? != "INIT"
-        || req_tok(args, 3, line)? != "STEP"
-        || req_tok(args, 6, line)? != "MAX_ITERS"
-        || req_tok(args, 8, line)? != "TARGET"
-    {
-        return Err(err(line, "malformed OVERFLOW_LOOP witness"));
-    }
-    let init_lo = parse_i128(req_tok(args, 1, line)?, line)?;
-    let init_hi = parse_i128(req_tok(args, 2, line)?, line)?;
-    let step_lo = parse_i128(req_tok(args, 4, line)?, line)?;
-    let step_hi = parse_i128(req_tok(args, 5, line)?, line)?;
-    let max_iters = parse_i128(req_tok(args, 7, line)?, line)?;
-    let t_lo = parse_i128(req_tok(args, 9, line)?, line)?;
-    let t_hi = parse_i128(req_tok(args, 10, line)?, line)?;
-    if init_lo > init_hi || step_lo > step_hi || max_iters < 0 {
-        return Err(err(line, "invalid OVERFLOW_LOOP bounds"));
-    }
-    let min_delta = if step_lo < 0 {
-        step_lo.checked_mul(max_iters).ok_or_else(|| err(line, "i128 loop underflow"))?
-    } else {
-        0
+/// The rules about integers. Each one has to hold on its own; `pyvir_audit` then compares it with PyVIR.
+///
+/// - `BOUNDS_REL <buf> IDX_LO <i> OFF <i> UPPER_SLACK <i>`: the index is at least `IDX_LO + OFF`, and at least `UPPER_SLACK` below the length
+/// - `BOUNDS_INT <buf> LO <i> HI <i> LEN_MIN <i>`
+/// - `BOUNDS_2D`, `BOUNDS_3D`: smallest value and distance from the end for each index
+/// - `OVERFLOW_INT <add|sub|mul> A <lo> <hi> B <lo> <hi> TARGET <lo> <hi>`: follows from the ranges of the operands
+/// - `OVERFLOW_REL <add|sub|mul> LO <i> HI <i> TARGET <lo> <hi>`: needs a relation between the operands
+/// - `DIV_NONZERO_INT LO <i> HI <i>`
+/// - `WHILE_TERM <measure> ENTRY_LO <i> DELTA_MAX <i>`
+fn check_int_rule(kind: &str, args: &[&str], line: usize) -> Result<CertRule, CheckError> {
+    let form = match kind {
+        "BOUNDS_REL" => "_ IDX_LO # OFF # UPPER_SLACK #",
+        "BOUNDS_INT" => "_ LO # HI # LEN_MIN #",
+        "BOUNDS_2D" => "_ ROW_LO # ROW_SLACK # COL_LO # COL_SLACK # STRIDE_MIN #",
+        "BOUNDS_3D" => "_ D0_LO # D0_SLACK # D1_LO # D1_SLACK # D2_LO # D2_SLACK #",
+        "OVERFLOW_INT" => "_ A # # B # # TARGET # #",
+        "OVERFLOW_REL" => "_ LO # HI # TARGET # #",
+        "DIV_NONZERO_INT" => "LO # HI #",
+        _ => "_ ENTRY_LO # DELTA_MAX #",
     };
-    let max_delta = if step_hi > 0 {
-        step_hi.checked_mul(max_iters).ok_or_else(|| err(line, "i128 loop overflow"))?
-    } else {
-        0
+    let (text, nums) = read_rule(kind, args, form, line)?;
+    let inside = |lo: i128, hi: i128, t: &[i128]| t[0] <= lo && lo <= hi && hi <= t[1];
+    let holds = match (kind, &nums[..]) {
+        ("BOUNDS_REL", [lo, off, slack]) => lo.checked_add(*off).is_some_and(|v| v >= 0) && *slack >= 1,
+        ("BOUNDS_INT", [lo, hi, len]) => 0 <= *lo && lo <= hi && hi < len,
+        ("BOUNDS_2D", [row, row_slack, col, col_slack, stride]) => row.min(col) >= &0 && row_slack.min(col_slack).min(stride) >= &1,
+        ("BOUNDS_3D", n) => n.chunks(2).all(|d| d[0] >= 0 && d[1] >= 1),
+        ("OVERFLOW_INT", [a0, a1, b0, b1, target @ ..]) if a0 <= a1 && b0 <= b1 => {
+            let results = match args[0] {
+                "add" => vec![a0.checked_add(*b0), a1.checked_add(*b1)],
+                "sub" => vec![a0.checked_sub(*b1), a1.checked_sub(*b0)],
+                "mul" => vec![a0.checked_mul(*b0), a0.checked_mul(*b1), a1.checked_mul(*b0), a1.checked_mul(*b1)],
+                other => return Err(err(line, format!("unknown OVERFLOW_INT op `{other}`"))),
+            };
+            results.into_iter().all(|r| r.is_some_and(|r| inside(r, r, target)))
+        }
+        ("OVERFLOW_REL", [lo, hi, target @ ..]) => matches!(args[0], "add" | "sub" | "mul") && inside(*lo, *hi, target),
+        ("DIV_NONZERO_INT", [lo, hi]) => lo <= hi && (*lo > 0 || *hi < 0),
+        ("WHILE_TERM", [lo, change]) => *lo >= 0 && *change <= -1,
+        _ => false,
     };
-    let final_lo = init_lo.checked_add(min_delta).ok_or_else(|| err(line, "i128 underflow"))?;
-    let final_hi = init_hi.checked_add(max_delta).ok_or_else(|| err(line, "i128 overflow"))?;
-    if final_lo >= t_lo && final_hi <= t_hi {
-        Ok(CertRule::OverflowLoop {
-            init_lo,
-            init_hi,
-            step_lo,
-            step_hi,
-            max_iters,
-            t_lo,
-            t_hi,
-            line,
-        })
-    } else {
-        Err(err(
-            line,
-            format!("OVERFLOW_LOOP failed: [{final_lo}, {final_hi}] exceeds [{t_lo}, {t_hi}]"),
-        ))
-    }
-}
-
-/// RULE DIV_NONZERO_INT LO <i128> HI <i128>
-fn check_div_nonzero_int(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    if req_tok(args, 0, line)? != "LO" || req_tok(args, 2, line)? != "HI" {
-        return Err(err(line, "malformed DIV_NONZERO_INT witness"));
-    }
-    let lo = parse_i128(req_tok(args, 1, line)?, line)?;
-    let hi = parse_i128(req_tok(args, 3, line)?, line)?;
-    if lo <= hi && (lo > 0 || hi < 0) {
-        Ok(CertRule::DivNonzeroInt { lo, hi, line })
-    } else {
-        Err(err(line, format!("DIV_NONZERO_INT failed: [{lo}, {hi}] contains zero")))
-    }
+    if holds { Ok(CertRule::Int { text, line }) } else { Err(err(line, format!("{kind} failed: `{text}` does not hold"))) }
 }
 
 /// RULE DIV_NONZERO_F64 SIGN <STRICT_POS|STRICT_NEG|NONZERO> (`NONZERO` may be NaN)
@@ -753,42 +628,6 @@ fn check_aegraph_rewrite(args: &[&str], line: usize) -> Result<CertRule, CheckEr
     }
 }
 
-/// RULE BOUNDS_2D <buf> ROW_LO <i128> ROW_SLACK <i128> COL_LO <i128> COL_SLACK <i128> STRIDE_MIN <i128>
-fn check_bounds_2d(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    let buf = req_tok(args, 0, line)?;
-    if req_tok(args, 1, line)? != "ROW_LO"
-        || req_tok(args, 3, line)? != "ROW_SLACK"
-        || req_tok(args, 5, line)? != "COL_LO"
-        || req_tok(args, 7, line)? != "COL_SLACK"
-        || req_tok(args, 9, line)? != "STRIDE_MIN"
-    {
-        return Err(err(line, "malformed BOUNDS_2D witness"));
-    }
-    let row_lo = parse_i128(req_tok(args, 2, line)?, line)?;
-    let row_slack = parse_i128(req_tok(args, 4, line)?, line)?;
-    let col_lo = parse_i128(req_tok(args, 6, line)?, line)?;
-    let col_slack = parse_i128(req_tok(args, 8, line)?, line)?;
-    let stride_min = parse_i128(req_tok(args, 10, line)?, line)?;
-    if row_lo >= 0 && row_slack >= 1 && col_lo >= 0 && col_slack >= 1 && stride_min >= 1 {
-        Ok(CertRule::Bounds2D {
-            buf: buf.to_string(),
-            row_lo,
-            row_slack,
-            col_lo,
-            col_slack,
-            stride_min,
-            line,
-        })
-    } else {
-        Err(err(
-            line,
-            format!(
-                "BOUNDS_2D failed: row_lo={row_lo} row_slack={row_slack} col_lo={col_lo} col_slack={col_slack} stride_min={stride_min}"
-            ),
-        ))
-    }
-}
-
 /// RULE GPU_RACE_FREE <buf> INJECTIVE_MAP <1>
 fn check_gpu_race_free(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     let buf = req_tok(args, 0, line)?;
@@ -806,40 +645,6 @@ fn check_gpu_race_free(args: &[&str], line: usize) -> Result<CertRule, CheckErro
     }
 }
 
-/// RULE BOUNDS_3D <buf> D0_LO <i128> D0_SLACK <i128> D1_LO <i128> D1_SLACK <i128> D2_LO <i128> D2_SLACK <i128>
-fn check_bounds_3d(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    let buf = req_tok(args, 0, line)?;
-    if req_tok(args, 1, line)? != "D0_LO"
-        || req_tok(args, 3, line)? != "D0_SLACK"
-        || req_tok(args, 5, line)? != "D1_LO"
-        || req_tok(args, 7, line)? != "D1_SLACK"
-        || req_tok(args, 9, line)? != "D2_LO"
-        || req_tok(args, 11, line)? != "D2_SLACK"
-    {
-        return Err(err(line, "malformed BOUNDS_3D witness"));
-    }
-    let d0_lo = parse_i128(req_tok(args, 2, line)?, line)?;
-    let d0_slack = parse_i128(req_tok(args, 4, line)?, line)?;
-    let d1_lo = parse_i128(req_tok(args, 6, line)?, line)?;
-    let d1_slack = parse_i128(req_tok(args, 8, line)?, line)?;
-    let d2_lo = parse_i128(req_tok(args, 10, line)?, line)?;
-    let d2_slack = parse_i128(req_tok(args, 12, line)?, line)?;
-    if d0_lo >= 0 && d0_slack >= 1 && d1_lo >= 0 && d1_slack >= 1 && d2_lo >= 0 && d2_slack >= 1 {
-        Ok(CertRule::Bounds3D {
-            buf: buf.to_string(),
-            d0_lo,
-            d0_slack,
-            d1_lo,
-            d1_slack,
-            d2_lo,
-            d2_slack,
-            line,
-        })
-    } else {
-        Err(err(line, "BOUNDS_3D failed: negative index or insufficient slack"))
-    }
-}
-
 /// RULE LOG_DOMAIN_F64 SIGN <STRICT_POS|STRICT_POS_OR_NAN>
 fn check_log_domain_f64(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     if req_tok(args, 0, line)? != "SIGN" {
@@ -853,37 +658,6 @@ fn check_log_domain_f64(args: &[&str], line: usize) -> Result<CertRule, CheckErr
         })
     } else {
         Err(err(line, format!("LOG_DOMAIN_F64 requires STRICT_POS, got `{sign}`")))
-    }
-}
-
-/// RULE DIV_BOUND <dst> NUM_LO <i128> DEN_LO <i128> NUM_CAP <var> QUOT_CAP <var>
-fn check_div_bound(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    let dst = req_tok(args, 0, line)?;
-    if req_tok(args, 1, line)? != "NUM_LO"
-        || req_tok(args, 3, line)? != "DEN_LO"
-        || req_tok(args, 5, line)? != "NUM_CAP"
-        || req_tok(args, 7, line)? != "QUOT_CAP"
-    {
-        return Err(err(line, "malformed DIV_BOUND witness"));
-    }
-    let num_lo = parse_i128(req_tok(args, 2, line)?, line)?;
-    let den_lo = parse_i128(req_tok(args, 4, line)?, line)?;
-    let num_cap = req_tok(args, 6, line)?;
-    let quot_cap = req_tok(args, 8, line)?;
-    if num_lo >= 0 && den_lo >= 1 {
-        Ok(CertRule::DivBound {
-            dst: dst.to_string(),
-            num_lo,
-            den_lo,
-            num_cap: num_cap.to_string(),
-            quot_cap: quot_cap.to_string(),
-            line,
-        })
-    } else {
-        Err(err(
-            line,
-            format!("DIV_BOUND failed: requires num_lo>=0 and den_lo>=1, got ({num_lo}, {den_lo})"),
-        ))
     }
 }
 
@@ -906,31 +680,6 @@ fn check_par_race_free(args: &[&str], line: usize) -> Result<CertRule, CheckErro
     })
 }
 
-/// RULE WHILE_TERM <measure> ENTRY_LO <i128> DELTA_MAX <i128>
-fn check_while_term(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    let measure = req_tok(args, 0, line)?;
-    if req_tok(args, 1, line)? != "ENTRY_LO" || req_tok(args, 3, line)? != "DELTA_MAX" {
-        return Err(err(line, "malformed WHILE_TERM witness"));
-    }
-    let entry_lo = parse_i128(req_tok(args, 2, line)?, line)?;
-    let delta_max = parse_i128(req_tok(args, 4, line)?, line)?;
-    if entry_lo >= 0 && delta_max <= -1 {
-        Ok(CertRule::WhileTerm {
-            measure: measure.to_string(),
-            entry_lo,
-            delta_max,
-            line,
-        })
-    } else {
-        Err(err(
-            line,
-            format!(
-                "WHILE_TERM failed: requires entry_lo>=0 and delta_max<=-1, got ({entry_lo}, {delta_max})"
-            ),
-        ))
-    }
-}
-
 /// RULE BOUNDS_SMT <buf> VC_SHA256 <64-hex>
 fn check_bounds_smt(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     let buf = req_tok(args, 0, line)?;
@@ -941,11 +690,7 @@ fn check_bounds_smt(args: &[&str], line: usize) -> Result<CertRule, CheckError> 
     if vc_sha.len() != 64 || !vc_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(err(line, "BOUNDS_SMT requires valid 64-hex VC_SHA256"));
     }
-    Ok(CertRule::BoundsSmt {
-        buf: buf.to_string(),
-        vc_sha256: vc_sha.to_string(),
-        line,
-    })
+    Ok(CertRule::Int { text: format!("BOUNDS_SMT {buf} VC_SHA256 {vc_sha}"), line })
 }
 
 fn req_tok<'a>(tokens: &'a [&'a str], idx: usize, line: usize) -> Result<&'a str, CheckError> {
@@ -1553,7 +1298,7 @@ fn bad(x: f64) -> f64 {
     }
 
     #[test]
-    fn rejects_forged_and_omitted_div_bound_and_vacuous_gqa() {
+    fn rejects_an_unproved_group_index() {
         // 1. Valid GQA head-group division `kv_h = h // kv_groups` with `dim0(q) == dim0(k) * kv_groups`
         let ok_pyvir = "\
 pyvir v1 module gqa_ok
@@ -1577,48 +1322,42 @@ fn gqa_read(q: Slice3D[f32], k: Slice3D[f32], kv_groups: i64) -> f32 {
         let d_ok = sha256::sha256_hex(ok_pyvir.as_bytes());
         let c_ok = format!(
             "NYTRO_CERT v1\nMODULE gqa_ok\nPYVIR_SHA256 {d_ok}\n\
-             FUNC gqa_read OBLIGATIONS 5\n\
+             FUNC gqa_read OBLIGATIONS 4\n\
              RULE NON_VACUOUS WITNESS dim0_k=1,dim0_q=1,dim1_k=1,dim1_q=1,dim2_k=1,dim2_q=1,kv_groups=1 CHECKS dim0_q>=1;dim1_q>=1;dim2_q>=1;dim0_k>=1;dim1_k==dim1_q;dim2_k==dim2_q;kv_groups>=1;dim0_q==dim0_k*kv_groups\n\
-             RULE DIV_NONZERO_INT LO 1 HI 1000000000\n\
-             RULE DIV_BOUND kv_h NUM_LO 0 DEN_LO 1 NUM_CAP dim0_q QUOT_CAP dim0_k\n\
+             RULE DIV_NONZERO_INT LO 1 HI 9223372036854775807\n\
              RULE BOUNDS_3D q D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n\
              RULE BOUNDS_3D k D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n\
              END_FUNC\n"
         );
-        let rep = verify_certificate(&c_ok, Some(ok_pyvir)).expect("valid GQA DIV_BOUND cert must pass");
+        let rep = verify_certificate(&c_ok, Some(ok_pyvir)).expect("valid GQA cert must pass");
         assert!(rep.semantic_witnesses_bound);
 
-        // 2. Omitted DIV_BOUND rejected (`OBLIGATION_OMITTED`)
+        // 2. Omitted bounds of `k[kv_h, 0, 0]` rejected (`OBLIGATION_OMITTED`)
         let c_omit = format!(
             "NYTRO_CERT v1\nMODULE gqa_ok\nPYVIR_SHA256 {d_ok}\n\
-             FUNC gqa_read OBLIGATIONS 4\n\
+             FUNC gqa_read OBLIGATIONS 3\n\
              RULE NON_VACUOUS WITNESS dim0_k=1,dim0_q=1,dim1_k=1,dim1_q=1,dim2_k=1,dim2_q=1,kv_groups=1 CHECKS dim0_q>=1;dim1_q>=1;dim2_q>=1;dim0_k>=1;dim1_k==dim1_q;dim2_k==dim2_q;kv_groups>=1;dim0_q==dim0_k*kv_groups\n\
-             RULE DIV_NONZERO_INT LO 1 HI 1000000000\n\
+             RULE DIV_NONZERO_INT LO 1 HI 9223372036854775807\n\
              RULE BOUNDS_3D q D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n\
-             RULE BOUNDS_3D k D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n\
              END_FUNC\n"
         );
         let err_omit = verify_certificate(&c_omit, Some(ok_pyvir)).unwrap_err();
         assert!(err_omit.message.contains("OBLIGATION_OMITTED"), "unexpected: {err_omit}");
 
-        // 3. Fabricated DIV_BOUND without `dim0(q) == dim0(k) * kv_groups` rejected!
+        // 3. Fabricated bounds without `dim0(q) == dim0(k) * kv_groups` rejected!
         let bad_pyvir = ok_pyvir.replace("  requires (dim0(q) == (dim0(k) * kv_groups));\n", "");
         let d_bad = sha256::sha256_hex(bad_pyvir.as_bytes());
         let c_fab = format!(
             "NYTRO_CERT v1\nMODULE gqa_ok\nPYVIR_SHA256 {d_bad}\n\
-             FUNC gqa_read OBLIGATIONS 5\n\
+             FUNC gqa_read OBLIGATIONS 4\n\
              RULE NON_VACUOUS WITNESS dim0_k=1,dim0_q=1,dim1_k=1,dim1_q=1,dim2_k=1,dim2_q=1,kv_groups=1 CHECKS dim0_q>=1;dim1_q>=1;dim2_q>=1;dim0_k>=1;dim1_k==dim1_q;dim2_k==dim2_q;kv_groups>=1\n\
              RULE DIV_NONZERO_INT LO 1 HI 9223372036854775807\n\
-             RULE DIV_BOUND kv_h NUM_LO 0 DEN_LO 1 NUM_CAP dim0_q QUOT_CAP dim0_k\n\
              RULE BOUNDS_3D q D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n\
              RULE BOUNDS_3D k D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n\
              END_FUNC\n"
         );
         let err_fab = verify_certificate(&c_fab, Some(&bad_pyvir)).unwrap_err();
-        assert!(
-            err_fab.message.contains("WITNESS_FABRICATED") || err_fab.message.contains("OBLIGATION_OMITTED"),
-            "unexpected: {err_fab}"
-        );
+        assert!(err_fab.message.contains("WITNESS_FABRICATED"), "unexpected: {err_fab}");
     }
 
     #[test]
@@ -1643,8 +1382,8 @@ fn count_down(n: i64) -> i64 {
             "NYTRO_CERT v1\nMODULE while_ok\nPYVIR_SHA256 {d_ok}\n\
              FUNC count_down OBLIGATIONS 3\n\
              RULE NON_VACUOUS WITNESS n=0 CHECKS n>=0;n<=10000\n\
-             RULE OVERFLOW_INT sub A 1 10000 B 1 1 TARGET -9223372036854775808 9223372036854775807\n\
              RULE WHILE_TERM i ENTRY_LO 1 DELTA_MAX -1\n\
+             RULE OVERFLOW_INT sub A 1 10000 B 1 1 TARGET -9223372036854775808 9223372036854775807\n\
              END_FUNC\n"
         );
         let rep = verify_certificate(&c_ok, Some(ok_pyvir)).expect("valid WHILE_TERM cert must pass");
@@ -1676,8 +1415,8 @@ fn count_down(n: i64) -> i64 {
             "NYTRO_CERT v1\nMODULE while_ok\nPYVIR_SHA256 {d_inf}\n\
              FUNC count_down OBLIGATIONS 3\n\
              RULE NON_VACUOUS WITNESS n=0 CHECKS n>=0;n<=10000\n\
-             RULE OVERFLOW_INT add A 1 10000 B 0 0 TARGET -9223372036854775808 9223372036854775807\n\
              RULE WHILE_TERM i ENTRY_LO 1 DELTA_MAX -1\n\
+             RULE OVERFLOW_INT add A 1 10000 B 0 0 TARGET -9223372036854775808 9223372036854775807\n\
              END_FUNC\n"
         );
         let err_inf = verify_certificate(&c_inf, Some(&inf_pyvir)).unwrap_err();
