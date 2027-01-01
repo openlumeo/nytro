@@ -8114,7 +8114,7 @@ def pcm16_stream_resample_u8(
     if src_rate == dst_rate or not pcm:
         return bytes(pcm), carry, pos_f
     if isinstance(pcm, memoryview):
-        pcm = pcm.cast("B")
+        pcm = pcm.cast("B") if pcm.c_contiguous else memoryview(pcm.tobytes())
     sample_bytes = len(pcm) - (len(pcm) % 2)
     if sample_bytes == 0:
         return b"", carry, pos_f
@@ -8340,6 +8340,14 @@ def get_pcm16_mix_gain_clip_u8() -> Any:
     return stdlib_pcm16_mix_gain_clip_u8
 
 
+def _pcm_bytes(pcm: Any) -> memoryview:
+    """The memory of `pcm` (raw bytes or an `int16` array) as contiguous bytes. Copies only a strided view."""
+    mv = memoryview(pcm)
+    if not mv.c_contiguous or mv.nbytes == 0:
+        return memoryview(mv.tobytes())
+    return mv.cast("B")
+
+
 def pcm16_mix_gain_clip_u8(
     pcm_a: Any,
     pcm_b: Any,
@@ -8348,7 +8356,12 @@ def pcm16_mix_gain_clip_u8(
     *,
     out: Optional[Any] = None,
 ) -> bytearray:
-    """Zero-intermediate verified 2-stream little-endian PCM16 mix with gain and saturating clip."""
+    """Zero-intermediate verified 2-stream little-endian PCM16 mix with gain and saturating clip.
+
+    Accepts raw bytes or `int16` arrays. `out` must be writable and hold at least as many bytes as one input.
+    """
+    pcm_a = _pcm_bytes(pcm_a)
+    pcm_b = _pcm_bytes(pcm_b)
     na = len(pcm_a)
     nb = len(pcm_b)
     if na != nb:
@@ -8364,6 +8377,8 @@ def pcm16_mix_gain_clip_u8(
     if np is None:
         raise ImportError("pcm16_mix_gain_clip_u8 requires numpy")
     dst = bytearray(na) if out is None else out
+    if memoryview(dst).nbytes < na:
+        raise ValueError(f"pcm16_mix_gain_clip_u8: out holds {memoryview(dst).nbytes} bytes, {na} needed")
     ga_q15 = int(round(ga * 32768.0))
     gb_q15 = int(round(gb * 32768.0))
     n_chunks = 8 if na >= 16384 else 1
@@ -8412,6 +8427,7 @@ def get_pcm16_rms_peak_u8() -> Any:
             peak: i64 = 0
             b0: i64 = 0
             while b0 + 4 <= n_bytes:
+                decreases(n_bytes - b0)
                 u0: i64 = i64(pcm[c, b0]) | (i64(pcm[c, b0 + 1]) << 8)
                 s0: i64 = u0 - ((u0 & 32768) << 1)
                 av0: i64 = s0
@@ -8431,6 +8447,7 @@ def get_pcm16_rms_peak_u8() -> Any:
                 sum_sq1 += s1 * s1
                 b0 += 4
             while b0 + 2 <= n_bytes:
+                decreases(n_bytes - b0)
                 u: i64 = i64(pcm[c, b0]) | (i64(pcm[c, b0 + 1]) << 8)
                 s: i64 = u - ((u & 32768) << 1)
                 av: i64 = s
@@ -8450,8 +8467,9 @@ def get_pcm16_rms_peak_u8() -> Any:
 _RMS_TLS = threading.local()
 
 
-def pcm16_rms_dbfs_u8(pcm_bytes: Any) -> Tuple[float, float, float]:
-    """Single-pass verified PCM16 `(rms, peak, dbfs)` directly from raw little-endian bytes."""
+def pcm16_rms_dbfs_u8(pcm_bytes: Any) -> PyTuple[float, float, float]:
+    """Single-pass verified PCM16 `(rms, peak, dbfs)` directly from raw little-endian bytes or an `int16` array."""
+    pcm_bytes = _pcm_bytes(pcm_bytes)
     nb = len(pcm_bytes)
     if (nb & 1) != 0:
         raise ValueError(f"pcm16_rms_dbfs_u8 byte length must be even, got {nb}")

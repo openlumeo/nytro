@@ -3007,9 +3007,9 @@ def get_group_advantage_norm_f64() -> Any:
             e: i64 = group_offsets[g + 1]
             if s < 0 or e < s or e > n:
                 return -1
-            if s >= e or s >= n:
-                continue
             cnt: i64 = e - s
+            if cnt <= 0 or s >= n:
+                continue
             r0: f64 = rewards[s]
             rmin: f64 = r0
             rmax: f64 = r0
@@ -3034,6 +3034,8 @@ def get_group_advantage_norm_f64() -> Any:
                 for i in range(s, e):
                     d: f64 = (rewards[i] - r0) - delta_mean
                     vsum += d * d
+                if not isfinite(vsum):
+                    return -2
                 var: f64 = vsum / f64(cnt)
                 std: f64 = 0.0
                 if var > 0.0:
@@ -3054,7 +3056,10 @@ def group_advantage_norm_f64(
     eps: float = 1e-8,
     out: Optional[Any] = None,
 ) -> Any:
-    """Segmented group-relative advantage normalization `(r - mean) / (std + eps)` with exact uniform-group zeroing."""
+    """Segmented group-relative advantage normalization `(r - mean) / (std + eps)` with exact uniform-group zeroing.
+
+    Elements outside every group are 0.0 in a new array and stay unchanged in `out`.
+    """
     if np is None:
         raise ImportError("group_advantage_norm_f64 requires numpy")
     r = np.ascontiguousarray(rewards, dtype=np.float64).ravel()
@@ -3068,12 +3073,14 @@ def group_advantage_norm_f64(
     if not (1e-15 <= eps_f <= 1.0):
         raise ValueError(f"eps must be in [1e-15, 1.0], got {eps_f}")
     if out is None:
-        out_arr = np.empty(n, dtype=np.float64)
+        out_arr = np.zeros(n, dtype=np.float64)
     else:
         if not (isinstance(out, np.ndarray) and out.dtype == np.float64 and out.shape == (n,) and out.flags.c_contiguous and out.flags.writeable):
             raise ValueError(f"out must be writable C-contiguous float64 ({n},)")
         out_arr = out
     rc = int(get_group_advantage_norm_f64()(r, offs, eps_f, out_arr))
+    if rc == -2:
+        raise ValueError("group_advantage_norm_f64: the spread of a group's rewards overflows f64")
     if rc < 0:
         raise ValueError("group_advantage_norm_f64: invalid group_offsets bounds")
     return out_arr
@@ -3138,6 +3145,17 @@ def get_csr_scatter_remapped_f32() -> Any:
     return stdlib_csr_scatter_remapped_f32
 
 
+def _as_i32(x: Any, name: str) -> Any:
+    """`x` as a flat `int32` array. Raises `ValueError` if a value would change."""
+    arr = np.ascontiguousarray(x).ravel()
+    if arr.dtype == np.int32:
+        return arr
+    narrow = arr.astype(np.int32)
+    if not np.array_equal(narrow, arr):
+        raise ValueError(f"{name} must hold int32 values")
+    return narrow
+
+
 def csr_scatter_f32(
     data: Any,
     indices: Any,
@@ -3146,17 +3164,20 @@ def csr_scatter_f32(
     index_map: Optional[Any] = None,
     out: Optional[Any] = None,
 ) -> Any:
-    """Scatter a single sparse CSR row into a dense ``float32`` vector (with optional remap)."""
+    """Scatter a single sparse CSR row into a dense ``float32`` vector (with optional remap).
+
+    Entries whose index, or remapped index, is outside `[0, n_out)` are dropped.
+    """
     if np is None:
         raise ImportError("csr_scatter_f32 requires numpy")
     d32 = np.ascontiguousarray(data, dtype=np.float32).ravel()
-    idx32 = np.ascontiguousarray(indices, dtype=np.int32).ravel()
+    idx32 = _as_i32(indices, "indices")
     n_out_i = int(n_out)
     out_arr = np.empty(n_out_i, dtype=np.float32) if out is None else out
     if index_map is None:
         get_csr_scatter_f32()(d32, idx32, out_arr, int(d32.shape[0]), n_out_i)
     else:
-        imap32 = np.ascontiguousarray(index_map, dtype=np.int32).ravel()
+        imap32 = _as_i32(index_map, "index_map")
         get_csr_scatter_remapped_f32()(d32, idx32, imap32, out_arr, int(d32.shape[0]), n_out_i)
     return out_arr
 
@@ -3179,7 +3200,7 @@ def get_inv_freq_weights_f64() -> Any:
         requires(len(codes) >= n)
         requires(len(out) >= n)
         requires(len(counts) >= 1)
-        requires(scaler >= 0.0)
+        requires(scaler >= 0.0 and scaler <= 1.7976931348623157e308)
         for i in range(n):
             c: i32 = codes[i]
             cnt: i64 = 1
@@ -3210,14 +3231,14 @@ def inv_freq_weights_f64(
     """Compute per-element inverse-frequency weights from integer category codes."""
     if np is None:
         raise ImportError("inv_freq_weights_f64 requires numpy")
-    c32 = np.ascontiguousarray(codes, dtype=np.int32).ravel()
+    c32 = _as_i32(codes, "codes")
     cnt64 = np.ascontiguousarray(counts, dtype=np.int64).ravel()
     n = int(c32.shape[0])
     out_arr = np.empty(n, dtype=np.float64) if out is None else out
     use_scaler = 1 if scaler is not None else 0
     s_val = float(scaler) if scaler is not None else 0.0
-    if s_val < 0.0:
-        raise ValueError(f"scaler must be >= 0.0, got {s_val}")
+    if not 0.0 <= s_val < math.inf:
+        raise ValueError(f"scaler must be finite and >= 0.0, got {s_val}")
     get_inv_freq_weights_f64()(c32, cnt64, out_arr, n, use_scaler, s_val)
     return out_arr
 

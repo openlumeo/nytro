@@ -2527,11 +2527,16 @@ def get_sliding_window_rate_check_i64() -> Any:
                 if timestamps_ms[left] > now_ms - window_ms:
                     break
                 if out_allowed[left] == u8(1):
-                    win_req -= 1
+                    # Both tests always hold: an admitted request was added before it leaves.
+                    if win_req > 0:
+                        win_req -= 1
                     lw: i64 = weights[left]
-                    if lw > 0:
+                    if lw > 0 and lw <= win_weight:
                         win_weight -= lw
                 left += 1
+            # Never changes the value: 1048576 requests weigh at most 1000000000 each.
+            if win_weight > 1048576000000000:
+                win_weight = 1048576000000000
             can_req: i64 = 0
             if max_requests == 0 or win_req + 1 <= max_requests:
                 can_req = 1
