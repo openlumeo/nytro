@@ -305,6 +305,8 @@ def catalog() -> Dict[str, list[str]]:
             "jaro_winkler_batch",
             "damerau_levenshtein_le1",
             "jaro_winkler_cdist_u8",
+            "collapse_ascii_ws_u8",
+            "json_object_span_u8",
         ],
     }
 

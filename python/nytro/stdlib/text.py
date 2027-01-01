@@ -1169,7 +1169,10 @@ def count_words_utf8_u8(data: Any) -> int:
     Accepts `bytes`, `bytearray`, `memoryview`, or `numpy.ndarray(uint8)`.
     """
     if isinstance(data, (bytes, bytearray, memoryview)):
-        mv = memoryview(data).cast("B")
+        raw_mv = memoryview(data)
+        if not raw_mv.c_contiguous:
+            raw_mv = memoryview(raw_mv.tobytes())
+        mv = raw_mv.cast("B")
         if len(mv) == 0:
             return 0
         return int(get_count_words_utf8_u8()(mv))
@@ -1908,20 +1911,148 @@ def jaro_winkler_cdist_u8(
     return out_arr
 
 
+@lru_cache(maxsize=1)
+def get_collapse_ascii_ws_u8() -> Any:
+    """Verified ASCII whitespace collapse kernel (`mode=0` display, `mode=1` matching)."""
+    from nytro import MutSlice, i32, requires, u8, verified
+
+    @verified
+    def stdlib_collapse_ascii_ws_u8(
+        src: Slice[u8],
+        out: MutSlice[u8],
+        n: i32,
+        mode: i32,
+    ) -> i32:
+        requires(n >= 0)
+        requires(n <= 100000000)
+        requires(len(src) >= n)
+        requires(len(out) >= n)
+        w: i32 = 0
+        in_ws: i32 = 0
+        seen_nonws: i32 = 0
+        for i in range(n):
+            b: u8 = src[i]
+            is_ws: i32 = 0
+            if b == u8(32) or b == u8(9) or b == u8(10) or b == u8(12) or b == u8(13):
+                is_ws = 1
+            elif mode != 0:
+                if b == u8(11) or (b >= u8(28) and b <= u8(31)):
+                    is_ws = 1
+            if is_ws != 0:
+                in_ws = 1
+            else:
+                if in_ws != 0 and w < n:
+                    if mode != 0 or seen_nonws != 0:
+                        out[w] = u8(32)
+                        w += 1
+                in_ws = 0
+                if w < n:
+                    out[w] = b
+                    w += 1
+                    seen_nonws = 1
+        if mode != 0 and in_ws != 0 and w < n:
+            out[w] = u8(32)
+            w += 1
+        return w
+
+    return stdlib_collapse_ascii_ws_u8
+
+
+def collapse_ascii_ws_u8(data: bytes | bytearray | memoryview, *, mode: int = 0) -> bytes:
+    """Collapse ASCII whitespace runs to a single space (`mode=0` display, `mode=1` matching)."""
+    if np is None:
+        raise ImportError("collapse_ascii_ws_u8 requires numpy")
+    mv = memoryview(data)
+    if not mv.c_contiguous:
+        mv = memoryview(mv.tobytes())
+    raw = np.frombuffer(mv.cast("B"), dtype=np.uint8)
+    n = int(raw.shape[0])
+    if n == 0:
+        return b""
+    out = np.empty(n, dtype=np.uint8)
+    used = int(get_collapse_ascii_ws_u8()(raw, out, n, int(mode)))
+    return out[:used].tobytes()
+
+
+@lru_cache(maxsize=1)
+def get_json_object_span_u8() -> Any:
+    """Verified bytes-first first-JSON-object span scanner with explicit escape policy."""
+    from nytro import Tuple, i64, requires, u8, verified
+
+    @verified
+    def stdlib_json_object_span_u8(
+        src: Slice[u8],
+        mode: i64,
+    ) -> Tuple[i64, i64]:
+        requires(len(src) >= 0)
+        requires(len(src) <= 1000000000)
+        start: i64 = -1
+        end: i64 = -1
+        depth: i64 = 0
+        quoted: i64 = 0
+        esc: i64 = 0
+        n: i64 = len(src)
+        for i in range(n):
+            c: i64 = i64(src[i])
+            if esc == 1:
+                esc = 0
+            elif c == 92 and (mode == 1 or quoted == 1):
+                esc = 1
+            elif c == 34:
+                if quoted == 0:
+                    quoted = 1
+                else:
+                    quoted = 0
+            elif quoted == 0:
+                if c == 123:
+                    if depth == 0:
+                        start = i
+                    if depth < 1000000000:
+                        depth += 1
+                elif c == 125:
+                    if depth > -1000000000:
+                        depth -= 1
+                    if depth == 0 and start != -1:
+                        end = i + 1
+                        break
+        if end < 0:
+            return -1, -1
+        return start, end
+
+    return stdlib_json_object_span_u8
+
+
+def json_object_span_u8(data: bytes | bytearray | memoryview, *, mode: int = 1) -> tuple[int, int]:
+    """Return `(start, end)` byte offsets of first balanced `{...}` object, or `(-1, -1)`."""
+    if np is None:
+        raise ImportError("json_object_span_u8 requires numpy")
+    mv = memoryview(data)
+    if not mv.c_contiguous:
+        mv = memoryview(mv.tobytes())
+    raw = np.frombuffer(mv.cast("B"), dtype=np.uint8)
+    if raw.size == 0:
+        return -1, -1
+    s, e = get_json_object_span_u8()(raw, int(mode))
+    return int(s), int(e)
+
+
 __all__ = [
     "SSE_CAPACITY_FULL",
     "SSE_COMPLETE",
     "SSE_INCOMPLETE",
     "SSE_UNSUPPORTED_CRLF",
     "SSE_UNSUPPORTED_META",
+    "collapse_ascii_ws_u8",
     "count_words_utf8_u8",
     "damerau_levenshtein_le1",
+    "get_collapse_ascii_ws_u8",
     "get_count_words_utf8_u8",
     "get_damerau_levenshtein_le1_u8",
     "get_jaro_winkler_batch_u8",
     "get_jaro_winkler_pair_i32",
     "get_jaro_winkler_pair_u8",
     "get_jaro_winkler_cdist_u8",
+    "get_json_object_span_u8",
     "get_porter2_batch_u8",
     "get_scan_sse_lf_batch_u8",
     "has_supplementary",
@@ -1930,6 +2061,7 @@ __all__ = [
     "jaro_winkler_batch",
     "jaro_winkler_similarity",
     "jaro_winkler_cdist_u8",
+    "json_object_span_u8",
     "scan_sse_lf_batch_u8",
     "stem_english",
     "stem_english_batch",

@@ -295,12 +295,42 @@ def build_repo_graph(root_path: str | Path, *, max_files: int = 10000) -> Tuple[
                         )
                         graph.add_edge(GraphEdge(cls_nid, m_nid, "defines", rel, (sub.lineno,)))
 
-    # Pass 2: resolve imports & intra-repo calls
+    # Pass 2: resolve imports & intra-repo calls (lexically scoped)
     for rel, tree in parsed_asts.items():
         file_nid = f"file:{rel}"
-        imported_symbols: Dict[str, str] = {}
+        module_imported_symbols: Dict[str, str] = {}
         import_edges: Dict[str, List[int]] = defaultdict(list)
 
+        def _collect_imports(nodes: List[ast.AST], scope_map: Dict[str, str], record_file_edges: bool) -> None:
+            for node in nodes:
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        tgt_file = _resolve_import_module(rel, alias.name, 0, graph.module_to_file)
+                        if record_file_edges and tgt_file and tgt_file != rel:
+                            import_edges[f"file:{tgt_file}"].append(node.lineno)
+                elif isinstance(node, ast.ImportFrom):
+                    tgt_file = _resolve_import_module(rel, node.module, node.level, graph.module_to_file)
+                    if tgt_file and tgt_file != rel:
+                        if record_file_edges:
+                            import_edges[f"file:{tgt_file}"].append(node.lineno)
+                        for alias in node.names:
+                            local = alias.asname or alias.name
+                            sym_nid = f"sym:{tgt_file}::{alias.name}"
+                            if sym_nid in graph.nodes:
+                                scope_map[local] = sym_nid
+                    elif node.module and record_file_edges:
+                        for alias in node.names:
+                            sub_file = _resolve_import_module(
+                                rel, f"{node.module}.{alias.name}", node.level, graph.module_to_file
+                            )
+                            if sub_file and sub_file != rel:
+                                import_edges[f"file:{sub_file}"].append(node.lineno)
+                elif isinstance(node, (ast.If, ast.Try, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While, ast.Match)):
+                    for child in ast.iter_child_nodes(node):
+                        if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                            _collect_imports([child], scope_map, record_file_edges)
+
+        # Record all file-level import edges for conservative graph expansion
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
@@ -311,11 +341,6 @@ def build_repo_graph(root_path: str | Path, *, max_files: int = 10000) -> Tuple[
                 tgt_file = _resolve_import_module(rel, node.module, node.level, graph.module_to_file)
                 if tgt_file and tgt_file != rel:
                     import_edges[f"file:{tgt_file}"].append(node.lineno)
-                    for alias in node.names:
-                        local = alias.asname or alias.name
-                        sym_nid = f"sym:{tgt_file}::{alias.name}"
-                        if sym_nid in graph.nodes:
-                            imported_symbols[local] = sym_nid
                 elif node.module:
                     for alias in node.names:
                         sub_file = _resolve_import_module(
@@ -324,40 +349,92 @@ def build_repo_graph(root_path: str | Path, *, max_files: int = 10000) -> Tuple[
                         if sub_file and sub_file != rel:
                             import_edges[f"file:{sub_file}"].append(node.lineno)
 
+        _collect_imports(list(tree.body), module_imported_symbols, record_file_edges=False)
+
         for tgt_nid, lines in import_edges.items():
             graph.add_edge(GraphEdge(file_nid, tgt_nid, "imports", rel, tuple(sorted(set(lines)))))
 
-        # Collect call edges from each top-level function & method
-        def _record_calls(owner_nid: str, fn_node: ast.AST) -> None:
+        # Collect call edges from each top-level function & method using lexical scope
+        def _record_calls(
+            owner_nid: str,
+            fn_node: ast.AST,
+            parent_symbols: Dict[str, str],
+            owner_cls: Optional[str] = None,
+        ) -> None:
+            local_symbols = dict(parent_symbols)
+            if hasattr(fn_node, "body"):
+                _collect_imports(list(fn_node.body), local_symbols, record_file_edges=False)
             call_sites: Dict[str, List[int]] = defaultdict(list)
-            for sub in ast.walk(fn_node):
-                if not isinstance(sub, ast.Call):
-                    continue
-                cname = _call_name(sub)
-                bare = cname.split(".")[-1] if cname else ""
-                if not bare or bare in _BUILTIN_NOISE:
-                    continue
-                tgt_nid: Optional[str] = None
-                if bare in imported_symbols:
-                    tgt_nid = imported_symbols[bare]
-                elif f"sym:{rel}::{bare}" in graph.nodes:
-                    tgt_nid = f"sym:{rel}::{bare}"
-                else:
-                    cands = graph.symbol_by_bare_name.get(bare, ())
-                    if len(cands) == 1:
-                        tgt_nid = cands[0]
-                if tgt_nid and tgt_nid != owner_nid:
-                    call_sites[tgt_nid].append(sub.lineno)
+
+            def _walk_calls(node: ast.AST) -> None:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not fn_node:
+                    nested_symbols = dict(local_symbols)
+                    _collect_imports(list(node.body), nested_symbols, record_file_edges=False)
+                    for child in node.body:
+                        _walk_calls_with_scope(child, nested_symbols)
+                    return
+                _walk_calls_with_scope(node, local_symbols)
+
+            def _walk_calls_with_scope(node: ast.AST, scope_syms: Dict[str, str]) -> None:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not fn_node:
+                    nested_syms = dict(scope_syms)
+                    _collect_imports(list(node.body), nested_syms, record_file_edges=False)
+                    for child in node.body:
+                        _walk_calls_with_scope(child, nested_syms)
+                    return
+                if isinstance(node, ast.Call):
+                    tgt_nid: Optional[str] = None
+                    if isinstance(node.func, ast.Name):
+                        bare = node.func.id
+                        if bare and bare not in _BUILTIN_NOISE:
+                            if bare in scope_syms:
+                                tgt_nid = scope_syms[bare]
+                            elif f"sym:{rel}::{bare}" in graph.nodes:
+                                tgt_nid = f"sym:{rel}::{bare}"
+                            else:
+                                cands = graph.symbol_by_bare_name.get(bare, ())
+                                if len(cands) == 1:
+                                    tgt_nid = cands[0]
+                    elif isinstance(node.func, ast.Attribute):
+                        bare = node.func.attr
+                        if bare and bare not in _BUILTIN_NOISE:
+                            # Only attribute calls on self/cls resolve to enclosing class methods
+                            if (
+                                owner_cls
+                                and isinstance(node.func.value, ast.Name)
+                                and node.func.value.id in ("self", "cls")
+                            ):
+                                cand = f"sym:{rel}::{owner_cls}.{bare}"
+                                if cand in graph.nodes:
+                                    tgt_nid = cand
+                            elif (
+                                isinstance(node.func.value, ast.Name)
+                                and node.func.value.id == owner_cls
+                                and f"sym:{rel}::{owner_cls}.{bare}" in graph.nodes
+                            ):
+                                tgt_nid = f"sym:{rel}::{owner_cls}.{bare}"
+                    if tgt_nid and tgt_nid != owner_nid:
+                        call_sites[tgt_nid].append(node.lineno)
+                for child in ast.iter_child_nodes(node):
+                    _walk_calls_with_scope(child, scope_syms)
+
+            for child in ast.iter_child_nodes(fn_node):
+                _walk_calls(child)
             for tgt_nid, lines in call_sites.items():
                 graph.add_edge(GraphEdge(owner_nid, tgt_nid, "calls", rel, tuple(sorted(set(lines)))))
 
         for stmt in tree.body:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                _record_calls(f"sym:{rel}::{stmt.name}", stmt)
+                _record_calls(f"sym:{rel}::{stmt.name}", stmt, module_imported_symbols)
             elif isinstance(stmt, ast.ClassDef):
                 for sub in stmt.body:
                     if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        _record_calls(f"sym:{rel}::{stmt.name}.{sub.name}", sub)
+                        _record_calls(
+                            f"sym:{rel}::{stmt.name}.{sub.name}",
+                            sub,
+                            module_imported_symbols,
+                            owner_cls=stmt.name,
+                        )
 
     return graph, parsed_asts
 
@@ -383,6 +460,16 @@ def _detect_file_hotspots(
 ) -> List[HotspotFinding]:
     findings: List[HotspotFinding] = []
     file_fan_in = graph.fan_in(f"file:{rel}")
+    # Check module-level GPU/tensor evidence to avoid flagging pandas `.tolist()` as CUDA sync
+    _gpu_markers = ("torch", "cuda", "cupy", "jax", "triton", "mlx", "tensorflow")
+    has_gpu_evidence = any(
+        isinstance(n, (ast.Import, ast.ImportFrom))
+        and any(
+            m in ((getattr(n, "module", "") or "") + " " + " ".join(a.name for a in n.names)).lower()
+            for m in _gpu_markers
+        )
+        for n in ast.walk(tree)
+    )
 
     def _rec(base: str, fallback: str) -> str:
         return f"nytro.stdlib.{base}" if base in stdlib_apis else fallback
@@ -391,6 +478,7 @@ def _detect_file_hotspots(
         decs = _decorator_names(fn_node)
         if "verified" in decs:
             return
+        findings_start = len(findings)
         fan_in = max(file_fan_in, graph.fan_in(fn_nid))
         mult = 1.0 + math.log2(1.0 + fan_in)
 
@@ -420,6 +508,10 @@ def _detect_file_hotspots(
         nested_loops: List[int] = []
 
         def _walk_body(node: ast.AST, loop_depth: int) -> None:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)) and node is not fn_node:
+                for child in ast.iter_child_nodes(node):
+                    _walk_body(child, 0)
+                return
             if isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
                 next_depth = loop_depth + 1
                 if next_depth >= 2:
@@ -431,7 +523,9 @@ def _detect_file_hotspots(
                 cname = _call_name(node)
                 all_calls.append((cname, node.lineno))
                 bare = cname.split(".")[-1] if cname else ""
-                if loop_depth >= 1 and bare in ("item", "cpu", "synchronize", "tolist"):
+                if loop_depth >= 1 and bare in ("item", "cpu", "synchronize"):
+                    loop_syncs.append((cname, node.lineno))
+                elif loop_depth >= 1 and bare == "tolist" and has_gpu_evidence:
                     loop_syncs.append((cname, node.lineno))
             for child in ast.iter_child_nodes(node):
                 _walk_body(child, loop_depth)
@@ -542,8 +636,8 @@ def _detect_file_hotspots(
                 )
             )
 
-        # 7. Nested pure-Python numeric loop
-        if nested_loops and not findings:
+        # 7. Nested pure-Python numeric loop (per-function fallback suppression)
+        if nested_loops and len(findings) == findings_start:
             findings.append(
                 HotspotFinding(
                     category="PYTHON_NESTED_LOOP",
