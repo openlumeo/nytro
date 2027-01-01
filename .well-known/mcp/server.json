@@ -332,8 +332,8 @@
     },
     {
       "uri": "nytro://guide/rules",
-      "name": "Nytro 21 Formal Safety Rules & Diagnostics",
-      "description": "All 21 proof obligations, common rejection codes, and how to discharge each rule.",
+      "name": "Nytro 22 Formal Safety Rules & Diagnostics",
+      "description": "All 22 proof obligations, common rejection codes, and how to discharge each rule.",
       "mimeType": "text/markdown"
     },
     {

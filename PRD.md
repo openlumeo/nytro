@@ -246,6 +246,7 @@ flowchart TD
 | `OVERFLOW_INT` / `OVERFLOW_REL` | Signed `i64` arithmetic & bounded loop accumulators never overflow (exact `i128`) | TCB + Z3 |
 | `DIV_NONZERO_INT` / `DIV_NONZERO_F64` | Integer and float divisors never zero (a float divisor may be NaN) | TCB + Z3 |
 | `LOG_DOMAIN_F64` / `SQRT_DOMAIN` | `log(x)` only for `x > 0.0`, `sqrt(x)` only for `x >= 0.0`, or NaN | TCB |
+| `CAST_FLOAT_INT` | Float-to-integer casts only for values that are not NaN and fit the integer type | TCB |
 | `FP_FINITE` | Float range analysis: no NaN and no overflow in values covered by `ensures(finite(...))` + C11 `isfinite` guards | TCB + `abi3` |
 | `WHILE_TERM` | `while` loop `decreases(measure)` stays `>= 0` and strictly decreases every iteration | TCB + Z3 |
 | `PAR_RACE_FREE` / `GPU_RACE_FREE` | Disjoint write injectivity across `prange` CPU threads & `gpu_grid` GPU threads | TCB |

@@ -1,6 +1,14 @@
 # Changelog
 
 ## Unreleased
+- **Float-to-integer casts are proved to be defined (#83).** `i64(x)`, `u8(x)` and the like are undefined in C if `x` is NaN, infinite or outside the integer type, and x86 and ARM then return different values. Nothing checked this. The prover and `nytro-check` now require a proof that `x` is not NaN and that its integral part fits, and use the proved range for indices and overflow.
+  - **Breaking:** unproved casts are rejected with `CAST_OUT_OF_RANGE`. Clamp the value and test `isnan(x)` first, or add `requires(finite(x))` with limits or `all_in`. In `f32`, `2147483647.0` rounds to 2^31, so the largest limits are `2147483520.0` for `i32` and `4294967040.0` for `u32`.
+  - **Breaking:** a float without a cast where an integer belongs (assignment, `+=`, `return`, `range`, `//`, `%`, shifts) is a `TYPE_MISMATCH`. It compiled to a hidden cast, and `//` and `%` to `+`.
+  - **Half floats:** integer casts of `f16` and `bf16` converted the stored bits in some backends, so `i64(x)` of a `bf16` 2.0 was 16384. They convert the value now.
+  - **`q += e` with `q: f32` and `e: f64`:** every backend converts `e` to `f32` first, but the analysis added in `f64`, so a possible NaN or infinity was missed, also by `ensures(finite(...))`. The proof now follows the backends. For `f16` and `bf16` variables, `+=`, `-=`, `*=` and negation could work on the stored bits; they compute in `f32` now.
+  - **Metal:** kernels that cast an `f64` to an integer run on the CPU, because Metal would round the value to `f32` first.
+  - **Certificates:** the new rule `CAST_FLOAT_INT` makes 22 rules. Rebuild certificates of kernels with such casts.
+  - **Shipped kernels:** the GGUF and FP8 quantizers, video-to-`u8` conversion and the Lanczos and bicubic resizers define a result for NaN and out-of-range input. Results for other input are unchanged.
 - **Index bounds and integer overflow are proved with loop invariants (#81).** The prover and `nytro-check` checked a loop body once with the facts from before the loop, so `x[i]` with `i = i + 1` in a `for` loop was certified and read past a short buffer. They also assumed that no length exceeds 1e9, which nothing enforced, and trusted `all_in` after a write to the buffer. Both now use the integer analysis in `int_range.rs`, and the old checks are gone.
   - **Breaking:** lengths have no default limit below 2^48 elements, which the wrapper now enforces for every buffer. Sums and products of lengths often need `requires(len(x) <= ...)`.
   - **Breaking:** the new error `NAME_REUSED` rejects a name that is declared with two types in one function, and a `local_array` that hides another array or parameter. C has one variable per name, so such kernels could return wrong values or read out of bounds.

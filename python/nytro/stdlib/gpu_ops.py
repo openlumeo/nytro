@@ -160,7 +160,8 @@ def get_video_bcthw_f32_to_bthwc_u8(backend: str = "c") -> Any:
                     if isnan(v):
                         v = f32(0.0)
                     y: f32 = (v - low) * scale
-                    if y < f32(0.0):
+                    # `not (y >= 0)` also replaces NaN
+                    if not (y >= f32(0.0)):
                         y = f32(0.0)
                     if y > f32(255.0):
                         y = f32(255.0)
@@ -218,7 +219,8 @@ def get_video_bcthw_bf16_to_bthwc_u8(backend: str = "c") -> Any:
                     if isnan(v):
                         v = f32(0.0)
                     y: f32 = (v - low) * scale
-                    if y < f32(0.0):
+                    # `not (y >= 0)` also replaces NaN
+                    if not (y >= f32(0.0)):
                         y = f32(0.0)
                     if y > f32(255.0):
                         y = f32(255.0)
@@ -276,7 +278,8 @@ def get_video_bcthw_f16_to_bthwc_u8(backend: str = "c") -> Any:
                     if isnan(v):
                         v = f32(0.0)
                     y: f32 = (v - low) * scale
-                    if y < f32(0.0):
+                    # `not (y >= 0)` also replaces NaN
+                    if not (y >= f32(0.0)):
                         y = f32(0.0)
                     if y > f32(255.0):
                         y = f32(255.0)

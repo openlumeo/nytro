@@ -715,7 +715,9 @@ fn emit_c_stmts(
             Stmt::AugAssign { name, op, value, .. } => {
                 let target_ty = var_types.get(name).copied().unwrap_or(Ty::I64);
                 let rhs = emit_c_expr(value, var_types);
-                let coerced = coerce_c_expr(&rhs, infer_expr_ty(value, var_types), target_ty);
+                // Half floats may be stored as bits, so they are computed in `f32`.
+                let half = matches!(target_ty, Ty::F16 | Ty::BF16);
+                let coerced = coerce_c_expr(&rhs, infer_expr_ty(value, var_types), if half { Ty::F32 } else { target_ty });
                 let sym = match op {
                     BinOp::Add => "+=",
                     BinOp::Sub => "-=",
@@ -724,7 +726,13 @@ fn emit_c_stmts(
                     BinOp::BitXor => "^=",
                     _ => "+=",
                 };
-                let _ = writeln!(out, "{pad}{} {sym} {coerced};", c_ident(name));
+                let var = c_ident(name);
+                if half {
+                    let sum = format!("({} {} {coerced})", coerce_c_expr(&var, target_ty, Ty::F32), sym.trim_end_matches('='));
+                    let _ = writeln!(out, "{pad}{var} = {};", coerce_c_expr(&sum, Ty::F32, target_ty));
+                } else {
+                    let _ = writeln!(out, "{pad}{var} {sym} {coerced};");
+                }
             }
             Stmt::IndexAssign { buf, index, value, .. } => {
                 let ety = var_types.get(buf).and_then(|t| t.elem_ty()).unwrap_or(ElemTy::F64);
@@ -1293,7 +1301,10 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
         }
         Expr::UnaryOp { op, expr, .. } => {
             let inner = emit_c_expr(expr, var_types);
+            let t = infer_expr_ty(expr, var_types);
             match op {
+                // `f16` and `bf16` may be stored as bits.
+                UnaryOp::Neg if matches!(t, Ty::F16 | Ty::BF16) => coerce_c_expr(&format!("(-{})", coerce_c_expr(&inner, t, Ty::F32)), Ty::F32, t),
                 UnaryOp::Neg => format!("(-({inner}))"),
                 UnaryOp::Not => format!("(!({inner}))"),
             }
@@ -1508,14 +1519,22 @@ pub(crate) fn emit_c_expr(expr: &Expr, var_types: &HashMap<String, Ty>) -> Strin
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_c_expr(&emit_c_expr(&args[0], var_types), at, Ty::BF16)
             }
-            "i64" | "int" => format!("((int64_t)({}))", emit_c_expr(&args[0], var_types)),
-            "i32" => format!("((int32_t)({}))", emit_c_expr(&args[0], var_types)),
-            "i16" => format!("((int16_t)({}))", emit_c_expr(&args[0], var_types)),
-            "i8" => format!("((int8_t)({}))", emit_c_expr(&args[0], var_types)),
-            "u64" => format!("((uint64_t)({}))", emit_c_expr(&args[0], var_types)),
-            "u16" => format!("((uint16_t)({}))", emit_c_expr(&args[0], var_types)),
-            "u8" => format!("((uint8_t)({}))", emit_c_expr(&args[0], var_types)),
-            "u32" => format!("((int64_t)((uint32_t)({})))", emit_c_expr(&args[0], var_types)),
+            "i64" | "int" | "i32" | "i16" | "i8" | "u64" | "u16" | "u8" | "u32" => {
+                // `f16` and `bf16` may be stored as bits, so go through their value.
+                let at = infer_expr_ty(&args[0], var_types);
+                let x = emit_c_expr(&args[0], var_types);
+                let x = if matches!(at, Ty::F16 | Ty::BF16) { coerce_c_expr(&x, at, Ty::F32) } else { x };
+                match name.as_str() {
+                    "i64" | "int" => format!("((int64_t)({x}))"),
+                    "u32" => format!("((int64_t)((uint32_t)({x})))"),
+                    "u64" => format!("((uint64_t)({x}))"),
+                    "u16" => format!("((uint16_t)({x}))"),
+                    "u8" => format!("((uint8_t)({x}))"),
+                    "i32" => format!("((int32_t)({x}))"),
+                    "i16" => format!("((int16_t)({x}))"),
+                    _ => format!("((int8_t)({x}))"),
+                }
+            }
             "ushr" => format!(
                 "((int64_t)((uint64_t)({}) >> (uint64_t)({})))",
                 emit_c_expr(&args[0], var_types),

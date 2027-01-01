@@ -330,7 +330,8 @@ fn emit_rust_stmts(
             Stmt::AugAssign { name, op, value, .. } => {
                 let target_ty = var_types.get(name).copied().unwrap_or(Ty::I64);
                 let rhs = emit_rust_expr(value, var_types, in_par);
-                let coerced = coerce_expr(&rhs, infer_expr_ty(value, var_types), target_ty);
+                let half = matches!(target_ty, Ty::F16 | Ty::BF16);
+                let coerced = coerce_expr(&rhs, infer_expr_ty(value, var_types), if half { Ty::F32 } else { target_ty });
                 let sym = match op {
                     BinOp::Add => "+=",
                     BinOp::Sub => "-=",
@@ -339,7 +340,12 @@ fn emit_rust_stmts(
                     BinOp::BitXor => "^=",
                     _ => "+=",
                 };
-                let _ = writeln!(out, "{pad}{name} {sym} {coerced};");
+                if half {
+                    let sum = format!("({} {} {coerced})", coerce_expr(name, target_ty, Ty::F32), sym.trim_end_matches('='));
+                    let _ = writeln!(out, "{pad}{name} = {};", coerce_expr(&sum, Ty::F32, target_ty));
+                } else {
+                    let _ = writeln!(out, "{pad}{name} {sym} {coerced};");
+                }
             }
             Stmt::IndexAssign { buf, index, value, .. } => {
                 let ety = var_types
@@ -606,8 +612,8 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
             let inner = emit_rust_expr(expr, var_types, in_par);
             match op {
                 UnaryOp::Neg => {
-                    if et == Ty::F16 {
-                        format!("(-pyr_f16_to_f32({inner}))")
+                    if matches!(et, Ty::F16 | Ty::BF16) {
+                        coerce_expr(&format!("(-{})", coerce_expr(&inner, et, Ty::F32)), Ty::F32, et)
                     } else {
                         format!("(-({inner}))")
                     }
@@ -804,7 +810,12 @@ fn emit_rust_expr(expr: &Expr, var_types: &HashMap<String, Ty>, in_par: bool) ->
                 let at = infer_expr_ty(&args[0], var_types);
                 coerce_expr(&emit_rust_expr(&args[0], var_types, in_par), at, Ty::U8)
             }
-            "u32" => format!("((({}) as u32) as i64)", emit_rust_expr(&args[0], var_types, in_par)),
+            "u32" => {
+                let at = infer_expr_ty(&args[0], var_types);
+                let x = emit_rust_expr(&args[0], var_types, in_par);
+                let x = if matches!(at, Ty::F16 | Ty::BF16) { coerce_expr(&x, at, Ty::F32) } else { x };
+                format!("((({x}) as u32) as i64)")
+            }
             "ushr" => format!(
                 "(((({}) as u64) >> (({}) as u32)) as i64)",
                 emit_rust_expr(&args[0], var_types, in_par),

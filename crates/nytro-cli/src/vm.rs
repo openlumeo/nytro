@@ -336,8 +336,16 @@ fn exec_stmt(
                 .get(name)
                 .cloned()
                 .ok_or_else(|| format!("VM: unbound `{name}`"))?;
-            let rhs = eval_expr(value, env)?;
-            let next = eval_binop(*op, cur, rhs)?;
+            let mut rhs = eval_expr(value, env)?;
+            // As in the backends, `x op= e` converts `e` first.
+            let half = matches!(cur, VmVal::F16(_));
+            if half || matches!(cur, VmVal::F32(_)) {
+                rhs = coerce_val(rhs, Ty::F32)?;
+            }
+            let mut next = eval_binop(*op, cur, rhs)?;
+            if half {
+                next = coerce_val(next, Ty::F16)?;
+            }
             env.insert(name.clone(), next);
             Ok(Flow::Next)
         }

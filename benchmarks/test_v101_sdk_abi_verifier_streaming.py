@@ -450,7 +450,7 @@ def test_8_cli_checker_mcp_obligation_reconciliation_and_advisories() -> None:
         "        idx: i64 = (i * 1) + 0\n"
         "        v: f64 = a[idx]\n"
         "        acc += v * v\n"
-        "        out[idx] = i32(v)\n"
+        "        out[idx] = i32(min(max(v, -2147483648.0), 2147483647.0))\n"
         "    return acc\n"
     )
     nytro_bin = nytro._bin_path("nytro")

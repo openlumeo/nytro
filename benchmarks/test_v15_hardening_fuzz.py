@@ -22,8 +22,10 @@ import gc
 import importlib.util
 import json
 import math
+import operator
 import os
 import random
+import re
 import subprocess
 import sys
 import sysconfig
@@ -71,10 +73,10 @@ def _load_so(so_path: str, stem: str) -> Any:
     return mod
 
 
-def _build_mod(src: str, backend: str, out_dir: str) -> Any:
+def _build_mod(src: str, backend: str, out_dir: str, *flags: str) -> Any:
     os.makedirs(out_dir, exist_ok=True)
     proc = subprocess.run(
-        [NYTRO, "build", src, "--backend", backend, "--out-dir", out_dir],
+        [NYTRO, "build", src, "--backend", backend, "--out-dir", out_dir, *flags],
         capture_output=True,
         text=True,
     )
@@ -838,6 +840,279 @@ def test_gate8_wrapper_shape_limits(tmp: str) -> None:
     print("  PASS: wrapped products and shapes beyond 2**48 raise ValueError")
 
 
+INT_LIMITS = {f"{s}{b}": (-(2 ** (b - 1)), 2 ** (b - 1) - 1) if s == "i" else (0, 2**b - 1) for s in "iu" for b in (8, 16, 32, 64)}
+NP_INT = {k: getattr(np, k.replace("i", "int").replace("u", "uint")) for k in INT_LIMITS}
+EDGES = [b * 2.0**k for k in (7, 8, 15, 16, 24, 31, 32, 53, 63, 64) for b in (1, -1)]
+
+
+class _CastRun:
+    """Runs a kernel with C's types and rounding, and checks every cast to an integer and every index.
+
+    Integers are `int`, `f64` is `float` and `f32` is `np.float32`.
+    """
+
+    def __init__(self, fn: ast.FunctionDef, values: Dict[str, Any]) -> None:
+        self.fn, self.vars = fn, {k: v.copy() if isinstance(v, np.ndarray) else v for k, v in values.items()}
+        self.types = {a.arg: ast.unparse(a.annotation) for a in fn.args.args}
+
+    @staticmethod
+    def convert(v: Any, ty: str, e: ast.AST) -> Any:
+        if ty in ("f64", "f32"):
+            if isinstance(v, int):  # Rounded once, as in C.
+                whole = np.uint64(v) if v >= 2**63 else np.int64(v)
+                return float(whole) if ty == "f64" else whole.astype(np.float32)
+            return float(v) if ty == "f64" else np.float32(v)
+        lo, hi = INT_LIMITS[ty]
+        if isinstance(v, int):
+            return _CheckedRun.wrap(v, ty)
+        if not math.isfinite(v) or not lo <= int(v) <= hi:
+            raise _Fault(f"`{ast.unparse(e)}` converts {v!r} to {ty}")
+        return int(v)
+
+    def pair(self, l: ast.AST, r: ast.AST) -> Tuple[Any, Any]:
+        """Both operands in the type of the operation. A float literal adopts `f32`."""
+        a, b = self.eval(l), self.eval(r)
+        if isinstance(a, int) and isinstance(b, int):
+            return a, b
+        literal = [isinstance(x.operand if isinstance(x, ast.UnaryOp) else x, ast.Constant) for x in (l, r)]
+        wide = any(isinstance(v, float) and not (isinstance(v, np.floating) or (lit and isinstance(o, np.float32))) for v, o, lit in ((a, b, literal[0]), (b, a, literal[1])))
+        ty = "f64" if wide else "f32"
+        return self.convert(a, ty, l), self.convert(b, ty, r)
+
+    def place(self, e: ast.Subscript) -> Tuple[Any, int]:
+        buf, i = self.vars[ast.unparse(e.value)], self.eval(e.slice)
+        if not 0 <= i < len(buf):
+            raise _Fault(f"`{ast.unparse(e)}` uses index {i} of {len(buf)}")
+        return buf, i
+
+    def eval(self, e: ast.AST) -> Any:
+        if isinstance(e, ast.Constant):
+            return e.value
+        if isinstance(e, ast.Name):
+            return self.vars[e.id]
+        if isinstance(e, ast.Subscript):
+            v = operator.getitem(*self.place(e))
+            return v if isinstance(v, np.float32) else v.item()
+        if isinstance(e, ast.UnaryOp):
+            v = self.eval(e.operand)
+            return not v if isinstance(e.op, ast.Not) else -v
+        if isinstance(e, ast.BoolOp):
+            return (all if isinstance(e.op, ast.And) else any)(self.eval(v) for v in e.values)
+        if isinstance(e, ast.Compare):
+            a, b = self.pair(e.left, e.comparators[0])
+            return bool({ast.Lt: a < b, ast.LtE: a <= b, ast.Gt: a > b, ast.GtE: a >= b, ast.Eq: a == b, ast.NotEq: a != b}[type(e.ops[0])])
+        if isinstance(e, ast.BinOp):
+            a, b = self.pair(e.left, e.right)
+            if isinstance(a, int):
+                v = {ast.Add: a + b, ast.Sub: a - b, ast.Mult: a * b}[type(e.op)]
+                if not -(2**63) <= v < 2**63:
+                    raise _Fault(f"overflow in `{ast.unparse(e)}`")
+                return v
+            x, y = (np.float64(a), np.float64(b)) if isinstance(a, float) and not isinstance(a, np.floating) else (a, b)
+            v = {ast.Add: np.add, ast.Sub: np.subtract, ast.Mult: np.multiply, ast.Div: np.divide}[type(e.op)](x, y)
+            return v if isinstance(v, np.float32) else float(v)
+        assert isinstance(e, ast.Call), ast.dump(e)
+        name = ast.unparse(e.func)
+        if name == "len":
+            return len(self.vars[e.args[0].id])
+        if name in ("finite", "all_in"):
+            v = self.vars[e.args[0].id]
+            lo, hi = [self.eval(a) for a in e.args[1:]] if name == "all_in" else (-math.inf, math.inf)
+            return bool(np.all(np.isfinite(v))) and bool(np.all((v >= lo) & (v <= hi)))
+        if name in ("min", "max"):
+            a, b = self.pair(*e.args)
+            if a != a or b != b:
+                return b if a != a else a
+            return min(a, b) if name == "min" else max(a, b)
+        v = self.eval(e.args[0])
+        if name in ("isnan", "isfinite"):
+            return bool(getattr(np, name)(v))
+        return abs(v) if name == "abs" else self.convert(v, name, e)
+
+    def block(self, stmts: List[ast.stmt]) -> Any:
+        for s in stmts:
+            if isinstance(s, ast.Return):
+                return self.eval(s.value)
+            out = None
+            if isinstance(s, ast.If):
+                out = self.block(s.body if self.eval(s.test) else s.orelse)
+            elif isinstance(s, ast.For):
+                for i in range(*[self.eval(a) for a in s.iter.args]):
+                    self.vars[s.target.id] = i
+                    out = self.block(s.body)
+                    if out is not None:
+                        break
+            elif isinstance(s, (ast.AnnAssign, ast.Assign, ast.AugAssign)):
+                target = s.target if not isinstance(s, ast.Assign) else s.targets[0]
+                if isinstance(s, ast.AugAssign):  # The value is converted before the operation.
+                    ty = self.types[target.id]
+                    self.vars["(value)"] = self.convert(self.eval(s.value), ty, s)
+                    v = self.eval(ast.BinOp(target, s.op, ast.Name("(value)")))
+                else:
+                    v = self.eval(s.value)
+                if isinstance(target, ast.Subscript):
+                    buf, i = self.place(target)
+                    buf[i] = v
+                else:
+                    if isinstance(s, ast.AnnAssign):
+                        self.types[target.id] = ast.unparse(s.annotation)
+                    self.vars[target.id] = self.convert(v, self.types[target.id], s)
+            if out is not None:
+                return out
+        return None
+
+    def accepts(self) -> bool:
+        """Whether the wrapper would let this call through. It compares floats as `f64`."""
+        wide = _CastRun(self.fn, {k: float(v) if isinstance(v, np.float32) else v for k, v in self.vars.items()})
+        return all(wide.eval(s.value.args[0]) for s in self.fn.body if isinstance(s, ast.Expr) and ast.unparse(s.value.func) == "requires")
+
+
+def _random_cast_kernel(rnd: random.Random, name: str) -> str:
+    """Source of a kernel that turns floats into integers and indices. Many variants are wrong somewhere."""
+    fty, out = rnd.choice(["f64", "f32"]), rnd.choice(["u8", "i8", "i16", "i32", "u32", "i64"])
+    lo, hi = INT_LIMITS[out]
+    lines: List[str] = []
+
+    def number(near: bool = False) -> str:
+        pool = [0.0, 0.5, 1.0, 1.5, 2.0, 7.0, 7.9, 8.0, 9.0, 100.0] + [float(lo), float(hi), hi + 0.5, hi + 1.0, lo - 0.5, lo - 1.0] * (2 if near else 1)
+        v = rnd.choice(pool + [rnd.choice(EDGES), float(np.nextafter(rnd.choice(EDGES), 0.0))])
+        return repr(-v if rnd.random() < 0.2 else v)
+
+    def value(depth: int, extra: List[str]) -> str:
+        if depth == 0 or rnd.random() < 0.3:
+            return rnd.choice(["x", "p", "p", "q", "q", f"{rnd.choice(['f64', 'f32'])}({rnd.choice(['n', 'c', *extra])})", number()] + [f"v[{i}]" for i in extra])
+        a, b = value(depth - 1, extra), value(depth - 1, extra)
+        return rnd.choice([f"({a} + {b})", f"({a} - {b})", f"({a} * {b})", f"({a} * {number()})", f"({a} + {number()})", f"({a} / {rnd.choice(['2.0', '3.0', '0.1'])})", f"min({a}, {b})", f"max({a}, {number(True)})", f"abs({a})", f"{rnd.choice(['f32', 'f64'])}({a})"])
+
+    def limit(pad: str, v: str, low: str, high: str) -> None:
+        """A clamp in one of the usual forms. Only some of them remove NaN."""
+        kind = rnd.randrange(5)
+        if kind == 0 or rnd.random() < 0.3:
+            lines.extend([f"{pad}if isnan({v}):", f"{pad}    {v} = {rnd.choice(['0.0', low, high])}"])
+        if kind <= 1:
+            lines.append(f"{pad}{v} = min(max({v}, {low}), {high})")
+        elif kind == 2:
+            lines.extend([f"{pad}if not ({v} >= {low}):", f"{pad}    {v} = {low}", f"{pad}if {v} > {high}:", f"{pad}    {v} = {high}"])
+        elif kind == 3:
+            lines.extend([f"{pad}if not isfinite({v}):", f"{pad}    {v} = 0.0", f"{pad}{v} = max(min({v}, {high}), {low})"])
+        else:
+            lines.extend([f"{pad}if {v} < {low}:", f"{pad}    {v} = {low}", f"{pad}if {v} > {high}:", f"{pad}    {v} = {high}"])
+
+    def use(pad: str, extra: List[str]) -> None:
+        """Casts a value, usually right after limiting it, and stores it or reads at that index."""
+        v, kind = rnd.choice("pq"), rnd.random()
+        off = rnd.choice(["", "", " + 0.5", " - 0.5", " * 0.5"])
+        if kind < 0.5:
+            if rnd.random() < 0.85:
+                limit(pad, v, rnd.choice(["0.0", "0.0", "-0.9", "0.5"]), rnd.choice(["7.0", "7.9", "7.5", "8.0", "6.5"]))
+            lines.append(f"{pad}c = z[i64({v}{off})]" if rnd.random() < 0.7 else f"{pad}z[i64({v}{off})] = i64({rnd.choice([v, 'q', 'f64(n)'])})")
+        elif kind < 0.85:
+            if rnd.random() < 0.85:
+                near = lambda m: [float(m), m + 0.5, m - 0.5, m + 1.0, m - 1.0, float(np.nextafter(float(m), 0.0)), float(np.nextafter(np.float32(m), np.float32(0)))]
+                limit(pad, v, repr(rnd.choice([*near(lo), 0.0, 0.0])), repr(rnd.choice(near(hi) + near(hi)[-2:] * 2 + [100.0])))
+            lines.append(f"{pad}y[{rnd.choice(extra or ['0'])}] = {out}({v}{off})")
+        else:
+            lines.extend([f"{pad}if {v} >= {number(True)} and {v} {rnd.choice(['<', '<='])} {number(True)}:", f"{pad}    c = i64({out}({v}{off}))"])
+
+    def block(pad: str, extra: List[str]) -> None:
+        for _ in range(rnd.choice([1, 2, 3])):
+            kind, v = rnd.random(), rnd.choice("pq")
+            if kind < 0.4:
+                lines.append(f"{pad}{v} = {value(2, extra)}")
+            elif kind < 0.5:
+                lines.append(f"{pad}{v} += {value(1, extra)}")
+            else:
+                use(pad, extra)
+
+    block("    ", [])
+    if rnd.random() < 0.7:
+        lines.append(f"    for i in range(0, {rnd.choice(['8', '8', '4', 'len(v)'])}):")
+        block("        ", ["i"])
+    use("    ", [])
+    need = [["finite(x)"], [f"x >= {number()}", f"x <= {number(True)}"], [f"x >= 0.0", "x < 8.0"], []][rnd.randrange(4)]
+    need += rnd.choice([["finite(v)"], ["all_in(v, -1.0, 9.0)"], ["all_in(v, 0.0, 255.0)"], []]) + rnd.choice([["n >= 0", "n < 8"], ["n >= 0"], ["n <= 1000", "n >= -5"], []])
+    types = [rnd.choice([fty, fty, "f64", "f32"]) for _ in "pq"]
+    # A local with another float type keeps the type of its declaration.
+    return (
+        f"@verified(strict_fp=True)\ndef {name}(x: {fty}, n: i64, v: Slice[{fty}], z: MutSlice[i64], y: MutSlice[{out}]) -> i64:\n"
+        + "".join(f"    requires({r})\n" for r in ["len(v) == 8", "len(z) == 8", "len(y) == 8", *need])
+        + f"    p: {types[0]} = {types[0]}(x)\n    q: {types[1]} = {types[1]}(v[{rnd.randrange(8)}])\n    c: i64 = 0\n"
+        + "\n".join(re.sub(r"^( *)([pq]) = (.*)$", lambda m: f"{m[1]}{m[2]} = {types['pq'.index(m[2])]}({m[3]})", line) for line in lines)
+        + "\n    return c\n"
+    )
+
+
+def fuzz_cast_kernels(tmp: str, seed: int, kernels: int, runs: int, nytro: str = "") -> Tuple[int, int, int, List[str]]:
+    """Counts the proved kernels, their runs and casts to integers, and lists undefined casts, bad indices and differences from the C build."""
+    rnd = random.Random(seed)
+    made = {f"ca{i}": _random_cast_kernel(rnd, f"ca{i}") for i in range(kernels)}
+
+    def proved(name: str) -> bool:
+        path = os.path.join(tmp, f"{name}.py")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("from nytro import *\n\n" + made[name])
+        r = subprocess.run([nytro or NYTRO, "verify", path, "--out-dir", tmp], capture_output=True, text=True)
+        codes = re.findall(r"error\[(\w+)\]", r.stdout + r.stderr)
+        assert r.returncode == 0 or codes and codes[0] in ("CAST_OUT_OF_RANGE", "OUT_OF_BOUNDS"), made[name] + r.stdout + r.stderr
+        return r.returncode == 0
+
+    with ThreadPoolExecutor(4) as pool:
+        good = [name for name, ok in zip(made, pool.map(proved, made)) if ok]
+    bad: List[str] = []
+    total = casts = 0
+    mod = None
+    if good and not nytro:
+        path = os.path.join(tmp, "cast_fuzz.py")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("from nytro import *\n\n" + "\n\n".join(made[name] for name in good))
+        mod = _build_mod(path, "c", os.path.join(tmp, "cast_fuzz"), "--strict-fp")
+    plain = [0.0, -0.0, 0.5, 0.99, 1.0, 3.7, 7.0, 7.5, 7.999999, 8.0, -1.0, -0.5, 100.25, 254.5, 255.0]
+    wild = [math.nan] * 20 + [math.inf, -math.inf] * 4 + [1e308, -1e308, 3.4e38, 5e-324] + EDGES + [float(np.nextafter(e, 0.0)) for e in EDGES] + [float(np.nextafter(np.float32(e), np.float32(0))) for e in EDGES]
+    for name in good:
+        fn = ast.parse(made[name]).body[0]
+        fty, oty = ast.unparse(fn.args.args[0].annotation), ast.unparse(fn.args.args[4].annotation)[9:-1]
+        real = float if fty == "f64" else np.float32
+        # The constants of the kernel are where its branches change.
+        own = [float(s) * k for s in re.findall(r"\d+\.\d+(?:e\+?\d+)?", made[name]) for k in (1, -1)]
+        own += [float(np.nextafter(s, d)) for s in own for d in (-math.inf, math.inf)]
+        for t in range(runs):
+            pools = [plain, plain + own, plain + own + wild]
+            limits = re.search(r"all_in\(v, ([-.\d]+), ([-.\d]+)\)", made[name])
+            lo, hi = map(float, limits.groups()) if limits else (-math.inf, math.inf)
+            v = [rnd.choice([f for f in pools[t % 3] if lo <= f <= hi or not limits]) for _ in range(8)]
+            if "requires(finite(v))" in made[name]:
+                v = [f if math.isfinite(real(f)) else 2.5 for f in v]
+            values = {
+                "x": real(rnd.choice(pools[rnd.randrange(3)])), "n": rnd.choice([0, 1, 5, 7] * 3 + [-5, 1000, 2**24 + 1, 2**53 + 1, 2**63 - 1, -(2**63)]),
+                "v": np.array(v, dtype=real), "z": np.arange(8, dtype=np.int64) * 3, "y": np.zeros(8, dtype=NP_INT[oty]),
+            }
+            run = _CastRun(fn, values)
+            if not run.accepts():
+                continue
+            total += 1
+            try:
+                result = run.block(fn.body)
+            except _Fault as why:
+                bad.append(f"{made[name]}{why}; {values}")
+                break
+            if mod is not None:
+                got = getattr(mod, name)(*values.values())
+                if got != result or any(not np.array_equal(run.vars[b], values[b]) for b in "zy"):
+                    bad.append(f"{made[name]}C returns {got}, {values['z']}, {values['y']}, expected {result}, {run.vars['z']}, {run.vars['y']}; x={values['x']!r} n={values['n']} v={v}")
+                    break
+        casts += sum(isinstance(c, ast.Call) and ast.unparse(c.func) in INT_LIMITS for c in ast.walk(fn))
+    return len(good), casts, total, bad
+
+
+def test_gate9_random_float_to_int_casts(tmp: str, kernels: int = 400, runs: int = 60) -> None:
+    print("\n=== 9. Random Float-to-Integer Casts: No NaN, Infinity or Value Outside the Type ===")
+    with np.errstate(all="ignore"):
+        good, casts, total, bad = fuzz_cast_kernels(tmp, 83, kernels, runs)
+    assert not bad, bad[0]
+    assert good >= kernels // 20, f"only {good} kernels were proved"
+    print(f"  PASS: {good} of {kernels} random kernels with {casts} casts proved; no fault in {total} checked runs")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--require-gpu", action="store_true")
@@ -861,8 +1136,9 @@ def main() -> None:
         test_gate6_random_integer_postconditions(tmp)
         test_gate7_random_index_kernels(tmp)
         test_gate8_wrapper_shape_limits(tmp)
+        test_gate9_random_float_to_int_casts(tmp)
 
-    print("ALL 8 PRIORITY #15 HARDENING & SOUNDNESS GATES PASSED!")
+    print("ALL 9 PRIORITY #15 HARDENING & SOUNDNESS GATES PASSED!")
 
 
 if __name__ == "__main__":

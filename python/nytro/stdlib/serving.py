@@ -759,10 +759,9 @@ def get_gguf_q4_0_requant_f32() -> Any:
                         inv_d = 1.0 / d
                     # Exact bit-exact IEEE-754 binary16 (round-to-nearest-even) encoding of `d`
                     sign: i64 = 0
-                    ax: f64 = d
+                    ax: f64 = abs(d)
                     if d < 0.0:
                         sign = 1
-                        ax = -d
                     h16: i64 = 0
                     if ax == 0.0:
                         h16 = sign << 15
@@ -842,16 +841,17 @@ def get_gguf_q4_0_requant_f32() -> Any:
                         if c0 < w_cols and c1 < w_cols and ob < o_cols:
                             x0: f64 = f64(weights[r, c0]) * inv_d + 8.5
                             x1: f64 = f64(weights[r, c1]) * inv_d + 8.5
+                            # `not (x >= 0)` also replaces NaN
+                            if not (x0 >= 0.0):
+                                x0 = 0.0
+                            if x0 > 15.0:
+                                x0 = 15.0
+                            if not (x1 >= 0.0):
+                                x1 = 0.0
+                            if x1 > 15.0:
+                                x1 = 15.0
                             q0: i64 = i64(x0)
                             q1: i64 = i64(x1)
-                            if q0 < 0:
-                                q0 = 0
-                            if q0 > 15:
-                                q0 = 15
-                            if q1 < 0:
-                                q1 = 0
-                            if q1 > 15:
-                                q1 = 15
                             out[r, ob] = u8(q0 + q1 * 16)
         return n_rows * n_blocks
 
@@ -936,10 +936,9 @@ def get_fp8_e4m3fn_quant_f32() -> Any:
             for c in range(0, n_cols):
                 x: f32 = src[r, c] * inv_s
                 sign: i64 = 0
-                ax: f32 = x
+                ax: f32 = abs(x)
                 if x < f32(0.0):
                     sign = 128
-                    ax = f32(0.0) - x
                 if ax >= f32(448.0):
                     out_q[r, c] = u8(sign | 126)
                 elif ax < f32(0.015625):

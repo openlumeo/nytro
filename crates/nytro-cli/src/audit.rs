@@ -794,6 +794,7 @@ fn expr_is_float(e: &Expr, var_types: Option<&HashMap<String, Ty>>) -> bool {
             .unwrap_or(false),
         Expr::BinOp { lhs, rhs, .. } => expr_is_float(lhs, var_types) || expr_is_float(rhs, var_types),
         Expr::UnaryOp { expr, .. } => expr_is_float(expr, var_types),
+        Expr::Call { name, args, .. } if matches!(name.as_str(), "min" | "max" | "abs") => args.iter().any(|a| expr_is_float(a, var_types)),
         Expr::Call { name, .. } => matches!(
             name.as_str(),
             "f32" | "f64" | "f16" | "bf16" | "sqrt" | "exp" | "log" | "sin" | "cos" | "tanh" | "fabs"

@@ -258,7 +258,7 @@ fn tools_list_json() -> &'static str {
 fn resources_list_json() -> &'static str {
     "[\
      {\"uri\":\"nytro://guide/quickstart\",\"name\":\"Nytro @verified Quickstart & Syntax\",\"description\":\"Core @verified Python types, contracts (requires/ensures/decreases), loops, and workflow.\",\"mimeType\":\"text/markdown\"},\
-     {\"uri\":\"nytro://guide/rules\",\"name\":\"Nytro 21 Formal Safety Rules & Diagnostics\",\"description\":\"All 21 proof obligations, common rejection codes, and how to discharge each rule.\",\"mimeType\":\"text/markdown\"},\
+     {\"uri\":\"nytro://guide/rules\",\"name\":\"Nytro 22 Formal Safety Rules & Diagnostics\",\"description\":\"All 22 proof obligations, common rejection codes, and how to discharge each rule.\",\"mimeType\":\"text/markdown\"},\
      {\"uri\":\"nytro://cookbook/quant\",\"name\":\"Quant & FinTech Cookbook\",\"description\":\"Verified fixed-point VWAP, Black-Scholes FP_FINITE, order-book matching, --strict-fp replay, and SR 11-7 audit-report.\",\"mimeType\":\"text/markdown\"},\
      {\"uri\":\"nytro://cookbook/ml\",\"name\":\"ML, PyTorch & GPU (Metal/CUDA) Cookbook\",\"description\":\"Verified SwiGLU, FlashAttention-2, zero-SDK NVIDIA PTX, Apple Metal, and nytro.torch_nn / patch_huggingface.\",\"mimeType\":\"text/markdown\"},\
      {\"uri\":\"nytro://cookbook/security\",\"name\":\"Backend & Security Cookbook\",\"description\":\"Bounds-proved LZ4, RFC 1951 DEFLATE, UTF-8 validation, RULE CONSTANT_TIME crypto, and pre-dlopen tamper checks.\",\"mimeType\":\"text/markdown\"},\
@@ -317,7 +317,7 @@ def fixed_vwap(prices: Slice[i64], qtys: Slice[i64]) -> i64:
         )),
         "nytro://guide/rules" => Some((
             "text/markdown",
-            "# Nytro 21 Formal Safety Rules & Common Diagnostics\n\
+            "# Nytro 22 Formal Safety Rules & Common Diagnostics\n\
              \n\
              ## Core Memory & Arithmetic Rules\n\
              - `BOUNDS` / `BOUNDS_2D` / `BOUNDS_3D`: every slice index proved in `[0, len)` -> zero runtime bounds checks.\n\
@@ -325,6 +325,7 @@ def fixed_vwap(prices: Slice[i64], qtys: Slice[i64]) -> i64:
              - `DIV_NONZERO_INT` / `DIV_NONZERO_F64`: divisor strictly non-zero.\n\
              - `SHIFT_RANGE`: bitwise shifts strictly in `[0, 63]`.\n\
              - `SQRT_DOMAIN` / `LOG_DOMAIN_F64`: `sqrt(x)` requires `x >= 0.0`, `log(x)` requires `x > 0.0`.\n\
+             - `CAST_FLOAT_INT`: `i64(x)`, `u8(x)`, ... of a float requires `x` not NaN and its integral part within the type -> clamp and test `isnan(x)` first.\n\
              - `FP_FINITE`: `finite(x)` and bounded `exp(clamp(x, -80.0, 80.0))` prove zero NaN/Inf.\n\
              - `WHILE_TERM`: `decreases(expr)` proves strictly decreasing non-negative variant -> no infinite loops.\n\
              - `PAR_RACE_FREE`: `prange` writes are pairwise disjoint across threads.\n\
