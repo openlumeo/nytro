@@ -137,3 +137,27 @@ def test_issue71_toolchain_error_hierarchy():
     err = nytro.ToolchainError("cc not found", code="TOOLCHAIN_MISSING")
     assert isinstance(err, nytro.VerificationError)
     assert err.code == "TOOLCHAIN_MISSING"
+
+
+def test_best_of_both_normalize_and_extract():
+    # normalize_text handles str (ASCII >= 64, short, Unicode) and bytes
+    long_ascii = "  hello   world\t\tfoo\n\nbar  " * 5
+    assert text.normalize_text(long_ascii, mode=0) == " ".join(long_ascii.split())
+    uni = "café   au\t\tlait"
+    assert text.normalize_text(uni, mode=0) == "café au lait"
+
+    # extract_first_json_object fast-paths clean str and falls back for quoted/unicode/truncated
+    s, e, parsed = text.extract_first_json_object('ok {"a": 1} end')
+    assert parsed == {"a": 1}
+    assert 'ok {"a": 1} end'[s:e] == '{"a": 1}'
+
+    quoted = 'said "hi" {"b": 2} done'
+    s2, e2, p2 = text.extract_first_json_object(quoted)
+    assert quoted[s2:e2] == '{"b": 2}'
+    assert p2 is None
+
+    uni_j = 'héllo 🚀 {"k": "v"} bye'
+    s3, e3, p3 = text.extract_first_json_object(uni_j)
+    assert uni_j[s3:e3] == '{"k": "v"}'
+
+    assert text.extract_first_json_object('{"trunc": 1') == (-1, -1, None)

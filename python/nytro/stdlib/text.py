@@ -2114,6 +2114,73 @@ def json_object_span_u8(data: bytes | bytearray | memoryview, *, mode: int = 1) 
     return int(s), int(e)
 
 
+_NORM_DISP_STR_RE = re.compile(r"[ \t\n\r\f]+")
+_NORM_MATCH_STR_RE = re.compile(r"[ \t\n\r\f\v\x1c-\x1f]+")
+
+
+def normalize_text(data: str | bytes | bytearray | memoryview, *, mode: int = 0) -> str | bytes:
+    """Generalized best-of-both whitespace normalizer (`mode=0` display, `mode=1` matching).
+
+    Uses zero-overhead regex for short/non-ASCII inputs and the Z3-verified
+    ``collapse_ascii_ws_u8`` kernel for ASCII buffers >= 64 bytes.
+    """
+    if isinstance(data, str):
+        if len(data) < 64 or not data.isascii():
+            rx = _NORM_DISP_STR_RE if mode == 0 else _NORM_MATCH_STR_RE
+            out = rx.sub(" ", data)
+            return out.strip(" \t\n\r\f") if mode == 0 else out
+        return collapse_ascii_ws_u8(data.encode("ascii"), mode=mode).decode("ascii")
+    return collapse_ascii_ws_u8(data, mode=mode)
+
+
+def extract_first_json_object(
+    data: str | bytes | bytearray | memoryview,
+    *,
+    mode: int = 1,
+    max_bytes: int = 250_000_000,
+) -> tuple[int, int, Any]:
+    """Generalized best-of-both first-JSON-object extractor.
+
+    Tries ``json.JSONDecoder.raw_decode`` on clean short-prefix ``str`` inputs
+    (zero encode copy for early hits), and falls back to the Z3-verified
+    ``json_object_span_u8`` bytes scanner for fenced, truncated, quoted-prose,
+    long-prefix, or raw ``bytes`` inputs.
+
+    Returns ``(start, end, parsed_or_none)`` or ``(-1, -1, None)``.
+    """
+    import json
+
+    if isinstance(data, str):
+        n = len(data)
+        if n == 0:
+            return -1, -1, None
+        start = data.find("{")
+        if 0 <= start <= 512:
+            prefix = data[:start]
+            if "}" not in prefix and '"' not in prefix and "\\" not in prefix:
+                try:
+                    parsed, end = json.JSONDecoder().raw_decode(data, start)
+                    if isinstance(parsed, dict):
+                        return start, end, parsed
+                except (ValueError, RecursionError):
+                    pass
+        if n > max_bytes:
+            return -1, -1, None
+        raw = data.encode("utf-8", errors="surrogatepass")
+        s, e = json_object_span_u8(raw, mode=mode)
+        if e < 0:
+            return -1, -1, None
+        if data.isascii():
+            return s, e, None
+        # Convert byte offsets back to str offsets for non-ASCII input
+        s_str = len(raw[:s].decode("utf-8", errors="surrogatepass"))
+        e_str = s_str + len(raw[s:e].decode("utf-8", errors="surrogatepass"))
+        return s_str, e_str, None
+
+    s, e = json_object_span_u8(data, mode=mode)
+    return s, e, None
+
+
 __all__ = [
     "SSE_CAPACITY_FULL",
     "SSE_COMPLETE",
@@ -2123,6 +2190,7 @@ __all__ = [
     "collapse_ascii_ws_u8",
     "count_words_utf8_u8",
     "damerau_levenshtein_le1",
+    "extract_first_json_object",
     "get_collapse_ascii_ws_u8",
     "get_count_words_utf8_u8",
     "get_damerau_levenshtein_le1_u8",
@@ -2140,6 +2208,7 @@ __all__ = [
     "jaro_winkler_similarity",
     "jaro_winkler_cdist_u8",
     "json_object_span_u8",
+    "normalize_text",
     "scan_sse_lf_batch_u8",
     "stem_english",
     "stem_english_batch",
