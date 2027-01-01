@@ -1486,6 +1486,32 @@ fn detect_verified_flash_attn_bwd_3d(
 /// Checks if `func` can be lowered cleanly & IEEE-754-faithfully to Apple Silicon Metal GPU.
 /// Strictly excludes `f64` (Metal GPU has no native hardware `double`) so `f64` kernels never
 /// lose precision and instead run on the verified C11 CPU backend.
+fn has_f64_arithmetic(stmts: &[Stmt], vt: &HashMap<String, Ty>) -> bool {
+    fn expr(e: &Expr, vt: &HashMap<String, Ty>) -> bool {
+        match e {
+            Expr::BinOp { op, lhs, rhs, .. } => {
+                (matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) && infer_expr_ty(e, vt) == Ty::F64) || expr(lhs, vt) || expr(rhs, vt)
+            }
+            Expr::UnaryOp { expr: x, .. } => expr(x, vt),
+            Expr::Call { args, .. } => args.iter().any(|x| expr(x, vt)),
+            _ => false,
+        }
+    }
+    stmts.iter().any(|s| match s {
+        Stmt::Let { value, .. }
+        | Stmt::AugAssign { value, .. }
+        | Stmt::IndexAssign { value, .. }
+        | Stmt::Index2DAssign { value, .. }
+        | Stmt::Index3DAssign { value, .. } => expr(value, vt),
+        Stmt::Return(value, _) => value.iter().any(|x| expr(x, vt)),
+        Stmt::ReturnTuple(values, _) => values.iter().any(|x| expr(x, vt)),
+        Stmt::If { cond, then_body, else_body, .. } => expr(cond, vt) || has_f64_arithmetic(then_body, vt) || has_f64_arithmetic(else_body, vt),
+        Stmt::While { cond, body, .. } => expr(cond, vt) || has_f64_arithmetic(body, vt),
+        Stmt::ForRange { body, .. } => has_f64_arithmetic(body, vt),
+        _ => false,
+    })
+}
+
 fn classify_metal_kernel(
     func: &Function,
     vt: &HashMap<String, Ty>,
@@ -1511,6 +1537,13 @@ fn classify_metal_kernel(
         ) {
             return None;
         }
+    }
+
+    // MSL has no `double`, so `f64` arithmetic would run in `float`, where a result that was proved
+    // finite in `f64` can overflow. Such kernels stay on the host.
+    let claims_finite = func.ensures.iter().any(|(e, _)| matches!(e, Expr::Call { name, .. } if name == "finite"));
+    if claims_finite && has_f64_arithmetic(&func.body, vt) {
+        return None;
     }
 
     if let Some((first_loop_idx, rk)) = detect_metal_reduction_kernel(func) {

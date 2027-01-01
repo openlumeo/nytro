@@ -247,7 +247,7 @@ flowchart TD
 | `OVERFLOW_INT` / `OVERFLOW_LOOP` | Signed `i64` arithmetic & bounded loop accumulators never overflow (exact `i128`) | TCB + Z3 |
 | `DIV_NONZERO_INT` / `DIV_NONZERO_F64` | Integer and float divisors strictly non-zero (IEEE-754 NaN-safe) | TCB + Z3 |
 | `LOG_DOMAIN_F64` / `SQRT_DOMAIN` | `log(x)` strictly `> 0.0`, `sqrt(x)` strictly `>= 0.0` | TCB |
-| `FP_FINITE` | `finite(x)` finiteness propagation + `ensures(finite(result))` + C11 `isfinite` guards | TCB + `abi3` |
+| `FP_FINITE` | Float range analysis: no NaN and no overflow in values covered by `ensures(finite(...))` + C11 `isfinite` guards | TCB + `abi3` |
 | `WHILE_TERM` | `while` loop `decreases(measure)` stays `>= 0` and strictly decreases every iteration | TCB + Z3 |
 | `PAR_RACE_FREE` / `GPU_RACE_FREE` | Disjoint write injectivity across `prange` CPU threads & `gpu_grid` GPU threads | TCB |
 | `FLOAT_REASSOC_HIGHAM` | Certified Higham error bound enabling 4-lane SIMD tree reductions | TCB |

@@ -7,7 +7,7 @@
 Nytro separates **proof synthesis** (untrusted compiler) from **proof checking** (minimal zero-dependency TCB):
 
 1. **`nytro-check` (`crates/nytro-checker`)**:
-   - Standalone zero-dependency binary (`~7,600` LOC across `lib.rs`, `main.rs`, `pyvir_audit.rs`, `sha256.rs`; Rust `std` only).
+   - Standalone zero-dependency binary (`~9,500` LOC across `lib.rs`, `main.rs`, `pyvir_audit.rs`, `fp_range.rs`, `ptx_audit.rs`, `sha256.rs`; Rust `std` only).
    - Verifies FIPS 180-4 SHA-256 binding between `.pyrcert` and frozen `.pyvir`.
    - **Lockstep Foundational Semantic Witness Binder (`pyvir_audit.rs`)**: Walks every frozen `PyVIR` statement and expression in lockstep with `.pyrcert` across all 22 proof rules, closing omitted-obligation (`OBLIGATION_OMITTED`), fabricated-witness (`WITNESS_FABRICATED`), rule-swapping (`WITNESS_MISMATCH`), and vacuous-context attacks across:
      - 1D/2D/3D array & `LocalArray[T, N]` bounds (`BOUNDS_INT`, `BOUNDS_2D`, `BOUNDS_3D`, `DIV_BOUND`, `BOUNDS_SMT`)
@@ -32,6 +32,10 @@ Nytro separates **proof synthesis** (untrusted compiler) from **proof checking**
 Being transparent about what **is** and **is not** mathematically proved is essential for high-assurance users:
 
 - **Formally Proved & Independently Checked (TCB):** All memory bounds (1D/2D/3D, `LocalArray`, `DIV_BOUND`, Tier-1 Z3 `BOUNDS_SMT`), signed integer overflow (`OVERFLOW_INT`), shift UB (`SHIFT_UB`), float domains & finiteness (`DIV_NONZERO_F64`, `SQRT_DOMAIN`, `LOG_DOMAIN_F64`, `FP_FINITE`), loop termination (`WHILE_TERM`), parallel/GPU data-race freedom (`PAR_RACE_FREE`, `GPU_RACE_FREE`), and constant-time secret flow (`CONSTANT_TIME`) are proved on frozen `PyVIR` and independently re-audited by `nytro-check` + optional external Z3 `QF_NIA` replay.
+- **Finite Results (`FP_FINITE`):** `ensures(finite(out))` is proved by a range analysis in the checker (`fp_range.rs`), which the compiler also calls for its error messages. It tracks an interval and a may-be-NaN flag for every value, including rounding, FMA contraction and loop sums, so finite inputs alone do not prove `x * x` or `x + y`. Bound the inputs (`all_in(buf, lo, hi)`, `requires(x <= c)`), clamp, compute in `f64`, or guard with `isfinite`. Limits:
+  - It covers the values a kernel writes. It does not prove that every element of `out` is written.
+  - `finite` and float `all_in` preconditions are checked on host buffers. On live GPU tensors they are assumed unless `NYTRO_CUDA_STRICT_FINITE=1` / `NYTRO_ROCM_STRICT_FINITE=1`, which rejects such calls.
+  - `exp(x)` needs `x <= 80` in `f64` as well, because some backends evaluate it in `f32`.
 - **Differentially Fuzzed (+ Structural `PyVIR → C11` TV):** The lowering from frozen `PyVIR` to native C11, Rust, Metal MSL, and PTX (`codegen_*.rs`) is verified via a 4-way differential fuzzer (`PyVIR VM == C11 == Rust == Metal`) plus TCB-bound `PyVIR → C11` translation validation (`--tv`), rather than a CompCert-style mechanized assembly proof.
 - **Serving Shell & Experimental Backends:** HTTP/SSE parsing, scheduler, prefix cache, and GGUF/BPE wrappers are hardened and property-tested rather than covered by `.pyrcert`. `--backend cuda` PTX is marked **Experimental** until validated on live NVIDIA GPU CI hardware.
 - **Floating-Point Transcendentals (`f32`):** The C11 backend uses SIMD-friendly polynomial approximations (`pyr_vec_expf`, `pyr_vec_tanhf`, ~1–3 ULP accuracy) for `f32` `exp`/`tanh` to maximize ML throughput. Applications requiring strict IEEE-754 `libm` rounding should use `f64` or fixed-point `i64`.

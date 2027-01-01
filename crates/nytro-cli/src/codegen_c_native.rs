@@ -11,6 +11,7 @@
 
 use std::fmt::Write;
 
+use crate::codegen_c_abi3::{c_const_f64, finite_implied_by_range, float_range_consts};
 use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, StructDef, StructParamGroup, Ty, UnaryOp};
 
 const EMBEDDED_C11_RUNTIME: &str = include_str!("../../nytro-runtime/csrc/nytro_runtime.c");
@@ -638,7 +639,7 @@ pub fn emit_native_c_source_with_options(
          \x20       if (s0 == s1) return hit;\n\
          \x20   }}\n\
          }}\n\
-         static inline int pyr_nat_attest_match_finite(const void *ptr, int64_t len, uint8_t kind) {{\n\
+         static inline int pyr_nat_attest_match_magnitude(const void *ptr, int64_t len, uint8_t kind, int64_t max_bits) {{\n\
          \x20   int cnt = pyr_atomic_load_i32_acq(&g_pyr_nat_attest_count);\n\
          \x20   if (cnt == 0) return 0;\n\
          \x20   for (;;) {{\n\
@@ -647,11 +648,14 @@ pub fn emit_native_c_source_with_options(
          \x20       int hit = 0;\n\
          \x20       for (int i = 0; i < PYR_NATIVE_ATTEST_CAP; i++) {{\n\
          \x20           uint8_t k = g_pyr_nat_attest[i].kind;\n\
-         \x20           if (k == kind && g_pyr_nat_attest[i].ptr == ptr && g_pyr_nat_attest[i].len == len) {{ hit = 1; break; }}\n\
+         \x20           if (k == kind && g_pyr_nat_attest[i].ptr == ptr && g_pyr_nat_attest[i].len == len && g_pyr_nat_attest[i].hi <= max_bits) {{ hit = 1; break; }}\n\
          \x20       }}\n\
          \x20       uint64_t s1 = pyr_atomic_load_u64_acq(&g_pyr_nat_attest_seq);\n\
          \x20       if (s0 == s1) return hit;\n\
          \x20   }}\n\
+         }}\n\
+         static inline int pyr_nat_attest_match_finite(const void *ptr, int64_t len, uint8_t kind) {{\n\
+         \x20   return pyr_nat_attest_match_magnitude(ptr, len, kind, INT64_MAX);\n\
          }}\n\
          static nytro_status_t pyr_nat_attest_insert(const void *ptr, size_t len, size_t itemsize, int64_t lo, int64_t hi, uint8_t kind) {{\n\
          \x20   size_t blen = 0;\n\
@@ -708,19 +712,19 @@ pub fn emit_native_c_source_with_options(
          \x20   if (len > (size_t)INT64_MAX) return NYTRO_ERR_OVERFLOW;\n\
          \x20   if (len > 0 && !ptr) return NYTRO_ERR_NULL_PTR;\n\
          \x20   const uint64_t *u = (const uint64_t *)ptr;\n\
-         \x20   uint64_t bad = 0;\n\
-         \x20   for (size_t i = 0; i < len; i++) bad |= (uint64_t)((u[i] & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL);\n\
-         \x20   if (bad) return NYTRO_ERR_PRECONDITION;\n\
-         \x20   return pyr_nat_attest_insert(ptr, len, sizeof(double), 0, 0, 2);\n\
+         \x20   uint64_t max_bits = 0; /* bits of the largest magnitude */\n\
+         \x20   for (size_t i = 0; i < len; i++) {{ uint64_t m = u[i] & 0x7FFFFFFFFFFFFFFFULL; if (m > max_bits) max_bits = m; }}\n\
+         \x20   if (max_bits >= 0x7FF0000000000000ULL) return NYTRO_ERR_PRECONDITION;\n\
+         \x20   return pyr_nat_attest_insert(ptr, len, sizeof(double), 0, (int64_t)max_bits, 2);\n\
          }}\n\
          NYTRO_API nytro_status_t {m}_attest_finite_f32(const float *ptr, size_t len) {{\n\
          \x20   if (len > (size_t)INT64_MAX) return NYTRO_ERR_OVERFLOW;\n\
          \x20   if (len > 0 && !ptr) return NYTRO_ERR_NULL_PTR;\n\
          \x20   const uint32_t *u = (const uint32_t *)ptr;\n\
-         \x20   uint64_t bad = 0;\n\
-         \x20   for (size_t i = 0; i < len; i++) bad |= (uint64_t)((u[i] & 0x7F800000U) == 0x7F800000U);\n\
-         \x20   if (bad) return NYTRO_ERR_PRECONDITION;\n\
-         \x20   return pyr_nat_attest_insert(ptr, len, sizeof(float), 0, 0, 3);\n\
+         \x20   uint32_t max_bits = 0; /* bits of the largest magnitude */\n\
+         \x20   for (size_t i = 0; i < len; i++) {{ uint32_t m = u[i] & 0x7FFFFFFFU; if (m > max_bits) max_bits = m; }}\n\
+         \x20   if (max_bits >= 0x7F800000U) return NYTRO_ERR_PRECONDITION;\n\
+         \x20   return pyr_nat_attest_insert(ptr, len, sizeof(float), 0, (int64_t)max_bits, 3);\n\
          }}\n\
          NYTRO_API nytro_status_t {m}_attest_revoke(const void *ptr) {{\n\
          \x20   if (!ptr) return NYTRO_ERR_NULL_PTR;\n\
@@ -1220,7 +1224,7 @@ fn emit_native_c_wrapper(out: &mut String, mod_ident: &str, f: &Function) {
         .iter()
         .map(|s| (s.idx, s.name, s.ety, s.is_mut))
         .collect();
-    for (req, _) in &f.requires {
+    for (req, _) in f.requires.iter().filter(|(r, _)| !finite_implied_by_range(f, r)) {
         emit_native_requires_check(
             out,
             req,
@@ -1474,7 +1478,7 @@ fn emit_native_c_rt_wrapper(
         .iter()
         .map(|s| (s.idx, s.name, s.ety, s.is_mut))
         .collect();
-    for (req, _) in &f.requires {
+    for (req, _) in f.requires.iter().filter(|(r, _)| !finite_implied_by_range(f, r)) {
         emit_native_requires_check(
             out,
             req,
@@ -1640,6 +1644,36 @@ fn emit_native_requires_check(
                         "    if (!isfinite((double)arg_{v})) {on_fail}"
                     );
                 }
+            }
+        }
+        Expr::Call { name, args, .. }
+            if name == "all_in"
+                && args.len() == 3
+                && slices.iter().any(|s| {
+                    matches!(&args[0], Expr::Var(b, _) if s.1 == b) && matches!(s.2, ElemTy::F32 | ElemTy::F64)
+                }) =>
+        {
+            if let (Expr::Var(buf, _), Some(lo), Some(hi)) =
+                (&args[0], c_const_f64(&args[1]), c_const_f64(&args[2]))
+            {
+                let Some(&(_, sname, ety, _)) = slices.iter().find(|s| s.1 == buf) else { return };
+                let pname = c_ident(sname);
+                let (cty, kind, max_bits) = float_range_consts(ety, lo, hi);
+                let guard = if use_attest {
+                    format!("if (!pyr_nat_attest_match_magnitude({pname}_ptr, len_{buf}, {kind}, {max_bits}LL)) ")
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    out,
+                    "    {guard}{{\n\
+                     \x20       const {cty} *_p = (const {cty} *){pname}_ptr;\n\
+                     \x20       const {cty} _lo = ({cty}){lo:.17e}, _hi = ({cty}){hi:.17e};\n\
+                     \x20       uint32_t _bad = 0;\n\
+                     \x20       for (int64_t _i = 0; _i < len_{buf}; _i++) _bad |= (uint32_t)!((_p[_i] >= _lo) & (_p[_i] <= _hi));\n\
+                     \x20       if (_bad) {on_fail}\n\
+                     \x20   }}"
+                );
             }
         }
         Expr::Call { name, args, .. } if name == "all_in" && args.len() == 3 => {

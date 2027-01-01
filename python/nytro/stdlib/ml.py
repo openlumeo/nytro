@@ -660,11 +660,10 @@ def get_cosine_sim_f32() -> Any:
             dot += ai * bi
             na += ai * ai
             nb += bi * bi
-        if na <= 0.0 or nb <= 0.0:
+        # The smallest non-zero square of an f32 is about 2e-90.
+        if na <= 1e-100 or nb <= 1e-100:
             return 0.0
         denom: f64 = sqrt(na) * sqrt(nb)
-        if denom <= 0.0:
-            return 0.0
         return dot / denom
 
     return stdlib_cosine_sim_f32

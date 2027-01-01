@@ -240,6 +240,19 @@ fn eval_requires_pred(expr: &Expr, env: &HashMap<String, VmVal>) -> Result<bool,
         }
         Expr::Call { name, args, .. } if name == "all_in" && args.len() == 3 => {
             if let Expr::Var(buf, _) = &args[0] {
+                let (flo, fhi) = (eval_expr(&args[1], env)?, eval_expr(&args[2], env)?);
+                let in_f64 = |x: f64, lo: f64, hi: f64| x >= lo && x <= hi;
+                match env.get(buf) {
+                    Some(VmVal::SliceF64(v)) | Some(VmVal::Slice2DF64(v, _, _)) | Some(VmVal::Slice3DF64(v, _, _, _)) => {
+                        let (lo, hi) = (flo.as_f64()?, fhi.as_f64()?);
+                        return Ok(v.iter().all(|&x| in_f64(x, lo, hi)));
+                    }
+                    Some(VmVal::SliceF32(v)) | Some(VmVal::Slice2DF32(v, _, _)) | Some(VmVal::Slice3DF32(v, _, _, _)) => {
+                        let (lo, hi) = (flo.as_f64()? as f32 as f64, fhi.as_f64()? as f32 as f64);
+                        return Ok(v.iter().all(|&x| in_f64(x as f64, lo, hi)));
+                    }
+                    _ => {}
+                }
                 let lo = eval_expr(&args[1], env)?.as_i64()?;
                 let hi = eval_expr(&args[2], env)?.as_i64()?;
                 match env.get(buf) {

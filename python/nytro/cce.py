@@ -44,6 +44,7 @@ from nytro import (
     MutSlice2D,
     Slice,
     Slice2D,
+    all_in,
     cols,
     ensures,
     exp,
@@ -71,12 +72,13 @@ def cut_cross_entropy_fwd_f32(
     requires(rows(hidden) >= 1)
     requires(cols(hidden) >= 1)
     requires(rows(weight) >= 1)
+    requires(rows(weight) <= 10000000)
     requires(cols(weight) == cols(hidden))
     requires(len(targets) == rows(hidden))
     requires(len(losses) == rows(hidden))
     requires(len(lse) == rows(hidden))
-    requires(finite(hidden))
-    requires(finite(weight))
+    requires(all_in(hidden, -1e12, 1e12))
+    requires(all_in(weight, -1e12, 1e12))
     ensures(result >= 1)
     ensures(finite(losses))
     ensures(finite(lse))
@@ -119,7 +121,7 @@ def cut_cross_entropy_fwd_f32(
                     losses[t] = f32(0.0)
                     lse[t] = z_tgt
                 else:
-                    lse_oth: f32 = m_oth + log(s_oth)
+                    lse_oth: f32 = m_oth + log(max(s_oth, f32(1.0)))
                     dx: f32 = lse_oth - z_tgt
                     loss_val: f32 = f32(0.0)
                     if dx > f32(0.0):
@@ -127,7 +129,7 @@ def cut_cross_entropy_fwd_f32(
                         u_hi: f32 = exp(neg_dx)
                         y_hi: f32 = f32(1.0) + u_hi
                         dm_hi: f32 = y_hi - f32(1.0)
-                        if dm_hi <= f32(0.0):
+                        if dm_hi <= f32(1e-7):
                             loss_val = dx + u_hi
                         else:
                             loss_val = dx + log(y_hi) * (u_hi / dm_hi)
@@ -135,7 +137,7 @@ def cut_cross_entropy_fwd_f32(
                         u_lo: f32 = exp(dx)
                         y_lo: f32 = f32(1.0) + u_lo
                         dm_lo: f32 = y_lo - f32(1.0)
-                        if dm_lo <= f32(0.0):
+                        if dm_lo <= f32(1e-7):
                             loss_val = u_lo
                         else:
                             loss_val = log(y_lo) * (u_lo / dm_lo)
@@ -144,7 +146,7 @@ def cut_cross_entropy_fwd_f32(
             else:
                 losses[t] = f32(0.0)
                 if has_oth == 1:
-                    lse[t] = m_oth + log(s_oth)
+                    lse[t] = m_oth + log(max(s_oth, f32(1.0)))
                 else:
                     lse[t] = f32(0.0)
     return n
@@ -169,11 +171,11 @@ def cut_cross_entropy_bwd_dh_f32(
     requires(len(dloss) == rows(hidden))
     requires(rows(d_hidden) == rows(hidden))
     requires(cols(d_hidden) == cols(hidden))
-    requires(finite(hidden))
-    requires(finite(weight))
+    requires(all_in(hidden, -1e12, 1e12))
+    requires(all_in(weight, -1e12, 1e12))
     requires(finite(lse))
-    requires(finite(dloss))
-    requires(finite(d_hidden))
+    requires(all_in(dloss, -1e12, 1e12))
+    requires(all_in(d_hidden, -1e36, 1e36))
     ensures(result >= 1)
     ensures(finite(d_hidden))
 
@@ -224,11 +226,11 @@ def cut_cross_entropy_bwd_dw_f32(
     requires(len(dloss) == rows(hidden))
     requires(rows(d_weight) == rows(weight))
     requires(cols(d_weight) == cols(weight))
-    requires(finite(hidden))
-    requires(finite(weight))
+    requires(all_in(hidden, -1e12, 1e12))
+    requires(all_in(weight, -1e12, 1e12))
     requires(finite(lse))
-    requires(finite(dloss))
-    requires(finite(d_weight))
+    requires(all_in(dloss, -1e12, 1e12))
+    requires(all_in(d_weight, -1e36, 1e36))
     ensures(result >= 1)
     ensures(finite(d_weight))
 
@@ -275,12 +277,12 @@ def cut_cross_entropy_bwd_dw_tgt_kahan_f32(
     requires(len(dloss) == rows(hidden))
     requires(rows(d_weight) == rows(weight))
     requires(cols(d_weight) == cols(weight))
-    requires(finite(hidden))
-    requires(finite(weight))
+    requires(all_in(hidden, -1e12, 1e12))
+    requires(all_in(weight, -1e12, 1e12))
     requires(finite(lse))
     requires(finite(losses))
-    requires(finite(dloss))
-    requires(finite(d_weight))
+    requires(all_in(dloss, -1e12, 1e12))
+    requires(all_in(d_weight, -1e36, 1e36))
     ensures(result >= 1)
     ensures(finite(d_weight))
 
@@ -297,7 +299,7 @@ def cut_cross_entropy_bwd_dw_tgt_kahan_f32(
                     zv += hidden[t, k] * weight[tgt, k]
                 diff_naive: f32 = min(zv - lse[t], f32(0.0))
                 p_naive: f32 = exp(diff_naive) - f32(1.0)
-                neg_loss: f32 = min(-loss_t, f32(0.0))
+                neg_loss: f32 = max(min(-loss_t, f32(0.0)), f32(-200.0))
                 u: f32 = exp(neg_loss)
                 p_exact: f32 = f32(0.0)
                 if u >= f32(1.0):
@@ -305,8 +307,8 @@ def cut_cross_entropy_bwd_dw_tgt_kahan_f32(
                 else:
                     if loss_t < f32(0.7):
                         lu: f32 = log(u)
-                        if lu < f32(0.0):
-                            p_exact = (u - f32(1.0)) * (neg_loss / lu)
+                        if lu < f32(-1e-8):
+                            p_exact = max((u - f32(1.0)) * (neg_loss / lu), f32(-1.0))
                         else:
                             p_exact = neg_loss
                     else:
@@ -334,17 +336,25 @@ def cut_cross_entropy_opts_fwd_f32(
     requires(rows(hidden) >= 1)
     requires(cols(hidden) >= 1)
     requires(rows(weight) >= 1)
+    requires(rows(weight) <= 10000000)
     requires(cols(weight) == cols(hidden))
     requires(len(bias) == rows(weight))
     requires(len(targets) == rows(hidden))
     requires(len(losses) == rows(hidden))
     requires(len(lse) == rows(hidden))
-    requires(finite(hidden))
-    requires(finite(weight))
-    requires(finite(bias))
+    requires(all_in(hidden, -1e12, 1e12))
+    requires(all_in(weight, -1e12, 1e12))
+    requires(all_in(bias, -1e12, 1e12))
     requires(finite(logit_scale))
+    requires(logit_scale >= -1e3)
+    requires(logit_scale <= 1e3)
     requires(finite(logit_softcap))
+    requires(logit_softcap >= 0.0)
+    requires(logit_softcap == 0.0 or logit_softcap >= 1e-6)
+    requires(logit_softcap <= 1e12)
     requires(finite(label_smoothing))
+    requires(label_smoothing >= 0.0)
+    requires(label_smoothing <= 1.0)
     ensures(result >= 1)
     ensures(finite(losses))
     ensures(finite(lse))
@@ -374,7 +384,7 @@ def cut_cross_entropy_opts_fwd_f32(
                     zv = zv + bias[v]
                 if logit_scale != f32(1.0):
                     zv = zv * logit_scale
-                if logit_softcap > f32(0.0):
+                if logit_softcap >= f32(1e-6):
                     u: f32 = zv / logit_softcap
                     if u >= f32(0.0):
                         e2: f32 = exp(min(f32(-2.0) * u, f32(0.0)))
@@ -396,8 +406,8 @@ def cut_cross_entropy_opts_fwd_f32(
                         has_oth = 1
                     else:
                         m_new: f32 = max(m_oth, zv)
-                        alpha: f32 = exp(m_oth - m_new)
-                        p: f32 = exp(zv - m_new)
+                        alpha: f32 = exp(min(m_oth - m_new, f32(0.0)))
+                        p: f32 = exp(min(zv - m_new, f32(0.0)))
                         s_oth = s_oth * alpha + p
                         m_oth = m_new
             if has_tgt == 1:
@@ -405,7 +415,7 @@ def cut_cross_entropy_opts_fwd_f32(
                     losses[t] = f32(0.0)
                     lse[t] = z_tgt
                 else:
-                    lse_oth: f32 = m_oth + log(s_oth)
+                    lse_oth: f32 = m_oth + log(max(s_oth, f32(1.0)))
                     dx: f32 = lse_oth - z_tgt
                     loss_val: f32 = f32(0.0)
                     if dx > f32(0.0):
@@ -413,7 +423,7 @@ def cut_cross_entropy_opts_fwd_f32(
                         u_hi: f32 = exp(neg_dx)
                         y_hi: f32 = f32(1.0) + u_hi
                         dm_hi: f32 = y_hi - f32(1.0)
-                        if dm_hi <= f32(0.0):
+                        if dm_hi <= f32(1e-7):
                             loss_val = dx + u_hi
                         else:
                             loss_val = dx + log(y_hi) * (u_hi / dm_hi)
@@ -421,13 +431,13 @@ def cut_cross_entropy_opts_fwd_f32(
                         u_lo: f32 = exp(dx)
                         y_lo: f32 = f32(1.0) + u_lo
                         dm_lo: f32 = y_lo - f32(1.0)
-                        if dm_lo <= f32(0.0):
+                        if dm_lo <= f32(1e-7):
                             loss_val = u_lo
                         else:
                             loss_val = log(y_lo) * (u_lo / dm_lo)
                     lse_t: f32 = z_tgt + loss_val
                     if label_smoothing > f32(0.0):
-                        mean_z: f32 = f32(sum_z / f64(v_size))
+                        mean_z: f32 = f32(min(max(sum_z / f64(v_size), f64(-1e37)), f64(1e37)))
                         losses[t] = (f32(1.0) - label_smoothing) * loss_val + label_smoothing * (lse_t - mean_z)
                     else:
                         losses[t] = loss_val
@@ -435,7 +445,7 @@ def cut_cross_entropy_opts_fwd_f32(
             else:
                 losses[t] = f32(0.0)
                 if has_oth == 1:
-                    lse[t] = m_oth + log(s_oth)
+                    lse[t] = m_oth + log(max(s_oth, f32(1.0)))
                 else:
                     lse[t] = f32(0.0)
     return n

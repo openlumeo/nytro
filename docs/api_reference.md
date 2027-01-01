@@ -9,7 +9,7 @@
   - `@verified_udf(mode="aggregate"|"map"|"string", out_dtype=...)` (zero-copy Apache Arrow C Data Interface)
 - **Scalars:** `i64`, `i32`, `i8`, `u8`, `f64`, `f32`, `f16`, `bool`, `None`
 - **Buffers & Collections:** `Slice[T]`, `MutSlice[T]`, `Slice2D[T]`, `MutSlice2D[T]`, `Slice3D[T]`, `MutSlice3D[T]`, `Slice[Struct]`, `MutSlice[Struct]`, `LocalArray[T, N]` (`local_array(T, N)`, `1 <= N <= 65536`), `Tuple[T0, T1, ...]`
-- **Contracts:** `requires(...)`, `ensures(...)` (supports `ensures(result.<field> >= 0)` & `ensures(finite(result.<field>))`), `all_in(buf, lo, hi)`, `finite(x)`, `invariant(...)`, `decreases(...)`, `secret(...)` (`RULE CONSTANT_TIME`)
+- **Contracts:** `requires(...)`, `ensures(...)` (supports `ensures(result.<field> >= 0)` & `ensures(finite(result.<field>))`), `all_in(buf, lo, hi)` (integer, `f32` and `f64` buffers), `finite(x)`, `invariant(...)`, `decreases(...)`, `secret(...)` (`RULE CONSTANT_TIME`)
 - **Builtins:** `sqrt`, `exp`, `log`, `tanh`, `sin`, `cos`, `abs`, `min`, `max`, `u32`, `ushr`, `popcount`, `ctz`, `bitrev`, `prange`, `gpu_grid`, `len`, `rows`, `cols`, `dim0`, `dim1`, `dim2`
 - **Runtime Acceleration Helpers:**
   - `nytro.attest_bounds(target, arr, lo, hi, make_readonly=True)` / `nytro.attest_finite(target, arr, make_readonly=True)` / `nytro.attest_clear(target)` — $O(1)$ read-only buffer guard attestation.

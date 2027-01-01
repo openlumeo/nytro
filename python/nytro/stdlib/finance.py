@@ -122,8 +122,10 @@ def get_sharpe_ratio() -> Any:
     def stdlib_sharpe_ratio(returns: Slice[f64], rf: f64, eps: f64) -> f64:
         requires(len(returns) >= 1)
         requires(len(returns) <= 10000000)
-        requires(finite(returns))
+        requires(all_in(returns, -1e100, 1e100))
         requires(finite(rf))
+        requires(rf >= -1e100)
+        requires(rf <= 1e100)
         requires(finite(eps))
         requires(eps > 0.0)
         ensures(finite(result))
@@ -145,11 +147,17 @@ def get_weighted_mid_price() -> Any:
     @verified
     def stdlib_weighted_mid(bid: f64, ask: f64, bid_sz: f64, ask_sz: f64) -> f64:
         requires(finite(bid))
+        requires(bid >= -1e100)
+        requires(bid <= 1e100)
         requires(finite(ask))
+        requires(ask >= -1e100)
+        requires(ask <= 1e100)
         requires(finite(bid_sz))
+        requires(bid_sz <= 1e100)
         requires(finite(ask_sz))
-        requires(bid_sz > 0.0)
-        requires(ask_sz > 0.0)
+        requires(ask_sz <= 1e100)
+        requires(bid_sz >= 1e-100)
+        requires(ask_sz >= 1e-100)
         ensures(finite(result))
         return (bid * ask_sz + ask * bid_sz) / (bid_sz + ask_sz)
 

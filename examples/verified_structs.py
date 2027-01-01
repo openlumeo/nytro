@@ -80,11 +80,17 @@ class AggStats:
 def quote_micro_price(q: Quote) -> f64:
     """NaN/Inf-free order-book micro-price accepting a `@verified_struct Quote`."""
     requires(finite(q.bid))
+    requires(q.bid >= -1e100)
+    requires(q.bid <= 1e100)
     requires(finite(q.ask))
+    requires(q.ask >= -1e100)
+    requires(q.ask <= 1e100)
     requires(finite(q.bid_sz))
+    requires(q.bid_sz <= 1e100)
     requires(finite(q.ask_sz))
-    requires(q.bid_sz > 0.0)
-    requires(q.ask_sz > 0.0)
+    requires(q.ask_sz <= 1e100)
+    requires(q.bid_sz >= 1e-100)
+    requires(q.ask_sz >= 1e-100)
     ensures(finite(result))
 
     return (q.bid * q.ask_sz + q.ask * q.bid_sz) / (q.bid_sz + q.ask_sz)

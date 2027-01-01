@@ -102,12 +102,12 @@ Use `@verified_struct` + `Slice[Order]` / `MutSlice[Order]` to map NumPy structu
 For custom deterministic `f64` pricing kernels that must replay bit-for-bit identically between macOS ARM64 research and Linux `x86_64` production, decorate with `@verified(strict_fp=True)`:
 
 ```python
-from nytro import Slice, ensures, f64, finite, requires, verified
+from nytro import Slice, all_in, ensures, f64, finite, requires, verified
 
 @verified(strict_fp=True)
 def strict_dot_f64(a: Slice[f64], b: Slice[f64]) -> f64:
     requires(len(a) >= 1 and len(a) <= 1000000 and len(b) == len(a))
-    requires(finite(a) and finite(b))
+    requires(all_in(a, -1e150, 1e150) and all_in(b, -1e150, 1e150))  # the sum cannot overflow
     ensures(finite(result))
     acc: f64 = 0.0
     for i in range(0, len(a)):
