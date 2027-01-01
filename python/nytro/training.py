@@ -35,7 +35,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import nytro
-from nytro.torch_bridge import RegisteredOpSpec, register_custom_op, verify_module_manifest
+from nytro.torch_bridge import (
+    RegisteredOpSpec,
+    fake_contiguous_like,
+    register_custom_op,
+    verify_module_manifest,
+)
 
 _VERIFIED_TRAINING_SRC = '''"""Self-contained Nytro formally verified LLM training & RLVR/GRPO/DPO kernels."""
 from nytro import (
@@ -44,6 +49,7 @@ from nytro import (
     Slice,
     Slice2D,
     Slice3D,
+    all_in,
     cols,
     dim0,
     dim1,
@@ -66,8 +72,8 @@ def swiglu_fwd_f32(gate: Slice[f32], up: Slice[f32], out: MutSlice[f32]) -> i64:
     requires(len(gate) >= 1)
     requires(len(up) == len(gate))
     requires(len(out) == len(gate))
-    requires(finite(gate))
-    requires(finite(up))
+    requires(all_in(gate, -1e12, 1e12))
+    requires(all_in(up, -1e12, 1e12))
     ensures(result >= 1)
     ensures(finite(out))
 
@@ -94,9 +100,9 @@ def swiglu_bwd_f32(
     requires(len(dout) == len(gate))
     requires(len(dgate) == len(gate))
     requires(len(dup) == len(gate))
-    requires(finite(gate))
-    requires(finite(up))
-    requires(finite(dout))
+    requires(all_in(gate, -1e12, 1e12))
+    requires(all_in(up, -1e12, 1e12))
+    requires(all_in(dout, -1e12, 1e12))
     ensures(result >= 1)
     ensures(finite(dgate))
     ensures(finite(dup))
@@ -134,9 +140,9 @@ def rope_3d_fwd_f32(
     requires(dim0(out) == dim0(x))
     requires(dim1(out) == dim1(x))
     requires(dim2(out) == dim2(x))
-    requires(finite(x))
-    requires(finite(cos_tab))
-    requires(finite(sin_tab))
+    requires(all_in(x, -1e12, 1e12))
+    requires(all_in(cos_tab, -1e12, 1e12))
+    requires(all_in(sin_tab, -1e12, 1e12))
     ensures(result >= 1)
     ensures(finite(out))
 
@@ -173,9 +179,9 @@ def rope_3d_bwd_f32(
     requires(dim0(dx) == dim0(dout))
     requires(dim1(dx) == dim1(dout))
     requires(dim2(dx) == dim2(dout))
-    requires(finite(dout))
-    requires(finite(cos_tab))
-    requires(finite(sin_tab))
+    requires(all_in(dout, -1e12, 1e12))
+    requires(all_in(cos_tab, -1e12, 1e12))
+    requires(all_in(sin_tab, -1e12, 1e12))
     ensures(result >= 1)
     ensures(finite(dx))
 
@@ -213,15 +219,17 @@ def grpo_loss_fwd_f32(
     requires(len(mask) == len(policy_logp))
     requires(len(out_loss) == len(policy_logp))
     requires(len(out_kl) == len(policy_logp))
-    requires(finite(policy_logp))
-    requires(finite(old_logp))
-    requires(finite(ref_logp))
-    requires(finite(advantages))
-    requires(finite(mask))
+    requires(all_in(policy_logp, -1e12, 1e12))
+    requires(all_in(old_logp, -1e12, 1e12))
+    requires(all_in(ref_logp, -1e12, 1e12))
+    requires(all_in(advantages, -1e12, 1e12))
+    requires(all_in(mask, -1e4, 1e4))
     requires(finite(eps_clip))
     requires(finite(beta_kl))
     requires(eps_clip >= 0.0)
+    requires(eps_clip <= 1e12)
     requires(beta_kl >= 0.0)
+    requires(beta_kl <= 1e12)
     ensures(result >= 1)
     ensures(finite(out_loss))
     ensures(finite(out_kl))
@@ -264,16 +272,18 @@ def grpo_loss_bwd_f32(
     requires(len(mask) == len(policy_logp))
     requires(len(dloss) == len(policy_logp))
     requires(len(d_policy_logp) == len(policy_logp))
-    requires(finite(policy_logp))
-    requires(finite(old_logp))
-    requires(finite(ref_logp))
-    requires(finite(advantages))
-    requires(finite(mask))
-    requires(finite(dloss))
+    requires(all_in(policy_logp, -1e12, 1e12))
+    requires(all_in(old_logp, -1e12, 1e12))
+    requires(all_in(ref_logp, -1e12, 1e12))
+    requires(all_in(advantages, -1e12, 1e12))
+    requires(all_in(mask, -1e4, 1e4))
+    requires(all_in(dloss, -1e12, 1e12))
     requires(finite(eps_clip))
     requires(finite(beta_kl))
     requires(eps_clip >= 0.0)
+    requires(eps_clip <= 1e12)
     requires(beta_kl >= 0.0)
+    requires(beta_kl <= 1e12)
     ensures(result >= 1)
     ensures(finite(d_policy_logp))
 
@@ -319,12 +329,13 @@ def dpo_loss_fwd_f32(
     requires(len(out_loss) == len(pol_chosen))
     requires(len(out_chosen_rew) == len(pol_chosen))
     requires(len(out_rejected_rew) == len(pol_chosen))
-    requires(finite(pol_chosen))
-    requires(finite(pol_rejected))
-    requires(finite(ref_chosen))
-    requires(finite(ref_rejected))
+    requires(all_in(pol_chosen, -1e12, 1e12))
+    requires(all_in(pol_rejected, -1e12, 1e12))
+    requires(all_in(ref_chosen, -1e12, 1e12))
+    requires(all_in(ref_rejected, -1e12, 1e12))
     requires(finite(beta))
     requires(beta > 0.0)
+    requires(beta <= 1e12)
     ensures(result >= 1)
     ensures(finite(out_loss))
     ensures(finite(out_chosen_rew))
@@ -363,13 +374,14 @@ def dpo_loss_bwd_f32(
     requires(len(dloss) == len(pol_chosen))
     requires(len(d_pol_chosen) == len(pol_chosen))
     requires(len(d_pol_rejected) == len(pol_chosen))
-    requires(finite(pol_chosen))
-    requires(finite(pol_rejected))
-    requires(finite(ref_chosen))
-    requires(finite(ref_rejected))
-    requires(finite(dloss))
+    requires(all_in(pol_chosen, -1e12, 1e12))
+    requires(all_in(pol_rejected, -1e12, 1e12))
+    requires(all_in(ref_chosen, -1e12, 1e12))
+    requires(all_in(ref_rejected, -1e12, 1e12))
+    requires(all_in(dloss, -1e12, 1e12))
     requires(finite(beta))
     requires(beta > 0.0)
+    requires(beta <= 1e12)
     ensures(result >= 1)
     ensures(finite(d_pol_chosen))
     ensures(finite(d_pol_rejected))
@@ -649,7 +661,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
 
     def swiglu_bwd_fake(grad_out: Any, gate: Any, up: Any) -> Tuple[Any, Any]:
         del grad_out
-        return torch.empty_like(gate), torch.empty_like(up)
+        return fake_contiguous_like(torch, gate), fake_contiguous_like(torch, up)
 
     swiglu_bwd_spec = register_custom_op(
         f"{ns}::swiglu_bwd",
@@ -671,7 +683,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
 
     def swiglu_fwd_fake(gate: Any, up: Any) -> Any:
         del up
-        return torch.empty_like(gate)
+        return fake_contiguous_like(torch, gate)
 
     def swiglu_setup(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
         del output
@@ -707,7 +719,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
 
     def rope_bwd_fake(grad_out: Any, cos_tab: Any, sin_tab: Any) -> Any:
         del cos_tab, sin_tab
-        return torch.empty_like(grad_out)
+        return fake_contiguous_like(torch, grad_out)
 
     rope_bwd_spec = register_custom_op(
         f"{ns}::rope_3d_bwd",
@@ -730,7 +742,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
 
     def rope_fwd_fake(x: Any, cos_tab: Any, sin_tab: Any) -> Any:
         del cos_tab, sin_tab
-        return torch.empty_like(x)
+        return fake_contiguous_like(torch, x)
 
     def rope_setup(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
         del output
@@ -787,7 +799,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
         beta_kl: float,
     ) -> Any:
         del grad_loss, old_logp, ref_logp, advantages, mask, eps_clip, beta_kl
-        return torch.empty_like(policy_logp)
+        return fake_contiguous_like(torch, policy_logp)
 
     grpo_bwd_spec = register_custom_op(
         f"{ns}::grpo_loss_bwd",
@@ -835,7 +847,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
         beta_kl: float,
     ) -> Tuple[Any, Any]:
         del old_logp, ref_logp, advantages, mask, eps_clip, beta_kl
-        return torch.empty_like(policy_logp), torch.empty_like(policy_logp)
+        return fake_contiguous_like(torch, policy_logp), fake_contiguous_like(torch, policy_logp)
 
     def grpo_setup(ctx: Any, inputs: Tuple[Any, ...], output: Tuple[Any, Any]) -> None:
         del output
@@ -899,7 +911,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
         beta: float,
     ) -> Tuple[Any, Any]:
         del grad_loss, ref_chosen, ref_rejected, beta
-        return torch.empty_like(pol_chosen), torch.empty_like(pol_rejected)
+        return fake_contiguous_like(torch, pol_chosen), fake_contiguous_like(torch, pol_rejected)
 
     dpo_bwd_spec = register_custom_op(
         f"{ns}::dpo_loss_bwd",
@@ -945,9 +957,9 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
     ) -> Tuple[Any, Any, Any]:
         del pol_rejected, ref_chosen, ref_rejected, beta
         return (
-            torch.empty_like(pol_chosen),
-            torch.empty_like(pol_chosen),
-            torch.empty_like(pol_chosen),
+            fake_contiguous_like(torch, pol_chosen),
+            fake_contiguous_like(torch, pol_chosen),
+            fake_contiguous_like(torch, pol_chosen),
         )
 
     def dpo_setup(ctx: Any, inputs: Tuple[Any, ...], output: Tuple[Any, Any, Any]) -> None:

@@ -18,6 +18,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
+use nytro_checker::fp_range::StmtReport;
 use nytro_checker::sha256::sha256_hex;
 
 use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Span, Stmt, Ty, UnaryOp};
@@ -467,12 +468,6 @@ struct FluxEnv {
     gpu_grid_var: Option<String>,
     /// Active pure integer `let` expression bindings for Tier-1 SMT VC reconstruction.
     expr_defs: HashMap<String, Expr>,
-    /// Variables and float buffers proved finite (not NaN/Inf) via `requires(finite(...))` or derivation.
-    finite_vars: HashSet<String>,
-    /// Sound upper bounds `v <= u` for float variables (used by bounded `exp(x)` `FP_FINITE` lemma).
-    float_upper: HashMap<String, f64>,
-    /// Sound pairwise float dominance `a <= b` (e.g., from `b = max(a, c)` -> `a - b <= 0.0`).
-    float_le_pairs: HashSet<(String, String)>,
 }
 
 impl FluxEnv {
@@ -486,14 +481,7 @@ impl FluxEnv {
             shapes_2d: HashMap::new(),
             gpu_grid_var: None,
             expr_defs: HashMap::new(),
-            finite_vars: HashSet::new(),
-            float_upper: HashMap::new(),
-            float_le_pairs: HashSet::new(),
         }
-    }
-
-    fn invalidate_float_rel(&mut self, var: &str) {
-        self.float_le_pairs.retain(|(a, b)| a != var && b != var);
     }
 
     fn invalidate_expr_def(&mut self, var: &str) {
@@ -508,9 +496,6 @@ impl FluxEnv {
         let existing_nodes = self.graph.nodes.clone();
         for name in mutated {
             self.invalidate_expr_def(name);
-            if !(a.finite_vars.contains(name) && b.finite_vars.contains(name)) {
-                self.finite_vars.remove(name);
-            }
             let Some(ty) = self.types.get(name).copied() else {
                 continue;
             };
@@ -543,21 +528,11 @@ impl FluxEnv {
                     self.graph.add_diff(&other, name, d);
                 }
             } else if ty.is_float() {
-                self.invalidate_float_rel(name);
                 let sa = a.f64_signs.get(name).copied().unwrap_or(F64Sign::Any);
                 let sb = b.f64_signs.get(name).copied().unwrap_or(F64Sign::Any);
                 self.f64_signs.insert(name.clone(), sa.join(sb));
-                match (a.float_upper.get(name).copied(), b.float_upper.get(name).copied()) {
-                    (Some(ua), Some(ub)) => {
-                        self.float_upper.insert(name.clone(), ua.max(ub));
-                    }
-                    _ => {
-                        self.float_upper.remove(name);
-                    }
-                }
             }
         }
-        self.float_le_pairs.retain(|p| a.float_le_pairs.contains(p) && b.float_le_pairs.contains(p));
         self.graph.close();
     }
 }
@@ -598,8 +573,10 @@ pub fn verify_module_with_aegraph(
     let mut fn_var_types = HashMap::new();
     let mut simd_reducible_loops = HashSet::new();
 
+    // PyVIR that does not parse is rejected by the self-audit below.
+    let mut fp_ranges = nytro_checker::fp_range::analyze_pyvir(&pyvir_text).unwrap_or_default();
     for func in &module.functions {
-        let mut verifier = FnVerifier::new(func);
+        let mut verifier = FnVerifier::new(func, fp_ranges.remove(&func.name).unwrap_or_default());
         let mut rules = verifier.verify_function()?;
         if let Some(ae_map) = aegraph_stats {
             if let Some(st) = ae_map.get(&func.name) {
@@ -652,11 +629,40 @@ struct FnVerifier<'a> {
     all_var_types: HashMap<String, Ty>,
     req_checks_for_cert: Vec<String>,
     simd_reducible_lines: Vec<usize>,
+    /// Float range results, computed by the checker's own analysis.
+    fp_ranges: HashMap<*const Stmt, StmtReport>,
+    /// The statement being verified, for lookups in `fp_ranges`.
+    current: *const Stmt,
+}
+
+const FP_FINITE_HINT: &str = "bound the inputs (`requires(all_in(buf, lo, hi))`, `requires(x <= c)`, a length limit), widen to f64, clamp the result, or guard it with `isfinite(...)`; `exp(x)` needs `x <= 80.0`";
+
+/// Statements in the pre-order used by `nytro_checker::fp_range`.
+fn collect_stmts<'s>(stmts: &'s [Stmt], out: &mut Vec<&'s Stmt>) {
+    for s in stmts {
+        match s {
+            Stmt::Requires(_, _) | Stmt::Ensures(_, _) => continue,
+            _ => out.push(s),
+        }
+        match s {
+            Stmt::ForRange { body, .. } | Stmt::While { body, .. } => collect_stmts(body, out),
+            Stmt::If { then_body, else_body, .. } => {
+                collect_stmts(then_body, out);
+                collect_stmts(else_body, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 impl<'a> FnVerifier<'a> {
-    fn new(func: &'a Function) -> Self {
+    fn new(func: &'a Function, reports: Vec<StmtReport>) -> Self {
+        let mut stmts = Vec::new();
+        collect_stmts(&func.body, &mut stmts);
+        debug_assert!(reports.is_empty() || stmts.len() == reports.len());
         Self {
+            fp_ranges: stmts.into_iter().map(|s| s as *const Stmt).zip(reports).collect(),
+            current: std::ptr::null(),
             func,
             rules: Vec::new(),
             smt2_buf: String::new(),
@@ -1237,17 +1243,28 @@ impl<'a> FnVerifier<'a> {
             }
             // Floating-point finiteness contract or runtime branch guard: `finite(x)` / `isfinite(x)`
             Expr::Call { name, args, .. } if matches!(name.as_str(), "finite" | "isfinite") && args.len() == 1 => {
-                if let Expr::Var(v, _) = &args[0] {
-                    env.finite_vars.insert(v.clone());
-                    return Ok(());
-                }
-                if name == "isfinite" {
+                if name == "isfinite" || matches!(&args[0], Expr::Var(_, _)) {
                     return Ok(());
                 }
                 Err(self.fail("BAD_SPEC", span, "invalid `finite(var)` syntax", None))
             }
             // Liquid element-bound refinement: `all_in(buf, lo, hi)`
             Expr::Call { name, args, .. } if name == "all_in" && args.len() == 3 => {
+                // `f32`/`f64` buffers take float bounds; only the float range analysis uses them.
+                if let (Expr::Var(buf, _), Some(lo), Some(hi)) =
+                    (&args[0], const_float_expr(&args[1]), const_float_expr(&args[2]))
+                {
+                    let elem = env.types.get(buf).and_then(|t| t.elem_ty());
+                    if matches!(elem, Some(ElemTy::F32 | ElemTy::F64)) {
+                        if !(lo <= hi && lo.is_finite() && hi.is_finite()) {
+                            return Err(self.fail("SPEC_VACUOUS", span, format!("all_in({buf}, {lo}, {hi}) needs finite bounds with lo <= hi"), None));
+                        }
+                        return Ok(());
+                    }
+                    if matches!(elem, Some(ElemTy::F16 | ElemTy::BF16)) {
+                        return Err(self.fail("BAD_SPEC", span, format!("`all_in` is not supported on f16/bf16 buffer `{buf}`; use `finite({buf})`"), None));
+                    }
+                }
                 if let (Expr::Var(buf, _), Some(lo), Some(hi)) = (
                     &args[0],
                     const_int_expr(&args[1]),
@@ -1280,15 +1297,6 @@ impl<'a> FnVerifier<'a> {
                     _ => None,
                 };
                 if let Some((v, fop, fval)) = float_cmp {
-                    if fval.is_finite() && matches!(fop, BinOp::Le | BinOp::Lt | BinOp::Eq) {
-                        let next_u = env
-                            .float_upper
-                            .get(&v)
-                            .copied()
-                            .map(|prev| prev.min(fval))
-                            .unwrap_or(fval);
-                        env.float_upper.insert(v.clone(), next_u);
-                    }
                     if fop == BinOp::Gt && fval >= 0.0 {
                         env.f64_signs.insert(v, F64Sign::StrictPos);
                     } else if fop == BinOp::Ge && fval > 0.0 {
@@ -1503,6 +1511,13 @@ impl<'a> FnVerifier<'a> {
         Ok(())
     }
 
+    fn verify_stmt(&mut self, env: &mut FluxEnv, stmt: &Stmt, loop_max_iters: Option<i128>) -> Result<(), VerifyError> {
+        let outer = std::mem::replace(&mut self.current, stmt);
+        let res = self.verify_stmt_inner(env, stmt, loop_max_iters);
+        self.current = outer;
+        res
+    }
+
     /// Verifies a `while` loop body while preserving distinct non-exiting leaf environments
     /// across tail `if`/`elif`/`else` branches and `continue` statements for sharp
     /// invariant-preservation & `decreases(...)` termination proofs!
@@ -1525,7 +1540,9 @@ impl<'a> FnVerifier<'a> {
                 Stmt::If { cond, then_body, else_body, span }
                     if else_body.is_empty() && then_body.iter().any(|s| matches!(s, Stmt::Continue(_))) =>
                 {
+                    let outer = std::mem::replace(&mut self.current, stmt);
                     let _ = self.verify_expr(env, cond, *span)?;
+                    self.current = outer;
                     let mut then_env = env.clone();
                     self.assume_expr(&mut then_env, cond, false, *span)?;
                     if then_env.graph.close() {
@@ -1544,7 +1561,9 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
                 Stmt::If { cond, then_body, else_body, span } if idx + 1 == stmts.len() => {
+                    let outer = std::mem::replace(&mut self.current, stmt);
                     let _ = self.verify_expr(env, cond, *span)?;
+                    self.current = outer;
                     let mut then_env = env.clone();
                     self.assume_expr(&mut then_env, cond, false, *span)?;
                     if then_env.graph.close() {
@@ -1574,7 +1593,7 @@ impl<'a> FnVerifier<'a> {
         Ok(())
     }
 
-    fn verify_stmt(
+    fn verify_stmt_inner(
         &mut self,
         env: &mut FluxEnv,
         stmt: &Stmt,
@@ -1590,22 +1609,13 @@ impl<'a> FnVerifier<'a> {
                 self.all_var_types.insert(name.clone(), Ty::MutSlice(*elem));
                 env.graph.forget_and_set_interval(&len_node, *len as i128, *len as i128);
                 env.graph.close();
-                if matches!(elem, ElemTy::F64 | ElemTy::F32 | ElemTy::F16 | ElemTy::BF16) {
-                    env.finite_vars.insert(name.clone());
-                }
                 Ok(())
             }
             Stmt::Let { name, ty, value, span } => {
                 let (val_ty, val_int, val_f64) = self.verify_expr(env, value, *span)?;
-                let rhs_finite = is_expr_finite(env, value);
                 let resolved_ty = ty.unwrap_or(val_ty);
                 env.types.insert(name.clone(), resolved_ty);
                 self.all_var_types.insert(name.clone(), resolved_ty);
-                if rhs_finite {
-                    env.finite_vars.insert(name.clone());
-                } else {
-                    env.finite_vars.remove(name);
-                }
                 if resolved_ty.is_int() {
                     let (lo, hi) = val_int.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                     let div_bound = if let Expr::BinOp { op: BinOp::FloorDiv, lhs, rhs, .. } = value {
@@ -1702,25 +1712,7 @@ impl<'a> FnVerifier<'a> {
                         env.expr_defs.insert(name.clone(), value.clone());
                     }
                 } else if resolved_ty.is_float() {
-                    env.invalidate_float_rel(name);
                     env.f64_signs.insert(name.clone(), val_f64);
-                    if let Some(u) = expr_float_upper(env, value) {
-                        env.float_upper.insert(name.clone(), u);
-                    } else {
-                        env.float_upper.remove(name);
-                    }
-                    // `m = max(a, b)` implies `a <= m` and `b <= m` (for `exp(a - m)` / `exp(b - m)` finiteness!).
-                    if let Expr::Call { name: cname, args, .. } = value {
-                        if cname == "max" && args.len() == 2 {
-                            for arg in args {
-                                if let Expr::Var(av, _) = arg {
-                                    if av != name {
-                                        env.float_le_pairs.insert((av.clone(), name.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
                 Ok(())
             }
@@ -1730,11 +1722,6 @@ impl<'a> FnVerifier<'a> {
                 })?;
                 let (_, rhs_int, rhs_f64) = self.verify_expr(env, value, *span)?;
                 if var_ty.is_float() {
-                    env.invalidate_float_rel(name);
-                    env.float_upper.remove(name);
-                    if !(env.finite_vars.contains(name) && is_expr_finite(env, value)) {
-                        env.finite_vars.remove(name);
-                    }
                     let cur = env.f64_signs.get(name).copied().unwrap_or(F64Sign::Any);
                     let next = match op {
                         BinOp::Add => match (cur, rhs_f64) {
@@ -1833,7 +1820,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 self.verify_bounds(env, buf, index, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
-                self.check_ensured_buf_finite(env, buf, value, *span)?;
+                self.check_ensured_buf_finite(stmt, buf, *span)?;
                 Ok(())
             }
             Stmt::Index2DAssign { buf, row, col, value, span } => {
@@ -1863,7 +1850,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 self.verify_bounds_2d_native(env, buf, row, col, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
-                self.check_ensured_buf_finite(env, buf, value, *span)?;
+                self.check_ensured_buf_finite(stmt, buf, *span)?;
                 Ok(())
             }
             Stmt::Index3DAssign { buf, i0, i1, i2, value, span } => {
@@ -1893,7 +1880,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 self.verify_bounds_3d_native(env, buf, i0, i1, i2, *span)?;
                 let _ = self.verify_expr(env, value, *span)?;
-                self.check_ensured_buf_finite(env, buf, value, *span)?;
+                self.check_ensured_buf_finite(stmt, buf, *span)?;
                 Ok(())
             }
             Stmt::ForRange { var, start, end, step, parallel, body, span } => {
@@ -2264,7 +2251,7 @@ impl<'a> FnVerifier<'a> {
 
                 let mut else_env = env.clone();
                 // IEEE-754 trichotomy: negating a float comparison is sound iff both operands are proved finite (no NaN)!
-                if !is_float_cmp(cond, env) || is_expr_finite(env, cond) {
+                if !is_float_cmp(cond, env) || self.fp_ranges.get(&(stmt as *const Stmt)).is_some_and(|r| !r.cond_may_be_nan) {
                     if let Some(neg) = negate_cmp(cond) {
                         self.assume_expr(&mut else_env, &neg, false, *span)?;
                     }
@@ -2308,8 +2295,7 @@ impl<'a> FnVerifier<'a> {
                 }
                 if let Some(expr) = expr_opt {
                     let (rty, rint, rf64) = self.verify_expr(env, expr, *span)?;
-                    let rfin = is_expr_finite(env, expr);
-                    self.check_ensures(None, rty, rint, rf64, rfin, env.finite_vars.len(), *span)?;
+                    self.check_ensures(None, rty, rint, rf64, self.non_finite(stmt, 0), *span)?;
                 }
                 Ok(())
             }
@@ -2329,15 +2315,13 @@ impl<'a> FnVerifier<'a> {
                 }
                 for (idx, expr) in exprs.iter().enumerate() {
                     let (rty, rint, rf64) = self.verify_expr(env, expr, *span)?;
-                    let rfin = is_expr_finite(env, expr);
                     let target = format!("__pyr_ret_{idx}");
                     self.check_ensures(
                         Some(&target),
                         rty,
                         rint,
                         rf64,
-                        rfin,
-                        env.finite_vars.len(),
+                        self.non_finite(stmt, idx),
                         *span,
                     )?;
                 }
@@ -2551,6 +2535,10 @@ impl<'a> FnVerifier<'a> {
                                 }
                                 F64Sign::StrictNeg => {
                                     self.rules.push("RULE DIV_NONZERO_F64 SIGN STRICT_NEG".into());
+                                    F64Sign::Any
+                                }
+                                _ if self.fp_ranges.get(&self.current).is_some_and(|r| r.divisors_nonzero) => {
+                                    self.rules.push("RULE DIV_NONZERO_F64 SIGN NONZERO".into());
                                     F64Sign::Any
                                 }
                                 _ => {
@@ -3608,9 +3596,8 @@ impl<'a> FnVerifier<'a> {
 
     fn check_ensured_buf_finite(
         &mut self,
-        env: &FluxEnv,
+        stmt: &Stmt,
         buf: &str,
-        value: &Expr,
         span: Span,
     ) -> Result<(), VerifyError> {
         let needs_finite = self.func.ensures.iter().any(|(ens, _)| {
@@ -3625,23 +3612,30 @@ impl<'a> FnVerifier<'a> {
         if !needs_finite {
             return Ok(());
         }
-        if !is_expr_finite(env, value) {
+        if let Some(why) = self.non_finite(stmt, 0) {
             return Err(self
                 .fail(
                     "FP_NON_FINITE",
                     span,
-                    format!(
-                        "write to `{buf}` not proved finite for `ensures(finite({buf}))` (unconstrained float input or unbounded exp)"
-                    ),
+                    format!("write to `{buf}` not proved finite for `ensures(finite({buf}))`: {why}"),
                     Some(format!("{buf}[...] = NaN or Inf")),
                 )
-                .with_details(
-                    Some(vec![(buf.to_string(), "NaN/Inf".into())]),
-                    Some("ensure every input is `finite(...)` and every `exp(x)` has a proved upper bound `x <= 80.0`".into()),
-                ));
+                .with_details(Some(vec![(buf.to_string(), "NaN/Inf".into())]), Some(FP_FINITE_HINT.into())));
         }
-        self.rules.push(format!("RULE FP_FINITE SOURCES {}", env.finite_vars.len()));
+        self.push_fp_finite_rule();
         Ok(())
+    }
+
+    /// Why value `idx` written or returned by `stmt` is not proved finite (`None` if it is).
+    fn non_finite(&self, stmt: &Stmt, idx: usize) -> Option<String> {
+        let report = self.fp_ranges.get(&(stmt as *const Stmt))?;
+        report.non_finite.iter().find(|(i, _)| *i == idx).map(|(_, why)| why.clone())
+    }
+
+    fn push_fp_finite_rule(&mut self) {
+        let is_source = |e: &Expr| matches!(e, Expr::Call { name, .. } if name == "finite" || name == "all_in");
+        let n = self.func.requires.iter().filter(|(e, _)| is_source(e)).count();
+        self.rules.push(format!("RULE FP_FINITE SOURCES {n}"));
     }
 
     fn check_ensures(
@@ -3650,8 +3644,7 @@ impl<'a> FnVerifier<'a> {
         rty: Ty,
         rint: Option<(i128, i128)>,
         rf64: F64Sign,
-        rfin: bool,
-        n_finite_sources: usize,
+        non_finite: Option<String>,
         span: Span,
     ) -> Result<(), VerifyError> {
         let matches_target = |v: &str| match target_var {
@@ -3664,20 +3657,20 @@ impl<'a> FnVerifier<'a> {
                     && args.len() == 1
                     && matches!(&args[0], Expr::Var(v, _) if matches_target(v))
                 {
-                    if !rfin {
+                    if let Some(why) = &non_finite {
                         return Err(self
                             .fail(
                                 "FP_NON_FINITE",
                                 *esp,
-                                format!("return expression not proved finite for `ensures({})`", ens.format_canonical()),
-                                Some("return = NaN or Inf (unconstrained float input or unbounded exp)".into()),
+                                format!("return expression not proved finite for `ensures({})`: {why}", ens.format_canonical()),
+                                Some("return = NaN or Inf".into()),
                             )
                             .with_details(
                                 Some(vec![("result".into(), "NaN/Inf".into())]),
-                                Some("add `requires(finite(...))` for float parameters/buffers used in the return value".into()),
+                                Some(FP_FINITE_HINT.into()),
                             ));
                     }
-                    self.rules.push(format!("RULE FP_FINITE SOURCES {n_finite_sources}"));
+                    self.push_fp_finite_rule();
                     continue;
                 }
             }
@@ -3810,132 +3803,6 @@ fn elem_read_result(env: &FluxEnv, buf: &str, ety: ElemTy) -> (Ty, Option<(i128,
             let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u64::MAX as i128));
             (Ty::U64, Some((b.0.max(0), b.1.min(u64::MAX as i128))), F64Sign::Any)
         }
-    }
-}
-
-fn is_expr_finite(env: &FluxEnv, expr: &Expr) -> bool {
-    match expr {
-        Expr::Int(_, _) | Expr::Bool(_, _) => true,
-        Expr::Float(v, _) => v.is_finite(),
-        Expr::Len(_, _)
-        | Expr::Rows(_, _)
-        | Expr::Cols(_, _)
-        | Expr::Dim0(_, _)
-        | Expr::Dim1(_, _)
-        | Expr::Dim2(_, _) => true,
-        Expr::Var(v, _) => {
-            env.types.get(v).map(|t| t.is_int() || *t == Ty::Bool).unwrap_or(false)
-                || env.finite_vars.contains(v)
-        }
-        Expr::Index { buf, .. } | Expr::Index2D { buf, .. } | Expr::Index3D { buf, .. } => {
-            env.types
-                .get(buf)
-                .and_then(|t| t.elem_ty())
-                .map(|e| {
-                    matches!(
-                        e,
-                        ElemTy::I64
-                            | ElemTy::I32
-                            | ElemTy::I16
-                            | ElemTy::I8
-                            | ElemTy::U64
-                            | ElemTy::U32
-                            | ElemTy::U16
-                            | ElemTy::U8
-                            | ElemTy::Bool
-                    )
-                })
-                .unwrap_or(false)
-                || env.finite_vars.contains(buf)
-        }
-        Expr::UnaryOp { expr: inner, .. } => is_expr_finite(env, inner),
-        Expr::BinOp { lhs, rhs, .. } => is_expr_finite(env, lhs) && is_expr_finite(env, rhs),
-        Expr::Call { name, args, .. } => match name.as_str() {
-            "exp" => {
-                // Bounded exp(x) FP_FINITE lemma: finite(x) AND x <= 80.0 => exp(x) finite in both f32 and f64!
-                args.len() == 1
-                    && is_expr_finite(env, &args[0])
-                    && expr_float_upper(env, &args[0]).map(|u| u <= 80.0).unwrap_or(false)
-            }
-            "u32_to_f32" => false,
-            "isfinite" | "isnan" | "isinf" => true,
-            _ => args.iter().all(|a| is_expr_finite(env, a)),
-        },
-    }
-}
-
-fn expr_float_sign_quick(env: &FluxEnv, expr: &Expr) -> F64Sign {
-    match expr {
-        Expr::Float(v, _) => {
-            if *v > 0.0 { F64Sign::StrictPos } else if *v == 0.0 { F64Sign::NonNeg } else if *v < 0.0 { F64Sign::StrictNeg } else { F64Sign::Any }
-        }
-        Expr::Var(v, _) => env.f64_signs.get(v).copied().unwrap_or(F64Sign::Any),
-        Expr::BinOp { op: BinOp::Mul, lhs, rhs, .. } => {
-            match (expr_float_sign_quick(env, lhs), expr_float_sign_quick(env, rhs)) {
-                (F64Sign::StrictPos, F64Sign::StrictPos) => F64Sign::StrictPos,
-                (F64Sign::NonNeg | F64Sign::StrictPos, F64Sign::NonNeg | F64Sign::StrictPos) => F64Sign::NonNeg,
-                _ => F64Sign::Any,
-            }
-        }
-        Expr::BinOp { op: BinOp::Add, lhs, rhs, .. } => {
-            match (expr_float_sign_quick(env, lhs), expr_float_sign_quick(env, rhs)) {
-                (F64Sign::StrictPos, F64Sign::NonNeg | F64Sign::StrictPos)
-                | (F64Sign::NonNeg, F64Sign::StrictPos) => F64Sign::StrictPos,
-                (F64Sign::NonNeg, F64Sign::NonNeg) => F64Sign::NonNeg,
-                _ => F64Sign::Any,
-            }
-        }
-        Expr::Call { name, args, .. } if matches!(name.as_str(), "abs" | "sqrt") && args.len() == 1 => F64Sign::NonNeg,
-        Expr::Call { name, args, .. } if matches!(name.as_str(), "f32" | "f64") && args.len() == 1 => {
-            expr_float_sign_quick(env, &args[0])
-        }
-        _ => F64Sign::Any,
-    }
-}
-
-fn expr_float_upper(env: &FluxEnv, expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Float(v, _) if v.is_finite() => Some(*v),
-        Expr::Int(v, _) => Some(*v as f64),
-        Expr::Var(v, _) => {
-            if let Some(&u) = env.float_upper.get(v) {
-                Some(u)
-            } else if matches!(env.f64_signs.get(v), Some(F64Sign::StrictNeg)) {
-                Some(0.0)
-            } else {
-                None
-            }
-        }
-        Expr::UnaryOp { op: UnaryOp::Neg, expr: inner, .. } => {
-            if let Some(c) = const_float_expr(inner) {
-                if c.is_finite() { return Some(-c); }
-            }
-            if matches!(expr_float_sign_quick(env, inner), F64Sign::NonNeg | F64Sign::StrictPos) {
-                Some(0.0)
-            } else {
-                None
-            }
-        }
-        Expr::BinOp { op: BinOp::Sub, lhs, rhs, .. } => {
-            if let (Expr::Var(a, _), Expr::Var(b, _)) = (lhs.as_ref(), rhs.as_ref()) {
-                if a == b || env.float_le_pairs.contains(&(a.clone(), b.clone())) {
-                    return Some(0.0);
-                }
-            }
-            None
-        }
-        Expr::Call { name, args, .. } if name == "min" && args.len() == 2 => {
-            match (expr_float_upper(env, &args[0]), expr_float_upper(env, &args[1])) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }
-        }
-        Expr::Call { name, args, .. } if matches!(name.as_str(), "f32" | "f64") && args.len() == 1 => {
-            expr_float_upper(env, &args[0])
-        }
-        _ => None,
     }
 }
 

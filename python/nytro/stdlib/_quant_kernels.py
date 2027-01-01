@@ -53,12 +53,13 @@ def ewma_volatility_f64(
     requires(len(returns) >= 1)
     requires(len(returns) <= 10000000)
     requires(len(out_vol) == len(returns))
-    requires(finite(returns))
+    requires(all_in(returns, -1e100, 1e100))
     requires(finite(lam))
     requires(finite(init_var))
     requires(lam >= 0.0)
     requires(lam < 1.0)
     requires(init_var > 0.0)
+    requires(init_var <= 1e200)
     ensures(finite(result))
     ensures(result >= 0.0)
 
@@ -68,12 +69,12 @@ def ewma_volatility_f64(
     last_vol: f64 = sqrt(init_var)
     for i in range(0, n):
         r: f64 = returns[i]
-        cand: f64 = lam * var + one_m_lam * (r * r)
-        if cand >= 0.0:
-            var = cand
+        var = lam * var + one_m_lam * (r * r)
+        if var >= 0.0:
+            last_vol = sqrt(var)
         else:
             var = 0.0
-        last_vol = sqrt(var)
+            last_vol = 0.0
         out_vol[i] = last_vol
     return last_vol
 
@@ -83,7 +84,7 @@ def max_drawdown_f64(equity: Slice[f64]) -> f64:
     """Single-pass peak-to-trough max drawdown on a positive equity curve (`0.0 <= dd <= 1.0`)."""
     requires(len(equity) >= 1)
     requires(len(equity) <= 10000000)
-    requires(finite(equity))
+    requires(all_in(equity, -1e100, 1e100))
     ensures(finite(result))
     ensures(result >= 0.0)
 
@@ -96,7 +97,7 @@ def max_drawdown_f64(equity: Slice[f64]) -> f64:
         eq: f64 = equity[i]
         if eq > peak:
             peak = eq
-        if peak > 0.0:
+        if peak > 1e-100:
             dd: f64 = (peak - eq) / peak
             if dd > max_dd:
                 max_dd = dd
@@ -110,8 +111,10 @@ def sortino_ratio_f64(returns: Slice[f64], mar: f64, eps: f64) -> f64:
     """Downside-deviation Sortino ratio proved `NaN`/`Inf`-free via `RULE FP_FINITE`."""
     requires(len(returns) >= 1)
     requires(len(returns) <= 10000000)
-    requires(finite(returns))
+    requires(all_in(returns, -1e100, 1e100))
     requires(finite(mar))
+    requires(mar >= -1e100)
+    requires(mar <= 1e100)
     requires(finite(eps))
     requires(eps > 0.0)
     ensures(finite(result))
@@ -299,12 +302,16 @@ def implied_vol_bisect_f64(
     """Bounded 60-iteration bisection Implied Volatility solver (`WHILE_TERM` + `FP_FINITE`)."""
     requires(finite(target_px))
     requires(finite(s))
+    requires(s <= 1e100)
     requires(finite(k))
+    requires(k <= 1e100)
     requires(finite(r))
+    requires(r <= 1e100)
     requires(finite(t))
+    requires(t <= 1e100)
     requires(target_px >= 0.0)
-    requires(s > 0.0)
-    requires(k > 0.0)
+    requires(s >= 1e-100)
+    requires(k >= 1e-100)
     requires(r >= 0.0)
     requires(t > 0.0)
     ensures(finite(result))
@@ -320,7 +327,7 @@ def implied_vol_bisect_f64(
         invariant(it <= 60)
         decreases(60 - it)
 
-        mid: f64 = 0.5 * (lo + hi)
+        mid: f64 = min(max(0.5 * (lo + hi), 1e-4), 5.0)
         vol_sqrt_t: f64 = mid * sqrt_t
         if vol_sqrt_t > 0.0:
             d1: f64 = (log(s / k) + (r + 0.5 * mid * mid) * t) / vol_sqrt_t
@@ -471,10 +478,10 @@ def order_book_imbalance_f64(
     requires(len(bid_sz) >= 1)
     requires(len(bid_sz) <= 100000)
     requires(len(ask_sz) == len(bid_sz))
-    requires(finite(bid_sz))
-    requires(finite(ask_sz))
+    requires(all_in(bid_sz, -1e100, 1e100))
+    requires(all_in(ask_sz, -1e100, 1e100))
     requires(finite(eps))
-    requires(eps > 0.0)
+    requires(eps >= 1e-150)
     ensures(finite(result))
 
     n: i64 = len(bid_sz)

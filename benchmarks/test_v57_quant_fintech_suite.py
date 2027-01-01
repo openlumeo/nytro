@@ -32,7 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import nytro  # noqa: E402
-from nytro import Slice, ensures, f64, finite, requires  # noqa: E402
+from nytro import Slice, all_in, ensures, f64, finite, requires  # noqa: E402
 from nytro.audit_report import generate_audit_report, render_markdown  # noqa: E402
 from nytro.stdlib import finance as fin  # noqa: E402
 from nytro.stdlib import risk as risk_lib  # noqa: E402
@@ -328,8 +328,8 @@ def gate5_strict_fp_replay_gate(tmp: Path) -> None:
         requires(len(a) >= 1)
         requires(len(a) <= 10000)
         requires(len(b) == len(a))
-        requires(finite(a))
-        requires(finite(b))
+        requires(all_in(a, -1e150, 1e150))
+        requires(all_in(b, -1e150, 1e150))
         ensures(finite(result))
         acc: f64 = 0.0
         for i in range(0, len(a)):

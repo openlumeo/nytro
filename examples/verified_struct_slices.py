@@ -139,9 +139,9 @@ def avg_micro_price_quotes(quotes: Slice[QuoteRec], eps: f64) -> f64:
     """Zero-copy `Slice[QuoteRec]` average micro-price with `RULE FP_FINITE`."""
     requires(len(quotes) >= 1)
     requires(len(quotes) <= 1000000)
-    requires(finite(quotes))
+    requires(all_in(quotes, -1e50, 1e50))
     requires(finite(eps))
-    requires(eps > 0.0)
+    requires(eps >= 1e-100)
     ensures(finite(result))
 
     acc: f64 = 0.0
@@ -160,7 +160,7 @@ def summarize_ticks_soa(ticks: Slice[Tick]) -> TickSummary:
     """Mixed-field `Slice[Tick]` (SoA `i64`/`f64`/`u8`) with `ensures(result.buy_count >= 0)` & `finite`."""
     requires(len(ticks) >= 1)
     requires(len(ticks) <= 1000000)
-    requires(finite(ticks__px))
+    requires(all_in(ticks__px, -1e100, 1e100))
     ensures(result.buy_count >= 0)
     ensures(finite(result.buy_notional))
 

@@ -33,6 +33,11 @@ Verifies:
           - SwiGLU sigmoid denominator always positive (1 + exp(-g) > 1)
           - q4_0 dequant bounded to [-8*scale, 7*scale] (never NaN)
           - Quantization loop never produces ±Inf exponent regardless of block scale
+
+  Gate 7: `ensures(finite(...))` accounts for overflow (#66):
+          - unbounded `x * x`, `x + x`, `x / c` and values carried out of loops are rejected
+          - float `all_in(buf, lo, hi)` bounds are enforced at run time, also for attested buffers
+          - proofs that need f64 do not run on Metal, which has none
 """
 
 from __future__ import annotations
@@ -49,7 +54,23 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "python"))
 
 import nytro  # noqa: E402
-from nytro import VerificationError, ensures, exp, f32, f64, finite, log, requires, sqrt, verified  # noqa: E402
+from nytro import (  # noqa: E402
+    MutSlice,
+    Slice,
+    VerificationError,
+    all_in,
+    ensures,
+    exp,
+    f32,
+    f64,
+    finite,
+    i64,
+    log,
+    prange,
+    requires,
+    sqrt,
+    verified,
+)
 
 
 def _find_z3() -> str | None:
@@ -63,7 +84,7 @@ def _find_z3() -> str | None:
 
 def test_gate1_llm_kernels_emit_fp_finite(tmp: Path) -> None:
     """Gate 1: Verify all 6 LLM kernels emit FP_FINITE postconditions."""
-    print("[Gate 1/6] LLM kernels (`ml_llm_quant.py`) emit `RULE FP_FINITE` postconditions...")
+    print("[Gate 1/7] LLM kernels (`ml_llm_quant.py`) emit `RULE FP_FINITE` postconditions...")
 
     cli = nytro._bin_path("nytro")
     checker = nytro._bin_path("nytro-check")
@@ -119,7 +140,7 @@ def test_gate1_llm_kernels_emit_fp_finite(tmp: Path) -> None:
 
 def test_gate2_rmsnorm_sqrt_domain_guards(tmp: Path) -> None:
     """Gate 2: RMSNorm explicit sqrt domain guards prevent NaN."""
-    print("[Gate 2/6] RMSNorm `sqrt` domain guards & division safety...")
+    print("[Gate 2/7] RMSNorm `sqrt` domain guards & division safety...")
 
     # Test 1: Valid RMSNorm with explicit guards
     @verified(cache_dir=str(tmp / "rmsnorm_valid"))
@@ -176,7 +197,7 @@ def test_gate2_rmsnorm_sqrt_domain_guards(tmp: Path) -> None:
 
 def test_gate3_transcendental_domain_guards(tmp: Path) -> None:
     """Gate 3: Transcendental functions (sqrt, log, exp) have explicit domain guards."""
-    print("[Gate 3/6] Transcendental function domain guards (`sqrt`, `log`, `exp`)...")
+    print("[Gate 3/7] Transcendental function domain guards (`sqrt`, `log`, `exp`)...")
 
     # Test 1: sqrt domain guard (x >= 0.0)
     @verified(cache_dir=str(tmp / "sqrt_safe"))
@@ -251,7 +272,7 @@ def test_gate3_transcendental_domain_guards(tmp: Path) -> None:
 
 def test_gate4_quantization_kernels_finite(tmp: Path) -> None:
     """Gate 4: Quantization kernels (q4_0, int8) produce finite results."""
-    print("[Gate 4/6] Quantization kernels (q4_0, int8) finiteness proofs...")
+    print("[Gate 4/7] Quantization kernels (q4_0, int8) finiteness proofs...")
 
     # Simulate q4_0 dequantization safety (single signed nibble, scalar result).
     @verified(cache_dir=str(tmp / "q4_0_dequant_safe"))
@@ -299,7 +320,7 @@ def test_gate5_adversarial_float_safety_attacks(tmp: Path) -> None:
     (weaker) contract and verifies fine. The real attacks are claiming a
     finiteness/safety guarantee that cannot be proved, covered below.
     """
-    print("[Gate 5/6] Red-team adversarial float-safety attacks...")
+    print("[Gate 5/7] Red-team adversarial float-safety attacks...")
 
     # Attack 1 (was "missing ensures(finite)") removed: omitting a postcondition
     # is not a verification failure, so it was a false-premise test.
@@ -336,7 +357,7 @@ def test_gate5_adversarial_float_safety_attacks(tmp: Path) -> None:
 
 def test_gate6_numerical_nonlinear_validation() -> None:
     """Gate 6: Numerical validation on nonlinear float kernels."""
-    print("[Gate 6/6] Numerical validation of nonlinear float kernels...")
+    print("[Gate 6/7] Numerical validation of nonlinear float kernels...")
 
     # Test 1: RMSNorm never produces NaN
     def rmsnorm_ref(x: np.ndarray, eps: float = 1e-6) -> np.ndarray:
@@ -402,6 +423,93 @@ def test_gate6_numerical_nonlinear_validation() -> None:
     print(f"  PASS: All nonlinear kernels produce finite numerics (RMSNorm, SwiGLU, q4_0, int8)")
 
 
+def _rejects(tmp: Path, src: str, reason: str) -> None:
+    """`nytro verify` must refuse `src` with FP_NON_FINITE and name `reason`."""
+    path = tmp / "rejected.py"
+    path.write_text("from nytro import *\n\n" + src, encoding="utf-8")
+    r = subprocess.run([nytro._bin_path("nytro"), "verify", str(path), "--out-dir", str(tmp / "rej")], capture_output=True, text=True)
+    text = r.stdout + r.stderr
+    assert r.returncode != 0 and "FP_NON_FINITE" in text and reason in text, text
+
+
+def _raises(call, text: str) -> None:
+    try:
+        call()
+    except ValueError as e:
+        assert text in str(e), e
+        return
+    raise AssertionError(f"expected ValueError containing {text!r}")
+
+
+def test_gate7_overflow_is_not_finite(tmp: Path) -> None:
+    """Gate 7 (#66): finite inputs do not make `x * x` finite; enforced bounds do."""
+    print("[Gate 7/7] `ensures(finite(out))` accounts for overflow (#66)...")
+    head = "@verified\ndef k(x: Slice[f32], out: MutSlice[f32]) -> i64:\n    requires(len(x) >= 1)\n    requires(len(out) == len(x))\n    requires(finite(x))\n    ensures(finite(out))\n"
+    loop = "    for i in range(0, len(x)):\n        out[i] = {}\n    return len(x)\n"
+    for expr in ("x[i] * x[i]", "x[i] + x[i]", "x[i] / f32(1e-3)", "f32(f64(x[i]) * f64(x[i]))"):
+        _rejects(tmp, head + loop.format(expr), "can overflow")
+    # The value left by the last iteration was treated as the finite value from before the loop.
+    _rejects(tmp, "@verified\ndef k(x: Slice[f32]) -> f32:\n    requires(len(x) >= 1)\n    ensures(finite(result))\n    s: f32 = f32(0.0)\n    for i in range(0, len(x)):\n        s = x[i]\n    return s\n", "no finite bound")
+
+    @verified(cache_dir=str(tmp / "sq_bounded"))
+    def sq_bounded(x: Slice[f32], out: MutSlice[f32]) -> i64:
+        requires(len(x) >= 1)
+        requires(len(out) == len(x))
+        requires(all_in(x, -1e12, 1e12))
+        ensures(finite(out))
+        for i in range(0, len(x)):
+            out[i] = x[i] * x[i]
+        return len(x)
+
+    out = np.zeros(5000, np.float32)
+    x = np.full(5000, 1e12, np.float32)
+    sq_bounded(x, out)
+    assert np.isfinite(out).all()
+    for bad, text in ((1.01e12, "all_in(x"), (-1.01e12, "all_in(x"), (np.inf, "finite(x)"), (np.nan, "finite(x)")):
+        y = x.copy()
+        y[4321] = bad
+        _raises(lambda: sq_bounded(y, out), text)
+
+    # An attested read-only buffer skips the scan only if its largest magnitude fits the range.
+    @verified(cache_dir=str(tmp / "pos_sum"))
+    def pos_sum(x: Slice[f64]) -> f64:
+        requires(len(x) >= 1)
+        requires(len(x) <= 1000)
+        requires(all_in(x, 1.0, 10.0))
+        ensures(finite(result))
+        s: f64 = 0.0
+        for i in range(0, len(x)):
+            s += x[i]
+        return s
+
+    wide = np.full(4, 1e13, np.float32)
+    nytro.attest_finite(sq_bounded, wide)
+    _raises(lambda: sq_bounded(wide, np.zeros(4, np.float32)), "all_in(x")
+    near = np.full(4, 1e11, np.float32)
+    nytro.attest_finite(sq_bounded, near)
+    sq_bounded(near, np.zeros(4, np.float32))
+    zeros = np.zeros(4)
+    nytro.attest_finite(pos_sum, zeros)
+    _raises(lambda: pos_sum(zeros), "all_in(x")
+
+    # Metal has no f64: a proof that relies on it must not run in 32-bit floats.
+    def widened(x: Slice[f32], out: MutSlice[f32]) -> i64:
+        requires(len(x) >= 1)
+        requires(len(out) == len(x))
+        requires(all_in(x, -1e30, 1e30))
+        ensures(finite(out))
+        for i in prange(0, len(x)):
+            out[i] = f32((f64(x[i]) * f64(x[i])) / f64(1e40))
+        return len(x)
+
+    for backend in ("c", "metal") if sys.platform == "darwin" else ("c",):
+        fn = verified(backend=backend, cache_dir=str(tmp / f"widened_{backend}"))(widened)
+        out = np.zeros(1 << 16, np.float32)
+        fn(np.full(1 << 16, 1e30, np.float32), out)
+        assert np.allclose(out, 1e20), (backend, out[:3])
+    print("  PASS: overflow rejected, bounds enforced at run time (also when attested), f64 proofs kept off Metal")
+
+
 def main() -> None:
     print("=" * 80)
     print("Nytro v32 (Step 4): Float-Safety Proof Gap (`ensures(finite(...))` + Domain Guards)")
@@ -414,6 +522,7 @@ def main() -> None:
         test_gate3_transcendental_domain_guards(tmp)
         test_gate4_quantization_kernels_finite(tmp)
         test_gate5_adversarial_float_safety_attacks(tmp)
+        test_gate7_overflow_is_not_finite(tmp)
 
     test_gate6_numerical_nonlinear_validation()
 

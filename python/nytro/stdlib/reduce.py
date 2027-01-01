@@ -1101,7 +1101,10 @@ def get_tp_fixed_order_sum_rmsnorm_f32(backend: str = "c") -> Any:
                 s: f32 = partials[0, i, j]
                 for r in range(1, tp):
                     s += partials[r, i, j]
-                out[i, j] = s
+                if isfinite(s):
+                    out[i, j] = s
+                else:
+                    out[i, j] = f32(0.0)  # `ss` is then not finite, which marks the row bad
                 ss = ss + f64(s) * f64(s)
             inv: f32 = f32(1.0 / sqrt(ss / f64(hidden) + f64(eps)))
             bad: i64 = 1

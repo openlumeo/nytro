@@ -17,6 +17,7 @@ from nytro import (
     Slice,
     Slice2D,
     Slice3D,
+    all_in,
     cols,
     dim0,
     dim1,
@@ -49,9 +50,9 @@ def rmsnorm_2d_finite_f32(
     requires(len(w) == cols(x))
     requires(rows(out) == rows(x))
     requires(cols(out) == cols(x))
-    requires(eps > 0.0)
-    requires(finite(x))
-    requires(finite(w))
+    requires(eps >= 1e-20)
+    requires(all_in(x, -1e12, 1e12))
+    requires(all_in(w, -1e12, 1e12))
     requires(finite(eps))
     ensures(finite(out))
 
@@ -76,6 +77,7 @@ def online_softmax_2d_finite_f32(
     """2D online Softmax proved `FP_FINITE` via the `max`-dominance difference lemma (`s - m_new <= 0`)."""
     requires(rows(x) >= 1)
     requires(cols(x) >= 1)
+    requires(cols(x) <= 10000000)
     requires(rows(out) == rows(x))
     requires(cols(out) == cols(x))
     requires(finite(x))
@@ -93,7 +95,7 @@ def online_softmax_2d_finite_f32(
             p: f32 = exp(s - m_new)
             l_i = l_i * alpha + p
             m_i = m_new
-        inv_l: f32 = f32(1.0) / l_i
+        inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
         for j in range(0, c):
             v: f32 = x[i, j]
             m_chk: f32 = max(m_i, v)
@@ -119,6 +121,7 @@ def flash_attn_gqa_decode_finite_f32(
     requires(dim1(k) >= 1)
     requires(kv_groups >= 1)
     requires(cache_len >= 1)
+    requires(cache_len <= 10000000)
     requires(cache_len <= dim1(k))
     requires(dim0(q) == dim0(k) * kv_groups)
     requires(dim2(k) == dim2(q))
@@ -129,10 +132,11 @@ def flash_attn_gqa_decode_finite_f32(
     requires(dim1(out) == dim1(q))
     requires(dim2(out) == dim2(q))
     requires(scale > 0.0)
-    requires(finite(q))
-    requires(finite(k))
-    requires(finite(v))
-    requires(finite(out))
+    requires(scale <= 1e4)
+    requires(all_in(q, -1e12, 1e12))
+    requires(all_in(k, -1e12, 1e12))
+    requires(all_in(v, -1e12, 1e12))
+    requires(all_in(out, -1e12, 1e12))
     requires(finite(scale))
     ensures(finite(out))
 
@@ -157,14 +161,14 @@ def flash_attn_gqa_decode_finite_f32(
                     s += q[h, i, d] * k[kv_h, j, d]
                 s = s * scale
                 m_new: f32 = max(m_i, s)
-                alpha: f32 = exp(m_i - m_new)
-                p: f32 = exp(s - m_new)
+                alpha: f32 = exp(min(m_i - m_new, f32(0.0)))
+                p: f32 = exp(min(s - m_new, f32(0.0)))
                 l_i = l_i * alpha + p
                 m_i = m_new
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[kv_h, j, d]
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 
@@ -181,8 +185,8 @@ def swiglu_stable_finite_f32(
     requires(len(gate) >= 1)
     requires(len(up) == len(gate))
     requires(len(out) == len(gate))
-    requires(finite(gate))
-    requires(finite(up))
+    requires(all_in(gate, -1e12, 1e12))
+    requires(all_in(up, -1e12, 1e12))
     ensures(finite(out))
 
     n: i64 = len(gate)
@@ -223,7 +227,8 @@ def q4_0_gate_up_swiglu_finite_f32(
     requires(len(x) == cols(wgate_s) * 32)
     requires(finite(wgate_s))
     requires(finite(wup_s))
-    requires(finite(x))
+    requires(len(x) <= 1000000)
+    requires(all_in(x, -1e6, 1e6))
     ensures(finite(out))
 
     m: i64 = rows(wgate_q4)

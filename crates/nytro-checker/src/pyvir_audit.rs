@@ -14,7 +14,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 
+use crate::fp_range::{StmtReport, analyze_fn};
 use crate::sha256::sha256_hex;
 use crate::{CheckError, err};
 
@@ -273,7 +275,7 @@ pub fn audit_completeness_and_witnesses(
 // ============================================================================
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VElem {
+pub(crate) enum VElem {
     F64,
     F32,
     F16,
@@ -290,7 +292,7 @@ enum VElem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VTy {
+pub(crate) enum VTy {
     I64,
     I32,
     I16,
@@ -314,13 +316,13 @@ enum VTy {
 }
 
 impl VTy {
-    fn is_int(self) -> bool {
+    pub(crate) fn is_int(self) -> bool {
         matches!(
             self,
             VTy::I64 | VTy::I32 | VTy::I16 | VTy::I8 | VTy::U64 | VTy::U32 | VTy::U16 | VTy::U8
         )
     }
-    fn is_float(self) -> bool {
+    pub(crate) fn is_float(self) -> bool {
         matches!(self, VTy::F64 | VTy::F32 | VTy::F16 | VTy::BF16)
     }
     fn is_slice(self) -> bool {
@@ -335,7 +337,7 @@ impl VTy {
     fn is_mut_slice(self) -> bool {
         matches!(self, VTy::MutSlice(_) | VTy::MutSlice2D(_) | VTy::MutSlice3D(_))
     }
-    fn elem(self) -> Option<VElem> {
+    pub(crate) fn elem(self) -> Option<VElem> {
         match self {
             VTy::Slice(e)
             | VTy::MutSlice(e)
@@ -349,7 +351,7 @@ impl VTy {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-enum VExpr {
+pub(crate) enum VExpr {
     Int(i128),
     Float(f64),
     Bool(bool),
@@ -379,7 +381,7 @@ fn is_f32_safe_vfloat(expr: &VExpr) -> bool {
     }
 }
 
-fn float_binop_vty(lt: VTy, rt: VTy, lhs: &VExpr, rhs: &VExpr) -> VTy {
+pub(crate) fn float_binop_vty(lt: VTy, rt: VTy, lhs: &VExpr, rhs: &VExpr) -> VTy {
     if (matches!(lt, VTy::F32 | VTy::F16 | VTy::BF16) && is_f32_safe_vfloat(rhs))
         || (matches!(rt, VTy::F32 | VTy::F16 | VTy::BF16) && is_f32_safe_vfloat(lhs))
     {
@@ -392,7 +394,7 @@ fn float_binop_vty(lt: VTy, rt: VTy, lhs: &VExpr, rhs: &VExpr) -> VTy {
 }
 
 #[derive(Clone, Debug)]
-enum VStmt {
+pub(crate) enum VStmt {
     Let { name: String, ty: Option<VTy>, value: VExpr, line: usize },
     LocalArray { name: String, elem: VElem, len: usize, #[allow(dead_code)] line: usize },
     AugAssign { name: String, op: String, value: VExpr, line: usize },
@@ -409,17 +411,17 @@ enum VStmt {
 }
 
 #[derive(Clone, Debug)]
-struct VFn {
-    name: String,
+pub(crate) struct VFn {
+    pub(crate) name: String,
     start_line: usize,
-    params: Vec<(String, VTy)>,
+    pub(crate) params: Vec<(String, VTy)>,
     secret_params: Vec<String>,
-    requires: Vec<(VExpr, usize)>,
+    pub(crate) requires: Vec<(VExpr, usize)>,
     ensures: Vec<(VExpr, usize)>,
-    body: Vec<VStmt>,
+    pub(crate) body: Vec<VStmt>,
 }
 
-fn parse_pyvir_module(text: &str) -> Result<Vec<VFn>, CheckError> {
+pub(crate) fn parse_pyvir_module(text: &str) -> Result<Vec<VFn>, CheckError> {
     let lines: Vec<(usize, &str)> = text
         .lines()
         .enumerate()
@@ -1119,9 +1121,8 @@ struct AuditEnv {
     shapes_2d: HashMap<String, (String, String)>,
     gpu_grid_var: Option<String>,
     expr_defs: HashMap<String, VExpr>,
-    finite_vars: HashSet<String>,
-    float_upper: HashMap<String, f64>,
-    float_le_pairs: HashSet<(String, String)>,
+    /// Float range results by PyVIR line.
+    fp_ranges: Rc<HashMap<usize, StmtReport>>,
 }
 
 impl AuditEnv {
@@ -1135,14 +1136,14 @@ impl AuditEnv {
             shapes_2d: HashMap::new(),
             gpu_grid_var: None,
             expr_defs: HashMap::new(),
-            finite_vars: HashSet::new(),
-            float_upper: HashMap::new(),
-            float_le_pairs: HashSet::new(),
+            fp_ranges: Rc::default(),
         }
     }
 
-    fn invalidate_float_rel(&mut self, var: &str) {
-        self.float_le_pairs.retain(|(a, b)| a != var && b != var);
+    /// Why value `idx` written or returned at `line` is not proved finite (`None` if it is).
+    fn non_finite(&self, line: usize, idx: usize) -> Option<&str> {
+        let Some(report) = self.fp_ranges.get(&line) else { return Some("the range analysis has no result for this line") };
+        report.non_finite.iter().find(|(i, _)| *i == idx).map(|(_, why)| why.as_str())
     }
 
     fn invalidate_expr_def(&mut self, var: &str) {
@@ -1154,9 +1155,6 @@ impl AuditEnv {
         let existing_nodes = self.dbm.nodes.clone();
         for name in mutated {
             self.invalidate_expr_def(name);
-            if !(a.finite_vars.contains(name) && b.finite_vars.contains(name)) {
-                self.finite_vars.remove(name);
-            }
             let Some(&ty) = self.types.get(name) else { continue };
             if ty.is_int() {
                 let (alo, ahi) = a.dbm.interval(name);
@@ -1186,21 +1184,11 @@ impl AuditEnv {
                     self.dbm.add_diff(&other, name, d);
                 }
             } else if ty.is_float() {
-                self.invalidate_float_rel(name);
                 let sa = a.f64_signs.get(name).copied().unwrap_or(FSign::Any);
                 let sb = b.f64_signs.get(name).copied().unwrap_or(FSign::Any);
                 self.f64_signs.insert(name.clone(), sa.join(sb));
-                match (a.float_upper.get(name).copied(), b.float_upper.get(name).copied()) {
-                    (Some(ua), Some(ub)) => {
-                        self.float_upper.insert(name.clone(), ua.max(ub));
-                    }
-                    _ => {
-                        self.float_upper.remove(name);
-                    }
-                }
             }
         }
-        self.float_le_pairs.retain(|p| a.float_le_pairs.contains(p) && b.float_le_pairs.contains(p));
         self.dbm.close();
     }
 }
@@ -1260,6 +1248,7 @@ impl<'a> RuleCursor<'a> {
 
 fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
     let mut env = AuditEnv::new();
+    env.fp_ranges = Rc::new(analyze_fn(vfn).into_iter().map(|r| (r.line, r)).collect());
     for (pname, pty) in &vfn.params {
         env.types.insert(pname.clone(), *pty);
         match pty {
@@ -1727,21 +1716,12 @@ fn audit_stmt(
             env.types.insert(name.clone(), VTy::MutSlice(*elem));
             env.dbm.forget_and_set(&len_node, *len as i128, *len as i128);
             env.dbm.close();
-            if matches!(elem, VElem::F64 | VElem::F32 | VElem::F16 | VElem::BF16) {
-                env.finite_vars.insert(name.clone());
-            }
             Ok(())
         }
         VStmt::Let { name, ty, value, line } => {
             let (vty, viv, vfs) = audit_expr(env, value, *line, cur)?;
-            let rhs_finite = is_vexpr_finite(env, value);
             let rty = ty.unwrap_or(vty);
             env.types.insert(name.clone(), rty);
-            if rhs_finite {
-                env.finite_vars.insert(name.clone());
-            } else {
-                env.finite_vars.remove(name);
-            }
             if rty.is_int() {
                 let (lo, hi) = viv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                 // Derive Euclidean floor-division quotient bound BEFORE overwriting `name` in DBM!
@@ -1876,24 +1856,7 @@ fn audit_stmt(
                     env.expr_defs.insert(name.clone(), value.clone());
                 }
             } else if rty.is_float() {
-                env.invalidate_float_rel(name);
                 env.f64_signs.insert(name.clone(), vfs);
-                if let Some(u) = vexpr_float_upper(env, value) {
-                    env.float_upper.insert(name.clone(), u);
-                } else {
-                    env.float_upper.remove(name);
-                }
-                if let VExpr::Call { name: cname, args } = value {
-                    if cname == "max" && args.len() == 2 {
-                        for arg in args {
-                            if let VExpr::Var(av) = arg {
-                                if av != name {
-                                    env.float_le_pairs.insert((av.clone(), name.clone()));
-                                }
-                            }
-                        }
-                    }
-                }
             }
             Ok(())
         }
@@ -1905,10 +1868,6 @@ fn audit_stmt(
                 .ok_or_else(|| err(*line, format!("unbound variable `{name}` in PyVIR")))?;
             let (_, r_iv, r_fs) = audit_expr(env, value, *line, cur)?;
             if vty.is_float() {
-                env.invalidate_float_rel(name);
-                if !(env.finite_vars.contains(name) && is_vexpr_finite(env, value)) {
-                    env.finite_vars.remove(name);
-                }
                 let c = env.f64_signs.get(name).copied().unwrap_or(FSign::Any);
                 let next = match op.as_str() {
                     "+" => match (c, r_fs) {
@@ -1920,7 +1879,6 @@ fn audit_stmt(
                     _ => FSign::Any,
                 };
                 env.f64_signs.insert(name.clone(), next);
-                env.float_upper.remove(name);
                 return Ok(());
             }
             if vty.is_int() {
@@ -2024,7 +1982,7 @@ fn audit_stmt(
             }
             bind_bounds(env, buf, index, *line, cur)?;
             let _ = audit_expr(env, value, *line, cur)?;
-            bind_ensured_buf_finite(ensures, env, buf, value, *line, cur)?;
+            bind_ensured_buf_finite(ensures, env, buf, *line, cur)?;
             Ok(())
         }
         VStmt::Index2DAssign { buf, row, col, value, line } => {
@@ -2044,7 +2002,7 @@ fn audit_stmt(
             }
             bind_bounds_2d_native(env, buf, row, col, *line, cur)?;
             let _ = audit_expr(env, value, *line, cur)?;
-            bind_ensured_buf_finite(ensures, env, buf, value, *line, cur)?;
+            bind_ensured_buf_finite(ensures, env, buf, *line, cur)?;
             Ok(())
         }
         VStmt::Index3DAssign { buf, i0, i1, i2, value, line } => {
@@ -2064,7 +2022,7 @@ fn audit_stmt(
             }
             bind_bounds_3d_native(env, buf, i0, i1, i2, *line, cur)?;
             let _ = audit_expr(env, value, *line, cur)?;
-            bind_ensured_buf_finite(ensures, env, buf, value, *line, cur)?;
+            bind_ensured_buf_finite(ensures, env, buf, *line, cur)?;
             Ok(())
         }
         VStmt::ForRange { var, start, end, step, parallel, body, line } => {
@@ -2431,7 +2389,7 @@ fn audit_stmt(
                 audit_block(&mut then_env, then_body, ensures, loop_max_iters, cur, saw_higham)?;
             }
             let mut else_env = env.clone();
-            if !is_float_cmp(cond, env) || is_vexpr_finite(env, cond) {
+            if !is_float_cmp(cond, env) || env.fp_ranges.get(line).is_some_and(|r| !r.cond_may_be_nan) {
                 if let Some(neg) = negate_cmp(cond) {
                     assume_expr(&mut else_env, &neg, None, *line)?;
                 }
@@ -2461,17 +2419,17 @@ fn audit_stmt(
         VStmt::Return { value, line } => {
             if let Some(expr) = value {
                 let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
-                let rfin = is_vexpr_finite(env, expr);
-                bind_ensures(ensures, None, rty, r_iv, r_fs, rfin, *line, cur)?;
+                let why = env.non_finite(*line, 0);
+                bind_ensures(ensures, None, rty, r_iv, r_fs, why, *line, cur)?;
             }
             Ok(())
         }
         VStmt::ReturnTuple { values, line } => {
             for (idx, expr) in values.iter().enumerate() {
                 let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
-                let rfin = is_vexpr_finite(env, expr);
+                let why = env.non_finite(*line, idx);
                 let target = format!("__pyr_ret_{idx}");
-                bind_ensures(ensures, Some(&target), rty, r_iv, r_fs, rfin, *line, cur)?;
+                bind_ensures(ensures, Some(&target), rty, r_iv, r_fs, why, *line, cur)?;
             }
             Ok(())
         }
@@ -2645,6 +2603,7 @@ fn audit_expr(
                                 let ok = match (c_sign.as_str(), effective_rfs) {
                                     ("STRICT_POS", FSign::StrictPos) => true,
                                     ("STRICT_NEG", FSign::StrictNeg) => true,
+                                    ("NONZERO", _) => env.fp_ranges.get(&line).is_some_and(|r| r.divisors_nonzero),
                                     _ => false,
                                 };
                                 if !ok {
@@ -3763,136 +3722,10 @@ fn velem_read_result(env: &AuditEnv, buf: &str, ety: VElem) -> (VTy, Option<(i12
     }
 }
 
-fn is_vexpr_finite(env: &AuditEnv, expr: &VExpr) -> bool {
-    match expr {
-        VExpr::Int(_) | VExpr::Bool(_) => true,
-        VExpr::Float(v) => v.is_finite(),
-        VExpr::Len(_)
-        | VExpr::Rows(_)
-        | VExpr::Cols(_)
-        | VExpr::Dim0(_)
-        | VExpr::Dim1(_)
-        | VExpr::Dim2(_) => true,
-        VExpr::Var(v) => {
-            env.types.get(v).map(|t| t.is_int() || *t == VTy::Bool).unwrap_or(false)
-                || env.finite_vars.contains(v)
-        }
-        VExpr::Index { buf, .. } | VExpr::Index2D { buf, .. } | VExpr::Index3D { buf, .. } => {
-            env.types
-                .get(buf)
-                .and_then(|t| t.elem())
-                .map(|e| {
-                    matches!(
-                        e,
-                        VElem::I64
-                            | VElem::I32
-                            | VElem::I16
-                            | VElem::I8
-                            | VElem::U64
-                            | VElem::U32
-                            | VElem::U16
-                            | VElem::U8
-                            | VElem::Bool
-                    )
-                })
-                .unwrap_or(false)
-                || env.finite_vars.contains(buf)
-        }
-        VExpr::UnaryNeg(inner) | VExpr::UnaryNot(inner) => is_vexpr_finite(env, inner),
-        VExpr::BinOp { lhs, rhs, .. } => is_vexpr_finite(env, lhs) && is_vexpr_finite(env, rhs),
-        VExpr::Call { name, args } => match name.as_str() {
-            "exp" => {
-                args.len() == 1
-                    && is_vexpr_finite(env, &args[0])
-                    && vexpr_float_upper(env, &args[0]).map(|u| u <= 80.0).unwrap_or(false)
-            }
-            "u32_to_f32" => false,
-            "isfinite" | "isnan" | "isinf" => true,
-            _ => args.iter().all(|a| is_vexpr_finite(env, a)),
-        },
-    }
-}
-
-fn vexpr_float_sign_quick(env: &AuditEnv, expr: &VExpr) -> FSign {
-    match expr {
-        VExpr::Float(v) => {
-            if *v > 0.0 { FSign::StrictPos } else if *v == 0.0 { FSign::NonNeg } else if *v < 0.0 { FSign::StrictNeg } else { FSign::Any }
-        }
-        VExpr::Var(v) => env.f64_signs.get(v).copied().unwrap_or(FSign::Any),
-        VExpr::BinOp { op, lhs, rhs } if op == "*" => {
-            match (vexpr_float_sign_quick(env, lhs), vexpr_float_sign_quick(env, rhs)) {
-                (FSign::StrictPos, FSign::StrictPos) => FSign::StrictPos,
-                (FSign::NonNeg | FSign::StrictPos, FSign::NonNeg | FSign::StrictPos) => FSign::NonNeg,
-                _ => FSign::Any,
-            }
-        }
-        VExpr::BinOp { op, lhs, rhs } if op == "+" => {
-            match (vexpr_float_sign_quick(env, lhs), vexpr_float_sign_quick(env, rhs)) {
-                (FSign::StrictPos, FSign::NonNeg | FSign::StrictPos)
-                | (FSign::NonNeg, FSign::StrictPos) => FSign::StrictPos,
-                (FSign::NonNeg, FSign::NonNeg) => FSign::NonNeg,
-                _ => FSign::Any,
-            }
-        }
-        VExpr::Call { name, args } if matches!(name.as_str(), "abs" | "sqrt") && args.len() == 1 => FSign::NonNeg,
-        VExpr::Call { name, args } if matches!(name.as_str(), "f32" | "f64") && args.len() == 1 => {
-            vexpr_float_sign_quick(env, &args[0])
-        }
-        _ => FSign::Any,
-    }
-}
-
-fn vexpr_float_upper(env: &AuditEnv, expr: &VExpr) -> Option<f64> {
-    match expr {
-        VExpr::Float(v) if v.is_finite() => Some(*v),
-        VExpr::Int(v) => Some(*v as f64),
-        VExpr::Var(v) => {
-            if let Some(&u) = env.float_upper.get(v) {
-                Some(u)
-            } else if matches!(env.f64_signs.get(v), Some(FSign::StrictNeg)) {
-                Some(0.0)
-            } else {
-                None
-            }
-        }
-        VExpr::UnaryNeg(inner) => {
-            if let Some(c) = const_float(inner) {
-                if c.is_finite() { return Some(-c); }
-            }
-            if matches!(vexpr_float_sign_quick(env, inner), FSign::NonNeg | FSign::StrictPos) {
-                Some(0.0)
-            } else {
-                None
-            }
-        }
-        VExpr::BinOp { op, lhs, rhs } if op == "-" => {
-            if let (VExpr::Var(a), VExpr::Var(b)) = (lhs.as_ref(), rhs.as_ref()) {
-                if a == b || env.float_le_pairs.contains(&(a.clone(), b.clone())) {
-                    return Some(0.0);
-                }
-            }
-            None
-        }
-        VExpr::Call { name, args } if name == "min" && args.len() == 2 => {
-            match (vexpr_float_upper(env, &args[0]), vexpr_float_upper(env, &args[1])) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            }
-        }
-        VExpr::Call { name, args } if matches!(name.as_str(), "f32" | "f64") && args.len() == 1 => {
-            vexpr_float_upper(env, &args[0])
-        }
-        _ => None,
-    }
-}
-
 fn bind_ensured_buf_finite(
     ensures: &[(VExpr, usize)],
     env: &AuditEnv,
     buf: &str,
-    value: &VExpr,
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
@@ -3908,10 +3741,10 @@ fn bind_ensured_buf_finite(
     if !needs_finite {
         return Ok(());
     }
-    if !is_vexpr_finite(env, value) {
+    if let Some(why) = env.non_finite(line, 0) {
         return Err(err(
             line,
-            format!("WITNESS_FABRICATED: write to `{buf}` at PyVIR line {line} not proved finite for `ensures(finite({buf}))`"),
+            format!("WITNESS_FABRICATED: write to `{buf}` at PyVIR line {line} not proved finite for `ensures(finite({buf}))`: {why}"),
         ));
     }
     let rule = cur.pop("FP_FINITE", line)?;
@@ -3933,7 +3766,7 @@ fn bind_ensures(
     rty: VTy,
     r_iv: Option<(i128, i128)>,
     r_fs: FSign,
-    rfin: bool,
+    non_finite: Option<&str>,
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
@@ -3950,10 +3783,10 @@ fn bind_ensures(
                 let rule = cur.pop("FP_FINITE", line)?;
                 match rule {
                     CertRule::FpFinite { line: rln, .. } => {
-                        if !rfin {
+                        if let Some(why) = non_finite {
                             return Err(err(
                                 *rln,
-                                format!("WITNESS_FABRICATED: FP_FINITE claimed at PyVIR line {line}, but return value is not proved finite"),
+                                format!("WITNESS_FABRICATED: FP_FINITE claimed at PyVIR line {line}, but return value is not proved finite: {why}"),
                             ));
                         }
                     }
@@ -4089,9 +3922,6 @@ fn assume_expr(
             Ok(())
         }
         VExpr::Call { name, args } if matches!(name.as_str(), "finite" | "isfinite") && args.len() == 1 => {
-            if let VExpr::Var(v) = &args[0] {
-                env.finite_vars.insert(v.clone());
-            }
             Ok(())
         }
         VExpr::Call { name, args } if name == "all_in" && args.len() == 3 => {
@@ -4128,15 +3958,6 @@ fn assume_expr(
                 _ => None,
             };
             if let Some((v, fop, fv)) = float_cmp {
-                if fv.is_finite() && matches!(fop, "<=" | "<" | "==") {
-                    let next_u = env
-                        .float_upper
-                        .get(&v)
-                        .copied()
-                        .map(|prev| prev.min(fv))
-                        .unwrap_or(fv);
-                    env.float_upper.insert(v.clone(), next_u);
-                }
                 if fop == ">" && fv >= 0.0 {
                     env.f64_signs.insert(v, FSign::StrictPos);
                 } else if fop == ">=" && fv > 0.0 {

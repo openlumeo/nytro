@@ -552,7 +552,8 @@ fn emit_c_abi3_shim_all(
          }}\n\
          static inline int nytro_dlpack_is_gpu(int32_t dev_type) {{ return dev_type != 1; }} /* after nytro_dlpack_dev_ok */\n\n\
          static inline int pyr_attest_match_bounds(const void *ptr, int64_t len, int64_t lo, int64_t hi);\n\
-         static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind);\n\n\
+         static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind);\n\
+         static inline int pyr_attest_match_magnitude(const void *ptr, int64_t len, uint8_t kind, int64_t max_bits);\n\n\
          static inline PyObject *nytro_call_dlpack(PyObject *obj) {{\n\
          #if PYR_ACCEPT_CUDA_DLPACK || PYR_ACCEPT_ROCM_DLPACK\n\
          #if PYR_ACCEPT_CUDA_DLPACK\n\
@@ -1099,11 +1100,15 @@ fn emit_c_abi3_shim_all(
          \x20   return hit;\n\
          }}\n\n\
          static inline int pyr_attest_match_finite(const void *ptr, int64_t len, uint8_t kind) {{\n\
+         \x20   return pyr_attest_match_magnitude(ptr, len, kind, INT64_MAX);\n\
+         }}\n\n\
+         /* `hi` of a finite entry holds the bits of its largest magnitude; for non-negative floats, bit order is value order. */\n\
+         static inline int pyr_attest_match_magnitude(const void *ptr, int64_t len, uint8_t kind, int64_t max_bits) {{\n\
          \x20   if (PYR_ATTEST_COUNT_LOAD() == 0) return 0;\n\
          \x20   int hit = 0;\n\
          \x20   PYR_ATTEST_LOCK();\n\
          \x20   for (int i = 0; i < PYR_ATTEST_CAP; i++) {{\n\
-         \x20       if (g_pyr_attest[i].kind == kind && g_pyr_attest[i].ptr == ptr && g_pyr_attest[i].len == len) {{ hit = 1; break; }}\n\
+         \x20       if (g_pyr_attest[i].kind == kind && g_pyr_attest[i].ptr == ptr && g_pyr_attest[i].len == len && g_pyr_attest[i].hi <= max_bits) {{ hit = 1; break; }}\n\
          \x20   }}\n\
          \x20   PYR_ATTEST_UNLOCK();\n\
          \x20   return hit;\n\
@@ -1151,15 +1156,17 @@ fn emit_c_abi3_shim_all(
          \x20   int is_f32 = (view.ndim == 1 && view.itemsize == 4 && nytro_match_fmt(view.format, 3) && (view.shape[0] <= 1 || view.strides[0] == 4));\n\
          \x20   if (!is_f64 && !is_f32) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_TypeError, \"attest_finite requires contiguous 1D f64 or f32 buffer\"); return NULL; }}\n\
          \x20   int64_t n = (int64_t)view.shape[0];\n\
-         \x20   uint64_t bad = 0;\n\
+         \x20   uint64_t max_bits = 0;\n\
          \x20   if (is_f64) {{\n\
          \x20       const uint64_t *p = (const uint64_t *)view.buf;\n\
-         \x20       for (int64_t i = 0; i < n; i++) bad |= (uint64_t)((p[i] & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL);\n\
+         \x20       for (int64_t i = 0; i < n; i++) {{ uint64_t m = p[i] & 0x7FFFFFFFFFFFFFFFULL; if (m > max_bits) max_bits = m; }}\n\
          \x20   }} else {{\n\
          \x20       const uint32_t *p = (const uint32_t *)view.buf;\n\
-         \x20       for (int64_t i = 0; i < n; i++) bad |= (uint64_t)((p[i] & 0x7F800000U) == 0x7F800000U);\n\
+         \x20       uint32_t m32 = 0;\n\
+         \x20       for (int64_t i = 0; i < n; i++) {{ uint32_t m = p[i] & 0x7FFFFFFFU; if (m > m32) m32 = m; }}\n\
+         \x20       max_bits = m32;\n\
          \x20   }}\n\
-         \x20   if (bad) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_ValueError, \"attest_finite failed: NaN or Inf present in buffer\"); return NULL; }}\n\
+         \x20   if (max_bits >= (is_f64 ? 0x7FF0000000000000ULL : 0x7F800000ULL)) {{ PyBuffer_Release(&view); PyErr_SetString(PyExc_ValueError, \"attest_finite failed: NaN or Inf present in buffer\"); return NULL; }}\n\
          \x20   uint8_t k = is_f64 ? 2 : 3;\n\
          \x20   PYR_ATTEST_LOCK();\n\
          \x20   int slot = -1;\n\
@@ -1170,7 +1177,7 @@ fn emit_c_abi3_shim_all(
          \x20   if (slot < 0) {{ PYR_ATTEST_UNLOCK(); PyBuffer_Release(&view); PyErr_SetString(PyExc_RuntimeError, \"attestation table full (call __nytro_attest_clear__)\"); return NULL; }}\n\
          \x20   Py_buffer old_view; int had_old = (g_pyr_attest[slot].kind != 0);\n\
          \x20   if (had_old) {{ old_view = g_pyr_attest[slot].view; }} else {{ PYR_ATTEST_COUNT_STORE(PYR_ATTEST_COUNT_LOAD() + 1); }}\n\
-         \x20   g_pyr_attest[slot].ptr = view.buf; g_pyr_attest[slot].len = n; g_pyr_attest[slot].lo = 0; g_pyr_attest[slot].hi = 0; g_pyr_attest[slot].kind = k; g_pyr_attest[slot].view = view;\n\
+         \x20   g_pyr_attest[slot].ptr = view.buf; g_pyr_attest[slot].len = n; g_pyr_attest[slot].lo = 0; g_pyr_attest[slot].hi = (int64_t)max_bits; g_pyr_attest[slot].kind = k; g_pyr_attest[slot].view = view;\n\
          \x20   PYR_ATTEST_UNLOCK();\n\
          \x20   if (had_old) PyBuffer_Release(&old_view);\n\
          \x20   Py_RETURN_TRUE;\n\
@@ -1682,7 +1689,7 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, gpu: Opt
     }
 
     // Dynamic boundary checks for `requires(...)` (guarantees soundness even from untrusted Python!)
-    for (req, _) in &f.requires {
+    for (req, _) in f.requires.iter().filter(|(r, _)| !finite_implied_by_range(f, r)) {
         emit_c_requires_check(out, req, &slice_indices, &f.params, &f.name);
     }
 
@@ -1907,6 +1914,40 @@ fn emit_c_wrapper(out: &mut String, f: &Function, is_rust_extern: bool, gpu: Opt
     let _ = writeln!(out, "}}\n");
 }
 
+/// Bounds of `all_in(buf, lo, hi)` on an `f32`/`f64` buffer.
+pub(crate) fn float_range(f: &Function, e: &Expr) -> Option<(String, f64, f64)> {
+    let Expr::Call { name, args, .. } = e else { return None };
+    let (true, [Expr::Var(buf, _), lo, hi]) = (name == "all_in", args.as_slice()) else { return None };
+    let elem = f.params.iter().find(|p| p.name == *buf)?.ty.elem_ty()?;
+    matches!(elem, ElemTy::F32 | ElemTy::F64).then_some(())?;
+    Some((buf.clone(), c_const_f64(lo)?, c_const_f64(hi)?))
+}
+
+/// True for `finite(buf)` when `all_in(buf, ..)` is checked as well: that check rejects NaN and Inf too.
+pub(crate) fn finite_implied_by_range(f: &Function, req: &Expr) -> bool {
+    let Expr::Call { name, args, .. } = req else { return false };
+    let (true, [Expr::Var(buf, _)]) = (name == "finite", args.as_slice()) else { return false };
+    f.requires.iter().any(|(r, _)| float_range(f, r).is_some_and(|(b, _, _)| b == *buf))
+}
+
+pub(crate) fn c_const_f64(e: &Expr) -> Option<f64> {
+    match e {
+        Expr::Float(v, _) => Some(*v),
+        Expr::Int(v, _) => Some(*v as f64),
+        Expr::UnaryOp { op: UnaryOp::Neg, expr, .. } => c_const_f64(expr).map(|v| -v),
+        _ => None,
+    }
+}
+
+/// Per element type: C type, attestation kind, and the bits of the largest `m` with `[-m, m]` inside
+/// `[lo, hi]`. An attested read-only buffer records its largest magnitude as bits, so it needs no scan
+/// if that is at most `m`. `-1` (no buffer qualifies) if the range excludes zero.
+pub(crate) fn float_range_consts(ety: ElemTy, lo: f64, hi: f64) -> (&'static str, u8, i64) {
+    let m = hi.min(-lo) + 0.0; // `+ 0.0` turns -0.0 into 0.0
+    let bits = |b: u64| if m >= 0.0 { b as i64 } else { -1 };
+    if ety == ElemTy::F32 { ("float", 3, bits((m as f32).to_bits() as u64)) } else { ("double", 2, bits(m.to_bits())) }
+}
+
 fn emit_c_requires_check(
     out: &mut String,
     req: &Expr,
@@ -2031,6 +2072,45 @@ fn emit_c_requires_check(
                          \x20   }}"
                     );
                 }
+            }
+        }
+        Expr::Call { name, args, .. }
+            if name == "all_in"
+                && args.len() == 3
+                && slices.iter().any(|s| {
+                    matches!(&args[0], Expr::Var(b, _) if s.1 == b) && matches!(s.2, ElemTy::F32 | ElemTy::F64)
+                }) =>
+        {
+            if let (Expr::Var(buf, _), Some(lo), Some(hi)) =
+                (&args[0], c_const_f64(&args[1]), c_const_f64(&args[2]))
+            {
+                let Some(&(idx, _, ety, _)) = slices.iter().find(|s| s.1 == buf) else { return };
+                let (cty, kind, max_bits) = float_range_consts(ety, lo, hi);
+                let suffix = if ety == ElemTy::F32 { "f32" } else { "f64" };
+                let _ = writeln!(
+                    out,
+                    "    if (h_{idx}.is_device) {{\n\
+                     #ifdef PYR_GPU_LABEL\n\
+                     \x20       if (PYR_GPU_NOTE_FINITE_UNCHECKED()) {{\n\
+                     \x20           PyErr_SetString(PyExc_ValueError, \"Nytro GPU soundness: NYTRO_\" PYR_GPU_LABEL \"_STRICT_FINITE=1 rejects unchecked requires(all_in({buf}, {lo:e}, {hi:e})) on live \" PYR_GPU_LABEL \" device tensor\");\n\
+                     \x20           goto cleanup;\n\
+                     \x20       }}\n\
+                     #endif\n\
+                     \x20   }} else if (!(h_{idx}.kind == 1 && h_{idx}.view.readonly && pyr_attest_match_magnitude(h_{idx}.ptr, h_{idx}.len, {kind}, {max_bits}LL))) {{\n\
+                     \x20       const {cty} *_p = (const {cty} *)h_{idx}.ptr;\n\
+                     \x20       const {cty} _lo = ({cty}){lo:.17e}, _hi = ({cty}){hi:.17e};\n\
+                     \x20       uint32_t _bad = 0;\n\
+                     \x20       PyThreadState *_s = h_{idx}.len >= 4096 ? PyEval_SaveThread() : NULL;\n\
+                     \x20       for (int64_t _i = 0; _i < h_{idx}.len; _i++) _bad |= (uint32_t)!((_p[_i] >= _lo) & (_p[_i] <= _hi));\n\
+                     \x20       if (_s) PyEval_RestoreThread(_s);\n\
+                     \x20       if (_bad) {{\n\
+                     \x20           PyErr_SetString(PyExc_ValueError, pyr_any_nonfinite_{suffix}(h_{idx}.ptr, h_{idx}.len)\n\
+                     \x20               ? \"Nytro boundary precondition violated: finite({buf}) (NaN/Inf rejected)\"\n\
+                     \x20               : \"Nytro boundary precondition violated: all_in({buf}, {lo:e}, {hi:e})\");\n\
+                     \x20           goto cleanup;\n\
+                     \x20       }}\n\
+                     \x20   }}"
+                );
             }
         }
         Expr::Call { name, args, .. } if name == "all_in" && args.len() == 3 => {

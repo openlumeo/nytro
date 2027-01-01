@@ -245,8 +245,8 @@ def decreases(measure: Any) -> None:
     """Well-founded `while`-loop termination measure (proved >= 0 and strictly decreasing)."""
 
 
-def all_in(buf: Any, lo: int, hi: int) -> bool:
-    """Flux liquid element refinement: every element of `buf` lies in `[lo, hi]`."""
+def all_in(buf: Any, lo: float, hi: float) -> bool:
+    """Every element of `buf` lies in `[lo, hi]` (constants; `f32`/`f64` buffers also reject NaN)."""
     return True
 
 
