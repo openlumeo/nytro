@@ -12022,6 +12022,21 @@ def vec_scale(x: Slice[f32], out: MutSlice[f32], s: f32) -> i64:
         emit_cuda_bundle_tuned(&module, &HashMap::new(), "cafebabe", tuning).expect("bundle")
     }
 
+    fn source_bundle(def: &str) -> CudaBundle {
+        let module = crate::frontend::parse_python_module("k", &format!("@verified\n{def}\n")).expect("parse");
+        let v = crate::verifier::verify_module(&module).unwrap_or_else(|e| panic!("{}", e.message));
+        emit_cuda_bundle(&module, &v.fn_var_types, &v.pyvir_sha256)
+    }
+
+    /// Columns of a row run on different threads, so a loop that reads what another column writes must not be split.
+    #[test]
+    fn loops_that_read_other_written_columns_are_not_split_over_threads() {
+        let src = |read: &str| format!("def k(x: Slice2D[f32], out: MutSlice2D[f32], s: MutSlice[f32]) -> i64:\n    requires(rows(out) == rows(x))\n    requires(cols(out) == cols(x))\n    requires(len(s) == rows(x))\n    requires(cols(x) >= 1)\n    for i in prange(0, rows(x)):\n        t: f32 = f32(0.0)\n        for j in range(0, cols(x)):\n            out[i, j] = x[i, j]\n            t += {read}\n        s[i] = t\n    return 0");
+        assert!(source_bundle(&src("x[i, j]")).ptx_src.contains("coop_smem"));
+        assert!(source_bundle(&src("out[i, j]")).ptx_src.contains("coop_smem"));
+        assert!(!source_bundle(&src("out[i, 0]")).ptx_src.contains("coop_smem"));
+    }
+
     #[test]
     fn occupancy_directives_reach_every_entry_and_default_to_none() {
         let plain = scale_bundle(&CudaTuning::default());

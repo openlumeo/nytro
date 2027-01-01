@@ -400,41 +400,379 @@ pub fn max_vector_width(elem: ElemTy, idx_info: AxisInfo, allow_runtime_align_gu
     }
 }
 
-/// A contiguous memory access along the parallel axis discovered by `AxisInfo`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A memory access along the parallel axis that one vector load or store can serve.
+#[derive(Clone, Debug)]
 pub struct ContigAccess {
     pub buf: String,
     pub elem: ElemTy,
     pub is_2d: bool,
+    /// Source text of the (column) index: the axis variable itself, or a packed index.
+    pub index: String,
+    /// `1` for `buf[i]`; `K` for a packed read `buf[i // K]`, where `K` lanes share one element.
+    pub div: u32,
+    /// The source reads the buffer under a condition, so the vector path must check at run time that the
+    /// whole vector is inside the buffer.
+    pub check_len: bool,
+    /// The source clamps a packed index to this value; the vector path must check that it never does.
+    pub limit: Option<Expr>,
 }
 
 /// Vectorization plan produced by `AxisInfo` analysis for a 1D `prange` or cooperative 2D inner loop.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct VectorizePlan {
     /// Vector factor `vw` (`2`, `4`, or `8` elements per thread per iteration).
     pub width: u32,
     /// Buffers accessed with stride-1 contiguous indexing along `axis_var` (candidates for `v4`/`v2` load/store).
     pub contiguous_bufs: Vec<String>,
-    /// Contiguous read buffers `(buf, elem, is_2d)` loaded once per vector step.
+    /// Contiguous reads loaded once per vector step.
     pub reads: Vec<ContigAccess>,
-    /// Contiguous write buffers `(buf, elem, is_2d)` stored once per vector step.
+    /// Contiguous writes stored once per vector step.
     pub writes: Vec<ContigAccess>,
+    /// `f32` buffers read as `buf[<same for all lanes>, row, axis]`, loaded where they are used.
+    pub reads_3d: Vec<String>,
     /// True if every contiguous buffer's static stride/length is already proven aligned to `width`.
     pub statically_aligned: bool,
+    /// The loop starts at a multiple of `width`, so lane `k` of a step has `axis % width == k`.
+    pub aligned_start: bool,
+    /// Top-level body statements that compute the same values in every lane; emitted once per step.
+    pub uniform_stmts: Vec<usize>,
+    /// Emit each statement for all lanes before the next one (needed for inner loops and `reads_3d`).
+    pub stmt_major: bool,
 }
 
-/// Analyzes a straight-line 1D `prange(0, n)` body (or inner cooperative `for c in range(0, cols)` body)
-/// using `AxisInfo` to determine if all memory accesses along `axis_var` are stride-1 contiguous
-/// and eligible for 128-bit hardware vectorization (`ld.global.v4.f32`, `ld.global.v4.u32` for 8x bf16/f16).
+/// `axis // K` or `axis >> k` for a power of two `K >= 2`.
+fn axis_div(e: &Expr, axis: &str) -> Option<u32> {
+    let Expr::BinOp { op, lhs, rhs, .. } = e else { return None };
+    let (Expr::Var(v, _), Expr::Int(k, _)) = (lhs.as_ref(), rhs.as_ref()) else { return None };
+    match op {
+        _ if v != axis => None,
+        BinOp::FloorDiv if *k >= 2 && *k <= 1 << 20 && (*k as u64).is_power_of_two() => Some(*k as u32),
+        BinOp::Shr if (1..=20).contains(k) => Some(1 << *k),
+        _ => None,
+    }
+}
+
+fn any_expr(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool) -> bool {
+    f(e) || match e {
+        Expr::Index { index, .. } => any_expr(index, f),
+        Expr::Index2D { row, col, .. } => any_expr(row, f) || any_expr(col, f),
+        Expr::Index3D { i0, i1, i2, .. } => any_expr(i0, f) || any_expr(i1, f) || any_expr(i2, f),
+        Expr::UnaryOp { expr, .. } => any_expr(expr, f),
+        Expr::BinOp { lhs, rhs, .. } => any_expr(lhs, f) || any_expr(rhs, f),
+        Expr::Call { args, .. } => args.iter().any(|a| any_expr(a, f)),
+        _ => false,
+    }
+}
+
+/// Calls `f` on every statement, nested ones included.
+fn each_stmt<'a>(body: &'a [Stmt], f: &mut dyn FnMut(&'a Stmt)) {
+    for s in body {
+        f(s);
+        match s {
+            Stmt::If { then_body, else_body, .. } => {
+                each_stmt(then_body, f);
+                each_stmt(else_body, f);
+            }
+            Stmt::ForRange { body, .. } | Stmt::While { body, .. } => each_stmt(body, f),
+            _ => {}
+        }
+    }
+}
+
+fn assigned_names(body: &[Stmt]) -> HashSet<&str> {
+    let mut names = HashSet::new();
+    each_stmt(body, &mut |s| {
+        if let Stmt::Let { name, .. } | Stmt::AugAssign { name, .. } | Stmt::ForRange { var: name, .. } = s {
+            names.insert(name.as_str());
+        }
+    });
+    names
+}
+
+/// Finds the top-level statements whose results are the same for all lanes of an aligned `width`-wide step.
+fn uniform_stmts(body: &[Stmt], axis: &str, width: u32, written: &HashSet<String>) -> Vec<usize> {
+    let assigned = assigned_names(body);
+    let mut uniform = assigned.clone();
+    // A name whose first assignment reads the name itself carries a value into the body (an accumulator).
+    let mut seen = HashSet::new();
+    each_stmt(body, &mut |s| {
+        if let Stmt::Let { name, value, .. } = s {
+            if seen.insert(name.as_str()) && any_expr(value, &mut |e| matches!(e, Expr::Var(v, _) if v == name)) {
+                uniform.remove(name.as_str());
+            }
+        }
+    });
+    fn same(e: &Expr, axis: &str, width: u32, written: &HashSet<String>, assigned: &HashSet<&str>, uniform: &HashSet<&str>) -> bool {
+        let rec = |e: &Expr| same(e, axis, width, written, assigned, uniform);
+        if axis_div(e, axis).is_some_and(|k| k >= width) {
+            return true;
+        }
+        match e {
+            Expr::Var(v, _) => v != axis && (!assigned.contains(v.as_str()) || uniform.contains(v.as_str())),
+            Expr::Index { buf, index, .. } => !written.contains(buf) && rec(index),
+            Expr::Index2D { buf, row, col, .. } => !written.contains(buf) && rec(row) && rec(col),
+            Expr::Index3D { .. } => false,
+            Expr::UnaryOp { expr, .. } => rec(expr),
+            Expr::BinOp { lhs, rhs, .. } => rec(lhs) && rec(rhs),
+            Expr::Call { args, .. } => args.iter().all(rec),
+            _ => true,
+        }
+    }
+    loop {
+        let ok = |s: &Stmt| -> bool {
+            let same = |e: &Expr| same(e, axis, width, written, &assigned, &uniform);
+            let pure_let = |s: &Stmt| matches!(s, Stmt::Let { name, value, .. } if uniform.contains(name.as_str()) && same(value));
+            match s {
+                Stmt::If { cond, then_body, else_body, .. } => same(cond) && then_body.iter().chain(else_body).all(pure_let),
+                _ => pure_let(s),
+            }
+        };
+        let hoisted: Vec<usize> = (0..body.len()).filter(|&i| ok(&body[i])).collect();
+        let mut drop: HashSet<&str> = HashSet::new();
+        for (i, s) in body.iter().enumerate().filter(|(i, _)| !hoisted.contains(i)) {
+            drop.extend(assigned_names(std::slice::from_ref(s)));
+            // Later lanes see only the final value, so a per-lane statement must not read an earlier one.
+            let later: HashSet<&str> = hoisted.iter().filter(|&&h| h > i).flat_map(|&h| assigned_names(&body[h..=h])).collect();
+            each_stmt(std::slice::from_ref(s), &mut |s| {
+                let exprs: Vec<&Expr> = match s {
+                    Stmt::Let { value, .. } | Stmt::AugAssign { value, .. } => vec![value],
+                    Stmt::IndexAssign { index, value, .. } => vec![index, value],
+                    Stmt::Index2DAssign { row, col, value, .. } => vec![row, col, value],
+                    Stmt::If { cond, .. } => vec![cond],
+                    Stmt::ForRange { start, end, .. } => vec![start, end],
+                    _ => vec![],
+                };
+                for e in exprs {
+                    any_expr(e, &mut |e| {
+                        if let Expr::Var(v, _) = e {
+                            drop.extend(later.get(v.as_str()).copied());
+                        }
+                        false
+                    });
+                }
+            });
+        }
+        let before = uniform.len();
+        uniform.retain(|n| !drop.contains(n));
+        if uniform.len() == before {
+            return hoisted;
+        }
+    }
+}
+
+struct Scan<'a> {
+    axis: &'a str,
+    row: Option<&'a str>,
+    env: AxisEnv,
+    elems: HashMap<&'a str, ElemTy>,
+    assigned: HashSet<&'a str>,
+    nested_vars: HashSet<&'a str>,
+    /// Variables that hold a packed index, with their divisor and the limit they are clamped to.
+    packed_vars: HashMap<&'a str, (u32, Option<&'a Expr>)>,
+    width: u32,
+    static_aligned: bool,
+    aligned_start: bool,
+    uniform_bufs: HashSet<String>,
+    reads: HashMap<String, ContigAccess>,
+    writes: HashMap<String, ContigAccess>,
+    reads_3d: HashSet<String>,
+}
+
+impl<'a> Scan<'a> {
+    /// Same value in all lanes, and not computed by the loop body (enclosing loop variables are fine).
+    fn outer_scalar(&self, e: &Expr) -> bool {
+        !any_expr(e, &mut |e| match e {
+            Expr::Var(v, _) => {
+                v == self.axis || (self.assigned.contains(v.as_str()) && !self.nested_vars.contains(v.as_str()))
+            }
+            Expr::Index { .. } | Expr::Index2D { .. } | Expr::Index3D { .. } => true,
+            _ => false,
+        })
+    }
+
+    /// Records `v = axis // K`, optionally followed at once by `if v > limit: v = limit`.
+    fn find_packed_vars(&mut self, body: &'a [Stmt], times_assigned: &HashMap<&str, usize>) {
+        for (i, s) in body.iter().enumerate() {
+            let Stmt::Let { name, value, .. } = s else { continue };
+            let Some(k) = axis_div(value, self.axis) else { continue };
+            let limit = match body.get(i + 1) {
+                Some(Stmt::If { cond: Expr::BinOp { op: BinOp::Gt, lhs, rhs, .. }, then_body, else_body, .. })
+                    if matches!(lhs.as_ref(), Expr::Var(v, _) if v == name)
+                        && else_body.is_empty()
+                        && self.outer_scalar(rhs)
+                        && matches!(then_body.as_slice(), [Stmt::Let { name: n, value: v, .. }]
+                            if n == name && v.format_canonical() == rhs.format_canonical()) =>
+                {
+                    Some(rhs.as_ref())
+                }
+                _ => None,
+            };
+            if times_assigned[name.as_str()] == 1 + limit.is_some() as usize {
+                self.packed_vars.insert(name, (k, limit));
+            }
+        }
+    }
+
+    /// Divisor and clamp limit of a packed index: `axis // K` or a variable from `find_packed_vars`.
+    fn packed(&self, e: &Expr) -> Option<(u32, Option<&'a Expr>)> {
+        match e {
+            Expr::Var(v, _) => self.packed_vars.get(v.as_str()).copied(),
+            _ => axis_div(e, self.axis).map(|k| (k, None)),
+        }
+    }
+
+    fn is_axis(&self, e: &Expr) -> bool {
+        matches!(e, Expr::Var(v, _) if v == self.axis)
+    }
+
+    fn is_row(&self, e: &Expr) -> bool {
+        matches!((e, self.row), (Expr::Var(v, _), Some(r)) if v == r)
+    }
+
+    fn add_read(&mut self, acc: ContigAccess) -> bool {
+        let buf = &acc.buf;
+        // Disallow reading a buffer AFTER it was written in the same body, or mixed uniform+contig
+        if self.writes.contains_key(buf) || self.uniform_bufs.contains(buf) {
+            return false;
+        }
+        if let Some(prev) = self.reads.get_mut(buf) {
+            prev.check_len |= acc.check_len;
+            return prev.is_2d == acc.is_2d && prev.index == acc.index;
+        }
+        self.reads.insert(buf.clone(), acc);
+        true
+    }
+
+    /// Narrows the vector width for an access by `index`; false if it cannot be vectorized.
+    fn narrow(&mut self, elem: ElemTy, index: &Expr, static_div: Option<u32>) -> bool {
+        let info = self.env.eval(index);
+        let w = max_vector_width(elem, info, true);
+        if w < 2 {
+            return false;
+        }
+        self.static_aligned &= match static_div {
+            Some(d) => d >= w,
+            None => max_vector_width(elem, info, false) >= w,
+        };
+        self.width = self.width.min(w);
+        true
+    }
+
+    /// Visits a read expression. `cond` is true where the source may skip evaluating it.
+    fn expr(&mut self, e: &Expr, cond: bool) -> bool {
+        match e {
+            Expr::Index { buf, index, .. } => {
+                let Some(&elem) = self.elems.get(buf.as_str()) else {
+                    return false;
+                };
+                if self.env.eval(index).constancy >= 8 {
+                    // Uniform broadcast load (e.g. `scale[row]`): safe at any vector width
+                    // as long as the same buffer is not also contiguously accessed.
+                    if self.reads.contains_key(buf) || self.writes.contains_key(buf) {
+                        return false;
+                    }
+                    self.uniform_bufs.insert(buf.clone());
+                    return true;
+                }
+                let acc = ContigAccess {
+                    buf: buf.clone(),
+                    elem,
+                    is_2d: false,
+                    index: index.format_canonical(),
+                    div: 1,
+                    check_len: cond,
+                    limit: None,
+                };
+                if !self.is_axis(index) {
+                    return match self.packed(index) {
+                        Some((div, limit)) if elem == ElemTy::U8 && self.aligned_start => {
+                            self.static_aligned = false;
+                            self.add_read(ContigAccess { div, limit: limit.cloned(), ..acc })
+                        }
+                        _ => false,
+                    };
+                }
+                matches!(elem, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16 | ElemTy::I32 | ElemTy::U32 | ElemTy::U8)
+                    && self.narrow(elem, index, None)
+                    && self.add_read(acc)
+            }
+            Expr::Index2D { buf, row, col, .. } => {
+                let Some(&elem) = self.elems.get(buf.as_str()) else {
+                    return false;
+                };
+                let cols_div = *self.env.buf_cols_div.get(buf).unwrap_or(&1);
+                matches!(elem, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16 | ElemTy::I32 | ElemTy::U32 | ElemTy::U8)
+                    && self.is_row(row)
+                    && self.is_axis(col)
+                    && self.narrow(elem, col, Some(cols_div))
+                    && self.add_read(ContigAccess {
+                        buf: buf.clone(),
+                        elem,
+                        is_2d: true,
+                        index: col.format_canonical(),
+                        div: 1,
+                        check_len: cond,
+                        limit: None,
+                    })
+            }
+            Expr::Index3D { buf, i0, i1, i2, .. } => {
+                // Loaded at the first lane that needs it, which must dominate the other lanes.
+                if cond
+                    || self.elems.get(buf.as_str()) != Some(&ElemTy::F32)
+                    || self.writes.contains_key(buf)
+                    || !(self.is_row(i1) && self.is_axis(i2) && self.outer_scalar(i0))
+                {
+                    return false;
+                }
+                self.static_aligned = false;
+                self.width = self.width.min(4);
+                self.reads_3d.insert(buf.clone());
+                true
+            }
+            Expr::UnaryOp { expr, .. } => self.expr(expr, cond),
+            Expr::BinOp { op, lhs, rhs, .. } => {
+                self.expr(lhs, cond) && self.expr(rhs, cond || matches!(op, BinOp::And | BinOp::Or))
+            }
+            Expr::Call { args, .. } => args.iter().all(|a| self.expr(a, cond)),
+            _ => true,
+        }
+    }
+
+    fn write(&mut self, buf: &str, index: &Expr, is_2d: bool) -> bool {
+        let Some(&elem) = self.elems.get(buf) else {
+            return false;
+        };
+        if !matches!(elem, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16 | ElemTy::I32 | ElemTy::U32)
+            || self.uniform_bufs.contains(buf)
+            || self.reads_3d.contains(buf)
+            || self.reads.get(buf).is_some_and(|r| r.div != 1)
+            || self.writes.contains_key(buf)
+            || !self.is_axis(index)
+        {
+            return false;
+        }
+        let static_div = is_2d.then(|| *self.env.buf_cols_div.get(buf).unwrap_or(&1));
+        if !self.narrow(elem, index, static_div) {
+            return false;
+        }
+        let acc = ContigAccess { buf: buf.into(), elem, is_2d, index: index.format_canonical(), div: 1, check_len: false, limit: None };
+        self.writes.insert(buf.into(), acc);
+        true
+    }
+}
+
+/// Analyzes a 1D `prange(0, n)` body (or inner cooperative `for c in range(0, cols)` body) using `AxisInfo`
+/// to determine if all memory accesses along `axis_var` are stride-1 contiguous (or packed bytes) and
+/// eligible for 128-bit hardware vectorization (`ld.global.v4.f32`, `ld.global.v4.u32` for 8x bf16/f16).
+/// Cooperative bodies may contain inner loops over scalars, such as a sum over the first axis of a 3D buffer.
 pub fn analyze_loop_vectorization(
     func: &Function,
     axis_var: &str,
     row_var: Option<&str>,
+    start: &Expr,
     body: &[Stmt],
     vt: &HashMap<String, Ty>,
 ) -> Option<VectorizePlan> {
-    // Only vectorize bodies with no nested loops, no LocalArray, no control-flow break/continue,
-    // and simple straight-line or `if x > m: m = x` statements.
     let uniform_vars: Vec<&str> = row_var.into_iter().collect();
     let mut env = AxisEnv::from_function(func, axis_var, &uniform_vars);
 
@@ -448,298 +786,107 @@ pub fn analyze_loop_vectorization(
         }
     }
 
-    let mut bufs_elem: HashMap<String, ElemTy> = HashMap::new();
-    for p in &func.params {
-        if let Some(e) = p.ty.elem_ty() {
-            bufs_elem.insert(p.name.clone(), e);
+    let mut written: HashSet<String> = HashSet::new();
+    let mut times_assigned: HashMap<&str, usize> = HashMap::new();
+    each_stmt(body, &mut |s| match s {
+        Stmt::IndexAssign { buf, .. } | Stmt::Index2DAssign { buf, .. } | Stmt::Index3DAssign { buf, .. } => {
+            written.insert(buf.clone());
         }
-    }
-
-    let mut vw_cap: u32 = 8;
-    let mut static_aligned = true;
-    let mut contig_bufs: HashSet<String> = HashSet::new();
-    let mut uniform_bufs: HashSet<String> = HashSet::new();
-    let mut read_map: HashMap<String, (ElemTy, bool)> = HashMap::new();
-    let mut write_map: HashMap<String, (ElemTy, bool)> = HashMap::new();
-    let mut write_counts: HashMap<String, usize> = HashMap::new();
-    let mut any_axis_mem = false;
-
-    #[allow(clippy::too_many_arguments)]
-    fn visit_expr(
-        expr: &Expr,
-        axis_var: &str,
-        row_var: Option<&str>,
-        env: &AxisEnv,
-        bufs_elem: &HashMap<String, ElemTy>,
-        vw_cap: &mut u32,
-        static_aligned: &mut bool,
-        contig_bufs: &mut HashSet<String>,
-        uniform_bufs: &mut HashSet<String>,
-        read_map: &mut HashMap<String, (ElemTy, bool)>,
-        write_map: &HashMap<String, (ElemTy, bool)>,
-        any_axis_mem: &mut bool,
-    ) -> bool {
-        match expr {
-            Expr::Index { buf, index, .. } => {
-                let Some(&elem) = bufs_elem.get(buf) else {
-                    return false;
-                };
-                let idx_info = env.eval(index);
-                if idx_info.constancy >= 8 {
-                    // Uniform broadcast load (e.g. `scale[row]`): safe at any vector width
-                    // as long as the same buffer is not also contiguously accessed.
-                    if contig_bufs.contains(buf) || write_map.contains_key(buf) {
-                        return false;
-                    }
-                    uniform_bufs.insert(buf.clone());
-                    return true;
-                }
-                if !matches!(elem, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16 | ElemTy::I32 | ElemTy::U32) {
-                    return false;
-                }
-                // Disallow reading a buffer AFTER it was written in the same body, or mixed uniform+contig
-                if write_map.contains_key(buf) || uniform_bufs.contains(buf) {
-                    return false;
-                }
-                // Must be direct `Var(axis_var)` for exact 128-bit vector load rewrite
-                if !matches!(index.as_ref(), Expr::Var(v, _) if v == axis_var) {
-                    return false;
-                }
-                if let Some(&(_, prev_2d)) = read_map.get(buf) {
-                    if prev_2d {
-                        return false;
-                    }
-                }
-                let w = max_vector_width(elem, idx_info, true);
-                if w < 2 {
-                    return false;
-                }
-                let w_static = max_vector_width(elem, idx_info, false);
-                if w_static < w {
-                    *static_aligned = false;
-                }
-                *vw_cap = (*vw_cap).min(w);
-                contig_bufs.insert(buf.clone());
-                read_map.insert(buf.clone(), (elem, false));
-                *any_axis_mem = true;
-                true
-            }
-            Expr::Index2D { buf, row, col, .. } => {
-                let Some(&elem) = bufs_elem.get(buf) else {
-                    return false;
-                };
-                if !matches!(elem, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16 | ElemTy::I32 | ElemTy::U32) {
-                    return false;
-                }
-                if write_map.contains_key(buf) || uniform_bufs.contains(buf) {
-                    return false;
-                }
-                let row_ok = match row_var {
-                    Some(rv) => matches!(row.as_ref(), Expr::Var(v, _) if v == rv),
-                    None => false,
-                };
-                let col_ok = matches!(col.as_ref(), Expr::Var(v, _) if v == axis_var);
-                if !(row_ok && col_ok) {
-                    return false;
-                }
-                if let Some(&(_, prev_2d)) = read_map.get(buf) {
-                    if !prev_2d {
-                        return false;
-                    }
-                }
-                let col_info = env.eval(col);
-                let w = max_vector_width(elem, col_info, true);
-                if w < 2 {
-                    return false;
-                }
-                let cols_div = *env.buf_cols_div.get(buf).unwrap_or(&1);
-                if cols_div < w {
-                    *static_aligned = false;
-                }
-                *vw_cap = (*vw_cap).min(w);
-                contig_bufs.insert(buf.clone());
-                read_map.insert(buf.clone(), (elem, true));
-                *any_axis_mem = true;
-                true
-            }
-            Expr::Index3D { .. } => false,
-            Expr::UnaryOp { expr, .. } => visit_expr(
-                expr, axis_var, row_var, env, bufs_elem, vw_cap, static_aligned,
-                contig_bufs, uniform_bufs, read_map, write_map, any_axis_mem,
-            ),
-            Expr::BinOp { lhs, rhs, .. } => {
-                visit_expr(
-                    lhs, axis_var, row_var, env, bufs_elem, vw_cap, static_aligned,
-                    contig_bufs, uniform_bufs, read_map, write_map, any_axis_mem,
-                ) && visit_expr(
-                    rhs, axis_var, row_var, env, bufs_elem, vw_cap, static_aligned,
-                    contig_bufs, uniform_bufs, read_map, write_map, any_axis_mem,
-                )
-            }
-            Expr::Call { args, .. } => args.iter().all(|a| {
-                visit_expr(
-                    a, axis_var, row_var, env, bufs_elem, vw_cap, static_aligned,
-                    contig_bufs, uniform_bufs, read_map, write_map, any_axis_mem,
-                )
-            }),
-            _ => true,
-        }
-    }
+        Stmt::Let { name, .. } | Stmt::AugAssign { name, .. } => *times_assigned.entry(name).or_insert(0) += 1,
+        _ => {}
+    });
+    let mut scan = Scan {
+        axis: axis_var,
+        row: row_var,
+        env,
+        elems: func.params.iter().filter_map(|p| Some((p.name.as_str(), p.ty.elem_ty()?))).collect(),
+        assigned: assigned_names(body),
+        nested_vars: HashSet::new(),
+        packed_vars: HashMap::new(),
+        width: 8,
+        static_aligned: true,
+        aligned_start: matches!(start, Expr::Int(v, _) if v % 8 == 0),
+        uniform_bufs: HashSet::new(),
+        reads: HashMap::new(),
+        writes: HashMap::new(),
+        reads_3d: HashSet::new(),
+    };
+    scan.find_packed_vars(body, &times_assigned);
+    let mut nested = false;
 
     for stmt in body {
-        match stmt {
-            Stmt::Requires(_, _) | Stmt::Ensures(_, _) => {}
+        let ok = match stmt {
+            Stmt::Requires(_, _) | Stmt::Ensures(_, _) => true,
             Stmt::Let { name, value, .. } => {
-                if !visit_expr(
-                    value, axis_var, row_var, &env, &bufs_elem, &mut vw_cap, &mut static_aligned,
-                    &mut contig_bufs, &mut uniform_bufs, &mut read_map, &write_map, &mut any_axis_mem,
-                ) {
-                    return None;
-                }
+                let ok = scan.expr(value, false);
                 if vt.get(name).is_some_and(|t| t.is_int()) {
-                    let info = env.eval(value);
-                    env.vars.insert(name.clone(), info);
+                    let info = scan.env.eval(value);
+                    scan.env.vars.insert(name.clone(), info);
                 }
+                ok
             }
-            Stmt::AugAssign { value, .. } => {
-                if !visit_expr(
-                    value, axis_var, row_var, &env, &bufs_elem, &mut vw_cap, &mut static_aligned,
-                    &mut contig_bufs, &mut uniform_bufs, &mut read_map, &write_map, &mut any_axis_mem,
-                ) {
-                    return None;
-                }
-            }
-            Stmt::IndexAssign { buf, index, value, .. } => {
-                // Evaluate RHS first so in-place `x[i] = x[i] * s` records read before write!
-                if !visit_expr(
-                    value, axis_var, row_var, &env, &bufs_elem, &mut vw_cap, &mut static_aligned,
-                    &mut contig_bufs, &mut uniform_bufs, &mut read_map, &write_map, &mut any_axis_mem,
-                ) {
-                    return None;
-                }
-                let Some(&elem) = bufs_elem.get(buf) else {
-                    return None;
-                };
-                if !matches!(elem, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16 | ElemTy::I32 | ElemTy::U32) {
-                    return None;
-                }
-                if uniform_bufs.contains(buf) {
-                    return None;
-                }
-                if !matches!(index, Expr::Var(v, _) if v == axis_var) {
-                    return None;
-                }
-                let cnt = write_counts.entry(buf.clone()).or_insert(0);
-                *cnt += 1;
-                if *cnt > 1 {
-                    return None;
-                }
-                let idx_info = env.eval(index);
-                let w = max_vector_width(elem, idx_info, true);
-                if w < 2 {
-                    return None;
-                }
-                if max_vector_width(elem, idx_info, false) < w {
-                    static_aligned = false;
-                }
-                vw_cap = vw_cap.min(w);
-                contig_bufs.insert(buf.clone());
-                write_map.insert(buf.clone(), (elem, false));
-                any_axis_mem = true;
-            }
+            Stmt::AugAssign { value, .. } => scan.expr(value, false),
+            // Visit the RHS first so in-place `x[i] = x[i] * s` records the read before the write.
+            Stmt::IndexAssign { buf, index, value, .. } => scan.expr(value, false) && scan.write(buf, index, false),
             Stmt::Index2DAssign { buf, row, col, value, .. } => {
-                if !visit_expr(
-                    value, axis_var, row_var, &env, &bufs_elem, &mut vw_cap, &mut static_aligned,
-                    &mut contig_bufs, &mut uniform_bufs, &mut read_map, &write_map, &mut any_axis_mem,
-                ) {
-                    return None;
-                }
-                let Some(&elem) = bufs_elem.get(buf) else {
-                    return None;
-                };
-                if !matches!(elem, ElemTy::F32 | ElemTy::BF16 | ElemTy::F16 | ElemTy::I32 | ElemTy::U32) {
-                    return None;
-                }
-                if uniform_bufs.contains(buf) {
-                    return None;
-                }
-                let row_ok = match row_var {
-                    Some(rv) => matches!(row, Expr::Var(v, _) if v == rv),
-                    None => false,
-                };
-                let col_ok = matches!(col, Expr::Var(v, _) if v == axis_var);
-                if !(row_ok && col_ok) {
-                    return None;
-                }
-                let cnt = write_counts.entry(buf.clone()).or_insert(0);
-                *cnt += 1;
-                if *cnt > 1 {
-                    return None;
-                }
-                let w = max_vector_width(elem, env.eval(col), true);
-                if w < 2 {
-                    return None;
-                }
-                if *env.buf_cols_div.get(buf).unwrap_or(&1) < w {
-                    static_aligned = false;
-                }
-                vw_cap = vw_cap.min(w);
-                contig_bufs.insert(buf.clone());
-                write_map.insert(buf.clone(), (elem, true));
-                any_axis_mem = true;
+                scan.expr(value, false) && scan.is_row(row) && scan.write(buf, col, true)
             }
+            // Pure scalar `If` (e.g. `if xp > mp: mp = xp`).
             Stmt::If { cond, then_body, else_body, .. } => {
-                // Allow pure scalar `If` (e.g. `if xp > mp: mp = xp`) inside vectorized reduction loops,
-                // verifying every RHS expression inside both branches as well!
-                if !visit_expr(
-                    cond, axis_var, row_var, &env, &bufs_elem, &mut vw_cap, &mut static_aligned,
-                    &mut contig_bufs, &mut uniform_bufs, &mut read_map, &write_map, &mut any_axis_mem,
-                ) {
-                    return None;
-                }
-                for branch in [then_body, else_body] {
-                    for s in branch {
-                        match s {
-                            Stmt::Let { value, .. } | Stmt::AugAssign { value, .. } => {
-                                if !visit_expr(
-                                    value, axis_var, row_var, &env, &bufs_elem, &mut vw_cap, &mut static_aligned,
-                                    &mut contig_bufs, &mut uniform_bufs, &mut read_map, &write_map, &mut any_axis_mem,
-                                ) {
-                                    return None;
-                                }
-                            }
-                            _ => return None,
-                        }
-                    }
-                }
+                scan.expr(cond, false)
+                    && then_body.iter().chain(else_body).all(|s| match s {
+                        Stmt::Let { value, .. } | Stmt::AugAssign { value, .. } => scan.expr(value, true),
+                        _ => false,
+                    })
             }
-            _ => return None,
+            Stmt::ForRange { var, start, end, parallel: false, body: inner, .. } if row_var.is_some() => {
+                nested = true;
+                let bounds_ok = scan.outer_scalar(start) && scan.outer_scalar(end);
+                scan.nested_vars.insert(var);
+                scan.env.vars.insert(var.clone(), AxisInfo::uniform(1));
+                bounds_ok
+                    && inner.iter().all(|s| match s {
+                        Stmt::Let { value, .. } | Stmt::AugAssign { value, .. } => scan.expr(value, false),
+                        _ => false,
+                    })
+            }
+            _ => false,
+        };
+        if !ok {
+            return None;
         }
     }
 
-    if !any_axis_mem || vw_cap < 2 {
+    let width = scan.width;
+    if (scan.reads.is_empty() && scan.writes.is_empty() && scan.reads_3d.is_empty())
+        || width < 2
+        || scan.reads.values().any(|r| r.div > width)
+    {
         return None;
     }
 
-    let mut bufs_sorted: Vec<String> = contig_bufs.into_iter().collect();
-    bufs_sorted.sort();
-    let mut reads: Vec<ContigAccess> = read_map
-        .into_iter()
-        .map(|(buf, (elem, is_2d))| ContigAccess { buf, elem, is_2d })
-        .collect();
-    reads.sort_by(|a, b| a.buf.cmp(&b.buf));
-    let mut writes: Vec<ContigAccess> = write_map
-        .into_iter()
-        .map(|(buf, (elem, is_2d))| ContigAccess { buf, elem, is_2d })
-        .collect();
-    writes.sort_by(|a, b| a.buf.cmp(&b.buf));
-
+    let sorted = |m: HashMap<String, ContigAccess>| {
+        let mut v: Vec<ContigAccess> = m.into_values().collect();
+        v.sort_by(|a, b| a.buf.cmp(&b.buf));
+        v
+    };
+    let (reads, writes) = (sorted(scan.reads), sorted(scan.writes));
+    let mut reads_3d: Vec<String> = scan.reads_3d.into_iter().collect();
+    reads_3d.sort();
+    let mut contiguous_bufs: Vec<String> =
+        reads.iter().chain(&writes).map(|a| a.buf.clone()).chain(reads_3d.iter().cloned()).collect();
+    contiguous_bufs.sort();
+    contiguous_bufs.dedup();
     Some(VectorizePlan {
-        width: vw_cap,
-        contiguous_bufs: bufs_sorted,
+        width,
+        contiguous_bufs,
         reads,
         writes,
-        statically_aligned: static_aligned,
+        stmt_major: nested || !reads_3d.is_empty(),
+        reads_3d,
+        statically_aligned: scan.static_aligned,
+        aligned_start: scan.aligned_start,
+        uniform_stmts: if scan.aligned_start { uniform_stmts(body, axis_var, width, &written) } else { Vec::new() },
     })
 }
 
@@ -837,6 +984,6 @@ mod tests {
             },
             span: sp(),
         }];
-        assert!(analyze_loop_vectorization(&func, "i", None, &body, &HashMap::new()).is_none());
+        assert!(analyze_loop_vectorization(&func, "i", None, &Expr::Int(0, sp()), &body, &HashMap::new()).is_none());
     }
 }
