@@ -312,7 +312,9 @@ class StdlibDLPack2D:
 @verified
 def mat_add_2d(a: Slice2D[f64], b: Slice2D[f64], out: MutSlice2D[f64]) -> i64:
     requires(rows(a) >= 1)
+    requires(rows(a) <= 65536)
     requires(cols(a) >= 1)
+    requires(cols(a) <= 65536)
     requires(rows(b) == rows(a))
     requires(cols(b) == cols(a))
     requires(rows(out) == rows(a))

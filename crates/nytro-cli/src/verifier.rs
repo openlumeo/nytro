@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 
-use nytro_checker::fp_range::{Domain, StmtReport};
+use nytro_checker::fp_range::{Domain, FnReport, StmtReport};
 use nytro_checker::sha256::sha256_hex;
 
 use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, Span, Stmt, Ty, UnaryOp};
@@ -604,11 +604,15 @@ struct FnVerifier<'a> {
     simd_reducible_lines: Vec<usize>,
     /// Float range results, computed by the checker's own analysis.
     fp_ranges: HashMap<*const Stmt, StmtReport>,
+    /// `ensures` clauses that no statement checks, with the reason.
+    unchecked: Vec<(usize, String)>,
     /// The statement being verified, for lookups in `fp_ranges`.
     current: *const Stmt,
 }
 
 const POST_F64_HINT: &str = "NaN satisfies no comparison: exclude it with `requires(finite(x))`, `requires(all_in(buf, lo, hi))` or `isfinite(...)`; note that products, quotients and `exp` can underflow to 0.0";
+
+const POST_INT_HINT: &str = "clamp the value before returning it, or add the missing `requires(...)` or loop `invariant(...)`; an integer clause compares returned values with integer parameters, lengths and constants";
 
 const FP_FINITE_HINT: &str = "bound the inputs (`requires(all_in(buf, lo, hi))`, `requires(x <= c)`, a length limit), widen to f64, clamp the result, or guard it with `isfinite(...)`; `exp(x)` needs `x <= 80.0`";
 
@@ -631,12 +635,13 @@ fn collect_stmts<'s>(stmts: &'s [Stmt], out: &mut Vec<&'s Stmt>) {
 }
 
 impl<'a> FnVerifier<'a> {
-    fn new(func: &'a Function, reports: Vec<StmtReport>) -> Self {
+    fn new(func: &'a Function, FnReport { stmts: reports, unchecked }: FnReport) -> Self {
         let mut stmts = Vec::new();
         collect_stmts(&func.body, &mut stmts);
         debug_assert!(reports.is_empty() || stmts.len() == reports.len());
         Self {
             fp_ranges: stmts.into_iter().map(|s| s as *const Stmt).zip(reports).collect(),
+            unchecked,
             current: std::ptr::null(),
             func,
             rules: Vec::new(),
@@ -1064,6 +1069,7 @@ impl<'a> FnVerifier<'a> {
 
         // 5. Verify structural `ensures(batch_invariant(out))` postconditions (`RULE BATCH_INVARIANT`)
         self.verify_batch_invariant_ensures()?;
+        self.reject_unchecked_ensures()?;
 
         // 6. Verify side-channel constant-time taint freedom (`RULE CONSTANT_TIME`) for `Secret[...]` params
         self.verify_constant_time()?;
@@ -1076,7 +1082,7 @@ impl<'a> FnVerifier<'a> {
     /// Proves that row `r` of `out` depends ONLY on row `r` and per-row extents (`cols(...)`),
     /// never on batch size `rows(...)` or any cross-row element `buf[r', c]` with `r' != r`.
     fn verify_batch_invariant_ensures(&mut self) -> Result<(), VerifyError> {
-        for (ens, esp) in &self.func.ensures {
+        for (ens, esp) in self.func.ensures.iter().flat_map(|(e, sp)| conjuncts(e).into_iter().map(move |c| (c, sp))) {
             let Expr::Call { name, args, .. } = ens else { continue };
             if name != "batch_invariant" {
                 continue;
@@ -1122,6 +1128,14 @@ impl<'a> FnVerifier<'a> {
                 .push(format!("RULE BATCH_INVARIANT OUT {out_name} ROWS_INDEP 1"));
         }
         Ok(())
+    }
+
+    /// Every clause is proved at each `return` or write, or as a batch invariant. Reports the first that is not.
+    fn reject_unchecked_ensures(&self) -> Result<(), VerifyError> {
+        let Some((clause, why)) = self.unchecked.first() else { return Ok(()) };
+        let clauses = self.func.ensures.iter().flat_map(|(e, sp)| conjuncts(e).into_iter().map(move |c| (c, *sp)));
+        let (text, span) = clauses.clone().nth(*clause).map_or((String::new(), self.func.span), |(c, sp)| (c.format_canonical(), sp));
+        Err(self.fail("POSTCONDITION", span, format!("`ensures({text})` is not proved: {why}"), None).with_details(None, Some(POST_INT_HINT.into())))
     }
 
     /// Formal constant-time side-channel verification (`RULE CONSTANT_TIME`, v3.0.0):
@@ -1556,9 +1570,13 @@ impl<'a> FnVerifier<'a> {
         loop_max_iters: Option<i128>,
     ) -> Result<(), VerifyError> {
         match stmt {
-            Stmt::Requires(_, _) | Stmt::Ensures(_, _) | Stmt::Break(_) | Stmt::Continue(_) => {
-                Ok(())
-            }
+            Stmt::Requires(_, _) | Stmt::Break(_) | Stmt::Continue(_) => Ok(()),
+            Stmt::Ensures(e, span) => Err(self.fail(
+                "POSTCONDITION",
+                *span,
+                format!("`ensures({})` is not proved: it is inside a nested block; move it to the top of the function", e.format_canonical()),
+                None,
+            )),
             Stmt::LocalArray { name, elem, len, .. } => {
                 let len_node = format!("len_{name}");
                 env.types.insert(name.clone(), Ty::MutSlice(*elem));
@@ -2213,8 +2231,8 @@ impl<'a> FnVerifier<'a> {
                     ));
                 }
                 if let Some(expr) = expr_opt {
-                    let (rty, rint) = self.verify_expr(env, expr, *span)?;
-                    self.check_ensures(stmt, 0, None, rty, rint, *span)?;
+                    self.verify_expr(env, expr, *span)?;
+                    self.check_ensures(stmt, 0, None)?;
                 }
                 Ok(())
             }
@@ -2233,9 +2251,9 @@ impl<'a> FnVerifier<'a> {
                     ));
                 }
                 for (idx, expr) in exprs.iter().enumerate() {
-                    let (rty, rint) = self.verify_expr(env, expr, *span)?;
+                    self.verify_expr(env, expr, *span)?;
                     let target = format!("__pyr_ret_{idx}");
-                    self.check_ensures(stmt, idx, Some(&target), rty, rint, *span)?;
+                    self.check_ensures(stmt, idx, Some(&target))?;
                 }
                 Ok(())
             }
@@ -3432,9 +3450,6 @@ impl<'a> FnVerifier<'a> {
         stmt: &Stmt,
         value: usize,
         target_var: Option<&str>,
-        rty: Ty,
-        rint: Option<(i128, i128)>,
-        span: Span,
     ) -> Result<(), VerifyError> {
         let matches_target = |v: &str| match target_var {
             None => v == "result" || v == "ret",
@@ -3468,42 +3483,12 @@ impl<'a> FnVerifier<'a> {
             }
             if let Some(post) = posts.iter().find(|p| p.clause == clause && p.value == value) {
                 match &post.witness {
-                    Ok(w) => self.rules.push(format!("RULE POST_F64 {w}")),
+                    Ok(w) => self.rules.push(format!("RULE {} {w}", post.rule)),
                     Err(why) => {
+                        let hint = if post.rule == "POST_INT" { POST_INT_HINT } else { POST_F64_HINT };
                         return Err(self
                             .fail("POSTCONDITION", *esp, format!("`ensures({})` is not proved: {why}", ens.format_canonical()), None)
-                            .with_details(None, Some(POST_F64_HINT.into())));
-                    }
-                }
-                continue;
-            }
-            if let Expr::BinOp { op, lhs, rhs, .. } = ens {
-                if matches!(lhs.as_ref(), Expr::Var(v, _) if matches_target(v)) {
-                    if rty.is_int() {
-                        if let Some(bound) = const_int_expr(rhs) {
-                            let (rlo, rhi) = rint.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                            let (ok, op_str) = match op {
-                                BinOp::Ge => (rlo >= bound, "ge"),
-                                BinOp::Gt => (rlo > bound, "gt"),
-                                BinOp::Le => (rhi <= bound, "le"),
-                                BinOp::Lt => (rhi < bound, "lt"),
-                                _ => (true, "ge"),
-                            };
-                            if !ok {
-                                return Err(self.fail(
-                                    "POSTCONDITION",
-                                    *esp,
-                                    format!(
-                                        "return interval [{rlo}, {rhi}] fails `ensures({})`",
-                                        ens.format_canonical()
-                                    ),
-                                    Some(format!("return = {rlo} (at line {})", span.line)),
-                                ));
-                            }
-                            self.rules.push(format!(
-                                "RULE POST_INT OP {op_str} BOUND {bound} RET {rlo} {rhi}"
-                            ));
-                        }
+                            .with_details(None, Some(hint.into())));
                     }
                 }
             }

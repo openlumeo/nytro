@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
-use crate::fp_range::{StmtReport, analyze_fn, conjuncts};
+use crate::fp_range::{FnReport, StmtReport, analyze_fn, conjuncts};
 use crate::sha256::sha256_hex;
 use crate::{CheckError, err};
 
@@ -106,10 +106,7 @@ pub enum CertRule {
         line: usize,
     },
     PostInt {
-        op: String,
-        bound: i128,
-        ret_lo: i128,
-        ret_hi: i128,
+        witness: String,
         line: usize,
     },
     PostF64 {
@@ -334,7 +331,7 @@ impl VTy {
     fn is_slice_3d(self) -> bool {
         matches!(self, VTy::Slice3D(_) | VTy::MutSlice3D(_))
     }
-    fn is_mut_slice(self) -> bool {
+    pub(crate) fn is_mut_slice(self) -> bool {
         matches!(self, VTy::MutSlice(_) | VTy::MutSlice2D(_) | VTy::MutSlice3D(_))
     }
     pub(crate) fn elem(self) -> Option<VElem> {
@@ -591,9 +588,10 @@ fn parse_block(
         }
         if let Some(ens) = line.strip_prefix("ensures ") {
             let expr = parse_expr(ens.trim_end_matches(';').trim(), ln)?;
-            if let Some((_, enss)) = specs.as_mut() {
-                enss.push((expr, ln));
-            }
+            let Some((_, enss)) = specs.as_mut() else {
+                return Err(err(ln, "UNPROVED_POSTCONDITION: `ensures` inside a nested block"));
+            };
+            enss.push((expr, ln));
             *i += 1;
             continue;
         }
@@ -1235,7 +1233,8 @@ impl<'a> RuleCursor<'a> {
 
 fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
     let mut env = AuditEnv::new();
-    env.fp_ranges = Rc::new(analyze_fn(vfn).into_iter().map(|r| (r.line, r)).collect());
+    let FnReport { stmts, unchecked } = analyze_fn(vfn);
+    env.fp_ranges = Rc::new(stmts.into_iter().map(|r| (r.line, r)).collect());
     for (pname, pty) in &vfn.params {
         env.types.insert(pname.clone(), *pty);
         match pty {
@@ -1432,7 +1431,7 @@ fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
     }
 
     // 2b. Independently audit every `ensures(batch_invariant(out))` against PyVIR AST!
-    for (ens, ln) in &vfn.ensures {
+    for (ens, ln) in vfn.ensures.iter().flat_map(|(e, ln)| conjuncts(e).into_iter().map(move |c| (c, ln))) {
         if let VExpr::Call { name, args } = ens {
             if name == "batch_invariant" && args.len() == 1 {
                 if let VExpr::Var(out_name) = &args[0] {
@@ -1472,6 +1471,11 @@ fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
                 }
             }
         }
+    }
+
+    // Every other clause was checked at each `return` or write, unless it is listed here.
+    if let Some((clause, why)) = unchecked.first() {
+        return Err(err(vfn.start_line, format!("UNPROVED_POSTCONDITION: `ensures` clause {} of function `{}`: {why}", clause + 1, vfn.name)));
     }
 
     // 2c. Independently audit `RULE CONSTANT_TIME` against frozen PyVIR for any `Secret[...]` param!
@@ -2372,16 +2376,16 @@ fn audit_stmt(
         }
         VStmt::Return { value, line } => {
             if let Some(expr) = value {
-                let (rty, r_iv) = audit_expr(env, expr, *line, cur)?;
-                bind_ensures(ensures, env, 0, None, rty, r_iv, *line, cur)?;
+                audit_expr(env, expr, *line, cur)?;
+                bind_ensures(ensures, env, 0, None, *line, cur)?;
             }
             Ok(())
         }
         VStmt::ReturnTuple { values, line } => {
             for (idx, expr) in values.iter().enumerate() {
-                let (rty, r_iv) = audit_expr(env, expr, *line, cur)?;
+                audit_expr(env, expr, *line, cur)?;
                 let target = format!("__pyr_ret_{idx}");
-                bind_ensures(ensures, env, idx, Some(&target), rty, r_iv, *line, cur)?;
+                bind_ensures(ensures, env, idx, Some(&target), *line, cur)?;
             }
             Ok(())
         }
@@ -3613,8 +3617,6 @@ fn bind_ensures(
     env: &AuditEnv,
     value: usize,
     target_var: Option<&str>,
-    rty: VTy,
-    r_iv: Option<(i128, i128)>,
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
@@ -3655,64 +3657,23 @@ fn bind_ensures(
         }
         if let Some(post) = posts.iter().find(|p| p.clause == clause && p.value == value) {
             let expected = post.witness.as_ref().map_err(|why| {
-                err(line, format!("WITNESS_FABRICATED: float postcondition at PyVIR line {line} is not proved: {why}"))
+                err(line, format!("WITNESS_FABRICATED: postcondition at PyVIR line {line} is not proved: {why}"))
             })?;
-            match cur.pop("POST_F64", line)? {
-                CertRule::PostF64 { witness, .. } if witness == expected => {}
-                CertRule::PostF64 { witness, line: rln } => {
-                    return Err(err(
-                        *rln,
-                        format!("WITNESS_FABRICATED: POST_F64 claims `{witness}` at PyVIR line {line}, but the range analysis gives `{expected}`"),
-                    ));
+            let rule = cur.pop(post.rule, line)?;
+            match rule {
+                CertRule::PostF64 { witness, .. } | CertRule::PostInt { witness, .. } if rule.kind_name() == post.rule => {
+                    if witness != expected {
+                        return Err(err(
+                            rule.line(),
+                            format!("WITNESS_FABRICATED: {} claims `{witness}` at PyVIR line {line}, but the range analysis gives `{expected}`", post.rule),
+                        ));
+                    }
                 }
                 other => {
                     return Err(err(
                         other.line(),
-                        format!("OBLIGATION_OMITTED: expected POST_F64 at PyVIR line {line}, found `{}`", other.kind_name()),
+                        format!("OBLIGATION_OMITTED: expected {} at PyVIR line {line}, found `{}`", post.rule, other.kind_name()),
                     ));
-                }
-            }
-            continue;
-        }
-        if let VExpr::BinOp { op, lhs, rhs } = ens {
-            if matches!(lhs.as_ref(), VExpr::Var(v) if matches_target(v)) {
-                if rty.is_int() {
-                    if let Some(bound) = const_int(rhs) {
-                        let exp_op = match op.as_str() {
-                            ">=" => "ge",
-                            ">" => "gt",
-                            "<=" => "le",
-                            "<" => "lt",
-                            _ => continue,
-                        };
-                        let (act_lo, act_hi) = r_iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                        let rule = cur.pop("POST_INT", line)?;
-                        match rule {
-                            CertRule::PostInt { op: cop, bound: cb, ret_lo, ret_hi, line: rln } => {
-                                if cop != exp_op
-                                    || *cb != bound
-                                    || act_lo < *ret_lo
-                                    || act_hi > *ret_hi
-                                {
-                                    return Err(err(
-                                        *rln,
-                                        format!(
-                                            "WITNESS_FABRICATED: POST_INT ({cop} {cb}, ret=[{ret_lo},{ret_hi}]) does not match PyVIR ensures ({exp_op} {bound}) with derived ret=[{act_lo},{act_hi}] at line {line}"
-                                        ),
-                                    ));
-                                }
-                            }
-                            other => {
-                                return Err(err(
-                                    other.line(),
-                                    format!(
-                                        "OBLIGATION_OMITTED: expected POST_INT at PyVIR line {line}, found `{}`",
-                                        other.kind_name()
-                                    ),
-                                ));
-                            }
-                        }
-                    }
                 }
             }
         }

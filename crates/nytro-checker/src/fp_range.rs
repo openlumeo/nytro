@@ -1,4 +1,8 @@
+//! Checks all `ensures` clauses, and proves those about floats.
+//!
 //! Float range analysis behind `RULE FP_FINITE`, `POST_F64`, `DIV_NONZERO_F64` and `LOG_DOMAIN_F64`.
+//!
+//! Integer clauses are proved by `int_range`. A clause that neither analysis can prove is an error.
 //!
 //! This is the only source of facts about floats: the compiler asks it for proofs and error messages,
 //! and the checker repeats it. It walks canonical PyVIR with an interval and a may-be-NaN flag per
@@ -20,6 +24,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::CheckError;
+use crate::int_range::{self, IntPosts};
 use crate::pyvir_audit::{VElem, VExpr, VFn, VStmt, VTy, float_binop_vty, parse_pyvir_module};
 
 /// The weakest sign witness that holds for every operand of one kind in a statement, or the operand
@@ -29,14 +34,16 @@ pub type Domain = Result<&'static str, String>;
 /// The weakest witnesses for operands of `/`, `sqrt` and `log`.
 const WEAKEST: [&str; 3] = ["NONZERO", "NON_NEG", "STRICT_POS_OR_NAN"];
 
-/// A float postcondition at one `return`.
+/// A postcondition at one `return`.
 #[derive(Clone, Debug)]
 pub struct Post {
+    /// `POST_F64` or `POST_INT`.
+    pub rule: &'static str,
     /// Position among the `and`-separated parts of all `ensures` clauses.
     pub clause: usize,
     /// Position in the returned tuple.
     pub value: usize,
-    /// Operands of `RULE POST_F64`, or why there is no proof.
+    /// Operands of the rule, or why there is no proof.
     pub witness: Result<String, String>,
 }
 
@@ -60,16 +67,26 @@ pub struct StmtReport {
     pub non_finite: Vec<(usize, String)>,
 }
 
+/// Result for one function.
+#[derive(Clone, Debug, Default)]
+pub struct FnReport {
+    pub stmts: Vec<StmtReport>,
+    /// `ensures` clauses that no statement checks: their position and the reason.
+    pub unchecked: Vec<(usize, String)>,
+}
+
 /// Analyzes every function in canonical PyVIR.
-pub fn analyze_pyvir(text: &str) -> Result<HashMap<String, Vec<StmtReport>>, CheckError> {
+pub fn analyze_pyvir(text: &str) -> Result<HashMap<String, FnReport>, CheckError> {
     Ok(parse_pyvir_module(text)?.iter().map(|f| (f.name.clone(), analyze_fn(f))).collect())
 }
 
-pub(crate) fn analyze_fn(f: &VFn) -> Vec<StmtReport> {
+pub(crate) fn analyze_fn(f: &VFn) -> FnReport {
+    let (int_posts, int_end) = int_range::analyze(f);
     let mut a = Analyzer {
         func: Some(f),
         types: f.params.iter().cloned().collect(),
         recording: true,
+        int_posts,
         ..Default::default()
     };
     a.number(&f.body);
@@ -84,8 +101,44 @@ pub(crate) fn analyze_fn(f: &VFn) -> Vec<StmtReport> {
             a.refine(&mut st, req, true);
         }
     }
-    a.block(&f.body, st);
-    a.reports
+    let falls_through = a.block(&f.body, st).is_some() && int_end;
+    FnReport { stmts: a.reports, unchecked: unchecked_clauses(f, falls_through) }
+}
+
+/// Clauses that are not checked at every exit or at every write, so that nothing proves them.
+fn unchecked_clauses(f: &VFn, falls_through: bool) -> Vec<(usize, String)> {
+    let n = f.ret.len();
+    let no_value = falls_through || returns_nothing(&f.body);
+    let why = |e: &VExpr| {
+        let about_result = || no_value.then(|| format!("`{}` can end without returning a value", f.name));
+        match e {
+            VExpr::Call { name, args } if name == "batch_invariant" => {
+                (!matches!(&args[..], [VExpr::Var(_)])).then(|| "`batch_invariant` takes one buffer".to_string())
+            }
+            VExpr::Call { name, args } if name == "finite" => match &args[..] {
+                [VExpr::Var(v)] if result_index(v, n).is_some() => about_result(),
+                [VExpr::Var(v)] if f.params.iter().any(|(p, t)| p == v && t.is_mut_slice() && t.elem().is_some_and(|x| elem_ty(x).is_float())) => None,
+                _ => Some("`finite` can only promise something about a returned value or a writable float buffer".to_string()),
+            },
+            VExpr::BinOp { op, .. } if flip(op).is_some() && !int_range::results_in(&name_results(e, n), n).is_empty() => about_result(),
+            _ => Some(unsupported()),
+        }
+    };
+    f.ensures.iter().flat_map(|(e, _)| conjuncts(e)).enumerate().filter_map(|(i, e)| why(e).map(|w| (i, w))).collect()
+}
+
+fn unsupported() -> String {
+    "this form of postcondition is not supported".into()
+}
+
+/// True if `stmts` contain a `return` without a value.
+fn returns_nothing(stmts: &[VStmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        VStmt::Return { value, .. } => value.is_none(),
+        VStmt::ForRange { body, .. } | VStmt::While { body, .. } => returns_nothing(body),
+        VStmt::If { then_body, else_body, .. } => returns_nothing(then_body) || returns_nothing(else_body),
+        _ => false,
+    })
 }
 
 const INT_TOP: R = R { lo: -9.3e18, hi: 1.9e19, nan: false };
@@ -196,6 +249,7 @@ struct Frame {
 struct Analyzer<'f> {
     func: Option<&'f VFn>,
     types: HashMap<String, VTy>,
+    int_posts: IntPosts,
     reports: Vec<StmtReport>,
     ids: HashMap<*const VStmt, usize>,
     /// Variables assigned from a product. Contraction may fuse `x * y - m`, so `x * y <= m` gives no sign.
@@ -512,7 +566,7 @@ impl Analyzer<'_> {
     // ---------------------------------------------------------------- postconditions
 
     /// Checks the `ensures` clauses about floats for the returned `values`.
-    fn posts(&self, st: &State, values: &[(VTy, R)]) -> Vec<Post> {
+    fn posts(&self, line: usize, st: &State, values: &[(VTy, R)]) -> Vec<Post> {
         let Some(f) = self.func else { return Vec::new() };
         let names: Vec<[String; 2]> = if f.ret.len() == 1 {
             vec![["result".into(), "ret".into()]]
@@ -538,7 +592,11 @@ impl Analyzer<'_> {
                 VExpr::BinOp { op, lhs, rhs } if value.is_some() && flip(op).is_some() => {
                     let (a, b) = (spec.eval(&at, lhs), spec.eval(&at, rhs));
                     if !a.0.is_float() && !b.0.is_float() {
-                        continue; // Integer postconditions are proved by `POST_INT`.
+                        // No entry for this line means that it cannot run.
+                        let Some(posts) = self.int_posts.get(&line) else { continue };
+                        let missing = Post { rule: "POST_INT", clause, value: value.unwrap_or(0), witness: Err(unsupported()) };
+                        out.push(posts.iter().find(|p| p.clause == clause).cloned().unwrap_or(missing));
+                        continue;
                     }
                     if vars.iter().any(|v| index(v).is_none()) {
                         Err("only comparisons with constants and lengths are supported".to_string())
@@ -548,9 +606,9 @@ impl Analyzer<'_> {
                         compare(op, a, b).ok_or_else(|| format!("`{}` is in {}", show_expr(x), show_range(a)))
                     }
                 }
-                _ => Err("this form of postcondition is not supported".to_string()),
+                _ => Err(unsupported()),
             };
-            out.push(Post { clause, value: value.unwrap_or(0), witness });
+            out.push(Post { rule: "POST_F64", clause, value: value.unwrap_or(0), witness });
         }
         out
     }
@@ -798,7 +856,7 @@ impl Analyzer<'_> {
             returned.push((ty, r));
         }
         if self.recording && !values.is_empty() {
-            let posts = self.posts(st, &returned);
+            let posts = self.posts(stmt_line(s), st, &returned);
             self.report(s, |rep| rep.posts = posts);
         }
     }
@@ -1041,7 +1099,7 @@ fn compare(op: &str, a: R, b: R) -> Option<String> {
 }
 
 /// The comparison with its operands swapped; `None` if `op` is not a comparison.
-fn flip(op: &str) -> Option<&'static str> {
+pub(crate) fn flip(op: &str) -> Option<&'static str> {
     Some(match op {
         "<" => ">",
         "<=" => ">=",
@@ -1061,8 +1119,16 @@ pub(crate) fn conjuncts(e: &VExpr) -> Vec<&VExpr> {
     }
 }
 
+/// Position of the returned value that `name` stands for, out of `n`.
+pub(crate) fn result_index(name: &str, n: usize) -> Option<usize> {
+    match name.strip_prefix("__pyr_ret_") {
+        Some(i) => i.parse().ok().filter(|i| n > 1 && *i < n),
+        None => (n == 1 && (name == "result" || name == "ret")).then_some(0),
+    }
+}
+
 /// Replaces `result[i]` by the name of the returned value.
-fn name_results(e: &VExpr, n: usize) -> VExpr {
+pub(crate) fn name_results(e: &VExpr, n: usize) -> VExpr {
     match e {
         VExpr::Index { buf, index } if buf == "result" || buf == "ret" => match index.as_ref() {
             VExpr::Int(i) if n > 1 && (0..n as i128).contains(i) => VExpr::Var(format!("__pyr_ret_{i}")),
@@ -1090,7 +1156,7 @@ fn free_vars(e: &VExpr, out: &mut Vec<String>) {
     }
 }
 
-fn children(e: &VExpr) -> Vec<&VExpr> {
+pub(crate) fn children(e: &VExpr) -> Vec<&VExpr> {
     match e {
         VExpr::Index { index, .. } => vec![index],
         VExpr::Index2D { row, col, .. } => vec![row, col],
@@ -1103,7 +1169,7 @@ fn children(e: &VExpr) -> Vec<&VExpr> {
 }
 
 /// The expressions that `s` itself evaluates, without those of nested statements.
-fn stmt_exprs(s: &VStmt) -> Vec<&VExpr> {
+pub(crate) fn stmt_exprs(s: &VStmt) -> Vec<&VExpr> {
     match s {
         VStmt::Let { value, .. } | VStmt::AugAssign { value, .. } => vec![value],
         VStmt::IndexAssign { index, value, .. } => vec![index, value],
@@ -1144,7 +1210,7 @@ fn step64(x: f64, up: bool) -> f64 {
     if x == 0.0 && !up { -next } else { next }
 }
 
-fn elem_ty(e: VElem) -> VTy {
+pub(crate) fn elem_ty(e: VElem) -> VTy {
     match e {
         VElem::F64 => VTy::F64,
         VElem::F32 => VTy::F32,
@@ -1162,7 +1228,7 @@ fn elem_ty(e: VElem) -> VTy {
     }
 }
 
-fn cast_ty(name: &str) -> Option<VTy> {
+pub(crate) fn cast_ty(name: &str) -> Option<VTy> {
     Some(match name {
         "f64" | "float" => VTy::F64,
         "f32" => VTy::F32,
@@ -1180,7 +1246,7 @@ fn cast_ty(name: &str) -> Option<VTy> {
     })
 }
 
-fn dim_key(e: &VExpr) -> Option<String> {
+pub(crate) fn dim_key(e: &VExpr) -> Option<String> {
     Some(match e {
         VExpr::Len(b) => format!("len {b}"),
         VExpr::Rows(b) => format!("rows {b}"),
@@ -1193,7 +1259,7 @@ fn dim_key(e: &VExpr) -> Option<String> {
 }
 
 /// True for preconditions the generated wrapper tests before calling the kernel.
-fn checked_at_entry(e: &VExpr) -> bool {
+pub(crate) fn checked_at_entry(e: &VExpr) -> bool {
     match e {
         VExpr::BinOp { op, lhs, rhs } if op == "and" => checked_at_entry(lhs) && checked_at_entry(rhs),
         VExpr::Call { name, .. } if name == "finite" || name == "all_in" => true,
@@ -1242,7 +1308,7 @@ fn write_target(s: &VStmt) -> VExpr {
 }
 
 /// Names of all variables and buffers assigned anywhere in `stmts`.
-fn collect_writes(stmts: &[VStmt]) -> HashSet<String> {
+pub(crate) fn collect_writes(stmts: &[VStmt]) -> HashSet<String> {
     let mut out = HashSet::new();
     for s in stmts {
         match s {
@@ -1308,7 +1374,7 @@ fn expr_accesses<'a>(e: &'a VExpr, buf: &str, out: &mut Vec<Vec<&'a VExpr>>) {
     }
 }
 
-fn show_expr(e: &VExpr) -> String {
+pub(crate) fn show_expr(e: &VExpr) -> String {
     let list = |v: &[&VExpr]| v.iter().map(|x| show_expr(x)).collect::<Vec<_>>().join(", ");
     match e {
         VExpr::Int(v) => v.to_string(),
@@ -1322,6 +1388,6 @@ fn show_expr(e: &VExpr) -> String {
         VExpr::UnaryNot(x) => format!("not {}", show_expr(x)),
         VExpr::BinOp { op, lhs, rhs } => format!("({} {op} {})", show_expr(lhs), show_expr(rhs)),
         VExpr::Call { name, args } => format!("{name}({})", list(&args.iter().collect::<Vec<_>>())),
-        _ => dim_key(e).unwrap_or_default(),
+        _ => dim_key(e).map(|k| k.replace(' ', "(") + ")").unwrap_or_default(),
     }
 }

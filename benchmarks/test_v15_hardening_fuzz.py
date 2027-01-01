@@ -11,6 +11,7 @@ Nytro v0.18.0 (Priority #15) Production Hardening & Differential Soundness Suite
      Special-Float Audit (`-0.0`, subnormals, `±Inf`, `NaN`).
   5. Cross-Platform Linux Simulation (`-DPYR_FORCE_SOFT_F16=1` live binary parity +
      `-x c -U__APPLE__ -Wall` non-macOS syntax check) & Repo/TCB Hygiene (`SECURITY.md`, `LICENSE`).
+  6. Random integer kernels with symbolic `ensures(...)`: every proved clause holds when the kernel runs.
 """
 
 import argparse
@@ -18,11 +19,13 @@ import gc
 import importlib.util
 import json
 import os
+import random
 import subprocess
 import sys
 import sysconfig
 import tempfile
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List
 
 import numpy as np
@@ -418,6 +421,82 @@ def test_gate5_cross_platform_and_hygiene(tmp: str, d_c: str, d_mtl: str, mod_c:
     )
 
 
+def _random_int_kernel(rnd: random.Random, name: str) -> tuple:
+    """Source of a kernel with loops, `break` and guards, and its postcondition as a Python expression."""
+    names = ["c", "d"]
+
+    def expr(depth: int, loop: bool) -> str:
+        if depth == 0 or rnd.random() < 0.3:
+            return rnd.choice(names * 2 + ["a", "n", "0", "1", "3", "i" if loop else "n", "x[i]" if loop else "x[0]"])
+        left, right, k = expr(depth - 1, loop), expr(depth - 1, loop), rnd.choice([2, 3, 16])
+        forms = [f"({left} + {right})", f"({left} - {right})", f"min({left}, {right})", f"max({left}, {right})"]
+        return rnd.choice(forms * 2 + [f"({left} // {k})", f"({left} % {k})", f"({left} * {k})", f"abs({left})"])
+
+    lines: List[str] = []
+
+    def block(count: int, pad: str, loop: bool) -> None:
+        for _ in range(count):
+            v, kind = rnd.choice(names), rnd.random()
+            cond = f"{rnd.choice(names + ['a'])} {rnd.choice(['<', '<=', '>', '=='])} {expr(1, loop)}"
+            if loop and kind < 0.2:
+                lines.extend([f"{pad}if {cond}:", f"{pad}    {rnd.choice(['break', 'continue', f'return {v}'])}"])
+            elif kind < 0.45:
+                lines.append(f"{pad}{v} += {rnd.choice(['1', '1', expr(1, loop)])}")
+            elif kind < 0.65:
+                lines.append(f"{pad}{v} = {expr(2, loop)}")
+            else:
+                lines.append(f"{pad}if {cond}:")
+                block(1, pad + "    ", loop)
+
+    for _ in range(rnd.choice([1, 1, 2])):
+        lines.append(f"    for i in range(0, {rnd.choice(['n', 'n', 'a'])}):" if rnd.random() < 0.5 else "    for i in range(0, n):")
+        block(rnd.choice([1, 2, 3]), "        ", True)
+    for v in names:
+        if rnd.random() < 0.5:
+            lines.append(f"    {v} = {rnd.choice([f'min({v}, n)', f'max({v}, 0)', f'max(0, min({v}, a))'])}")
+    lines.append(f"    return {rnd.choice(names + [expr(1, False)])}")
+    bound = rnd.choice(["len(x)", "len(x)", "a", "len(x) - 1", "len(x) + a", "0", "1"])
+    op = rnd.choice(["<=", "<=", "<", ">=", ">=", ">", "==", "!="])
+    clause = f"result {op} {bound}" if rnd.random() < 0.7 else f"{bound} {op} result"
+    body = "\n".join(line.replace("range(0, a)", "range(0, min(a, n))") for line in lines)
+    src = (
+        f"@verified\ndef {name}(x: Slice[i64], a: i64) -> i64:\n    requires(len(x) >= 1)\n    requires(len(x) <= 64)\n"
+        f"    requires(all_in(x, -5, 5))\n    requires(a >= 0)\n    requires(a <= 100)\n    ensures({clause})\n"
+        f"    n: i64 = len(x)\n    c: i64 = 0\n    d: i64 = {rnd.choice(['1', 'n', 'a'])}\n{body}\n"
+    )
+    return src, clause
+
+
+def test_gate6_random_integer_postconditions(tmp: str, kernels: int = 240, runs: int = 40) -> None:
+    print("\n=== 6. Random Integer Kernels with Symbolic Postconditions ===")
+    rnd = random.Random(78)
+    made = {f"fz{i}": _random_int_kernel(rnd, f"fz{i}") for i in range(kernels)}
+
+    def proved(name: str) -> bool:
+        path = os.path.join(tmp, f"{name}.py")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("from nytro import *\n\n" + made[name][0])
+        r = subprocess.run([NYTRO, "verify", path, "--out-dir", tmp], capture_output=True, text=True)
+        assert r.returncode == 0 or "error[" in r.stdout + r.stderr, r.stderr
+        return r.returncode == 0
+
+    with ThreadPoolExecutor(4) as pool:
+        good = [name for name, ok in zip(made, pool.map(proved, made)) if ok]
+    assert len(good) >= kernels // 20, f"only {len(good)} kernels were proved"
+    path = os.path.join(tmp, "int_post_fuzz.py")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("from nytro import *\n\n" + "\n\n".join(made[name][0] for name in good))
+    mod = _build_mod(path, "c", os.path.join(tmp, "fuzz"))
+    for name in good:
+        src, clause = made[name]
+        for _ in range(runs):
+            n, a = rnd.choice([1, 2, 3, 17, 64]), rnd.choice([0, 1, 2, 63, 100])
+            x = np.array([rnd.choice([-5, 0, 1, 5]) for _ in range(n)], dtype=np.int64)
+            result = getattr(mod, name)(x, a)
+            assert eval(clause, {"len": len, "x": x, "a": a, "result": result}), f"{src}\nx={x.tolist()} a={a} -> {result}"
+    print(f"  PASS: {len(good)} of {kernels} random kernels proved; no counterexample in {len(good) * runs} runs")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--require-gpu", action="store_true")
@@ -438,8 +517,9 @@ def main() -> None:
         test_gate3_full_15_kernel_4way_fuzzer(mod_c, mod_rs, mod_mtl, cases_per_fn=args.cases)
         test_gate4_edge_shapes_and_ieee754_floats(mod_c, mod_rs, mod_mtl)
         test_gate5_cross_platform_and_hygiene(tmp, d_c, d_mtl, mod_c)
+        test_gate6_random_integer_postconditions(tmp)
 
-    print("ALL 5 PRIORITY #15 HARDENING & SOUNDNESS GATES PASSED!")
+    print("ALL 6 PRIORITY #15 HARDENING & SOUNDNESS GATES PASSED!")
 
 
 if __name__ == "__main__":
