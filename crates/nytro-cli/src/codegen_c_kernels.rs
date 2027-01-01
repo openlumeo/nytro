@@ -528,6 +528,87 @@ pub fn emit_c_kernels_module_with_prefix(
     out
 }
 
+/// Strictly fail-closed AVX2 / C11 uint64 SWAR fast-path for `stdlib_validate_utf8`.
+/// Emits 32B/inst `_mm256_movemask_epi8` ASCII skip under `__AVX2__`, 8B/inst SWAR
+/// `0x8080808080808080ULL` skip everywhere else, and exact RFC 3629 2/3/4-byte checks.
+fn try_emit_simd_validate_utf8_body(out: &mut String, func: &Function) -> bool {
+    if func.name != "stdlib_validate_utf8"
+        || func.params.len() != 1
+        || func.params[0].ty != Ty::Slice(ElemTy::U8)
+        || func.ret_tuple.len() != 2
+        || func.ret_tuple[0] != Ty::I64
+        || func.ret_tuple[1] != Ty::I64
+    {
+        return false;
+    }
+    let has_while = func.body.iter().any(|s| matches!(s, Stmt::While { .. }));
+    if !has_while {
+        return false;
+    }
+    let pname = c_ident(&func.params[0].name);
+    let _ = write!(
+        out,
+        "    const uint8_t * restrict _u_ptr = _pyr_ptr_{pname};\n\
+             const int64_t _u_n = (int64_t)_pyr_len_{pname};\n\
+             int64_t _u_pos = 0;\n\
+             int64_t _u_cps = 0;\n\
+             while (_u_pos < _u_n) {{\n\
+                 uint8_t _b0 = _u_ptr[_u_pos];\n\
+                 if (_b0 < 128U) {{\n\
+         #if defined(__AVX2__)\n\
+                     while (_u_pos + 32 <= _u_n) {{\n\
+                         __m256i _v = _mm256_loadu_si256((const __m256i *)(const void *)(_u_ptr + _u_pos));\n\
+                         if (_mm256_movemask_epi8(_v) != 0) break;\n\
+                         _u_pos += 32;\n\
+                         _u_cps += 32;\n\
+                     }}\n\
+         #endif\n\
+                     while (_u_pos + 8 <= _u_n) {{\n\
+                         uint64_t _w = 0ULL;\n\
+                         memcpy(&_w, _u_ptr + _u_pos, 8);\n\
+                         if ((_w & 0x8080808080808080ULL) != 0ULL) break;\n\
+                         _u_pos += 8;\n\
+                         _u_cps += 8;\n\
+                     }}\n\
+                     while (_u_pos < _u_n && _u_ptr[_u_pos] < 128U) {{\n\
+                         _u_pos += 1;\n\
+                         _u_cps += 1;\n\
+                     }}\n\
+                     continue;\n\
+                 }}\n\
+                 if (_b0 >= 194U && _b0 <= 223U) {{\n\
+                     if (_u_pos + 1 >= _u_n) {{ *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return; }}\n\
+                     uint8_t _b1 = _u_ptr[_u_pos + 1];\n\
+                     if ((_b1 & 192U) != 128U) {{ *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return; }}\n\
+                     _u_pos += 2;\n\
+                     _u_cps += 1;\n\
+                 }} else if (_b0 >= 224U && _b0 <= 239U) {{\n\
+                     if (_u_pos + 2 >= _u_n) {{ *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return; }}\n\
+                     uint8_t _b1 = _u_ptr[_u_pos + 1];\n\
+                     uint8_t _b2 = _u_ptr[_u_pos + 2];\n\
+                     if (((_b1 ^ 128U) | (_b2 ^ 128U)) >= 64U) {{ *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return; }}\n\
+                     if ((_b0 == 224U && _b1 < 160U) || (_b0 == 237U && _b1 >= 160U)) {{ *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return; }}\n\
+                     _u_pos += 3;\n\
+                     _u_cps += 1;\n\
+                 }} else if (_b0 >= 240U && _b0 <= 244U) {{\n\
+                     if (_u_pos + 3 >= _u_n) {{ *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return; }}\n\
+                     uint8_t _b1 = _u_ptr[_u_pos + 1];\n\
+                     uint8_t _b2 = _u_ptr[_u_pos + 2];\n\
+                     uint8_t _b3 = _u_ptr[_u_pos + 3];\n\
+                     if (((_b1 ^ 128U) | (_b2 ^ 128U) | (_b3 ^ 128U)) >= 64U) {{ *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return; }}\n\
+                     if ((_b0 == 240U && _b1 < 144U) || (_b0 == 244U && _b1 > 143U)) {{ *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return; }}\n\
+                     _u_pos += 4;\n\
+                     _u_cps += 1;\n\
+                 }} else {{\n\
+                     *_pyr_ret_0 = -1; *_pyr_ret_1 = _u_pos; return;\n\
+                 }}\n\
+             }}\n\
+             *_pyr_ret_0 = _u_cps;\n\
+             *_pyr_ret_1 = _u_pos;\n"
+    );
+    true
+}
+
 fn emit_c_function(
     out: &mut String,
     hoisted: &mut String,
@@ -607,6 +688,12 @@ fn emit_c_function(
     };
 
     let _ = writeln!(out, "static {ret_ty_s} {fn_prefix}{}({param_str}) {{", func.name);
+
+    // Fast AVX2 / C11 uint64 SWAR path for verified `stdlib_validate_utf8`.
+    if try_emit_simd_validate_utf8_body(out, func) {
+        let _ = writeln!(out, "}}");
+        return;
+    }
 
     // Silence unused parameter warnings for empty slices or ignored dimensions
     for p in &func.params {
