@@ -292,6 +292,7 @@ def gate_2_dtypes_and_builtins() -> None:
     @verified
     def f32_to_pcm16(x: Slice[f32], out: MutSlice[i16]) -> i64:
         requires(len(out) == len(x))
+        requires(finite(x))
         for i in range(0, len(x)):
             v: f32 = max(min(x[i], f32(1.0)), f32(-1.0))
             s: f32 = v * f32(32767.0)

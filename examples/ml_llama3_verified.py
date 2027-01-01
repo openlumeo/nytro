@@ -1142,15 +1142,18 @@ def kv_cache_append_q8_0_3d(
                         d_idx3: i64 = b * 32 + u
                         if d_idx3 < d_lim:
                             qf: f32 = src[h, t, d_idx3] * inv_sc
+                            # `0 * inf` if `sc` is subnormal
+                            if isnan(qf):
+                                qf = f32(0.0)
+                            if qf > f32(127.0):
+                                qf = f32(127.0)
+                            if qf < f32(-127.0):
+                                qf = f32(-127.0)
                             qi: i64 = 0
                             if qf >= f32(0.0):
                                 qi = i64(qf + f32(0.5))
                             else:
                                 qi = i64(qf - f32(0.5))
-                            if qi > 127:
-                                qi = 127
-                            if qi < -127:
-                                qi = -127
                             dst_q8[h, past_len + t, d_idx3] = i8(qi)
     return h_kv
 

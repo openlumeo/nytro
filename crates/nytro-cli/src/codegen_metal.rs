@@ -1483,31 +1483,43 @@ fn detect_verified_flash_attn_bwd_3d(
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum F64Use {
+    /// `+ - * /` computed in `f64`.
+    Arithmetic,
+    /// An `f64` converted to an integer.
+    Cast,
+}
+
 /// Checks if `func` can be lowered cleanly & IEEE-754-faithfully to Apple Silicon Metal GPU.
 /// Strictly excludes `f64` (Metal GPU has no native hardware `double`) so `f64` kernels never
 /// lose precision and instead run on the verified C11 CPU backend.
-fn has_f64_arithmetic(stmts: &[Stmt], vt: &HashMap<String, Ty>) -> bool {
-    fn expr(e: &Expr, vt: &HashMap<String, Ty>) -> bool {
+fn has_f64(what: F64Use, stmts: &[Stmt], vt: &HashMap<String, Ty>) -> bool {
+    fn expr(what: F64Use, e: &Expr, vt: &HashMap<String, Ty>) -> bool {
         match e {
             Expr::BinOp { op, lhs, rhs, .. } => {
-                (matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) && infer_expr_ty(e, vt) == Ty::F64) || expr(lhs, vt) || expr(rhs, vt)
+                (what == F64Use::Arithmetic && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) && infer_expr_ty(e, vt) == Ty::F64) || expr(what, lhs, vt) || expr(what, rhs, vt)
             }
-            Expr::UnaryOp { expr: x, .. } => expr(x, vt),
-            Expr::Call { args, .. } => args.iter().any(|x| expr(x, vt)),
+            Expr::UnaryOp { expr: x, .. } => expr(what, x, vt),
+            Expr::Call { name, args, .. } if what == F64Use::Cast && name != "f32_to_u32" && args.len() == 1 && infer_expr_ty(e, vt).is_int() && infer_expr_ty(&args[0], vt) == Ty::F64 => true,
+            Expr::Call { args, .. } => args.iter().any(|x| expr(what, x, vt)),
+            Expr::Index { index, .. } => expr(what, index, vt),
+            Expr::Index2D { row, col, .. } => expr(what, row, vt) || expr(what, col, vt),
+            Expr::Index3D { i0, i1, i2, .. } => [i0, i1, i2].iter().any(|x| expr(what, x, vt)),
             _ => false,
         }
     }
     stmts.iter().any(|s| match s {
         Stmt::Let { value, .. }
-        | Stmt::AugAssign { value, .. }
-        | Stmt::IndexAssign { value, .. }
-        | Stmt::Index2DAssign { value, .. }
-        | Stmt::Index3DAssign { value, .. } => expr(value, vt),
-        Stmt::Return(value, _) => value.iter().any(|x| expr(x, vt)),
-        Stmt::ReturnTuple(values, _) => values.iter().any(|x| expr(x, vt)),
-        Stmt::If { cond, then_body, else_body, .. } => expr(cond, vt) || has_f64_arithmetic(then_body, vt) || has_f64_arithmetic(else_body, vt),
-        Stmt::While { cond, body, .. } => expr(cond, vt) || has_f64_arithmetic(body, vt),
-        Stmt::ForRange { body, .. } => has_f64_arithmetic(body, vt),
+        | Stmt::AugAssign { value, .. } => expr(what, value, vt),
+        Stmt::IndexAssign { index, value, .. } => [index, value].iter().any(|x| expr(what, x, vt)),
+        Stmt::Index2DAssign { row, col, value, .. } => [row, col, value].iter().any(|x| expr(what, x, vt)),
+        Stmt::Index3DAssign { i0, i1, i2, value, .. } => [i0, i1, i2, value].iter().any(|x| expr(what, x, vt)),
+        Stmt::Return(value, _) => value.iter().any(|x| expr(what, x, vt)),
+        Stmt::ReturnTuple(values, _) => values.iter().any(|x| expr(what, x, vt)),
+        Stmt::If { cond, then_body, else_body, .. } => expr(what, cond, vt) || has_f64(what, then_body, vt) || has_f64(what, else_body, vt),
+        Stmt::While { cond, body, .. } => expr(what, cond, vt) || has_f64(what, body, vt),
+        Stmt::ForRange { body, .. } => has_f64(what, body, vt),
         _ => false,
     })
 }
@@ -1542,7 +1554,11 @@ fn classify_metal_kernel(
     // MSL has no `double`, so `f64` arithmetic would run in `float`, where a result that was proved
     // finite in `f64` can overflow. Such kernels stay on the host.
     let claims_finite = func.ensures.iter().any(|(e, _)| matches!(e, Expr::Call { name, .. } if name == "finite"));
-    if claims_finite && has_f64_arithmetic(&func.body, vt) {
+    if claims_finite && has_f64(F64Use::Arithmetic, &func.body, vt) {
+        return None;
+    }
+    // Likewise, an `f64` that was proved to fit an integer type may round out of it in `float`.
+    if has_f64(F64Use::Cast, &func.body, vt) {
         return None;
     }
 
@@ -4281,7 +4297,8 @@ fn emit_msl_stmt(
             let tgt = vt.get(name).copied().unwrap_or(Ty::F32);
             let cn = msl_ident(name);
             let val_s = emit_msl_expr(value, vt);
-            let coerced = coerce_msl_expr(&val_s, infer_expr_ty(value, vt), tgt);
+            let half = matches!(tgt, Ty::F16 | Ty::BF16);
+            let coerced = coerce_msl_expr(&val_s, infer_expr_ty(value, vt), if half { Ty::F32 } else { tgt });
             let op_s = match op {
                 BinOp::Add => "+=",
                 BinOp::Sub => "-=",
@@ -4290,7 +4307,12 @@ fn emit_msl_stmt(
                 BinOp::BitXor => "^=",
                 _ => "+=",
             };
-            let _ = writeln!(out, "{pad}{cn} {op_s} {coerced};");
+            if half {
+                let sum = format!("({} {} {coerced})", coerce_msl_expr(&cn, tgt, Ty::F32), op_s.trim_end_matches('='));
+                let _ = writeln!(out, "{pad}{cn} = {};", coerce_msl_expr(&sum, Ty::F32, tgt));
+            } else {
+                let _ = writeln!(out, "{pad}{cn} {op_s} {coerced};");
+            }
         }
         Stmt::IndexAssign { buf, index, value, .. } => {
             let cb = c_ident(buf);
@@ -4409,7 +4431,7 @@ fn emit_msl_expr(expr: &Expr, vt: &HashMap<String, Ty>) -> String {
             UnaryOp::Neg => {
                 let s = emit_msl_expr(expr, vt);
                 if infer_expr_ty(expr, vt) == Ty::BF16 {
-                    format!("(-pyr_bf16_to_f32({s}))")
+                    coerce_msl_expr(&format!("(-pyr_bf16_to_f32({s}))"), Ty::F32, Ty::BF16)
                 } else {
                     format!("(-({s}))")
                 }

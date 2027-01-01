@@ -161,11 +161,13 @@ def paged_kv_write_q8_0(
             k_scale_pool[phys_blk, row_slot, 0] = sc
             for d in range(0, d_h):
                 qf: f32 = k_in[h, d] * inv_sc
+                if isnan(qf):
+                    qf = f32(0.0)
+                if qf > f32(127.0):
+                    qf = f32(127.0)
+                if qf < f32(-127.0):
+                    qf = f32(-127.0)
                 qi: i64 = i64(qf)
-                if qi > 127:
-                    qi = 127
-                if qi < -127:
-                    qi = -127
                 k_q8_pool[phys_blk, row_slot, d] = i8(qi)
 
 

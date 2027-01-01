@@ -443,21 +443,22 @@ def get_lanczos3_resize_u8() -> Any:
                     rf = f64(tmp[ly, ox, 0])
                     gf = f64(tmp[ly, ox, 1])
                     bf = f64(tmp[ly, ox, 2])
+                # `not (x >= 0)` also replaces NaN
+                if not (rf >= 0.0):
+                    rf = 0.0
+                if rf > 255.0:
+                    rf = 255.0
+                if not (gf >= 0.0):
+                    gf = 0.0
+                if gf > 255.0:
+                    gf = 255.0
+                if not (bf >= 0.0):
+                    bf = 0.0
+                if bf > 255.0:
+                    bf = 255.0
                 qr: i64 = i64(rf + 0.5)
                 qg: i64 = i64(gf + 0.5)
                 qb: i64 = i64(bf + 0.5)
-                if qr < 0:
-                    qr = 0
-                if qr > 255:
-                    qr = 255
-                if qg < 0:
-                    qg = 0
-                if qg > 255:
-                    qg = 255
-                if qb < 0:
-                    qb = 0
-                if qb > 255:
-                    qb = 255
                 out[oy, ox, 0] = u8(qr)
                 out[oy, ox, 1] = u8(qg)
                 out[oy, ox, 2] = u8(qb)
@@ -663,7 +664,7 @@ def get_bicubic_resize_u8() -> Any:
                         w2 = (1.5 * dx2 - 2.5) * dx2 * dx2 + 1.0
                     elif dx2 < 2.0:
                         w2 = (((2.5 - 0.5 * dx2) * dx2 - 4.0) * dx2) + 2.0
-                    sc: f64 = (w2 * inv_ww) * 4194304.0
+                    sc: f64 = min(max((w2 * inv_ww) * 4194304.0, -2147483647.0), 2147483646.0)
                     if k < kx_max:
                         if sc < 0.0:
                             x_coeffs[ox, k] = i32(sc - 0.5)
@@ -731,7 +732,7 @@ def get_bicubic_resize_u8() -> Any:
                         wy2 = (1.5 * dy2 - 2.5) * dy2 * dy2 + 1.0
                     elif dy2 < 2.0:
                         wy2 = (((2.5 - 0.5 * dy2) * dy2 - 4.0) * dy2) + 2.0
-                    scy: f64 = (wy2 * inv_ww_y) * 4194304.0
+                    scy: f64 = min(max((wy2 * inv_ww_y) * 4194304.0, -2147483647.0), 2147483646.0)
                     if k < ky_max:
                         if scy < 0.0:
                             y_coeffs[oy, k] = i32(scy - 0.5)

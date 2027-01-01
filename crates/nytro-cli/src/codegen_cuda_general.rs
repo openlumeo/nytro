@@ -136,6 +136,12 @@ fn expr_reads_any_slice(expr: &Expr) -> bool {
     }
 }
 
+/// `e` as host C. `f16` and `bf16` may be stored as bits, so this converts them to their value.
+fn host_value(e: &Expr, vt: &HashMap<String, Ty>) -> String {
+    let (x, t) = (emit_cuda_host_c_expr(e, vt), infer_expr_ty(e, vt));
+    if matches!(t, Ty::F16 | Ty::BF16) { coerce_c_expr(&x, t, Ty::F32) } else { x }
+}
+
 /// Maps `Expr` to a host-C expression matching `codegen_cuda.rs`'s `c_param_sig_and_args` naming
 /// (`{name}_len`, `{name}_rows`, `{name}_cols`, `{name}_d0`, `{name}_d1`, `{name}_d2`).
 fn emit_cuda_host_c_expr(expr: &Expr, vt: &HashMap<String, Ty>) -> String {
@@ -151,12 +157,15 @@ fn emit_cuda_host_c_expr(expr: &Expr, vt: &HashMap<String, Ty>) -> String {
         Expr::Dim1(b, _) => format!("(int64_t){b}_d1"),
         Expr::Dim2(b, _) => format!("(int64_t){b}_d2"),
         Expr::UnaryOp { op, expr, .. } => match op {
-            UnaryOp::Neg => format!("(-({}))", emit_cuda_host_c_expr(expr, vt)),
+            UnaryOp::Neg => {
+                let (x, t) = (format!("(-({}))", host_value(expr, vt)), infer_expr_ty(expr, vt));
+                if matches!(t, Ty::F16 | Ty::BF16) { coerce_c_expr(&x, Ty::F32, t) } else { x }
+            }
             UnaryOp::Not => format!("(!({}))", emit_cuda_host_c_expr(expr, vt)),
         },
         Expr::BinOp { op, lhs, rhs, .. } => {
-            let l = emit_cuda_host_c_expr(lhs, vt);
-            let r = emit_cuda_host_c_expr(rhs, vt);
+            let l = host_value(lhs, vt);
+            let r = host_value(rhs, vt);
             let sym = match op {
                 BinOp::And => "&&",
                 BinOp::Or => "||",
@@ -169,25 +178,23 @@ fn emit_cuda_host_c_expr(expr: &Expr, vt: &HashMap<String, Ty>) -> String {
             let _ = vt;
             match name.as_str() {
                 "i64" | "int" if args.len() == 1 => {
-                    format!("((int64_t)({}))", emit_cuda_host_c_expr(&args[0], vt))
+                    format!("((int64_t)({}))", host_value(&args[0], vt))
                 }
                 "i32" if args.len() == 1 => {
-                    format!("((int32_t)({}))", emit_cuda_host_c_expr(&args[0], vt))
+                    format!("((int32_t)({}))", host_value(&args[0], vt))
                 }
                 "f32" if args.len() == 1 => {
-                    format!("((float)({}))", emit_cuda_host_c_expr(&args[0], vt))
+                    format!("((float)({}))", host_value(&args[0], vt))
                 }
                 "f64" | "float" if args.len() == 1 => {
-                    format!("((double)({}))", emit_cuda_host_c_expr(&args[0], vt))
+                    format!("((double)({}))", host_value(&args[0], vt))
                 }
                 "min" if args.len() == 2 => {
-                    let a = emit_cuda_host_c_expr(&args[0], vt);
-                    let b = emit_cuda_host_c_expr(&args[1], vt);
+                    let (a, b) = (host_value(&args[0], vt), host_value(&args[1], vt));
                     format!("(({a}) < ({b}) ? ({a}) : ({b}))")
                 }
                 "max" if args.len() == 2 => {
-                    let a = emit_cuda_host_c_expr(&args[0], vt);
-                    let b = emit_cuda_host_c_expr(&args[1], vt);
+                    let (a, b) = (host_value(&args[0], vt), host_value(&args[1], vt));
                     format!("(({a}) > ({b}) ? ({a}) : ({b}))")
                 }
                 _ => emit_c_expr(expr, vt),

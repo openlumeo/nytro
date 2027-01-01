@@ -223,8 +223,19 @@ the remainder for `forbidden`, then use bounded tail checks.
 - `nytro-mcp` — Stdio JSON-RPC 2.0 MCP v2 server
 - `nytro-serve <model.gguf> [--port 8080] [--slots 4] [--backend auto|metal|cuda|c] [--api-key KEY]` — Verified OpenAI-compatible LLM server
 
-## `.pyrcert` Proof Rules (21 Formal Rules)
-`NON_VACUOUS`, `BOUNDS_INT`, `BOUNDS_REL`, `BOUNDS_2D`, `BOUNDS_3D`, `BOUNDS_SMT`, `OVERFLOW_INT`, `OVERFLOW_REL`, `DIV_NONZERO_INT`, `DIV_NONZERO_F64`, `LOG_DOMAIN_F64`, `FP_FINITE`, `WHILE_TERM`, `PAR_RACE_FREE`, `GPU_RACE_FREE`, `FLOAT_REASSOC_HIGHAM`, `AEGRAPH_REWRITE`, `POST_INT`, `POST_F64`, `BATCH_INVARIANT`, `CONSTANT_TIME`.
+## `.pyrcert` Proof Rules (22 Formal Rules)
+`NON_VACUOUS`, `BOUNDS_INT`, `BOUNDS_REL`, `BOUNDS_2D`, `BOUNDS_3D`, `BOUNDS_SMT`, `OVERFLOW_INT`, `OVERFLOW_REL`, `CAST_FLOAT_INT`, `DIV_NONZERO_INT`, `DIV_NONZERO_F64`, `LOG_DOMAIN_F64`, `FP_FINITE`, `WHILE_TERM`, `PAR_RACE_FREE`, `GPU_RACE_FREE`, `FLOAT_REASSOC_HIGHAM`, `AEGRAPH_REWRITE`, `POST_INT`, `POST_F64`, `BATCH_INVARIANT`, `CONSTANT_TIME`.
+
+`CAST_FLOAT_INT <type> LO <i> HI <i>` covers `i64(x)`, `u8(x)` and the other integer casts of a float. `x` must not be NaN, and its value rounded toward zero must fit the type; otherwise the error is `CAST_OUT_OF_RANGE`. `min` and `max` do not reliably remove NaN, so test for it before the clamp:
+
+```python
+v: f32 = x[i]
+if isnan(v):
+    v = 0.0
+out[i] = u8(min(max(v, 0.0), 255.0))
+```
+
+`requires(finite(x))` or `requires(all_in(x, lo, hi))` also rules NaN out. Assigning a float to an integer variable, buffer or result without a cast is a `TYPE_MISMATCH`. A cast of a float inside `decreases` or `invariant` is always rejected; assign it to a variable first.
 
 `POST_F64` covers comparisons of a float result with constants and lengths (`ensures(result >= 0.0)`, `ensures(result > 0.0 and result <= 1.0)`, `ensures(result[1] != 0.0)`). NaN satisfies none of them, so the inputs usually need `requires(finite(x))`. Other forms, such as `ensures(result >= y)` or `or`, are rejected.
 

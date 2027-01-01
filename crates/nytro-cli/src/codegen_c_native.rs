@@ -60,7 +60,7 @@ pub fn emit_native_c_header_with_gpu(
          * PyVIR SHA256: {pyvir_sha256}\n\
          * Strict FP:    {strict_fp}\n\
          *\n\
-         * No Proof, No Binary: verified by Nytro's 21-rule verifier and independent\n\
+         * No Proof, No Binary: verified by Nytro's 22-rule verifier and independent\n\
          * nytro-checker TCB before emission. Zero Python / libpython dependency.\n\
          */",
         gpu.as_str()

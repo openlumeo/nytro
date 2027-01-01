@@ -173,7 +173,7 @@ pub struct BinaryCasHit {
 pub fn binary_cache_key(key: &BinaryCasKey<'_>) -> String {
     let mut preimage = Vec::new();
     for field in [
-        "nytro.binary_cas.v4",
+        "nytro.binary_cas.v5",
         key.nytro_version,
         key.pyvir_sha256,
         key.backend,

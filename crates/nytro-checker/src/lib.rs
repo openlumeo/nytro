@@ -214,7 +214,7 @@ fn verify_inner(
                         saw_non_vacuous_in_fn = true;
                         r
                     }
-                    "BOUNDS_REL" | "BOUNDS_INT" | "BOUNDS_2D" | "BOUNDS_3D" | "OVERFLOW_INT" | "OVERFLOW_REL" | "DIV_NONZERO_INT" | "WHILE_TERM" => check_int_rule(rule_kind, &tokens[2..], line_no)?,
+                    "BOUNDS_REL" | "BOUNDS_INT" | "BOUNDS_2D" | "BOUNDS_3D" | "OVERFLOW_INT" | "OVERFLOW_REL" | "DIV_NONZERO_INT" | "WHILE_TERM" | "CAST_FLOAT_INT" => check_int_rule(rule_kind, &tokens[2..], line_no)?,
                     "DIV_NONZERO_F64" => check_div_nonzero_f64(&tokens[2..], line_no)?,
                     "POST_INT" => check_post_int(&tokens[2..], line_no)?,
                     "POST_F64" => check_post_f64(&tokens[2..], line_no)?,
@@ -408,6 +408,7 @@ fn read_rule(kind: &str, args: &[&str], form: &str, line: usize) -> Result<(Stri
 /// - `OVERFLOW_REL <add|sub|mul> LO <i> HI <i> TARGET <lo> <hi>`: needs a relation between the operands
 /// - `DIV_NONZERO_INT LO <i> HI <i>`
 /// - `WHILE_TERM <measure> ENTRY_LO <i> DELTA_MAX <i>`
+/// - `CAST_FLOAT_INT <type> LO <i> HI <i>`: the float is not NaN, and its integral part is in this range
 fn check_int_rule(kind: &str, args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     let form = match kind {
         "BOUNDS_REL" => "_ IDX_LO # OFF # UPPER_SLACK #",
@@ -417,6 +418,7 @@ fn check_int_rule(kind: &str, args: &[&str], line: usize) -> Result<CertRule, Ch
         "OVERFLOW_INT" => "_ A # # B # # TARGET # #",
         "OVERFLOW_REL" => "_ LO # HI # TARGET # #",
         "DIV_NONZERO_INT" => "LO # HI #",
+        "CAST_FLOAT_INT" => "_ LO # HI #",
         _ => "_ ENTRY_LO # DELTA_MAX #",
     };
     let (text, nums) = read_rule(kind, args, form, line)?;
@@ -437,6 +439,11 @@ fn check_int_rule(kind: &str, args: &[&str], line: usize) -> Result<CertRule, Ch
         }
         ("OVERFLOW_REL", [lo, hi, target @ ..]) => matches!(args[0], "add" | "sub" | "mul") && inside(*lo, *hi, target),
         ("DIV_NONZERO_INT", [lo, hi]) => lo <= hi && (*lo > 0 || *hi < 0),
+        ("CAST_FLOAT_INT", [lo, hi]) => {
+            use pyvir_audit::VTy;
+            let ty = [VTy::I64, VTy::I32, VTy::I16, VTy::I8, VTy::U64, VTy::U32, VTy::U16, VTy::U8].into_iter().find(|t| format!("{t:?}").to_lowercase() == args[0]);
+            ty.map(int_range::type_range).is_some_and(|t| t.0 <= *lo && lo <= hi && *hi <= t.1)
+        }
         ("WHILE_TERM", [lo, change]) => *lo >= 0 && *change <= -1,
         _ => false,
     };

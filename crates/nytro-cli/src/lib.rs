@@ -1059,7 +1059,7 @@ pub struct NativeBuildReport {
 }
 
 /// Zero-Python Native Library Pipeline (`P0`):
-/// Python `@verified` source -> frozen `PyVIR` -> 21-rule Verifier + `nytro-checker`
+/// Python `@verified` source -> frozen `PyVIR` -> 22-rule Verifier + `nytro-checker`
 /// -> standalone C11/C++20 header (`<mod>.h`), static library (`lib<mod>.a` / `<mod>_static.lib`),
 /// shared library (`lib<mod>.dylib`/`.so` / `<mod>.dll`), `CMakeLists.txt`, `<mod>.pc`,
 /// cryptographic manifest, and optional safe zero-dependency Rust crate (`<mod>_rs/`).

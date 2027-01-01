@@ -158,6 +158,8 @@ def _get_gguf_helpers() -> Any:
     def gguf_nearest_int_even_f32(x: f32) -> i64:
         """Exact round-half-to-even (matches `torch.round` & ggml `nearest_int`)."""
         xc: f32 = x
+        if isnan(xc):
+            xc = f32(0.0)
         if xc > f32(1000000.0):
             xc = f32(1000000.0)
         if xc < f32(-1000000.0):
@@ -186,6 +188,8 @@ def _get_gguf_helpers() -> Any:
     def gguf_round_half_away_f32(x: f32) -> i64:
         """Exact `roundf` half-away-from-zero (matches ggml Q8_0)."""
         xc: f32 = x
+        if isnan(xc):
+            xc = f32(0.0)
         if xc > f32(1000000.0):
             xc = f32(1000000.0)
         if xc < f32(-1000000.0):
@@ -249,20 +253,20 @@ def get_quantize_q4_0_f32() -> Any:
                 s0: f32 = p0 + f32(8.5)
                 if not isfinite(s0):
                     s0 = f32(0.0)
+                if s0 < f32(0.0):
+                    s0 = f32(0.0)
+                if s0 > f32(15.0):
+                    s0 = f32(15.0)
                 q0: i64 = i64(s0)
-                if q0 < 0:
-                    q0 = 0
-                if q0 > 15:
-                    q0 = 15
                 p1: f32 = x[b, j + 16] * inv_d
                 s1: f32 = p1 + f32(8.5)
                 if not isfinite(s1):
                     s1 = f32(0.0)
+                if s1 < f32(0.0):
+                    s1 = f32(0.0)
+                if s1 > f32(15.0):
+                    s1 = f32(15.0)
                 q1: i64 = i64(s1)
-                if q1 < 0:
-                    q1 = 0
-                if q1 > 15:
-                    q1 = 15
                 out[b, 2 + j] = u8(q0 | (q1 << 4))
         return nb
 
@@ -309,20 +313,20 @@ def get_quantize_q4_1_f32() -> Any:
                 s0: f32 = p0 + f32(0.5)
                 if not isfinite(s0):
                     s0 = f32(0.0)
+                if s0 < f32(0.0):
+                    s0 = f32(0.0)
+                if s0 > f32(15.0):
+                    s0 = f32(15.0)
                 q0: i64 = i64(s0)
-                if q0 < 0:
-                    q0 = 0
-                if q0 > 15:
-                    q0 = 15
                 p1: f32 = (x[b, j + 16] - vmin) * inv_d
                 s1: f32 = p1 + f32(0.5)
                 if not isfinite(s1):
                     s1 = f32(0.0)
+                if s1 < f32(0.0):
+                    s1 = f32(0.0)
+                if s1 > f32(15.0):
+                    s1 = f32(15.0)
                 q1: i64 = i64(s1)
-                if q1 < 0:
-                    q1 = 0
-                if q1 > 15:
-                    q1 = 15
                 out[b, 4 + j] = u8(q0 | (q1 << 4))
         return nb
 

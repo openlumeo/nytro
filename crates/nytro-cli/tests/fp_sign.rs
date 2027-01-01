@@ -65,7 +65,7 @@ fn domains_are_checked_inside_indices_and_after_underflow() {
     for e in ["1.0 / (1.0 + exp(-x))", "log(max(x * y, 1e-300))", "sqrt(x * y)"] {
         verify(&src(e)).unwrap_or_else(|err| panic!("{e}: {}", err.message));
     }
-    let idx = "@verified\ndef k(x: Slice[f64], b: f64) -> f64:\n    requires(len(x) == 1)\n    return x[i64(min(max(1.0 / b, 0.0), 0.0)) * 0]\n";
+    let idx = "@verified\ndef k(x: Slice[f64], b: f64) -> f64:\n    requires(len(x) == 1)\n    return x[i64(f32_to_u32(f32(1.0 / b))) * 0]\n";
     assert_eq!(code(idx), "DIV_BY_ZERO");
 }
 
