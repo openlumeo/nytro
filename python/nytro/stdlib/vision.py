@@ -4769,6 +4769,204 @@ def rotated_nms_probiou_f32(xywhr: Any, scores: Any, iou_threshold: float) -> An
     return out_keep[:k].copy()
 
 
+@lru_cache(maxsize=1)
+def get_box_iou_matrix_f32() -> Any:
+    """Verified parallel pairwise `(N, 4) x (M, 4)` xyxy IoU matrix (`f32`) with zero temporary broadcasts."""
+
+    @verified
+    def stdlib_box_iou_matrix_f32(
+        boxes_a: Slice2D[f32],
+        boxes_b: Slice2D[f32],
+        area_b_buf: MutSlice[f32],
+        out_iou: MutSlice2D[f32],
+    ) -> i64:
+        requires(rows(boxes_a) >= 1 and rows(boxes_a) <= 65536)
+        requires(cols(boxes_a) == 4)
+        requires(rows(boxes_b) >= 1 and rows(boxes_b) <= 65536)
+        requires(cols(boxes_b) == 4)
+        requires(len(area_b_buf) == rows(boxes_b))
+        requires(rows(out_iou) == rows(boxes_a))
+        requires(cols(out_iou) == rows(boxes_b))
+        requires(finite(boxes_a))
+        requires(finite(boxes_b))
+        na: i64 = rows(boxes_a)
+        nb: i64 = rows(boxes_b)
+        zero: f32 = f32(0.0)
+        for j in range(0, nb):
+            bw: f32 = boxes_b[j, 2] - boxes_b[j, 0]
+            bh: f32 = boxes_b[j, 3] - boxes_b[j, 1]
+            ab: f32 = zero
+            if bw > zero and bh > zero:
+                ab = bw * bh
+            area_b_buf[j] = ab
+        for i in prange(0, na):
+            ax1: f32 = boxes_a[i, 0]
+            ay1: f32 = boxes_a[i, 1]
+            ax2: f32 = boxes_a[i, 2]
+            ay2: f32 = boxes_a[i, 3]
+            aw: f32 = ax2 - ax1
+            ah: f32 = ay2 - ay1
+            area_a: f32 = zero
+            if aw > zero and ah > zero:
+                area_a = aw * ah
+            for j in range(0, nb):
+                bx1: f32 = boxes_b[j, 0]
+                by1: f32 = boxes_b[j, 1]
+                bx2: f32 = boxes_b[j, 2]
+                by2: f32 = boxes_b[j, 3]
+                ix1: f32 = ax1
+                if bx1 > ix1:
+                    ix1 = bx1
+                iy1: f32 = ay1
+                if by1 > iy1:
+                    iy1 = by1
+                ix2: f32 = ax2
+                if bx2 < ix2:
+                    ix2 = bx2
+                iy2: f32 = ay2
+                if by2 < iy2:
+                    iy2 = by2
+                iw: f32 = ix2 - ix1
+                if iw < zero:
+                    iw = zero
+                ih: f32 = iy2 - iy1
+                if ih < zero:
+                    ih = zero
+                inter: f32 = iw * ih
+                union: f32 = area_a + area_b_buf[j] - inter
+                if union > 0.0:
+                    out_iou[i, j] = inter / union
+                else:
+                    out_iou[i, j] = zero
+        return na
+
+    return stdlib_box_iou_matrix_f32
+
+
+def box_iou_matrix_f32(boxes_a: Any, boxes_b: Any, out: Optional[Any] = None) -> Any:
+    """Pairwise xyxy IoU matrix `(N, M)` `float32` for `(N, 4)` and `(M, 4)` bounding boxes."""
+    if np is None:
+        raise ImportError("box_iou_matrix_f32 requires numpy")
+    a = np.ascontiguousarray(boxes_a, dtype=np.float32)
+    b = np.ascontiguousarray(boxes_b, dtype=np.float32)
+    if a.ndim != 2 or a.shape[1] != 4:
+        raise ValueError(f"Expected boxes_a shape (N, 4), got {a.shape}")
+    if b.ndim != 2 or b.shape[1] != 4:
+        raise ValueError(f"Expected boxes_b shape (M, 4), got {b.shape}")
+    na, nb = int(a.shape[0]), int(b.shape[0])
+    if na == 0 or nb == 0:
+        return np.zeros((na, nb), dtype=np.float32)
+    if out is None:
+        out_arr = np.empty((na, nb), dtype=np.float32)
+    else:
+        if not (isinstance(out, np.ndarray) and out.dtype == np.float32 and out.shape == (na, nb) and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError(f"out must be writable C-contiguous float32 ({na}, {nb})")
+        out_arr = out
+    ws = getattr(_VISION_TLS, "iou_area_b", None)
+    if ws is None or ws.shape[0] < nb:
+        cap = max(nb, 256) if nb <= 16384 else nb
+        ws_new = np.empty(cap, dtype=np.float32)
+        if nb <= 16384:
+            _VISION_TLS.iou_area_b = ws_new
+        ws = ws_new
+    area_b_buf = ws[:nb]
+    get_box_iou_matrix_f32()(a, b, area_b_buf, out_arr)
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_polygon_contains_points_f32() -> Any:
+    """Verified parallel ray-casting point-in-polygon mask (`u8`) for `(N, 2)` points and `(V, 2)` polygon."""
+
+    @verified
+    def stdlib_polygon_contains_points_f32(
+        points: Slice2D[f32],
+        polygon: Slice2D[f32],
+        out_mask: MutSlice[u8],
+    ) -> i64:
+        requires(rows(points) >= 1 and rows(points) <= 1048576)
+        requires(cols(points) == 2)
+        requires(rows(polygon) >= 3 and rows(polygon) <= 65536)
+        requires(cols(polygon) == 2)
+        requires(len(out_mask) == rows(points))
+        requires(finite(points))
+        requires(finite(polygon))
+        n: i64 = rows(points)
+        v: i64 = rows(polygon)
+        min_x: f32 = polygon[0, 0]
+        max_x: f32 = polygon[0, 0]
+        min_y: f32 = polygon[0, 1]
+        max_y: f32 = polygon[0, 1]
+        for k in range(1, v):
+            vx: f32 = polygon[k, 0]
+            vy: f32 = polygon[k, 1]
+            if vx < min_x:
+                min_x = vx
+            if vx > max_x:
+                max_x = vx
+            if vy < min_y:
+                min_y = vy
+            if vy > max_y:
+                max_y = vy
+        for i in prange(0, n):
+            px: f32 = points[i, 0]
+            py: f32 = points[i, 1]
+            if px < min_x or px > max_x or py < min_y or py > max_y:
+                out_mask[i] = u8(0)
+                continue
+            inside: i64 = 0
+            j: i64 = v - 1
+            for k in range(0, v):
+                xk: f32 = polygon[k, 0]
+                yk: f32 = polygon[k, 1]
+                xj: f32 = polygon[j, 0]
+                yj: f32 = polygon[j, 1]
+                cond_a: i64 = 0
+                if yk > py:
+                    cond_a = 1
+                cond_b: i64 = 0
+                if yj > py:
+                    cond_b = 1
+                if cond_a != cond_b:
+                    dy: f32 = yj - yk
+                    if dy > 0.0:
+                        x_int: f32 = (xj - xk) * (py - yk) / dy + xk
+                        if px < x_int:
+                            inside = 1 - inside
+                    elif dy < 0.0:
+                        x_int2: f32 = (xj - xk) * (py - yk) / dy + xk
+                        if px < x_int2:
+                            inside = 1 - inside
+                j = k
+            out_mask[i] = u8(inside)
+        return n
+
+    return stdlib_polygon_contains_points_f32
+
+
+def polygon_contains_points_f32(points: Any, polygon: Any, out: Optional[Any] = None) -> Any:
+    """Parallel ray-casting point-in-polygon mask `(N,)` `uint8` (`0` or `1`)."""
+    if np is None:
+        raise ImportError("polygon_contains_points_f32 requires numpy")
+    pts = np.ascontiguousarray(points, dtype=np.float32)
+    poly = np.ascontiguousarray(polygon, dtype=np.float32)
+    if pts.ndim != 2 or pts.shape[1] != 2:
+        raise ValueError(f"Expected points shape (N, 2), got {pts.shape}")
+    if poly.ndim != 2 or poly.shape[1] != 2 or poly.shape[0] < 3:
+        raise ValueError(f"Expected polygon shape (V>=3, 2), got {poly.shape}")
+    n = int(pts.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.uint8)
+    if out is None:
+        out_arr = np.empty(n, dtype=np.uint8)
+    else:
+        if not (isinstance(out, np.ndarray) and out.dtype == np.uint8 and out.shape == (n,) and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError(f"out must be writable C-contiguous uint8 ({n},)")
+        out_arr = out
+    get_polygon_contains_points_f32()(pts, poly, out_arr)
+    return out_arr
+
+
 __all__ = [
     "get_video_f32_to_gbr_u8",
     "get_video_f32_mode_to_gbr_u8",
@@ -4789,6 +4987,8 @@ __all__ = [
     "get_random_hsv_bgr_u8",
     "get_nms_xyxy_f32",
     "get_rotated_nms_probiou_f32",
+    "get_box_iou_matrix_f32",
+    "get_polygon_contains_points_f32",
     "video_f32_to_gbr_u8",
     "patchify_norm_u8",
     "lanczos3_resize_u8",
@@ -4804,4 +5004,6 @@ __all__ = [
     "random_hsv_bgr_u8",
     "nms_xyxy_f32",
     "rotated_nms_probiou_f32",
+    "box_iou_matrix_f32",
+    "polygon_contains_points_f32",
 ]

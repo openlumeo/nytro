@@ -134,6 +134,35 @@ def get_validate_utf8() -> Any:
             invariant(cps >= 0)
             invariant(cps <= pos)
             decreases(n - pos)
+            if pos + 32 <= n:
+                o0: u8 = src[pos] | src[pos + 1] | src[pos + 2] | src[pos + 3] | src[pos + 4] | src[pos + 5] | src[pos + 6] | src[pos + 7]
+                o1: u8 = src[pos + 8] | src[pos + 9] | src[pos + 10] | src[pos + 11] | src[pos + 12] | src[pos + 13] | src[pos + 14] | src[pos + 15]
+                o2: u8 = src[pos + 16] | src[pos + 17] | src[pos + 18] | src[pos + 19] | src[pos + 20] | src[pos + 21] | src[pos + 22] | src[pos + 23]
+                o3: u8 = src[pos + 24] | src[pos + 25] | src[pos + 26] | src[pos + 27] | src[pos + 28] | src[pos + 29] | src[pos + 30] | src[pos + 31]
+                if ((o0 | o1 | o2 | o3) & u8(128)) == u8(0):
+                    pos += 32
+                    cps += 32
+                    continue
+            if pos + 16 <= n:
+                ored16: u8 = (
+                    src[pos] | src[pos + 1] | src[pos + 2] | src[pos + 3]
+                    | src[pos + 4] | src[pos + 5] | src[pos + 6] | src[pos + 7]
+                    | src[pos + 8] | src[pos + 9] | src[pos + 10] | src[pos + 11]
+                    | src[pos + 12] | src[pos + 13] | src[pos + 14] | src[pos + 15]
+                )
+                if (ored16 & u8(128)) == u8(0):
+                    pos += 16
+                    cps += 16
+                    continue
+            if pos + 8 <= n:
+                ored8: u8 = (
+                    src[pos] | src[pos + 1] | src[pos + 2] | src[pos + 3]
+                    | src[pos + 4] | src[pos + 5] | src[pos + 6] | src[pos + 7]
+                )
+                if (ored8 & u8(128)) == u8(0):
+                    pos += 8
+                    cps += 8
+                    continue
             b0: i64 = i64(src[pos])
             if b0 < 128:
                 pos += 1
@@ -271,69 +300,64 @@ def get_tokenize_json() -> Any:
     return stdlib_tokenize_json
 
 
+def _as_u8(data: Any) -> Any:
+    """`data` as contiguous bytes: a NumPy array if NumPy is installed, else a `memoryview`."""
+    if isinstance(data, memoryview) and not data.c_contiguous:
+        data = data.tobytes()
+    if np is None:
+        return memoryview(data).cast("B")
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        return np.frombuffer(data, dtype=np.uint8)
+    return np.ascontiguousarray(data, dtype=np.uint8).ravel()
+
+
 def crc32(data: Any, seed: int = 0) -> int:
     """IEEE 802.3 CRC-32 with optional chaining `seed` (100% bit-exact with `zlib.crc32(data, seed)`)."""
     seed_u32 = int(seed) & 0xFFFFFFFF
-    if np is not None:
-        buf = (
-            np.frombuffer(data, dtype=np.uint8)
-            if isinstance(data, (bytes, bytearray, memoryview))
-            else np.ascontiguousarray(data, dtype=np.uint8).ravel()
-        )
-        if buf.size == 0:
-            return seed_u32
-        if seed_u32 == 0:
-            return int(get_crc32()(buf))
-        return int(get_crc32_seeded()(buf, seed_u32))
-    mv = memoryview(data).cast("B")
-    if len(mv) == 0:
+    buf = _as_u8(data)
+    if len(buf) == 0:
         return seed_u32
     if seed_u32 == 0:
-        return int(get_crc32()(mv))
-    return int(get_crc32_seeded()(mv, seed_u32))
+        return int(get_crc32()(buf))
+    return int(get_crc32_seeded()(buf, seed_u32))
 
 
 def adler32(data: Any, seed: int = 1) -> int:
     """RFC 1950 Adler-32 checksum with optional chaining `seed` (100% bit-exact with `zlib.adler32(data, seed)`)."""
     seed_u32 = int(seed) & 0xFFFFFFFF
-    if np is not None:
-        buf = (
-            np.frombuffer(data, dtype=np.uint8)
-            if isinstance(data, (bytes, bytearray, memoryview))
-            else np.ascontiguousarray(data, dtype=np.uint8).ravel()
-        )
-        if buf.size == 0:
-            return seed_u32
-        if seed_u32 == 1:
-            return int(get_adler32()(buf))
-        return int(get_adler32_seeded()(buf, seed_u32))
-    mv = memoryview(data).cast("B")
-    if len(mv) == 0:
+    buf = _as_u8(data)
+    if len(buf) == 0:
         return seed_u32
     if seed_u32 == 1:
-        return int(get_adler32()(mv))
-    return int(get_adler32_seeded()(mv, seed_u32))
+        return int(get_adler32()(buf))
+    return int(get_adler32_seeded()(buf, seed_u32))
 
 
-def validate_utf8(data: bytes | np.ndarray) -> PyTuple[int, int]:
-    buf = np.frombuffer(data, dtype=np.uint8) if isinstance(data, (bytes, bytearray, memoryview)) else np.ascontiguousarray(data, dtype=np.uint8)
-    if buf.size == 0:
+def validate_utf8(data: Any) -> PyTuple[int, int]:
+    buf = _as_u8(data)
+    if len(buf) == 0:
         return 0, 0
     return get_validate_utf8()(buf)
 
 
-def tokenize_json(data: bytes) -> List[str]:
-    buf = np.frombuffer(data, dtype=np.uint8)
-    if buf.size == 0:
+def tokenize_json(data: Any) -> List[str]:
+    buf = _as_u8(data)
+    if len(buf) == 0:
         return []
-    cap = buf.size + 1
-    tt = np.zeros(cap, dtype=np.uint8)
-    ts = np.zeros(cap, dtype=np.int32)
-    tl = np.zeros(cap, dtype=np.int32)
+    cap = len(buf) + 1
+    if np is not None:
+        tt: Any = np.zeros(cap, dtype=np.uint8)
+        ts: Any = np.zeros(cap, dtype=np.int32)
+        tl: Any = np.zeros(cap, dtype=np.int32)
+    else:
+        tt = bytearray(cap)
+        ts = array.array("i", bytes(4 * cap))
+        tl = array.array("i", bytes(4 * cap))
     ntoks, status = get_tokenize_json()(buf, tt, ts, tl)
     if status != 0:
         raise ValueError("Invalid RFC 8259 JSON syntax")
-    return [data[int(ts[i]) : int(ts[i]) + int(tl[i])].decode("utf-8") for i in range(ntoks)]
+    raw = data if isinstance(data, bytes) else bytes(buf)
+    return [raw[int(ts[i]) : int(ts[i]) + int(tl[i])].decode("utf-8") for i in range(ntoks)]
 
 
 @lru_cache(maxsize=1)
@@ -805,16 +829,7 @@ def get_chained_block_hash_sha256_i32() -> Any:
 def sha256(data: Any) -> bytes:
     """FIPS 180-4 SHA-256 digest (32 bytes, 100% bit-exact with `hashlib.sha256`, HW SHA-256 lowered)."""
     out = bytearray(32)
-    if np is not None:
-        buf = (
-            np.frombuffer(data, dtype=np.uint8)
-            if isinstance(data, (bytes, bytearray, memoryview))
-            else np.ascontiguousarray(data, dtype=np.uint8).ravel()
-        )
-        get_sha256()(buf, memoryview(out))
-        return bytes(out)
-    mv = memoryview(data).cast("B")
-    get_sha256()(mv, memoryview(out))
+    get_sha256()(_as_u8(data), memoryview(out))
     return bytes(out)
 
 
@@ -2154,16 +2169,7 @@ def get_chained_block_hash_xxh3_128_i32() -> Any:
 def xxh3_128(data: Any) -> bytes:
     """Canonical XXH3-128 digest (16 bytes big-endian, seed=0, multi-arch SIMD lowered)."""
     out = bytearray(16)
-    if np is not None:
-        buf = (
-            np.frombuffer(data, dtype=np.uint8)
-            if isinstance(data, (bytes, bytearray, memoryview))
-            else np.ascontiguousarray(data, dtype=np.uint8).ravel()
-        )
-        get_xxh3_128()(buf, memoryview(out))
-        return bytes(out)
-    mv = memoryview(data).cast("B")
-    get_xxh3_128()(mv, memoryview(out))
+    get_xxh3_128()(_as_u8(data), memoryview(out))
     return bytes(out)
 
 

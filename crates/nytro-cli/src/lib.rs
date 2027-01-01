@@ -80,6 +80,31 @@ pub fn python_ext_suffix() -> &'static str {
     }
 }
 
+/// Code of errors from the C, Rust, Metal, CUDA or ROCm toolchain. They say nothing about the proof.
+pub const TOOLCHAIN_ERROR: &str = "TOOLCHAIN_ERROR";
+
+/// Ends `message` with the same one-line JSON record as a failed proof, but with code `TOOLCHAIN_ERROR`.
+fn toolchain_error(message: String) -> String {
+    let message = message.trim_end();
+    let hint = if message.contains("Python.h") || message.contains("pyconfig.h") {
+        "install the Python development headers or set NYTRO_PYTHON_INCLUDE to the folder with Python.h"
+    } else if message.starts_with("failed to invoke") {
+        "install it and put it on PATH; CC and AR name another C compiler or archiver"
+    } else {
+        "the proof passed; see the compiler output"
+    };
+    format!(
+        "{message}\n{{\"status\":\"FAIL\",\"code\":\"{TOOLCHAIN_ERROR}\",\"message\":\"{}\",\"suggestion\":\"{hint}\"}}",
+        audit::json_esc(message)
+    )
+}
+
+/// The JSON record of a toolchain failure, if `error` is one.
+pub fn toolchain_record(error: &str) -> Option<&str> {
+    let last = error.lines().next_back()?;
+    last.starts_with(&format!("{{\"status\":\"FAIL\",\"code\":\"{TOOLCHAIN_ERROR}\"")).then_some(last)
+}
+
 /// Locates the `Python.h` include directory across macOS, Linux, Windows, venvs, Homebrew, and Conda.
 pub fn detect_python_include() -> PathBuf {
     if let Ok(p) = env::var("NYTRO_PYTHON_INCLUDE") {
@@ -263,7 +288,7 @@ fn invoke_msvc_shared_build(
     }
     let out = cmd
         .output()
-        .map_err(|e| format!("failed to invoke {cc_bin}: {e}"));
+        .map_err(|e| toolchain_error(format!("failed to invoke {cc_bin}: {e}")));
 
     let _ = fs::remove_file(&obj_path);
     let _ = fs::remove_file(&exp_path);
@@ -273,11 +298,11 @@ fn invoke_msvc_shared_build(
     let out = out?;
     if !out.status.success() {
         let _ = fs::remove_file(out_path);
-        return Err(format!(
+        return Err(toolchain_error(format!(
             "{cc_bin} {backend_label} build failed:\n{}\n{}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
-        ));
+        )));
     }
     Ok(())
 }
@@ -613,13 +638,13 @@ pub fn compile_python_file_with_options(
                     .arg("-o")
                     .arg(&so_tmp)
                     .output()
-                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                    .map_err(|e| toolchain_error(format!("failed to invoke {cc_bin}: {e}")))?;
                 if !cc_out.status.success() {
                     let _ = fs::remove_file(&so_tmp);
-                    return Err(format!(
+                    return Err(toolchain_error(format!(
                         "{cc_bin} C11 build failed:\n{}",
                         String::from_utf8_lossy(&cc_out.stderr)
-                    ));
+                    )));
                 }
             }
             replace_file_atomic(&so_tmp, &so_path)?;
@@ -667,12 +692,12 @@ pub fn compile_python_file_with_options(
                 .arg(&lib_path)
                 .arg(&rs_path)
                 .output()
-                .map_err(|e| format!("failed to invoke rustc: {e}"))?;
+                .map_err(|e| toolchain_error(format!("failed to invoke rustc: {e}")))?;
             if !rustc_out.status.success() {
-                return Err(format!(
+                return Err(toolchain_error(format!(
                     "rustc codegen failed:\n{}",
                     String::from_utf8_lossy(&rustc_out.stderr)
-                ));
+                )));
             }
 
             if is_msvc_compiler(&cc_bin) {
@@ -714,13 +739,13 @@ pub fn compile_python_file_with_options(
                     .arg("-o")
                     .arg(&so_tmp)
                     .output()
-                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                    .map_err(|e| toolchain_error(format!("failed to invoke {cc_bin}: {e}")))?;
                 if !cc_out.status.success() {
                     let _ = fs::remove_file(&so_tmp);
-                    return Err(format!(
+                    return Err(toolchain_error(format!(
                         "{cc_bin} link failed:\n{}",
                         String::from_utf8_lossy(&cc_out.stderr)
-                    ));
+                    )));
                 }
             }
             replace_file_atomic(&so_tmp, &so_path)?;
@@ -811,13 +836,13 @@ pub fn compile_python_file_with_options(
                     .arg("-o")
                     .arg(&so_tmp)
                     .output()
-                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                    .map_err(|e| toolchain_error(format!("failed to invoke {cc_bin}: {e}")))?;
                 if !cc_out.status.success() {
                     let _ = fs::remove_file(&so_tmp);
-                    return Err(format!(
+                    return Err(toolchain_error(format!(
                         "{cc_bin} Metal build failed:\n{}",
                         String::from_utf8_lossy(&cc_out.stderr)
-                    ));
+                    )));
                 }
             }
             replace_file_atomic(&so_tmp, &so_path)?;
@@ -907,13 +932,13 @@ pub fn compile_python_file_with_options(
                     .arg("-o")
                     .arg(&so_tmp)
                     .output()
-                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                    .map_err(|e| toolchain_error(format!("failed to invoke {cc_bin}: {e}")))?;
                 if !cc_out.status.success() {
                     let _ = fs::remove_file(&so_tmp);
-                    return Err(format!(
+                    return Err(toolchain_error(format!(
                         "{cc_bin} CUDA build failed:\n{}",
                         String::from_utf8_lossy(&cc_out.stderr)
-                    ));
+                    )));
                 }
             }
             replace_file_atomic(&so_tmp, &so_path)?;
@@ -990,13 +1015,13 @@ pub fn compile_python_file_with_options(
                     .arg("-o")
                     .arg(&so_tmp)
                     .output()
-                    .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                    .map_err(|e| toolchain_error(format!("failed to invoke {cc_bin}: {e}")))?;
                 if !cc_out.status.success() {
                     let _ = fs::remove_file(&so_tmp);
-                    return Err(format!(
+                    return Err(toolchain_error(format!(
                         "{cc_bin} ROCm build failed:\n{}",
                         String::from_utf8_lossy(&cc_out.stderr)
-                    ));
+                    )));
                 }
             }
             replace_file_atomic(&so_tmp, &so_path)?;
@@ -1382,13 +1407,13 @@ pub fn compile_native_library_with_options(
                 .arg(format!("/Fo{}", static_obj.display()))
                 .arg(&c_source_path)
                 .output()
-                .map_err(|e| format!("failed to invoke {cl_bin}: {e}"))?;
+                .map_err(|e| toolchain_error(format!("failed to invoke {cl_bin}: {e}")))?;
             if !st_out.status.success() {
-                return Err(format!(
+                return Err(toolchain_error(format!(
                     "{cl_bin} MSVC static object build failed:\n{}\n{}",
                     String::from_utf8_lossy(&st_out.stdout),
                     String::from_utf8_lossy(&st_out.stderr)
-                ));
+                )));
             }
 
             let _ = fs::remove_file(&static_lib);
@@ -1397,13 +1422,13 @@ pub fn compile_native_library_with_options(
                 .arg(format!("/OUT:{}", static_lib.display()))
                 .arg(&static_obj)
                 .output()
-                .map_err(|e| format!("failed to invoke lib.exe: {e}"))?;
+                .map_err(|e| toolchain_error(format!("failed to invoke lib.exe: {e}")))?;
             if !lib_out.status.success() {
-                return Err(format!(
+                return Err(toolchain_error(format!(
                     "lib.exe static archive failed:\n{}\n{}",
                     String::from_utf8_lossy(&lib_out.stdout),
                     String::from_utf8_lossy(&lib_out.stderr)
-                ));
+                )));
             }
 
             let mut dll_cmd = Command::new(&cl_bin);
@@ -1418,13 +1443,13 @@ pub fn compile_native_library_with_options(
                 .arg(format!("/Fo{}", dll_obj.display()))
                 .arg(&c_source_path)
                 .output()
-                .map_err(|e| format!("failed to invoke {cl_bin} for DLL object: {e}"))?;
+                .map_err(|e| toolchain_error(format!("failed to invoke {cl_bin} for DLL object: {e}")))?;
             if !dll_out.status.success() {
-                return Err(format!(
+                return Err(toolchain_error(format!(
                     "{cl_bin} MSVC DLL object build failed:\n{}\n{}",
                     String::from_utf8_lossy(&dll_out.stdout),
                     String::from_utf8_lossy(&dll_out.stderr)
-                ));
+                )));
             }
 
             let link_out = Command::new("link.exe")
@@ -1433,13 +1458,13 @@ pub fn compile_native_library_with_options(
                 .arg(format!("/OUT:{}", shared_dll.display()))
                 .arg(&dll_obj)
                 .output()
-                .map_err(|e| format!("failed to invoke link.exe: {e}"))?;
+                .map_err(|e| toolchain_error(format!("failed to invoke link.exe: {e}")))?;
             if !link_out.status.success() {
-                return Err(format!(
+                return Err(toolchain_error(format!(
                     "link.exe DLL build failed:\n{}\n{}",
                     String::from_utf8_lossy(&link_out.stdout),
                     String::from_utf8_lossy(&link_out.stderr)
-                ));
+                )));
             }
             let _ = fs::remove_file(&static_obj);
             let _ = fs::remove_file(&dll_obj);
@@ -1535,12 +1560,12 @@ pub fn compile_native_library_with_options(
                 .arg("-o")
                 .arg(&obj_path)
                 .output()
-                .map_err(|e| format!("failed to invoke {cc_bin}: {e}"))?;
+                .map_err(|e| toolchain_error(format!("failed to invoke {cc_bin}: {e}")))?;
             if !obj_out.status.success() {
-                return Err(format!(
+                return Err(toolchain_error(format!(
                     "{cc_bin} native C11 object build failed:\n{}",
                     String::from_utf8_lossy(&obj_out.stderr)
-                ));
+                )));
             }
 
             // 2. Archive static library `lib<mod>.a`
@@ -1551,12 +1576,12 @@ pub fn compile_native_library_with_options(
                 .arg(&static_lib)
                 .arg(&obj_path)
                 .output()
-                .map_err(|e| format!("failed to invoke {ar_bin}: {e}"))?;
+                .map_err(|e| toolchain_error(format!("failed to invoke {ar_bin}: {e}")))?;
             if !ar_out.status.success() {
-                return Err(format!(
+                return Err(toolchain_error(format!(
                     "{ar_bin} static archive failed:\n{}",
                     String::from_utf8_lossy(&ar_out.stderr)
-                ));
+                )));
             }
 
             // 3. Link standalone shared library `lib<mod>.{dylib|so}` (ZERO libpython linkage!)
@@ -1578,12 +1603,12 @@ pub fn compile_native_library_with_options(
                 .arg("-o")
                 .arg(&shared_lib)
                 .output()
-                .map_err(|e| format!("failed to invoke {cc_bin} for shared lib: {e}"))?;
+                .map_err(|e| toolchain_error(format!("failed to invoke {cc_bin} for shared lib: {e}")))?;
             if !sh_out.status.success() {
-                return Err(format!(
+                return Err(toolchain_error(format!(
                     "{cc_bin} native shared lib build failed:\n{}",
                     String::from_utf8_lossy(&sh_out.stderr)
-                ));
+                )));
             }
             let _ = fs::remove_file(&obj_path);
 

@@ -21,20 +21,55 @@ Every kernel is compiled once, cached with `.abi3.so.sha256`, and independently 
 
 from __future__ import annotations
 
-from typing import Dict
+import importlib
+from typing import Any, Dict
 
-from . import audio, byteops, codecs, data, finance, gguf, gpu_ops, graph, jsonfmt, ml, mxfp, reduce, risk, serving, stats, text, vision
+_SUBMODULES = (
+    "audio",
+    "byteops",
+    "codecs",
+    "data",
+    "finance",
+    "gguf",
+    "gpu_ops",
+    "graph",
+    "jsonfmt",
+    "ml",
+    "mxfp",
+    "reduce",
+    "risk",
+    "serving",
+    "stats",
+    "text",
+    "vision",
+)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _SUBMODULES:
+        mod = importlib.import_module(f".{name}", __name__)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_SUBMODULES))
 
 
 def verify_stdlib() -> Dict[str, str]:
     """Return verified `pyvir_sha256` digests for representative kernels across all 4 verticals."""
     import nytro
 
+    ml_mod = __getattr__("ml")
+    fin_mod = __getattr__("finance")
+    cod_mod = __getattr__("codecs")
+    data_mod = __getattr__("data")
     return {
-        "ml.rmsnorm": nytro.manifest(ml.get_rmsnorm())["pyvir_sha256"],
-        "finance.sharpe_ratio": nytro.manifest(finance.get_sharpe_ratio())["pyvir_sha256"],
-        "codecs.crc32": nytro.manifest(codecs.get_crc32())["pyvir_sha256"],
-        "data.nullable_sum_count": nytro.manifest(data.get_nullable_sum_count())["pyvir_sha256"],
+        "ml.rmsnorm": nytro.manifest(ml_mod.get_rmsnorm())["pyvir_sha256"],
+        "finance.sharpe_ratio": nytro.manifest(fin_mod.get_sharpe_ratio())["pyvir_sha256"],
+        "codecs.crc32": nytro.manifest(cod_mod.get_crc32())["pyvir_sha256"],
+        "data.nullable_sum_count": nytro.manifest(data_mod.get_nullable_sum_count())["pyvir_sha256"],
     }
 
 
@@ -134,6 +169,11 @@ def catalog() -> Dict[str, list[str]]:
             "linear_sum_assignment_f64",
             "kalman_xyah_predict_f64",
             "kalman_xyah_update_f64",
+            "binary_average_precision_u8",
+            "hamming_distance_matrix_u8",
+            "group_advantage_norm_f64",
+            "csr_scatter_f32",
+            "inv_freq_weights_f64",
         ],
         "audio": [
             "pcm_clamp_f32",
@@ -146,6 +186,8 @@ def catalog() -> Dict[str, list[str]]:
             "planar_interleave_pcm16_bytes",
             "float32_to_pcm16_bytes",
             "pcm16_bytes_to_f32",
+            "pcm16_mix_gain_clip_u8",
+            "pcm16_rms_dbfs_u8",
             "pcm16_trim_preemphasis_rms_clamp_f32",
             "pcm16_resample_whisper_mel_pad_f32",
             "g711_ulaw_encode",
@@ -185,6 +227,8 @@ def catalog() -> Dict[str, list[str]]:
             "random_hsv_bgr_u8",
             "nms_xyxy_f32",
             "rotated_nms_probiou_f32",
+            "box_iou_matrix_f32",
+            "polygon_contains_points_f32",
         ],
         "serving": [
             "lora_meta_prep_i32",
@@ -203,12 +247,15 @@ def catalog() -> Dict[str, list[str]]:
             "int8_per_token_quant_f32",
             "spec_decode_reject_sample_f32",
             "prepare_block_tables_i32",
+            "sliding_window_rate_check_i64",
         ],
         "reduce": [
             "rel_l1_stats_f32",
             "rel_l1_stats_bf16",
             "rel_l1_stats_f16",
             "cosine_l2_stats_f32",
+            "cosine_similarity_scaled_f64",
+            "batch_cosine_similarity_f64",
             "mean_var_f32",
             "row_logsumexp_max_f32",
             "cfg_combine_rescale_f32",
@@ -257,6 +304,11 @@ def catalog() -> Dict[str, list[str]]:
             "jaro_winkler_similarity",
             "jaro_winkler_batch",
             "damerau_levenshtein_le1",
+            "jaro_winkler_cdist_u8",
+            "collapse_ascii_ws_u8",
+            "json_object_span_u8",
+            "normalize_text",
+            "extract_first_json_object",
         ],
     }
 

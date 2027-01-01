@@ -872,7 +872,8 @@ def get_scan_sse_lf_batch_u8() -> Any:
       - `1` (`SSE_INCOMPLETE`): complete events up to `bytes_consumed` emitted; trailing partial event left for caller.
       - `2` (`SSE_UNSUPPORTED_CRLF`): `\\r` found after `bytes_consumed`; caller handles unsupported event & resumes cleanly.
       - `3` (`SSE_UNSUPPORTED_META`): non-`data:` line found after `bytes_consumed`; clean boundary handoff.
-      - `4` (`SSE_CAPACITY_FULL`): `max_events` filled up to `bytes_consumed`; caller drains & resumes.
+      - `4` (`SSE_CAPACITY_FULL`): `max_events` filled up to `bytes_consumed` and input remains, which was
+        not scanned; caller drains & resumes.
     """
 
     @verified
@@ -915,9 +916,6 @@ def get_scan_sse_lf_batch_u8() -> Any:
             if b0 == u8(10):
                 if in_event == 1:
                     ev_end: i64 = pos
-                    if n_events >= max_events:
-                        status = 4
-                        break
                     slot0: i64 = n_events * 2
                     slot1: i64 = slot0 + 1
                     if slot0 >= 0 and slot1 < len(out_offsets):
@@ -928,6 +926,11 @@ def get_scan_sse_lf_batch_u8() -> Any:
                     consumed = pos
                     in_event = 0
                     ev_start = pos
+                    if n_events >= max_events:
+                        # Stop at once: what follows belongs to the next call.
+                        if pos < n:
+                            status = 4
+                        break
                 else:
                     # Empty separator line between events
                     pos += 1
@@ -1024,11 +1027,13 @@ def scan_sse_lf_batch_u8(
 
     Returns `(status, bytes_consumed, num_events)` where `status` is one of
     `SSE_COMPLETE (0)`, `SSE_INCOMPLETE (1)`, `SSE_UNSUPPORTED_CRLF (2)`,
-    `SSE_UNSUPPORTED_META (3)`, `SSE_CAPACITY_FULL (4)`.
+    `SSE_UNSUPPORTED_META (3)`, `SSE_CAPACITY_FULL (4)`. Offsets and `bytes_consumed` count from the
+    start of `buf`. Scanning stops as soon as `out_offsets` is full. A `start_pos` past the end
+    returns `(SSE_COMPLETE, len(buf), 0)`.
     """
     n = len(buf)
-    if n == 0 or start_pos >= n:
-        return SSE_COMPLETE, start_pos, 0
+    if start_pos >= n:
+        return SSE_COMPLETE, n, 0
     cap = (len(out_offsets) // 2) if max_events is None else int(max_events)
     if cap < 1:
         return SSE_CAPACITY_FULL, start_pos, 0
@@ -1162,14 +1167,22 @@ def get_count_words_utf8_u8() -> Any:
     return stdlib_count_words_utf8_u8
 
 
+def _as_bytes_view(data: Any) -> memoryview:
+    """The memory of `data` as contiguous bytes. Copies only a strided view."""
+    mv = memoryview(data)
+    if not mv.c_contiguous or mv.nbytes == 0:
+        return memoryview(mv.tobytes())
+    return mv.cast("B")
+
+
 def count_words_utf8_u8(data: Any) -> int:
     """Count whitespace-delimited words in raw UTF-8 bytes with zero allocations.
 
     100% exact parity with `len(data.decode("utf-8", errors="ignore").split())`.
-    Accepts `bytes`, `bytearray`, `memoryview`, or `numpy.ndarray(uint8)`.
+    Accepts `bytes`, `bytearray`, `memoryview`, or `numpy.ndarray(uint8)`. Only a non-contiguous view is copied.
     """
     if isinstance(data, (bytes, bytearray, memoryview)):
-        mv = memoryview(data).cast("B")
+        mv = _as_bytes_view(data)
         if len(mv) == 0:
             return 0
         return int(get_count_words_utf8_u8()(mv))
@@ -1744,19 +1757,460 @@ def jaro_winkler_batch(
     return np.asarray(res, dtype=np.float64) if np is not None else array("d", res)
 
 
+@lru_cache(maxsize=1)
+def get_jaro_winkler_cdist_u8() -> Any:
+    """Return Z3-verified 64-bit bitmask parallel all-pairs ASCII (<=64 B) Jaro-Winkler kernel."""
+    from nytro import (
+        MutSlice2D,
+        cols,
+        decreases,
+        f64,
+        i32,
+        invariant,
+        prange,
+        rows,
+        u64,
+    )
+
+    @verified
+    def stdlib_jaro_winkler_cdist_u8(
+        buf_q: Slice[u8],
+        starts_q: Slice[i64],
+        lens_q: Slice[i64],
+        buf_r: Slice[u8],
+        starts_r: Slice[i64],
+        lens_r: Slice[i64],
+        out: MutSlice2D[f64],
+        nq: i32,
+        nr: i32,
+    ):
+        requires(nq >= 0)
+        requires(nr >= 0)
+        requires(nq <= 100000)
+        requires(nr <= 100000)
+        requires(len(buf_q) >= 1)
+        requires(len(buf_r) >= 1)
+        requires(len(starts_q) >= nq)
+        requires(len(lens_q) >= nq)
+        requires(len(starts_r) >= nr)
+        requires(len(lens_r) >= nr)
+        requires(rows(out) >= nq)
+        requires(cols(out) >= nr)
+        for qi in prange(0, nq):
+            sq: i64 = starts_q[qi]
+            lq: i64 = lens_q[qi]
+            for rj in range(nr):
+                sr: i64 = starts_r[rj]
+                lr: i64 = lens_r[rj]
+                if lq == 0 and lr == 0:
+                    out[qi, rj] = 1.0
+                elif lq == 0 or lr == 0:
+                    out[qi, rj] = 0.0
+                elif (
+                    sq >= 0
+                    and sq <= 1000000000
+                    and lq > 0
+                    and lq <= 64
+                    and sr >= 0
+                    and sr <= 1000000000
+                    and lr > 0
+                    and lr <= 64
+                ):
+                    if sq + lq <= len(buf_q) and sr + lr <= len(buf_r):
+                        max_len: i64 = lq
+                        if lr > max_len:
+                            max_len = lr
+                        match_dist: i64 = (max_len // 2) - 1
+                        if match_dist < 0:
+                            match_dist = 0
+                        ma: u64 = u64(0)
+                        mb: u64 = u64(0)
+                        matches: i64 = 0
+                        for i in range(lq):
+                            lo: i64 = i - match_dist
+                            if lo < 0:
+                                lo = 0
+                            hi: i64 = i + match_dist + 1
+                            if hi > lr:
+                                hi = lr
+                            ch: u8 = buf_q[sq + i]
+                            for k in range(lo, hi):
+                                bit_k: u64 = u64(1) << u64(k & 63)
+                                if (mb & bit_k) == u64(0) and ch == buf_r[sr + k]:
+                                    ma = ma | (u64(1) << u64(i & 63))
+                                    mb = mb | bit_k
+                                    if matches < 64:
+                                        matches += 1
+                                    break
+                        if matches == 0:
+                            out[qi, rj] = 0.0
+                        else:
+                            t: i64 = 0
+                            k_pos: i64 = 0
+                            for i in range(lq):
+                                if (ma & (u64(1) << u64(i & 63))) != u64(0):
+                                    while k_pos < lr and (mb & (u64(1) << u64(k_pos & 63))) == u64(0):
+                                        invariant(k_pos >= 0)
+                                        invariant(k_pos <= lr)
+                                        decreases(lr - k_pos)
+                                        k_pos += 1
+                                    if k_pos < lr:
+                                        if buf_q[sq + i] != buf_r[sr + k_pos]:
+                                            if t < 64:
+                                                t += 1
+                                        k_pos += 1
+                            m_f: f64 = float(matches)
+                            if m_f > 0.0:
+                                jaro: f64 = (
+                                    m_f / float(lq)
+                                    + m_f / float(lr)
+                                    + (m_f - float(t // 2)) / m_f
+                                ) / 3.0
+                                if jaro > 0.7:
+                                    pref: i64 = 0
+                                    max_p: i64 = 4
+                                    if lq < max_p:
+                                        max_p = lq
+                                    if lr < max_p:
+                                        max_p = lr
+                                    for p in range(max_p):
+                                        if buf_q[sq + p] == buf_r[sr + p]:
+                                            pref += 1
+                                        else:
+                                            break
+                                    out[qi, rj] = jaro + float(pref) * 0.1 * (1.0 - jaro)
+                                else:
+                                    out[qi, rj] = jaro
+                            else:
+                                out[qi, rj] = 0.0
+                    else:
+                        out[qi, rj] = -1.0
+                else:
+                    out[qi, rj] = -1.0
+
+    return stdlib_jaro_winkler_cdist_u8
+
+
+def jaro_winkler_cdist_u8(
+    queries: Sequence[str],
+    refs: Sequence[str],
+    *,
+    out: Optional[Any] = None,
+) -> Any:
+    """Compute the all-pairs Jaro-Winkler similarity matrix of ASCII strings in parallel C11.
+
+    Pairs with a string over 64 bytes go through `jaro_winkler_similarity` one at a time.
+    """
+    if np is None:
+        raise ImportError("jaro_winkler_cdist_u8 requires numpy")
+    nq, nr = len(queries), len(refs)
+    if nq == 0 or nr == 0:
+        return np.empty((nq, nr), dtype=np.float64)
+
+    def _pack(strs: Sequence[str]):
+        enc = [s.encode("ascii") for s in strs]
+        raw = b"".join(enc)
+        if not raw:
+            raw = b"\x00"
+        buf = np.frombuffer(raw, dtype=np.uint8)
+        lens = np.array([len(b) for b in enc], dtype=np.int64)
+        starts = np.zeros(len(enc), dtype=np.int64)
+        if len(enc) > 1:
+            np.cumsum(lens[:-1], out=starts[1:])
+        return buf, starts, lens
+
+    bq, sq, lq = _pack(queries)
+    br, sr, lr = _pack(refs)
+    out_arr = np.empty((nq, nr), dtype=np.float64) if out is None else out
+    get_jaro_winkler_cdist_u8()(bq, sq, lq, br, sr, lr, out_arr, nq, nr)
+    if lq.max() > 64 or lr.max() > 64:
+        # The kernel marks pairs with a string over 64 bytes with -1.0.
+        for i, j in np.argwhere(np.asarray(out_arr)[:nq, :nr] < 0.0):
+            out_arr[i, j] = jaro_winkler_similarity(queries[i], refs[j])
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_collapse_ascii_ws_u8() -> Any:
+    """Verified ASCII whitespace collapse kernel (`mode=0` display, `mode=1` matching)."""
+    from nytro import MutSlice, decreases, i32, invariant, requires, u8, u64, verified
+
+    @verified
+    def stdlib_collapse_ascii_ws_u8(
+        src: Slice[u8],
+        out: MutSlice[u8],
+        n: i32,
+        mode: i32,
+    ) -> i32:
+        requires(n >= 0)
+        requires(n <= 100000000)
+        requires(len(src) >= n)
+        requires(len(out) >= n)
+        w: i32 = 0
+        in_ws: i32 = 0
+        seen_nonws: i32 = 0
+        ws_mask: u64 = u64(4294981120)
+        if mode != 0:
+            ws_mask = u64(8321515008)
+        i: i32 = 0
+        while i < n:
+            invariant(i >= 0)
+            invariant(i <= n)
+            invariant(w >= 0)
+            invariant(w <= n)
+            decreases(n - i)
+            if i + 4 <= n:
+                b0: u8 = src[i]
+                b1: u8 = src[i + 1]
+                b2: u8 = src[i + 2]
+                b3: u8 = src[i + 3]
+                if b0 > u8(32) and b1 > u8(32) and b2 > u8(32) and b3 > u8(32):
+                    if in_ws != 0 and w < n:
+                        if mode != 0 or seen_nonws != 0:
+                            out[w] = u8(32)
+                            w += 1
+                    in_ws = 0
+                    if w + 4 <= n:
+                        out[w] = b0
+                        out[w + 1] = b1
+                        out[w + 2] = b2
+                        out[w + 3] = b3
+                        w += 4
+                        seen_nonws = 1
+                        i += 4
+                        continue
+                elif b0 == u8(32) and b1 == u8(32) and b2 == u8(32) and b3 == u8(32):
+                    in_ws = 1
+                    i += 4
+                    continue
+            b: u8 = src[i]
+            is_ws: i32 = 0
+            if b <= u8(32):
+                if ((ws_mask >> (u64(b) & u64(63))) & u64(1)) != u64(0):
+                    is_ws = 1
+            if is_ws != 0:
+                in_ws = 1
+            else:
+                if in_ws != 0 and w < n:
+                    if mode != 0 or seen_nonws != 0:
+                        out[w] = u8(32)
+                        w += 1
+                in_ws = 0
+                if w < n:
+                    out[w] = b
+                    w += 1
+                    seen_nonws = 1
+            i += 1
+        if mode != 0 and in_ws != 0 and w < n:
+            out[w] = u8(32)
+            w += 1
+        return w
+
+    return stdlib_collapse_ascii_ws_u8
+
+
+_WS_DISP_BYTES_RE = re.compile(rb"[ \t\n\r\f]+")
+_WS_MATCH_BYTES_RE = re.compile(rb"[ \t\n\r\f\v\x1c-\x1f]+")
+
+
+def collapse_ascii_ws_u8(data: bytes | bytearray | memoryview, *, mode: int = 0) -> bytes:
+    """Collapse ASCII whitespace runs to a single space (`mode=0` display, `mode=1` matching)."""
+    mv = _as_bytes_view(data)
+    n = len(mv)
+    if n == 0:
+        return b""
+    if n > 100_000_000:
+        raise ValueError(f"collapse_ascii_ws_u8: input length {n} exceeds verified limit 100,000,000")
+    if n < 64 or np is None:
+        raw_b = bytes(mv)
+        if mode == 0:
+            return _WS_DISP_BYTES_RE.sub(b" ", raw_b).strip(b" \t\n\r\f")
+        return _WS_MATCH_BYTES_RE.sub(b" ", raw_b)
+    raw = np.frombuffer(mv, dtype=np.uint8)
+    out = np.empty(n, dtype=np.uint8)
+    used = int(get_collapse_ascii_ws_u8()(raw, out, n, int(mode)))
+    return out[:used].tobytes()
+
+
+@lru_cache(maxsize=1)
+def get_json_object_span_u8() -> Any:
+    """Verified bytes-first first-JSON-object span scanner with explicit escape policy."""
+    from nytro import LocalArray, Tuple, decreases, i64, invariant, local_array, requires, u8, verified
+
+    @verified
+    def stdlib_json_object_span_u8(
+        src: Slice[u8],
+        mode: i64,
+    ) -> Tuple[i64, i64]:
+        requires(len(src) >= 0)
+        requires(len(src) <= 1000000000)
+        lut: LocalArray[u8, 256] = local_array(u8, 256)
+        for k in range(256):
+            lut[k] = u8(0)
+        lut[34] = u8(1)
+        lut[92] = u8(1)
+        lut[123] = u8(1)
+        lut[125] = u8(1)
+        start: i64 = -1
+        end: i64 = -1
+        depth: i64 = 0
+        quoted: i64 = 0
+        esc: i64 = 0
+        n: i64 = len(src)
+        i: i64 = 0
+        while i < n:
+            invariant(i >= 0)
+            invariant(i <= n)
+            decreases(n - i)
+            if esc == 0 and i + 8 <= n:
+                sp: u8 = (
+                    lut[i64(src[i])]
+                    | lut[i64(src[i + 1])]
+                    | lut[i64(src[i + 2])]
+                    | lut[i64(src[i + 3])]
+                    | lut[i64(src[i + 4])]
+                    | lut[i64(src[i + 5])]
+                    | lut[i64(src[i + 6])]
+                    | lut[i64(src[i + 7])]
+                )
+                if sp == u8(0):
+                    i += 8
+                    continue
+            c: i64 = i64(src[i])
+            if esc == 1:
+                esc = 0
+            elif c == 92 and (mode == 1 or quoted == 1):
+                esc = 1
+            elif c == 34:
+                if quoted == 0:
+                    quoted = 1
+                else:
+                    quoted = 0
+            elif quoted == 0:
+                if c == 123:
+                    if depth == 0:
+                        start = i
+                    if depth < 1000000000:
+                        depth += 1
+                elif c == 125:
+                    if depth > 0:
+                        depth -= 1
+                        if depth == 0 and start != -1:
+                            end = i + 1
+                            break
+            i += 1
+        if end < 0:
+            return -1, -1
+        return start, end
+
+    return stdlib_json_object_span_u8
+
+
+def json_object_span_u8(data: bytes | bytearray | memoryview, *, mode: int = 1) -> tuple[int, int]:
+    """Return `(start, end)` byte offsets of first balanced `{...}` object, or `(-1, -1)`."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
+        raise TypeError(f"json_object_span_u8 expects bytes-like object, got {type(data).__name__}")
+    mv_b = _as_bytes_view(data)
+    n = len(mv_b)
+    if n == 0:
+        return -1, -1
+    if n > 1_000_000_000:
+        raise ValueError(f"json_object_span_u8: input length {n} exceeds verified limit 1,000,000,000")
+    fn = get_json_object_span_u8()
+    m = int(mode)
+    if n > 512:
+        s, e = fn(mv_b[:512], m)
+        if e >= 0:
+            return int(s), int(e)
+    s, e = fn(mv_b, m)
+    return int(s), int(e)
+
+
+_NORM_DISP_STR_RE = re.compile(r"[ \t\n\r\f]+")
+_NORM_MATCH_STR_RE = re.compile(r"[ \t\n\r\f\v\x1c-\x1f]+")
+
+
+def normalize_text(data: str | bytes | bytearray | memoryview, *, mode: int = 0) -> str | bytes:
+    """Generalized best-of-both whitespace normalizer (`mode=0` display, `mode=1` matching).
+
+    Uses zero-overhead regex for short/non-ASCII inputs and the Z3-verified
+    ``collapse_ascii_ws_u8`` kernel for ASCII buffers >= 64 bytes.
+    """
+    if isinstance(data, str):
+        if len(data) < 64 or not data.isascii():
+            rx = _NORM_DISP_STR_RE if mode == 0 else _NORM_MATCH_STR_RE
+            out = rx.sub(" ", data)
+            return out.strip(" \t\n\r\f") if mode == 0 else out
+        return collapse_ascii_ws_u8(data.encode("ascii"), mode=mode).decode("ascii")
+    return collapse_ascii_ws_u8(data, mode=mode)
+
+
+def extract_first_json_object(
+    data: str | bytes | bytearray | memoryview,
+    *,
+    mode: int = 1,
+    max_bytes: int = 250_000_000,
+) -> tuple[int, int, Any]:
+    """Generalized best-of-both first-JSON-object extractor.
+
+    Tries ``json.JSONDecoder.raw_decode`` on clean short-prefix ``str`` inputs
+    (zero encode copy for early hits), and falls back to the Z3-verified
+    ``json_object_span_u8`` bytes scanner for fenced, truncated, quoted-prose,
+    long-prefix, or raw ``bytes`` inputs.
+
+    Returns ``(start, end, parsed_or_none)`` or ``(-1, -1, None)``.
+    """
+    import json
+
+    if isinstance(data, str):
+        n = len(data)
+        if n == 0:
+            return -1, -1, None
+        start = data.find("{")
+        if 0 <= start <= 512:
+            prefix = data[:start]
+            if "}" not in prefix and '"' not in prefix and "\\" not in prefix:
+                try:
+                    parsed, end = json.JSONDecoder().raw_decode(data, start)
+                    if isinstance(parsed, dict):
+                        return start, end, parsed
+                except (ValueError, RecursionError):
+                    pass
+        if n > max_bytes:
+            return -1, -1, None
+        raw = data.encode("utf-8", errors="surrogatepass")
+        s, e = json_object_span_u8(raw, mode=mode)
+        if e < 0:
+            return -1, -1, None
+        if data.isascii():
+            return s, e, None
+        # Convert byte offsets back to str offsets for non-ASCII input
+        s_str = len(raw[:s].decode("utf-8", errors="surrogatepass"))
+        e_str = s_str + len(raw[s:e].decode("utf-8", errors="surrogatepass"))
+        return s_str, e_str, None
+
+    s, e = json_object_span_u8(data, mode=mode)
+    return s, e, None
+
+
 __all__ = [
     "SSE_CAPACITY_FULL",
     "SSE_COMPLETE",
     "SSE_INCOMPLETE",
     "SSE_UNSUPPORTED_CRLF",
     "SSE_UNSUPPORTED_META",
+    "collapse_ascii_ws_u8",
     "count_words_utf8_u8",
     "damerau_levenshtein_le1",
+    "extract_first_json_object",
+    "get_collapse_ascii_ws_u8",
     "get_count_words_utf8_u8",
     "get_damerau_levenshtein_le1_u8",
     "get_jaro_winkler_batch_u8",
     "get_jaro_winkler_pair_i32",
     "get_jaro_winkler_pair_u8",
+    "get_jaro_winkler_cdist_u8",
+    "get_json_object_span_u8",
     "get_porter2_batch_u8",
     "get_scan_sse_lf_batch_u8",
     "has_supplementary",
@@ -1764,6 +2218,9 @@ __all__ = [
     "jaro_similarity",
     "jaro_winkler_batch",
     "jaro_winkler_similarity",
+    "jaro_winkler_cdist_u8",
+    "json_object_span_u8",
+    "normalize_text",
     "scan_sse_lf_batch_u8",
     "stem_english",
     "stem_english_batch",

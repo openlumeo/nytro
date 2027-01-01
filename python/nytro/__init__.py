@@ -305,6 +305,38 @@ class VerificationError(Exception):
         super().__init__(" | ".join(parts))
 
 
+class ToolchainError(VerificationError):
+    """The C, Rust, Metal, CUDA or ROCm toolchain is missing or failed. This is no verdict on the proof."""
+
+    def __init__(self, message: str, code: str = "TOOLCHAIN_ERROR", **details: Any):
+        super().__init__(message, code, **details)
+
+
+def _build_error(info: Dict[str, Any], message: str, code: str, **details: Any) -> VerificationError:
+    """The exception for a failed build. `info` is the compiler's JSON record."""
+    cls = ToolchainError if code == "TOOLCHAIN_ERROR" else VerificationError
+    fields = ("line", "col", "counterexample", "z3_model", "suggestion")
+    return cls(message, code=code, **{k: info.get(k) for k in fields}, **details)
+
+
+def _cli_build_error(output: str) -> VerificationError:
+    """The exception for a failed `nytro build`, from the JSON record at the end of its output."""
+    for ln in reversed(output.splitlines()):
+        if ln.startswith("{") and ln.endswith("}"):
+            try:
+                info = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            return _build_error(
+                info,
+                info.get("message", output),
+                info.get("code", "VERIFY_FAIL"),
+                caret_diagnostic=output,
+                raw_json=info,
+            )
+    return VerificationError(output)
+
+
 # Metadata registry keyed by the returned native C function object (avoids Python wrapper overhead!)
 _REGISTRY: Dict[Any, Dict[str, Any]] = {}
 
@@ -1461,21 +1493,17 @@ def verified(
                     env=mcp_env,
                 )
                 if proc.returncode != 0 or not proc.stdout.strip():
-                    raise VerificationError(f"nytro-mcp failed: {proc.stderr.strip()}")
+                    raise ToolchainError(f"nytro-mcp failed: {proc.stderr.strip()}")
                 resp = json.loads(proc.stdout.strip())["result"]
                 payload = json.loads(resp["content"][0]["text"])
                 if resp["isError"]:
                     findings = payload.get("findings") or []
                     first = findings[0] if findings else {}
                     ve = payload.get("verify_error") or {}
-                    raise VerificationError(
+                    raise _build_error(
+                        {**payload, **{k: v for k, v in ve.items() if v}},
                         first.get("message") or ve.get("message") or payload.get("message") or str(payload),
-                        code=first.get("code") or ve.get("code") or payload.get("status", "VERIFY_FAIL"),
-                        line=ve.get("line") or payload.get("line"),
-                        col=ve.get("col") or payload.get("col"),
-                        counterexample=ve.get("counterexample") or payload.get("counterexample"),
-                        z3_model=ve.get("z3_model") or payload.get("z3_model"),
-                        suggestion=ve.get("suggestion") or payload.get("suggestion"),
+                        first.get("code") or ve.get("code") or payload.get("status", "VERIFY_FAIL"),
                         caret_diagnostic=payload.get("caret_diagnostic"),
                         raw_json=payload,
                     )
@@ -1498,28 +1526,7 @@ def verified(
                 cli_env["NYTRO_PYTHON"] = sys.executable
                 res = subprocess.run(cmd, capture_output=True, text=True, env=cli_env)
                 if res.returncode != 0:
-                    err_txt = res.stderr.strip()
-                    parsed = None
-                    for ln in reversed(err_txt.splitlines()):
-                        if ln.startswith("{") and ln.endswith("}"):
-                            try:
-                                parsed = json.loads(ln)
-                                break
-                            except json.JSONDecodeError:
-                                pass
-                    if parsed:
-                        raise VerificationError(
-                            parsed.get("message", err_txt),
-                            code=parsed.get("code", "VERIFY_FAIL"),
-                            line=parsed.get("line"),
-                            col=parsed.get("col"),
-                            counterexample=parsed.get("counterexample"),
-                            z3_model=parsed.get("z3_model"),
-                            suggestion=parsed.get("suggestion"),
-                            caret_diagnostic=err_txt,
-                            raw_json=parsed,
-                        )
-                    raise VerificationError(err_txt)
+                    raise _cli_build_error(res.stderr.strip())
 
             loaded = _load_and_verify_so(
                 mod_key,
@@ -2227,28 +2234,7 @@ def verified_module(
             cli_env["NYTRO_PYTHON"] = sys.executable
             res = subprocess.run(cmd, capture_output=True, text=True, env=cli_env, check=False)
             if res.returncode != 0:
-                err_txt = (res.stderr or res.stdout).strip()
-                parsed = None
-                for ln in reversed(err_txt.splitlines()):
-                    if ln.startswith("{") and ln.endswith("}"):
-                        try:
-                            parsed = json.loads(ln)
-                            break
-                        except json.JSONDecodeError:
-                            pass
-                if parsed:
-                    raise VerificationError(
-                        parsed.get("message", err_txt),
-                        code=parsed.get("code", "VERIFY_FAIL"),
-                        line=parsed.get("line"),
-                        col=parsed.get("col"),
-                        counterexample=parsed.get("counterexample"),
-                        z3_model=parsed.get("z3_model"),
-                        suggestion=parsed.get("suggestion"),
-                        caret_diagnostic=err_txt,
-                        raw_json=parsed,
-                    )
-                raise VerificationError(err_txt)
+                raise _cli_build_error((res.stderr or res.stdout).strip())
 
             loaded0 = _load_and_verify_so(
                 mod_key, fn_names[0], fn_srcs[0], so_path, cert_path, pyvir_path, smt2_path, cache_hit=False
@@ -2282,3 +2268,7 @@ def __getattr__(name: str) -> Any:
     if name in ("plugins", "testing"):
         return importlib.import_module(f"nytro.{name}")
     raise AttributeError(f"module 'nytro' has no attribute {name!r}")
+
+
+# `import *` exports every public name above.
+__all__ = [_name for _name in dir() if not _name.startswith("_")]

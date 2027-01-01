@@ -2486,6 +2486,110 @@ def kv_slot_gather_i64(
     return out_arr
 
 
+@lru_cache(maxsize=1)
+def get_sliding_window_rate_check_i64() -> Any:
+    """Verified O(N) monotonic sliding-window RPM/TPM rate-limit admission check."""
+
+    @verified
+    def stdlib_sliding_window_rate_check_i64(
+        timestamps_ms: Slice[i64],
+        weights: Slice[i64],
+        window_ms: i64,
+        max_requests: i64,
+        max_weight: i64,
+        out_allowed: MutSlice[u8],
+        out_active_req: MutSlice[i64],
+        out_active_weight: MutSlice[i64],
+    ) -> i64:
+        requires(len(timestamps_ms) >= 1 and len(timestamps_ms) <= 1048576)
+        requires(len(weights) == len(timestamps_ms))
+        requires(len(out_allowed) == len(timestamps_ms))
+        requires(len(out_active_req) == len(timestamps_ms))
+        requires(len(out_active_weight) == len(timestamps_ms))
+        requires(all_in(timestamps_ms, 0, 4611686018427387903))
+        requires(all_in(weights, 0, 1000000000))
+        requires(window_ms >= 1 and window_ms <= 4611686018427387903)
+        requires(max_requests >= 0 and max_requests <= 1048576)
+        requires(max_weight >= 0 and max_weight <= 4611686018427387903)
+        n: i64 = len(timestamps_ms)
+        left: i64 = 0
+        win_req: i64 = 0
+        win_weight: i64 = 0
+        total_allowed: i64 = 0
+        for i in range(0, n):
+            now_ms: i64 = timestamps_ms[i]
+            w: i64 = weights[i]
+            if w < 0:
+                w = 0
+            while left < i:
+                if left < 0 or left >= n:
+                    break
+                if timestamps_ms[left] > now_ms - window_ms:
+                    break
+                if out_allowed[left] == u8(1):
+                    # Both tests always hold: an admitted request was added before it leaves.
+                    if win_req > 0:
+                        win_req -= 1
+                    lw: i64 = weights[left]
+                    if lw > 0 and lw <= win_weight:
+                        win_weight -= lw
+                left += 1
+            # Never changes the value: 1048576 requests weigh at most 1000000000 each.
+            if win_weight > 1048576000000000:
+                win_weight = 1048576000000000
+            can_req: i64 = 0
+            if max_requests == 0 or win_req + 1 <= max_requests:
+                can_req = 1
+            can_wt: i64 = 0
+            if max_weight == 0 or win_weight + w <= max_weight:
+                can_wt = 1
+            if can_req == 1 and can_wt == 1:
+                out_allowed[i] = u8(1)
+                win_req += 1
+                win_weight += w
+                total_allowed += 1
+            else:
+                out_allowed[i] = u8(0)
+            out_active_req[i] = win_req
+            out_active_weight[i] = win_weight
+        return total_allowed
+
+    return stdlib_sliding_window_rate_check_i64
+
+
+def sliding_window_rate_check_i64(
+    timestamps_ms: Any,
+    weights: Any,
+    *,
+    window_ms: int = 60000,
+    max_requests: int = 0,
+    max_weight: int = 0,
+) -> PyTuple[Any, Any, Any, int]:
+    """O(N) monotonic sliding-window RPM/TPM admission check (`0` limit = unlimited)."""
+    if np is None:
+        raise ImportError("sliding_window_rate_check_i64 requires numpy")
+    ts = np.ascontiguousarray(timestamps_ms, dtype=np.int64).ravel()
+    wt = np.ascontiguousarray(weights, dtype=np.int64).ravel()
+    if ts.shape != wt.shape:
+        raise ValueError(f"timestamps_ms {ts.shape} and weights {wt.shape} must have equal length")
+    n = int(ts.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64), 0
+    if window_ms < 1:
+        raise ValueError(f"window_ms must be >= 1, got {window_ms}")
+    if max_requests < 0 or max_weight < 0:
+        raise ValueError("max_requests and max_weight must be >= 0")
+    out_ok = np.empty(n, dtype=np.uint8)
+    out_req = np.empty(n, dtype=np.int64)
+    out_wt = np.empty(n, dtype=np.int64)
+    allowed = int(
+        get_sliding_window_rate_check_i64()(
+            ts, wt, int(window_ms), int(max_requests), int(max_weight), out_ok, out_req, out_wt
+        )
+    )
+    return out_ok, out_req, out_wt, allowed
+
+
 __all__ = [
     "get_lora_meta_prep_i32",
     "get_check_interleaved_av_u8",
@@ -2506,6 +2610,7 @@ __all__ = [
     "get_int8_per_token_quant_f32",
     "get_int8_per_token_quant_seq_f32",
     "get_radix_match_batch_i64",
+    "get_sliding_window_rate_check_i64",
     "lora_meta_prep_i32",
     "check_interleaved_av_u8",
     "apply_grammar_bitmask_f32",
@@ -2522,4 +2627,5 @@ __all__ = [
     "fp8_e4m3fn_dequant_u8",
     "int8_per_token_quant_f32",
     "radix_match_batch_i64",
+    "sliding_window_rate_check_i64",
 ]

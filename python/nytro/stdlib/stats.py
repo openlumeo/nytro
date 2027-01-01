@@ -2853,6 +2853,396 @@ def kalman_xyah_update_f64(
     return m2, c2.reshape(-1, 8, 8)
 
 
+@lru_cache(maxsize=1)
+def get_binary_average_precision_u8() -> Any:
+    """Verified one-pass binary average precision over `Slice[u8]` labels (`0`=neg, `1`=pos, `255`=missing)."""
+
+    @verified
+    def stdlib_binary_average_precision_u8(labels: Slice[u8], eps: f64) -> f64:
+        requires(len(labels) >= 1)
+        requires(eps >= 0.0 and eps <= 1.0)
+        n: i64 = len(labels)
+        pos_seen: i64 = 0
+        valid_seen: i64 = 0
+        prec_sum: f64 = 0.0
+        for i in range(0, n):
+            v: i64 = i64(labels[i])
+            if v == 255:
+                continue
+            if v != 0 and v != 1:
+                return -1.0
+            valid_seen += 1
+            if v == 1:
+                pos_seen += 1
+                if valid_seen > 0:
+                    prec_sum += f64(pos_seen) / f64(valid_seen)
+        if pos_seen <= 0:
+            return 0.0
+        denom: f64 = f64(pos_seen) + eps
+        if denom <= 0.0:
+            return 0.0
+        ap: f64 = prec_sum / denom
+        if ap > 1.0:
+            return 1.0
+        if ap < 0.0:
+            return 0.0
+        return ap
+
+    return stdlib_binary_average_precision_u8
+
+
+def binary_average_precision_u8(labels: Any, *, eps: float = 0.0) -> float:
+    """One-pass verified binary average precision on compact byte labels (`0`, `1`, `255`=missing)."""
+    eps_f = float(eps)
+    if not (0.0 <= eps_f <= 1.0):
+        raise ValueError(f"eps must be in [0.0, 1.0], got {eps_f}")
+    if isinstance(labels, (bytes, bytearray, memoryview)):
+        if len(labels) == 0:
+            return 0.0
+        buf = labels if isinstance(labels, (bytes, bytearray)) else bytes(labels)
+    elif np is not None and isinstance(labels, np.ndarray) and labels.dtype == np.uint8 and labels.ndim == 1 and labels.flags.c_contiguous:
+        if labels.shape[0] == 0:
+            return 0.0
+        buf = labels
+    else:
+        if len(labels) == 0:
+            return 0.0
+        raw = bytearray(len(labels))
+        for idx, item in enumerate(labels):
+            if item is None:
+                raw[idx] = 255
+            else:
+                iv = int(item)
+                if iv not in (0, 1, 255):
+                    raise ValueError(f"Invalid label byte at index {idx}: {item!r} (expected 0, 1, 255, or None)")
+                raw[idx] = iv
+        buf = raw
+    res = float(get_binary_average_precision_u8()(buf, eps_f))
+    if res < 0.0:
+        raise ValueError("binary_average_precision_u8: labels must contain only 0, 1, or 255 (missing)")
+    return res
+
+
+@lru_cache(maxsize=1)
+def get_hamming_distance_matrix_u8() -> Any:
+    """Verified parallel pairwise exact Hamming distance matrix (`N x N`, `i32`) over `(N, D)` `u8` rows."""
+
+    @verified
+    def stdlib_hamming_distance_matrix_u8(
+        rows_u8: Slice2D[u8],
+        out_dist: MutSlice2D[i32],
+    ) -> i64:
+        requires(rows(rows_u8) >= 1 and rows(rows_u8) <= 65536)
+        requires(cols(rows_u8) >= 1 and cols(rows_u8) <= 65536)
+        requires(rows(out_dist) == rows(rows_u8))
+        requires(cols(out_dist) == rows(rows_u8))
+        n: i64 = rows(rows_u8)
+        d: i64 = cols(rows_u8)
+        for i in prange(0, n):
+            for j in range(0, n):
+                if i == j:
+                    out_dist[i, j] = i32(0)
+                else:
+                    d0: i64 = 0
+                    d1: i64 = 0
+                    d2: i64 = 0
+                    d3: i64 = 0
+                    k: i64 = 0
+                    while k + 4 <= d:
+                        d0 += (i64(rows_u8[i, k] ^ rows_u8[j, k]) + 255) >> 8
+                        d1 += (i64(rows_u8[i, k + 1] ^ rows_u8[j, k + 1]) + 255) >> 8
+                        d2 += (i64(rows_u8[i, k + 2] ^ rows_u8[j, k + 2]) + 255) >> 8
+                        d3 += (i64(rows_u8[i, k + 3] ^ rows_u8[j, k + 3]) + 255) >> 8
+                        k += 4
+                    diff: i64 = d0 + d1 + d2 + d3
+                    while k < d:
+                        diff += (i64(rows_u8[i, k] ^ rows_u8[j, k]) + 255) >> 8
+                        k += 1
+                    out_dist[i, j] = i32(diff)
+        return n
+
+    return stdlib_hamming_distance_matrix_u8
+
+
+def hamming_distance_matrix_u8(rows_u8: Any, out: Optional[Any] = None) -> Any:
+    """Pairwise exact Hamming distance matrix `(N, N)` `int32` over `(N, D)` `uint8` rows."""
+    if np is None:
+        raise ImportError("hamming_distance_matrix_u8 requires numpy")
+    arr = np.ascontiguousarray(rows_u8, dtype=np.uint8)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected 2D uint8 array (N, D), got shape {arr.shape}")
+    n, d = int(arr.shape[0]), int(arr.shape[1])
+    if n == 0 or d == 0:
+        return np.zeros((n, n), dtype=np.int32)
+    if out is None:
+        out_arr = np.empty((n, n), dtype=np.int32)
+    else:
+        if not (isinstance(out, np.ndarray) and out.dtype == np.int32 and out.shape == (n, n) and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError(f"out must be writable C-contiguous int32 ({n}, {n})")
+        out_arr = out
+    get_hamming_distance_matrix_u8()(arr, out_arr)
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_group_advantage_norm_f64() -> Any:
+    """Verified segmented group-relative advantage normalization with exact uniform-group zeroing."""
+
+    @verified
+    def stdlib_group_advantage_norm_f64(
+        rewards: Slice[f64],
+        group_offsets: Slice[i64],
+        eps: f64,
+        out_adv: MutSlice[f64],
+    ) -> i64:
+        requires(len(rewards) >= 1)
+        requires(len(out_adv) == len(rewards))
+        requires(len(group_offsets) >= 2)
+        requires(finite(rewards))
+        requires(eps >= 1e-15 and eps <= 1.0)
+        n: i64 = len(rewards)
+        n_groups: i64 = len(group_offsets) - 1
+        for g in range(0, n_groups):
+            s: i64 = group_offsets[g]
+            e: i64 = group_offsets[g + 1]
+            if s < 0 or e < s or e > n:
+                return -1
+            cnt: i64 = e - s
+            if cnt <= 0 or s >= n:
+                continue
+            r0: f64 = rewards[s]
+            rmin: f64 = r0
+            rmax: f64 = r0
+            dsum: f64 = 0.0
+            for i in range(s, e):
+                rv: f64 = rewards[i]
+                dsum += rv - r0
+                if rv < rmin:
+                    rmin = rv
+                if rv > rmax:
+                    rmax = rv
+            abs_max: f64 = abs(rmax)
+            if abs(rmin) > abs_max:
+                abs_max = abs(rmin)
+            if (rmax - rmin) <= 1e-12 * (1.0 + abs_max):
+                for i in range(s, e):
+                    out_adv[i] = 0.0
+            else:
+                delta_mean: f64 = dsum / f64(cnt)
+                mean: f64 = r0 + delta_mean
+                vsum: f64 = 0.0
+                for i in range(s, e):
+                    d: f64 = (rewards[i] - r0) - delta_mean
+                    vsum += d * d
+                if not isfinite(vsum):
+                    return -2
+                var: f64 = vsum / f64(cnt)
+                std: f64 = 0.0
+                if var > 0.0:
+                    std = sqrt(var)
+                denom: f64 = std + eps
+                inv: f64 = 1.0 / denom
+                for i in range(s, e):
+                    out_adv[i] = (rewards[i] - mean) * inv
+        return n_groups
+
+    return stdlib_group_advantage_norm_f64
+
+
+def group_advantage_norm_f64(
+    rewards: Any,
+    group_offsets: Any,
+    *,
+    eps: float = 1e-8,
+    out: Optional[Any] = None,
+) -> Any:
+    """Segmented group-relative advantage normalization `(r - mean) / (std + eps)` with exact uniform-group zeroing.
+
+    Elements outside every group are 0.0 in a new array and stay unchanged in `out`.
+    """
+    if np is None:
+        raise ImportError("group_advantage_norm_f64 requires numpy")
+    r = np.ascontiguousarray(rewards, dtype=np.float64).ravel()
+    offs = np.ascontiguousarray(group_offsets, dtype=np.int64).ravel()
+    n = int(r.shape[0])
+    if offs.shape[0] < 2:
+        raise ValueError("group_offsets must have at least 2 elements")
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    eps_f = float(eps)
+    if not (1e-15 <= eps_f <= 1.0):
+        raise ValueError(f"eps must be in [1e-15, 1.0], got {eps_f}")
+    if out is None:
+        out_arr = np.zeros(n, dtype=np.float64)
+    else:
+        if not (isinstance(out, np.ndarray) and out.dtype == np.float64 and out.shape == (n,) and out.flags.c_contiguous and out.flags.writeable):
+            raise ValueError(f"out must be writable C-contiguous float64 ({n},)")
+        out_arr = out
+    rc = int(get_group_advantage_norm_f64()(r, offs, eps_f, out_arr))
+    if rc == -2:
+        raise ValueError("group_advantage_norm_f64: the spread of a group's rewards overflows f64")
+    if rc < 0:
+        raise ValueError("group_advantage_norm_f64: invalid group_offsets bounds")
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_csr_scatter_f32() -> Any:
+    """Return Z3-verified sparse CSR row scatter kernel (`f32`)."""
+    from nytro import MutSlice, Slice, f32, i32, requires, verified
+
+    @verified
+    def stdlib_csr_scatter_f32(
+        data: Slice[f32],
+        indices: Slice[i32],
+        out: MutSlice[f32],
+        n_nnz: i32,
+        n_out: i32,
+    ):
+        requires(n_nnz >= 0)
+        requires(n_out >= 0)
+        requires(len(data) >= n_nnz)
+        requires(len(indices) >= n_nnz)
+        requires(len(out) >= n_out)
+        for i in range(n_out):
+            out[i] = 0.0
+        for j in range(n_nnz):
+            idx: i32 = indices[j]
+            if idx >= 0 and idx < n_out:
+                out[idx] = data[j]
+
+    return stdlib_csr_scatter_f32
+
+
+@lru_cache(maxsize=1)
+def get_csr_scatter_remapped_f32() -> Any:
+    """Return Z3-verified sparse CSR row scatter kernel with index remap (`f32`)."""
+    from nytro import MutSlice, Slice, f32, i32, requires, verified
+
+    @verified
+    def stdlib_csr_scatter_remapped_f32(
+        data: Slice[f32],
+        indices: Slice[i32],
+        index_map: Slice[i32],
+        out: MutSlice[f32],
+        n_nnz: i32,
+        n_out: i32,
+    ):
+        requires(n_nnz >= 0)
+        requires(n_out >= 0)
+        requires(len(data) >= n_nnz)
+        requires(len(indices) >= n_nnz)
+        requires(len(out) >= n_out)
+        for i in range(n_out):
+            out[i] = 0.0
+        for j in range(n_nnz):
+            idx: i32 = indices[j]
+            if idx >= 0 and idx < len(index_map):
+                dst: i32 = index_map[idx]
+                if dst >= 0 and dst < n_out:
+                    out[dst] = data[j]
+
+    return stdlib_csr_scatter_remapped_f32
+
+
+def _as_i32(x: Any, name: str) -> Any:
+    """`x` as a flat `int32` array. Raises `ValueError` if a value would change."""
+    arr = np.ascontiguousarray(x).ravel()
+    if arr.dtype == np.int32:
+        return arr
+    narrow = arr.astype(np.int32)
+    if not np.array_equal(narrow, arr):
+        raise ValueError(f"{name} must hold int32 values")
+    return narrow
+
+
+def csr_scatter_f32(
+    data: Any,
+    indices: Any,
+    n_out: int,
+    *,
+    index_map: Optional[Any] = None,
+    out: Optional[Any] = None,
+) -> Any:
+    """Scatter a single sparse CSR row into a dense ``float32`` vector (with optional remap).
+
+    Entries whose index, or remapped index, is outside `[0, n_out)` are dropped.
+    """
+    if np is None:
+        raise ImportError("csr_scatter_f32 requires numpy")
+    d32 = np.ascontiguousarray(data, dtype=np.float32).ravel()
+    idx32 = _as_i32(indices, "indices")
+    n_out_i = int(n_out)
+    out_arr = np.empty(n_out_i, dtype=np.float32) if out is None else out
+    if index_map is None:
+        get_csr_scatter_f32()(d32, idx32, out_arr, int(d32.shape[0]), n_out_i)
+    else:
+        imap32 = _as_i32(index_map, "index_map")
+        get_csr_scatter_remapped_f32()(d32, idx32, imap32, out_arr, int(d32.shape[0]), n_out_i)
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_inv_freq_weights_f64() -> Any:
+    """Return Z3-verified division-by-zero-free inverse-frequency weight kernel (`f64`)."""
+    from nytro import MutSlice, Slice, f64, i32, i64, requires, verified
+
+    @verified
+    def stdlib_inv_freq_weights_f64(
+        codes: Slice[i32],
+        counts: Slice[i64],
+        out: MutSlice[f64],
+        n: i32,
+        use_scaler: i32,
+        scaler: f64,
+    ):
+        requires(n >= 0)
+        requires(len(codes) >= n)
+        requires(len(out) >= n)
+        requires(len(counts) >= 1)
+        requires(scaler >= 0.0 and scaler <= 1.7976931348623157e308)
+        for i in range(n):
+            c: i32 = codes[i]
+            cnt: i64 = 1
+            if c >= 0 and c < len(counts):
+                cnt = counts[c]
+            if cnt <= 0:
+                cnt = 1
+            cnt_f: f64 = float(cnt)
+            if use_scaler != 0:
+                denom: f64 = cnt_f + scaler
+                if denom > 0.0:
+                    out[i] = scaler / denom
+                else:
+                    out[i] = 0.0
+            else:
+                out[i] = 1.0 / cnt_f
+
+    return stdlib_inv_freq_weights_f64
+
+
+def inv_freq_weights_f64(
+    codes: Any,
+    counts: Any,
+    *,
+    scaler: Optional[float] = None,
+    out: Optional[Any] = None,
+) -> Any:
+    """Compute per-element inverse-frequency weights from integer category codes."""
+    if np is None:
+        raise ImportError("inv_freq_weights_f64 requires numpy")
+    c32 = _as_i32(codes, "codes")
+    cnt64 = np.ascontiguousarray(counts, dtype=np.int64).ravel()
+    n = int(c32.shape[0])
+    out_arr = np.empty(n, dtype=np.float64) if out is None else out
+    use_scaler = 1 if scaler is not None else 0
+    s_val = float(scaler) if scaler is not None else 0.0
+    if not 0.0 <= s_val < math.inf:
+        raise ValueError(f"scaler must be finite and >= 0.0, got {s_val}")
+    get_inv_freq_weights_f64()(c32, cnt64, out_arr, n, use_scaler, s_val)
+    return out_arr
+
+
 __all__ = [
     "get_finite_count_f64",
     "get_finite_count_f32",
@@ -2872,6 +3262,12 @@ __all__ = [
     "get_linear_sum_assignment_f64",
     "get_kalman_xyah_predict_f64",
     "get_kalman_xyah_update_f64",
+    "get_binary_average_precision_u8",
+    "get_hamming_distance_matrix_u8",
+    "get_group_advantage_norm_f64",
+    "get_csr_scatter_f32",
+    "get_csr_scatter_remapped_f32",
+    "get_inv_freq_weights_f64",
     "all_finite_f64",
     "percentiles_f64",
     "top_k_f32",
@@ -2887,4 +3283,9 @@ __all__ = [
     "linear_sum_assignment_f64",
     "kalman_xyah_predict_f64",
     "kalman_xyah_update_f64",
+    "binary_average_precision_u8",
+    "hamming_distance_matrix_u8",
+    "group_advantage_norm_f64",
+    "csr_scatter_f32",
+    "inv_freq_weights_f64",
 ]
