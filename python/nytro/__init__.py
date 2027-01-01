@@ -305,6 +305,10 @@ class VerificationError(Exception):
         super().__init__(" | ".join(parts))
 
 
+class ToolchainError(VerificationError):
+    """Raised when a native compiler/linker/toolchain dependency is unavailable."""
+
+
 # Metadata registry keyed by the returned native C function object (avoids Python wrapper overhead!)
 _REGISTRY: Dict[Any, Dict[str, Any]] = {}
 
@@ -1468,9 +1472,26 @@ def verified(
                     findings = payload.get("findings") or []
                     first = findings[0] if findings else {}
                     ve = payload.get("verify_error") or {}
-                    raise VerificationError(
-                        first.get("message") or ve.get("message") or payload.get("message") or str(payload),
-                        code=first.get("code") or ve.get("code") or payload.get("status", "VERIFY_FAIL"),
+                    err_msg = first.get("message") or ve.get("message") or payload.get("message") or str(payload)
+                    err_code = first.get("code") or ve.get("code") or payload.get("status", "VERIFY_FAIL")
+                    err_low = f"{err_code} {err_msg}".lower()
+                    _is_toolchain = any(
+                        tok in err_low
+                        for tok in (
+                            "toolchain",
+                            "no such file or directory",
+                            "os error 2",
+                            "compiler",
+                            "python.h",
+                            "clang",
+                            "command not found",
+                            "failed to spawn",
+                        )
+                    )
+                    err_cls = ToolchainError if _is_toolchain else VerificationError
+                    raise err_cls(
+                        err_msg,
+                        code="TOOLCHAIN_MISSING" if _is_toolchain and err_code == "VERIFY_FAIL" else err_code,
                         line=ve.get("line") or payload.get("line"),
                         col=ve.get("col") or payload.get("col"),
                         counterexample=ve.get("counterexample") or payload.get("counterexample"),

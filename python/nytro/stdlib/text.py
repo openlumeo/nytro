@@ -1960,6 +1960,10 @@ def get_collapse_ascii_ws_u8() -> Any:
                         seen_nonws = 1
                         i += 4
                         continue
+                elif b0 == u8(32) and b1 == u8(32) and b2 == u8(32) and b3 == u8(32):
+                    in_ws = 1
+                    i += 4
+                    continue
             b: u8 = src[i]
             is_ws: i32 = 0
             if b <= u8(32):
@@ -1986,17 +1990,26 @@ def get_collapse_ascii_ws_u8() -> Any:
     return stdlib_collapse_ascii_ws_u8
 
 
+_WS_DISP_BYTES_RE = re.compile(rb"[ \t\n\r\f]+")
+_WS_MATCH_BYTES_RE = re.compile(rb"[ \t\n\r\f\v\x1c-\x1f]+")
+
+
 def collapse_ascii_ws_u8(data: bytes | bytearray | memoryview, *, mode: int = 0) -> bytes:
     """Collapse ASCII whitespace runs to a single space (`mode=0` display, `mode=1` matching)."""
+    n = len(data)
+    if n == 0:
+        return b""
+    if n < 64:
+        raw_b = bytes(data)
+        if mode == 0:
+            return _WS_DISP_BYTES_RE.sub(b" ", raw_b).strip(b" \t\n\r\f")
+        return _WS_MATCH_BYTES_RE.sub(b" ", raw_b)
     if np is None:
         raise ImportError("collapse_ascii_ws_u8 requires numpy")
     mv = memoryview(data)
     if not mv.c_contiguous:
         mv = memoryview(mv.tobytes())
     raw = np.frombuffer(mv.cast("B"), dtype=np.uint8)
-    n = int(raw.shape[0])
-    if n == 0:
-        return b""
     out = np.empty(n, dtype=np.uint8)
     used = int(get_collapse_ascii_ws_u8()(raw, out, n, int(mode)))
     return out[:used].tobytes()
@@ -2078,15 +2091,20 @@ def get_json_object_span_u8() -> Any:
 
 def json_object_span_u8(data: bytes | bytearray | memoryview, *, mode: int = 1) -> tuple[int, int]:
     """Return `(start, end)` byte offsets of first balanced `{...}` object, or `(-1, -1)`."""
-    if np is None:
-        raise ImportError("json_object_span_u8 requires numpy")
+    n = len(data)
+    if n == 0:
+        return -1, -1
     mv = memoryview(data)
     if not mv.c_contiguous:
         mv = memoryview(mv.tobytes())
-    raw = np.frombuffer(mv.cast("B"), dtype=np.uint8)
-    if raw.size == 0:
-        return -1, -1
-    s, e = get_json_object_span_u8()(raw, int(mode))
+    mv_b = mv.cast("B")
+    fn = get_json_object_span_u8()
+    m = int(mode)
+    if n > 512:
+        s, e = fn(mv_b[:512], m)
+        if e >= 0:
+            return int(s), int(e)
+    s, e = fn(mv_b, m)
     return int(s), int(e)
 
 
