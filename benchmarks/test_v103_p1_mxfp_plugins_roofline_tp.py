@@ -128,6 +128,51 @@ def _quant_blocks() -> List[np.ndarray]:
     return blocks
 
 
+def _aligned_to(a: np.ndarray, offset: int) -> np.ndarray:
+    """Copy of `a` that starts `offset` bytes past a 64-byte boundary."""
+    raw = np.empty(a.nbytes + 128, np.uint8)
+    start = -raw.ctypes.data % 64 + offset
+    out = raw[start:start + a.nbytes].view(a.dtype).reshape(a.shape)
+    out[...] = a
+    return out
+
+
+def _same_bits(a: np.ndarray, b: np.ndarray) -> bool:
+    na, nb = np.isnan(a), np.isnan(b)
+    return bool((na == nb).all() and (a.view(np.uint32)[~na] == b.view(np.uint32)[~nb]).all())
+
+
+def _check_flat_decode(fmt: str, clamp: bool, codes: np.ndarray, scales: np.ndarray, want: List[List[Optional[int]]]) -> None:
+    """The table-free CUDA kernel for whole blocks: its PTX shape, and its bits against the exact values and the tables."""
+    infix = "clamp_" if clamp else ""
+    ptx = _ptx(getattr(mxfp, f"get_dequant_{fmt}_{infix}flat_f32"))
+    assert "vec1d width=4" in ptx and "st.global.v4.f32" in ptx and "lut" not in ptx and ".local" not in ptx
+    cpu = getattr(mxfp, f"get_dequant_{fmt}_{infix}f32")("c")
+    shape = (len(want), len(want[0]))
+
+    def run(c: np.ndarray, s: np.ndarray, flex: float, n: int) -> Tuple[np.ndarray, Dict[str, int]]:
+        out = _aligned_to(np.full(n, 7, np.float32), 0)
+        return out, run_ptx(ptx, n, codes=c.reshape(-1), scales=s.reshape(-1), flex=flex, out=out)
+
+    c0, s0 = _aligned_to(codes, 0), _aligned_to(scales, 0)
+    out, stats = run(c0, s0, 1.0, shape[0] * shape[1])
+    _assert_bits(out.reshape(shape), want, f"{fmt} clamp={clamp} flat ptx")
+    assert stats["global_loads"] == 2, "4 elements must take one load of codes and one of their shared scale byte"
+    for flex in (0.5, 0.1, 3.0, 1e-38, 3e38):
+        ref = np.empty(shape, np.float32)
+        cpu(codes, scales, *mxfp._luts(fmt, clamp, mxfp._f32(flex)), ref)
+        assert _same_bits(run(c0, s0, flex, ref.size)[0], ref.reshape(-1)), (fmt, clamp, flex)
+        # Codes off the vector alignment take the scalar path.
+        assert _same_bits(run(_aligned_to(codes, 1), s0, flex, ref.size)[0], ref.reshape(-1)), (fmt, clamp, flex, "scalar")
+    rng = np.random.default_rng(7)
+    rows, cols = (1024 if clamp else 4096), 4096
+    c = rng.integers(0, 256, (rows, cols if fmt == "mxfp8" else cols // 2), np.uint8)
+    s = rng.integers(0, 256, (rows, cols // 32), np.uint8)
+    ref = np.empty((rows, cols), np.float32)
+    cpu(c, s, *mxfp._luts(fmt, clamp, 1.0), ref)
+    assert _same_bits(run(_aligned_to(c, 0), _aligned_to(s, 0), 1.0, ref.size)[0], ref.reshape(-1)), (fmt, clamp, "random")
+
+
 def gate_mxfp() -> None:
     # Decode: every code x every scale byte, on the CPU kernel, the wrapper and the evaluated PTX.
     codes8 = np.tile(np.arange(256, dtype=np.uint8), (256, 1))
@@ -149,6 +194,7 @@ def gate_mxfp() -> None:
             out = np.empty((256, len(order)), np.float32)
             run_ptx(_ptx(getter), 256, codes=codes, scales=scales, code_lut=code_lut, scale_lut=scale_lut, out=out)
             _assert_bits(out, want, f"{fmt} {mode} ptx")
+            _check_flat_decode(fmt, clamp, codes, scales, want)
 
     # Quantize: exact against brute force on both backends, and never a NaN code for finite input.
     blocks = _quant_blocks()
@@ -589,13 +635,33 @@ def gate_tp() -> None:
     assert (f(p.reshape(tp, -1), w).reshape(batch, hidden) == full).all()
     assert (f(p.reshape(tp, 4, 8, hidden), w).reshape(batch, hidden) == full).all()
 
-    ptx = _ptx(reduce.get_tp_fixed_order_sum_rmsnorm_f32)
-    for rows_ in (slice(0, 8), slice(5, 6)):
-        part = np.ascontiguousarray(p[:, rows_])
-        n = part.shape[1]
-        out, status = np.empty((n, hidden), np.float32), np.full(n, 9, np.int32)
-        run_ptx(ptx, n, partials=part, weight=w, eps=1e-6, out=out, status=status)
-        assert (out == full[rows_]).all() and not status.any(), "PTX must match the C backend bit for bit"
+    # CUDA runs one kernel: both passes over a row in one thread block.
+    ptx = _ptx(reduce.get_tp_fixed_order_sum_rmsnorm_coop_f32)
+    assert ptx.count(".entry") == 1 and ".local" not in ptx
+    for needle in ("shfl.sync.bfly.b32", ".shared", "ld.global.v4.f32", "st.global.v4.f32"):
+        assert needle in ptx, needle
+
+    def on_gpu(part: np.ndarray, weight: np.ndarray, offset: int = 0) -> Tuple[np.ndarray, np.ndarray]:
+        n, h = part.shape[1:]
+        out, status = _aligned_to(np.empty((n, h), np.float32), offset), np.full(n, 9, np.int32)
+        run_ptx(ptx, n, partials=_aligned_to(part, offset), weight=_aligned_to(weight, offset), eps=1e-6, out=out, status=status)
+        return out, status
+
+    for rows_ in (slice(0, 32), slice(5, 6)):
+        for offset in (0, 4):
+            out, status = on_gpu(p[:, rows_], w, offset)
+            assert (out == full[rows_]).all() and not status.any(), "PTX must match the C backend bit for bit"
+    # Row lengths that are not a multiple of 4 leave most rows misaligned; the sum must not depend on that.
+    for tp_, h in ((1, 1), (2, 1027), (5, 2050), (3, 4096)):
+        q = (rng.standard_normal((tp_, 5, h)) * 10.0 ** rng.integers(-3, 4, (tp_, 5, h))).astype(np.float32)
+        q[:, 1, 0] = 3e38 if tp_ > 1 else 1.0
+        wh = rng.standard_normal(h).astype(np.float32)
+        st = np.zeros(5, np.int32)
+        ref_c = f(q, wh, out_status=st)
+        out, status = on_gpu(q, wh)
+        assert (out == ref_c).all() and (status == st).all() and st.tolist() == [0, int(tp_ > 1), 0, 0, 0], (tp_, h, st)
+        for i in range(5):
+            assert (on_gpu(q[:, i:i + 1], wh)[0][0] == out[i]).all(), "B=1 must equal the same row of B=5"
 
     # Leaving the f32 range is reported per row and never written as NaN / Inf.
     hot = np.ones((2, 3, 4), np.float32)

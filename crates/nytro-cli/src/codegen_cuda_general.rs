@@ -370,8 +370,48 @@ fn expr_contains_var(expr: &Expr, v: &str) -> bool {
     s.contains(v)
 }
 
-/// Checks if a single inner `ForRange` inside an outer `prange(0, rows)` is a pure cooperative
-/// reduction loop or a pure cooperative elementwise loop.
+/// True if `body` only assigns scalars that are local to the enclosing inner loop.
+fn assigns_only_locals(body: &[Stmt], outer_vars: &HashSet<String>) -> bool {
+    body.iter().all(|s| {
+        matches!(s, Stmt::Let { name, .. } | Stmt::AugAssign { name, .. } if !outer_vars.contains(name))
+    })
+}
+
+/// Expressions evaluated by `s`, including nested statements.
+fn stmt_exprs<'a>(s: &'a Stmt, out: &mut Vec<&'a Expr>) {
+    match s {
+        Stmt::Let { value, .. } | Stmt::AugAssign { value, .. } => out.push(value),
+        Stmt::IndexAssign { index, value, .. } => out.extend([index, value]),
+        Stmt::Index2DAssign { row, col, value, .. } => out.extend([row, col, value]),
+        Stmt::If { cond, then_body, else_body, .. } => {
+            out.push(cond);
+            then_body.iter().chain(else_body).for_each(|s| stmt_exprs(s, out));
+        }
+        Stmt::ForRange { start, end, body, .. } => {
+            out.extend([start, end]);
+            body.iter().for_each(|s| stmt_exprs(s, out));
+        }
+        _ => {}
+    }
+}
+
+/// True if `e` reads a buffer in `written` anywhere but at the element this iteration writes.
+fn reads_other_element(e: &Expr, written: &HashMap<String, String>) -> bool {
+    let rec = |e: &Expr| reads_other_element(e, written);
+    let other = |buf: &String| written.get(buf).is_some_and(|w| *w != e.format_canonical());
+    match e {
+        Expr::Index { buf, index, .. } => other(buf) || rec(index),
+        Expr::Index2D { buf, row, col, .. } => other(buf) || rec(row) || rec(col),
+        Expr::Index3D { buf, i0, i1, i2, .. } => other(buf) || rec(i0) || rec(i1) || rec(i2),
+        Expr::UnaryOp { expr, .. } => rec(expr),
+        Expr::BinOp { lhs, rhs, .. } => rec(lhs) || rec(rhs),
+        Expr::Call { args, .. } => args.iter().any(rec),
+        _ => false,
+    }
+}
+
+/// Checks if a single inner `ForRange` inside an outer `prange(0, rows)` is a cooperative reduction loop
+/// (which may also write `buf[row, col]`) or a pure cooperative elementwise loop.
 fn classify_coop_inner_loop(
     outer_var: &str,
     c_var: &str,
@@ -386,11 +426,17 @@ fn classify_coop_inner_loop(
     let mut red_map: HashMap<String, RedOp> = HashMap::new();
     let mut non_red_outer_mut = false;
     let mut reads_red_outside_update = false;
+    // Written buffer -> source text of the element written.
+    let mut written: HashMap<String, String> = HashMap::new();
+    let mut only_2d_writes = true;
 
     // First check for any nested loops, LocalArray, Break/Continue, or buffer writes.
     for s in ibody {
         match s {
             Stmt::Requires(_, _) | Stmt::Ensures(_, _) => {}
+            // A sequential loop over scalars of this iteration, e.g. a sum over the first axis of a 3D buffer.
+            Stmt::ForRange { var, parallel: false, body, .. }
+                if !outer_vars.contains(var) && assigns_only_locals(body, outer_vars) => {}
             Stmt::ForRange { .. }
             | Stmt::While { .. }
             | Stmt::LocalArray { .. }
@@ -398,14 +444,21 @@ fn classify_coop_inner_loop(
             | Stmt::Continue(_)
             | Stmt::Return(_, _)
             | Stmt::ReturnTuple(_, _) => return None,
-            Stmt::IndexAssign { index, .. } => {
+            Stmt::IndexAssign { buf, index, .. } => {
                 has_buf_write = true;
+                only_2d_writes = false;
+                written.insert(buf.clone(), format!("{buf}[{}]", index.format_canonical()));
                 if !expr_contains_var(index, c_var) {
                     elemwise_ok = false;
                 }
             }
-            Stmt::Index2DAssign { row, col, .. } => {
+            Stmt::Index2DAssign { buf, row, col, .. } => {
                 has_buf_write = true;
+                written.insert(
+                    buf.clone(),
+                    Expr::Index2D { buf: buf.clone(), row: Box::new(row.clone()), col: Box::new(col.clone()), span: row.span() }
+                        .format_canonical(),
+                );
                 let row_ok = matches!(row, Expr::Var(v, _) if v == outer_var);
                 let col_ok = matches!(col, Expr::Var(v, _) if v == c_var);
                 if !(row_ok && col_ok) {
@@ -506,8 +559,10 @@ fn classify_coop_inner_loop(
                         }
                     }
                 }
-                // Any other `If` inside a reduction loop is rejected for coop safety.
-                return None;
+                // Any other `If` may only assign scalars of this iteration.
+                if !assigns_only_locals(then_body, outer_vars) || !assigns_only_locals(else_body, outer_vars) {
+                    return None;
+                }
             }
         }
     }
@@ -516,14 +571,16 @@ fn classify_coop_inner_loop(
         return None;
     }
 
-    if has_buf_write {
-        if elemwise_ok && red_map.is_empty() {
-            return Some(CoopInnerPlan::Elementwise { vec_plan: None });
-        }
+    // Columns of a row are spread over threads, so an iteration must not read what another one writes.
+    let mut exprs = Vec::new();
+    ibody.iter().for_each(|s| stmt_exprs(s, &mut exprs));
+    if exprs.iter().any(|e| reads_other_element(e, &written)) {
         return None;
     }
-
-    if red_map.is_empty() {
+    if has_buf_write && red_map.is_empty() {
+        return elemwise_ok.then_some(CoopInnerPlan::Elementwise { vec_plan: None });
+    }
+    if red_map.is_empty() || (has_buf_write && !(elemwise_ok && only_2d_writes)) {
         return None;
     }
 
@@ -543,6 +600,13 @@ fn classify_coop_inner_loop(
                         reads_red_outside_update = true;
                     }
                 }
+            }
+            Stmt::If { then_body, .. }
+                if matches!(then_body.first(), Some(Stmt::Let { name, .. }) if red_map.contains_key(name)) => {}
+            Stmt::If { .. } | Stmt::ForRange { .. } | Stmt::Index2DAssign { .. } => {
+                let mut exprs = Vec::new();
+                stmt_exprs(s, &mut exprs);
+                reads_red_outside_update |= exprs.iter().any(|e| red_map.keys().any(|r| expr_contains_var(e, r)));
             }
             _ => {}
         }
@@ -632,6 +696,7 @@ fn try_build_coop_plan(
             }
             Stmt::ForRange {
                 var: c_var,
+                start: c_start,
                 step: inner_step,
                 parallel,
                 body: ibody,
@@ -641,10 +706,12 @@ fn try_build_coop_plan(
                     return None;
                 }
                 let mut plan = classify_coop_inner_loop(outer_var, c_var, ibody, &outer_vars, vt)?;
-                let vp = analyze_loop_vectorization(func, c_var, Some(outer_var), ibody, vt);
+                let vp = analyze_loop_vectorization(func, c_var, Some(outer_var), c_start, ibody, vt);
                 match &mut plan {
-                    CoopInnerPlan::Reduce { vec_plan, .. } => {
-                        *vec_plan = vp;
+                    CoopInnerPlan::Reduce { accs, vec_plan } => {
+                        // Statement-major order changes the order of updates if a body updates a sum twice.
+                        let updates = |acc: &RedAcc| ibody.iter().filter(|s| matches!(s, Stmt::Let { name, .. } | Stmt::AugAssign { name, .. } if *name == acc.name)).count();
+                        *vec_plan = vp.filter(|vp| !vp.stmt_major || accs.iter().all(|a| updates(a) <= 1));
                         has_reduction = true;
                     }
                     CoopInnerPlan::Elementwise { vec_plan } => {
@@ -764,7 +831,7 @@ pub fn detect_cuda_general_kernel(
     let coop_loops = try_build_coop_plan(func, var, *step, body, vt);
     let step_val = step.unwrap_or(1).max(1);
     let vec_1d = if coop_loops.is_none() && step_val == 1 {
-        analyze_loop_vectorization(func, var, None, body, vt)
+        analyze_loop_vectorization(func, var, None, start, body, vt)
     } else {
         None
     };
@@ -787,7 +854,15 @@ struct VecLaneState {
     axis_var: String,
     row_var: Option<String>,
     lane: usize,
-    reads: HashMap<String, (bool, Vec<(RegKind, String)>)>,
+    width: u32,
+    aligned_start: bool,
+    base_idx: String,
+    /// Buffer -> (source text of its index, one register per lane).
+    reads: HashMap<String, (String, Vec<(RegKind, String)>)>,
+    /// 3D buffer -> (address of `[0, row, 0]`, bytes per step of the first index).
+    planes: HashMap<String, (String, String)>,
+    /// 3D loads of the current statement, by source text.
+    loaded_3d: HashMap<String, Vec<(RegKind, String)>>,
     writes: HashMap<String, (bool, ElemTy, Vec<Option<(RegKind, String)>>)>,
 }
 
@@ -814,6 +889,14 @@ struct PtxGen<'a> {
     coop_tid_reg: Option<String>,
     /// Active Phase 2 `AxisInfo` vector lane substitution context (when emitting vectorized body).
     vec_lane: Option<VecLaneState>,
+    /// Cooperative block reductions emitted so far; consecutive ones use different `.shared` slots.
+    n_block_reduces: usize,
+}
+
+/// Addresses of a vector step's buffers, computed once per loop.
+struct VecOrigins {
+    bufs: HashMap<String, (ElemTy, String)>,
+    planes: HashMap<String, (String, String)>,
 }
 
 impl<'a> PtxGen<'a> {
@@ -835,6 +918,7 @@ impl<'a> PtxGen<'a> {
             loop_stack: Vec::new(),
             coop_tid_reg: None,
             vec_lane: None,
+            n_block_reduces: 0,
         }
     }
 
@@ -1225,10 +1309,8 @@ impl<'a> PtxGen<'a> {
             }
             Expr::Index { buf, index, .. } => {
                 if let Some(ref vl) = self.vec_lane {
-                    if matches!(index.as_ref(), Expr::Var(v, _) if v == &vl.axis_var) {
-                        if let Some((false, regs)) = vl.reads.get(buf) {
-                            return regs[vl.lane].clone();
-                        }
+                    if let Some((_, regs)) = vl.reads.get(buf).filter(|(text, _)| *text == index.format_canonical()) {
+                        return regs[vl.lane].clone();
                     }
                 }
                 let (irk, ireg) = self.emit_expr(index, Some(RegKind::I64));
@@ -1254,7 +1336,7 @@ impl<'a> PtxGen<'a> {
                         .as_deref()
                         .is_some_and(|rv| matches!(row.as_ref(), Expr::Var(v, _) if v == rv));
                     if row_ok && matches!(col.as_ref(), Expr::Var(v, _) if v == &vl.axis_var) {
-                        if let Some((true, regs)) = vl.reads.get(buf) {
+                        if let Some((_, regs)) = vl.reads.get(buf) {
                             return regs[vl.lane].clone();
                         }
                     }
@@ -1276,6 +1358,9 @@ impl<'a> PtxGen<'a> {
                 }
             }
             Expr::Index3D { buf, i0, i1, i2, .. } => {
+                if let Some(reg) = self.emit_lane_3d(expr, buf, i0) {
+                    return reg;
+                }
                 let (k0, r0) = self.emit_expr(i0, Some(RegKind::I64));
                 let (k1, r1) = self.emit_expr(i1, Some(RegKind::I64));
                 let (k2, r2) = self.emit_expr(i2, Some(RegKind::I64));
@@ -1350,6 +1435,9 @@ impl<'a> PtxGen<'a> {
                 (RegKind::U32, res)
             }
             Expr::BinOp { op, lhs, rhs, .. } => {
+                if let Some(v) = self.lane_bits(expr) {
+                    return self.emit_expr(&Expr::Int(v, expr.span()), hint);
+                }
                 let lt = infer_expr_ty(lhs, self.vt);
                 let rt = infer_expr_ty(rhs, self.vt);
                 let op_rk = Self::promote_binop_rk(*op, lt, rt, lhs, rhs, hint);
@@ -1499,6 +1587,121 @@ impl<'a> PtxGen<'a> {
                 RegKind::U32
             }
         }
+    }
+
+    /// `axis & mask` in an aligned vector step is a constant for each lane.
+    fn lane_bits(&self, e: &Expr) -> Option<i64> {
+        let vl = self.vec_lane.as_ref().filter(|vl| vl.aligned_start)?;
+        match e {
+            Expr::BinOp { op: BinOp::BitAnd, lhs, rhs, .. } => match (lhs.as_ref(), rhs.as_ref()) {
+                (Expr::Var(v, _), Expr::Int(m, _)) if *v == vl.axis_var && (0..vl.width as i64).contains(m) => {
+                    Some(vl.lane as i64 & m)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `Some(b)` if `e` is known to lie in `0..2**b`.
+    fn known_bits(&self, e: &Expr) -> Option<u32> {
+        match e {
+            Expr::Int(v, _) if *v >= 0 => Some(64 - v.leading_zeros()),
+            Expr::Index { buf, .. } | Expr::Index2D { buf, .. } | Expr::Index3D { buf, .. } => {
+                match self.bufs.get(buf)?.1 {
+                    ElemTy::U8 | ElemTy::Bool => Some(8),
+                    ElemTy::U16 => Some(16),
+                    _ => None,
+                }
+            }
+            Expr::BinOp { op, lhs, rhs, .. } => {
+                let (l, r) = (self.known_bits(lhs), self.known_bits(rhs));
+                match op {
+                    BinOp::BitAnd => l.into_iter().chain(r).min(),
+                    BinOp::BitOr | BinOp::BitXor => Some(l?.max(r?)),
+                    BinOp::Add => Some(l?.max(r?) + 1),
+                    BinOp::Shr => l,
+                    _ => None,
+                }
+            }
+            Expr::Call { name, args, .. } if matches!(name.as_str(), "i64" | "int" | "u32" | "u64") && args.len() == 1 => {
+                self.known_bits(&args[0]).filter(|b| *b <= 32)
+            }
+            _ => None,
+        }
+    }
+
+    /// Emits the low 32 bits of an integer expression, in 32-bit registers wherever the discarded high
+    /// bits cannot affect them.
+    fn emit_low32(&mut self, e: &Expr) -> String {
+        if let Some(v) = self.lane_bits(e) {
+            return self.emit_low32(&Expr::Int(v, e.span()));
+        }
+        match e {
+            Expr::Int(v, _) => {
+                let d = self.alloc_r();
+                let _ = writeln!(&mut self.body, "    mov.u32 {d}, {};", *v as u32);
+                d
+            }
+            Expr::BinOp { op, lhs, rhs, .. }
+                if infer_expr_ty(lhs, self.vt).is_int()
+                    && infer_expr_ty(rhs, self.vt).is_int()
+                    && match op {
+                        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Add | BinOp::Sub | BinOp::Mul => true,
+                        BinOp::Shl => matches!(rhs.as_ref(), Expr::Int(k, _) if (0..32).contains(k)),
+                        BinOp::Shr => self.known_bits(lhs).is_some_and(|b| b <= 32),
+                        _ => false,
+                    } =>
+            {
+                let inst = match op {
+                    BinOp::BitAnd => "and.b32",
+                    BinOp::BitOr => "or.b32",
+                    BinOp::BitXor => "xor.b32",
+                    BinOp::Add => "add.u32",
+                    BinOp::Sub => "sub.u32",
+                    BinOp::Mul => "mul.lo.u32",
+                    BinOp::Shl => "shl.b32",
+                    _ => "shr.u32",
+                };
+                let (a, b) = (self.emit_low32(lhs), self.emit_low32(rhs));
+                let d = self.alloc_r();
+                let _ = writeln!(&mut self.body, "    {inst} {d}, {a}, {b};");
+                d
+            }
+            Expr::Call { name, args, .. }
+                if matches!(name.as_str(), "i64" | "int" | "u64" | "u32" | "i32")
+                    && args.len() == 1
+                    && infer_expr_ty(&args[0], self.vt).is_int() =>
+            {
+                self.emit_low32(&args[0])
+            }
+            _ => {
+                let (rk, r) = self.emit_expr(e, Some(RegKind::U32));
+                self.coerce(&r, rk, RegKind::U32)
+            }
+        }
+    }
+
+    /// Register of the active lane for `buf[i0, row, axis]`; the whole vector is loaded at its first use.
+    fn emit_lane_3d(&mut self, e: &Expr, buf: &str, i0: &Expr) -> Option<(RegKind, String)> {
+        let vl = self.vec_lane.as_ref()?;
+        let (row0, plane) = vl.planes.get(buf).cloned()?;
+        let (lane, width, base_idx, key) = (vl.lane, vl.width, vl.base_idx.clone(), e.format_canonical());
+        if !vl.loaded_3d.contains_key(&key) {
+            let origin = if matches!(i0, Expr::Int(0, _)) {
+                row0
+            } else {
+                let (k, r) = self.emit_expr(i0, Some(RegKind::I64));
+                let i = self.coerce(&r, k, RegKind::I64);
+                let d = self.alloc_rd();
+                let _ = writeln!(&mut self.body, "    mad.lo.u64 {d}, {i}, {plane}, {row0};");
+                d
+            };
+            let addr = self.emit_byte_addr(&origin, &base_idx, ElemTy::F32);
+            let regs = self.emit_vec_load_global(&addr, ElemTy::F32, width);
+            self.vec_lane.as_mut()?.loaded_3d.insert(key.clone(), regs);
+        }
+        self.vec_lane.as_ref()?.loaded_3d[&key].get(lane).cloned()
     }
 
     fn emit_call(&mut self, name: &str, args: &[Expr], hint: Option<RegKind>) -> (RegKind, String) {
@@ -1699,8 +1902,7 @@ impl<'a> PtxGen<'a> {
                 (RegKind::U32, d)
             }
             "u32_to_f32" => {
-                let (k0, r0) = self.emit_expr(&args[0], Some(RegKind::U32));
-                let u = self.coerce(&r0, k0, RegKind::U32);
+                let u = self.emit_low32(&args[0]);
                 let d = self.alloc_f();
                 let _ = writeln!(&mut self.body, "    mov.b32 {d}, {u};");
                 (RegKind::F32, d)
@@ -2024,7 +2226,22 @@ impl<'a> PtxGen<'a> {
             }
             Stmt::If { cond, then_body, else_body, .. } => {
                 let p = self.emit_cond_pred(cond);
-                if else_body.is_empty() {
+                // `if c: v = w` with a plain `w` needs no branch.
+                let moves = self.vec_lane.is_some()
+                    && else_body.is_empty()
+                    && then_body.iter().all(|s| {
+                        matches!(s, Stmt::Let { name, value: Expr::Var(..) | Expr::Int(..) | Expr::Float(..), .. }
+                            if self.vars.contains_key(name))
+                    });
+                if moves {
+                    for s in then_body {
+                        let Stmt::Let { name, value, .. } = s else { continue };
+                        let (rk, dst) = self.vars[name].clone();
+                        let (vrk, v) = self.emit_expr(value, Some(rk));
+                        let v = self.coerce(&v, vrk, rk);
+                        let _ = writeln!(&mut self.body, "    @{p} mov.{} {dst}, {v};", rk.ptx_arith_ty());
+                    }
+                } else if else_body.is_empty() {
                     let lbl_end = self.alloc_lbl("IF_END");
                     let _ = writeln!(&mut self.body, "    @!{p} bra {lbl_end};");
                     for s in then_body {
@@ -2060,8 +2277,12 @@ impl<'a> PtxGen<'a> {
     }
 
     /// Emits a warp-shuffle + `.shared` 256-thread block reduction + broadcast for one accumulator.
+    /// Consecutive reductions alternate between two halves of `coop_smem`: nothing makes a fast thread wait
+    /// for slow ones to read a broadcast before it stores the next partial.
     fn emit_coop_block_reduce(&mut self, acc_reg: &str, op: RedOp, rk: RegKind) {
         let tid = self.coop_tid_reg.clone().unwrap();
+        let smem = if self.n_block_reduces % 2 == 0 { "coop_smem" } else { "coop_smem+128" };
+        self.n_block_reduces += 1;
         let lane = self.alloc_r();
         let warp = self.alloc_r();
         let _ = writeln!(&mut self.body, "    and.b32 {lane}, {tid}, 31;");
@@ -2080,7 +2301,7 @@ impl<'a> PtxGen<'a> {
         let shift = if rk.is_64() { 3 } else { 2 };
         let _ = writeln!(&mut self.body, "    cvt.u64.u32 {w64}, {warp};");
         let _ = writeln!(&mut self.body, "    shl.b64 {w64}, {w64}, {shift};");
-        let _ = writeln!(&mut self.body, "    mov.u64 {saddr}, coop_smem;");
+        let _ = writeln!(&mut self.body, "    mov.u64 {saddr}, {smem};");
         let _ = writeln!(&mut self.body, "    add.u64 {saddr}, {saddr}, {w64};");
         let _ = writeln!(&mut self.body, "    st.shared.{} [{saddr}], {acc_reg};", rk.ptx_arith_ty());
         let _ = writeln!(&mut self.body, "{lbl_s1}:\n    bar.sync 0;");
@@ -2097,15 +2318,15 @@ impl<'a> PtxGen<'a> {
         let saddr2 = self.alloc_rd();
         let _ = writeln!(&mut self.body, "    cvt.u64.u32 {t64}, {tid};");
         let _ = writeln!(&mut self.body, "    shl.b64 {t64}, {t64}, {shift};");
-        let _ = writeln!(&mut self.body, "    mov.u64 {saddr2}, coop_smem;");
+        let _ = writeln!(&mut self.body, "    mov.u64 {saddr2}, {smem};");
         let _ = writeln!(&mut self.body, "    add.u64 {saddr2}, {saddr2}, {t64};");
         let _ = writeln!(&mut self.body, "    @{p_lt8} ld.shared.{} {acc_reg}, [{saddr2}];", rk.ptx_arith_ty());
         self.emit_warp_bfly_op(acc_reg, op, rk);
         let p_t0 = self.alloc_p();
         let _ = writeln!(&mut self.body, "    setp.eq.u32 {p_t0}, {tid}, 0;");
-        let _ = writeln!(&mut self.body, "    @{p_t0} st.shared.{} [coop_smem], {acc_reg};", rk.ptx_arith_ty());
+        let _ = writeln!(&mut self.body, "    @{p_t0} st.shared.{} [{smem}], {acc_reg};", rk.ptx_arith_ty());
         let _ = writeln!(&mut self.body, "{lbl_bc}:\n    bar.sync 0;");
-        let _ = writeln!(&mut self.body, "    ld.shared.{} {acc_reg}, [coop_smem];", rk.ptx_arith_ty());
+        let _ = writeln!(&mut self.body, "    ld.shared.{} {acc_reg}, [{smem}];", rk.ptx_arith_ty());
     }
 
     fn emit_identity_init(&mut self, reg: &str, op: RedOp, rk: RegKind) {
@@ -2304,7 +2525,21 @@ impl<'a> PtxGen<'a> {
                     out.push((RegKind::F32, f_odd));
                 }
             }
-            _ => unreachable!("AxisInfo only vectorizes F32/BF16/F16/I32/U32"),
+            ElemTy::U8 if vw == 1 => out.push(self.emit_load_elem("global", addr, elem)),
+            ElemTy::U8 => {
+                let words: Vec<String> = (0..vw.div_ceil(4)).map(|_| self.alloc_r()).collect();
+                let _ = match vw {
+                    8 => writeln!(&mut self.body, "    ld.global.v2.u32 {{{}, {}}}, [{addr}];", words[0], words[1]),
+                    4 => writeln!(&mut self.body, "    ld.global.u32 {}, [{addr}];", words[0]),
+                    _ => writeln!(&mut self.body, "    ld.global.u16 {}, [{addr}];", words[0]),
+                };
+                for k in 0..vw as usize {
+                    let d = self.alloc_r();
+                    let _ = writeln!(&mut self.body, "    bfe.u32 {d}, {}, {}, 8;", words[k / 4], k % 4 * 8);
+                    out.push((RegKind::U32, d));
+                }
+            }
+            _ => unreachable!("AxisInfo only vectorizes F32/BF16/F16/I32/U32/U8"),
         }
         out
     }
@@ -2386,14 +2621,10 @@ impl<'a> PtxGen<'a> {
     }
 
     /// Precomputes row-origin base pointers for all contiguous read/write buffers in `vp`.
-    fn emit_vec_origins(
-        &mut self,
-        vp: &VectorizePlan,
-        row_reg: Option<&str>,
-    ) -> HashMap<String, (ElemTy, String)> {
-        let mut origins: HashMap<String, (ElemTy, String)> = HashMap::new();
+    fn emit_vec_origins(&mut self, vp: &VectorizePlan, row_reg: Option<&str>) -> VecOrigins {
+        let mut bufs: HashMap<String, (ElemTy, String)> = HashMap::new();
         for acc in vp.reads.iter().chain(vp.writes.iter()) {
-            if origins.contains_key(&acc.buf) {
+            if bufs.contains_key(&acc.buf) {
                 continue;
             }
             if let Some((base, elem, dims)) = self.bufs.get(&acc.buf).cloned() {
@@ -2406,56 +2637,108 @@ impl<'a> PtxGen<'a> {
                 } else {
                     base
                 };
-                origins.insert(acc.buf.clone(), (elem, origin));
+                bufs.insert(acc.buf.clone(), (elem, origin));
             }
         }
-        origins
+        let mut planes = HashMap::new();
+        for buf in &vp.reads_3d {
+            if let Some((base, elem, dims)) = self.bufs.get(buf).cloned() {
+                let r64 = row_reg.expect("3D vector access requires row_reg");
+                let (row, plane) = (self.alloc_rd(), self.alloc_rd());
+                let _ = writeln!(&mut self.body, "    mul.lo.u64 {row}, {r64}, {};", dims[2]);
+                let row0 = self.emit_byte_addr(&base, &row, elem);
+                let _ = writeln!(&mut self.body, "    mul.lo.u64 {plane}, {}, {};", dims[1], dims[2]);
+                let _ = writeln!(&mut self.body, "    mul.lo.u64 {plane}, {plane}, {};", elem.byte_size());
+                planes.insert(buf.clone(), (row0, plane));
+            }
+        }
+        VecOrigins { bufs, planes }
     }
 
-    /// Emits runtime alignment check across all contiguous buffers at `start_idx`.
-    /// Returns a predicate that is TRUE iff ANY buffer violates its hardware vector alignment.
-    fn emit_vec_align_pred(
-        &mut self,
-        vp: &VectorizePlan,
-        origins: &HashMap<String, (ElemTy, String)>,
-        start_idx: &str,
-    ) -> String {
+    /// Emits the runtime check of the vector path for the iterations `start_idx..end_idx`.
+    /// Returns a predicate that is TRUE iff ANY buffer violates its hardware vector alignment, or a
+    /// conditional read would leave its buffer.
+    fn emit_vec_align_pred(&mut self, vp: &VectorizePlan, origins: &VecOrigins, start_idx: &str, end_idx: &str) -> String {
         let mis = self.alloc_rd();
         let _ = writeln!(&mut self.body, "    mov.u64 {mis}, 0;");
-        for buf in &vp.contiguous_bufs {
-            if let Some((elem, origin)) = origins.get(buf).cloned() {
-                let addr = self.emit_byte_addr(&origin, start_idx, elem);
-                let align_mask = (vp.width as u64) * (elem.byte_size() as u64) - 1;
-                let t = self.alloc_rd();
-                let _ = writeln!(&mut self.body, "    and.b64 {t}, {addr}, {align_mask};");
-                let _ = writeln!(&mut self.body, "    or.b64 {mis}, {mis}, {t};");
+        let check = |cg: &mut Self, value: &str, bytes: u64| {
+            let t = cg.alloc_rd();
+            let _ = writeln!(&mut cg.body, "    and.b64 {t}, {value}, {};", bytes - 1);
+            let _ = writeln!(&mut cg.body, "    or.b64 {mis}, {mis}, {t};");
+        };
+        let mut seen: HashSet<&str> = HashSet::new();
+        for acc in vp.reads.iter().chain(&vp.writes) {
+            if let Some((elem, origin)) = origins.bufs.get(&acc.buf).cloned().filter(|_| seen.insert(&acc.buf)) {
+                let idx = self.emit_packed_index(start_idx, acc.div);
+                let addr = self.emit_byte_addr(&origin, &idx, elem);
+                check(self, &addr, (vp.width / acc.div) as u64 * elem.byte_size() as u64);
+            }
+        }
+        for buf in &vp.reads_3d {
+            if let Some((row0, plane)) = origins.planes.get(buf).cloned() {
+                let addr = self.emit_byte_addr(&row0, start_idx, ElemTy::F32);
+                check(self, &addr, vp.width as u64 * 4);
+                check(self, &plane, vp.width as u64 * 4);
             }
         }
         let p_mis = self.alloc_p();
         let _ = writeln!(&mut self.body, "    setp.ne.u64 {p_mis}, {mis}, 0;");
+        for acc in vp.reads.iter().filter(|a| a.check_len || a.limit.is_some()) {
+            let Some((_, _, dims)) = self.bufs.get(&acc.buf).cloned() else { continue };
+            let last = self.alloc_rd();
+            let _ = writeln!(&mut self.body, "    sub.s64 {last}, {end_idx}, 1;");
+            let idx = self.emit_packed_index(&last, acc.div);
+            if acc.check_len {
+                let p = self.alloc_p();
+                let _ = writeln!(&mut self.body, "    setp.ge.s64 {p}, {idx}, {};", dims[acc.is_2d as usize]);
+                let _ = writeln!(&mut self.body, "    or.pred {p_mis}, {p_mis}, {p};");
+            }
+            if let Some(limit) = &acc.limit {
+                let (k, r) = self.emit_expr(limit, Some(RegKind::I64));
+                let (r, p) = (self.coerce(&r, k, RegKind::I64), self.alloc_p());
+                let _ = writeln!(&mut self.body, "    setp.gt.s64 {p}, {idx}, {r};");
+                let _ = writeln!(&mut self.body, "    or.pred {p_mis}, {p_mis}, {p};");
+            }
+        }
         p_mis
+    }
+
+    /// `idx // div` for a power of two `div`.
+    fn emit_packed_index(&mut self, idx: &str, div: u32) -> String {
+        if div == 1 {
+            return idx.to_string();
+        }
+        let d = self.alloc_rd();
+        let _ = writeln!(&mut self.body, "    shr.s64 {d}, {idx}, {};", div.trailing_zeros());
+        d
     }
 
     /// Emits ONE 128-bit vectorized step of `vp.width` lanes at `base_idx`:
     /// 1) Batch `ld.global.v4` / `v2` loads + unpack for all contiguous read buffers.
     /// 2) Unrolled `vw` scalar lane evaluations reusing `emit_stmt`.
     /// 3) Pack (`cvt.rn.bf16x2.f32` / `f16x2`) + batch `st.global.v4` / `v2` stores.
+    ///
+    /// `accs` are the scalars shared by all lanes (the loop's reduction accumulators).
+    #[allow(clippy::too_many_arguments)]
     fn emit_vec_step(
         &mut self,
         vp: &VectorizePlan,
         axis_var: &str,
         row_var: Option<&str>,
         base_idx: &str,
-        origins: &HashMap<String, (ElemTy, String)>,
+        origins: &VecOrigins,
         body: &[Stmt],
+        accs: &[RedAcc],
     ) {
         let vw = vp.width;
-        let mut reads_map: HashMap<String, (bool, Vec<(RegKind, String)>)> = HashMap::new();
+        let mut reads_map: HashMap<String, (String, Vec<(RegKind, String)>)> = HashMap::new();
         for acc in &vp.reads {
-            if let Some((elem, origin)) = origins.get(&acc.buf).cloned() {
-                let addr = self.emit_byte_addr(&origin, base_idx, elem);
-                let regs = self.emit_vec_load_global(&addr, elem, vw);
-                reads_map.insert(acc.buf.clone(), (acc.is_2d, regs));
+            if let Some((elem, origin)) = origins.bufs.get(&acc.buf).cloned() {
+                let idx = self.emit_packed_index(base_idx, acc.div);
+                let addr = self.emit_byte_addr(&origin, &idx, elem);
+                let regs = self.emit_vec_load_global(&addr, elem, vw / acc.div);
+                let lanes = (0..vw).map(|k| regs[(k / acc.div) as usize].clone()).collect();
+                reads_map.insert(acc.buf.clone(), (acc.index.clone(), lanes));
             }
         }
         let mut writes_map: HashMap<String, (bool, ElemTy, Vec<Option<(RegKind, String)>>)> =
@@ -2468,24 +2751,41 @@ impl<'a> PtxGen<'a> {
             axis_var: axis_var.to_string(),
             row_var: row_var.map(str::to_string),
             lane: 0,
+            width: vw,
+            aligned_start: vp.aligned_start,
+            base_idx: base_idx.to_string(),
             reads: reads_map,
+            planes: origins.planes.clone(),
+            loaded_3d: HashMap::new(),
             writes: writes_map,
         });
 
         let prev_iv = self.vars.get(axis_var).cloned();
-        for k in 0..(vw as usize) {
-            if let Some(ref mut vl) = self.vec_lane {
-                vl.lane = k;
+        let mut ivs = vec![base_idx.to_string()];
+        if vp.stmt_major {
+            for k in 1..vw {
+                ivs.push(self.emit_lane_index(base_idx, k));
             }
-            if k == 0 {
-                self.vars.insert(axis_var.to_string(), (RegKind::I64, base_idx.to_string()));
-            } else {
-                let ivk = self.alloc_rd();
-                let _ = writeln!(&mut self.body, "    add.s64 {ivk}, {base_idx}, {k};");
-                self.vars.insert(axis_var.to_string(), (RegKind::I64, ivk));
-            }
-            for s in body {
-                self.emit_stmt(s, false);
+            let mut locals: HashSet<&str> = HashSet::new();
+            collect_let_names(body, &mut locals);
+            locals.retain(|n| accs.iter().all(|a| a.name != *n));
+            let mut lanes = vec![HashMap::new(); vw as usize];
+            self.emit_stmt_major(body, axis_var, &ivs, &locals, &mut lanes, &vp.uniform_stmts);
+            locals.iter().for_each(|n| {
+                self.vars.remove(*n);
+            });
+        } else {
+            for k in 0..vw {
+                if let Some(ref mut vl) = self.vec_lane {
+                    vl.lane = k as usize;
+                }
+                let iv = if k == 0 { base_idx.to_string() } else { self.emit_lane_index(base_idx, k) };
+                self.vars.insert(axis_var.to_string(), (RegKind::I64, iv));
+                for (i, s) in body.iter().enumerate() {
+                    if k == 0 || !vp.uniform_stmts.contains(&i) {
+                        self.emit_stmt(s, false);
+                    }
+                }
             }
         }
         if let Some(p) = prev_iv {
@@ -2499,11 +2799,99 @@ impl<'a> PtxGen<'a> {
                     .iter()
                     .map(|s| s.clone().expect("vector write lane must be populated"))
                     .collect();
-                if let Some((_, origin)) = origins.get(&acc.buf).cloned() {
+                if let Some((_, origin)) = origins.bufs.get(&acc.buf).cloned() {
                     let addr = self.emit_byte_addr(&origin, base_idx, *elem);
                     self.emit_vec_store_global(&addr, *elem, &vals);
                 }
             }
+        }
+    }
+
+    fn emit_lane_index(&mut self, base_idx: &str, k: u32) -> String {
+        let iv = self.alloc_rd();
+        let _ = writeln!(&mut self.body, "    add.s64 {iv}, {base_idx}, {k};");
+        iv
+    }
+
+    /// Emits each statement for all lanes before the next one, so lanes share inner loops and the vector
+    /// loads inside them. `lanes[k]` holds lane `k`'s registers for the body's own scalars (`locals`).
+    fn emit_stmt_major(
+        &mut self,
+        body: &[Stmt],
+        axis_var: &str,
+        ivs: &[String],
+        locals: &HashSet<&str>,
+        lanes: &mut [HashMap<String, (RegKind, String)>],
+        uniform: &[usize],
+    ) {
+        for (i, s) in body.iter().enumerate() {
+            if let Stmt::ForRange { var, start, end, step, body: inner, .. } = s {
+                let (sk, sr) = self.emit_expr(start, Some(RegKind::I64));
+                let (ek, er) = self.emit_expr(end, Some(RegKind::I64));
+                let (s64, e64) = (self.coerce(&sr, sk, RegKind::I64), self.coerce(&er, ek, RegKind::I64));
+                let (iv, p) = (self.alloc_rd(), self.alloc_p());
+                let (head, done) = (self.alloc_lbl("LANES_FOR"), self.alloc_lbl("LANES_END"));
+                self.emit_mov(&iv, &s64, RegKind::I64);
+                let _ = writeln!(&mut self.body, "{head}:\n    setp.ge.s64 {p}, {iv}, {e64};\n    @{p} bra {done};");
+                let prev = self.vars.insert(var.clone(), (RegKind::I64, iv.clone()));
+                self.emit_stmt_major(inner, axis_var, ivs, locals, lanes, &[]);
+                match prev {
+                    Some(prev) => self.vars.insert(var.clone(), prev),
+                    None => self.vars.remove(var),
+                };
+                let _ = writeln!(&mut self.body, "    add.s64 {iv}, {iv}, {};\n    bra {head};\n{done}:", step.unwrap_or(1).max(1));
+                continue;
+            }
+            if let Some(ref mut vl) = self.vec_lane {
+                vl.loaded_3d.clear();
+            }
+            let n_emit = if uniform.contains(&i) { 1 } else { ivs.len() };
+            for k in 0..n_emit {
+                if let Some(ref mut vl) = self.vec_lane {
+                    vl.lane = k;
+                }
+                self.vars.insert(axis_var.to_string(), (RegKind::I64, ivs[k].clone()));
+                for name in locals {
+                    match lanes[k].get(*name) {
+                        Some(reg) => self.vars.insert(name.to_string(), reg.clone()),
+                        None => self.vars.remove(*name),
+                    };
+                }
+                self.emit_stmt(s, false);
+                for name in locals {
+                    if let Some(reg) = self.vars.get(*name) {
+                        lanes[k].insert(name.to_string(), reg.clone());
+                    }
+                }
+            }
+            if n_emit == 1 {
+                let first = lanes[0].clone();
+                let mut set = HashSet::new();
+                collect_let_names(std::slice::from_ref(s), &mut set);
+                for lane in &mut lanes[1..] {
+                    for name in &set {
+                        if let Some(reg) = first.get(*name) {
+                            lane.insert(name.to_string(), reg.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_let_names<'a>(body: &'a [Stmt], out: &mut HashSet<&'a str>) {
+    for s in body {
+        match s {
+            Stmt::Let { name, .. } => {
+                out.insert(name);
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                collect_let_names(then_body, out);
+                collect_let_names(else_body, out);
+            }
+            Stmt::ForRange { body, .. } => collect_let_names(body, out),
+            _ => {}
         }
     }
 }
@@ -2817,10 +3205,9 @@ pub fn emit_ptx_general_kernel(
                                     );
                                     let vars_snap = cg.vars.clone();
                                     let origins = cg.emit_vec_origins(vp, Some(&loop_var_reg));
-                                    let p_mis = cg.emit_vec_align_pred(vp, &origins, &s64);
+                                    let p_mis = cg.emit_vec_align_pred(vp, &origins, &s64, &e64);
                                     let lbl_scalar = cg.alloc_lbl("CR_SCALAR");
-                                    let lbl_done = cg.alloc_lbl("CR_DONE");
-                                    let _ = writeln!(&mut cg.body, "    @{p_mis} bra {lbl_scalar};");
+                                    let lbl_tail = cg.alloc_lbl("CR_TAIL");
 
                                     // Compute `vec_end = s64 + (max(0, e64 - s64) & !(vw - 1))`
                                     let len_r = cg.alloc_rd();
@@ -2831,25 +3218,43 @@ pub fn emit_ptx_general_kernel(
                                     let _ = writeln!(&mut cg.body, "    max.s64 {len_r}, {len_r}, 0;");
                                     let _ = writeln!(&mut cg.body, "    and.b64 {len_v}, {len_r}, 0x{mask_not:016X}U;");
                                     let _ = writeln!(&mut cg.body, "    add.s64 {vec_end}, {s64}, {len_v};");
-
-                                    // 128-bit Vectorized Coalesced Loop
                                     let iv = cg.alloc_rd();
                                     let t_off = cg.alloc_rd();
                                     let _ = writeln!(&mut cg.body, "    shl.b64 {t_off}, {tid64}, {vw_shift};");
                                     let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {s64}, {t_off};");
+                                    let _ = writeln!(&mut cg.body, "    @{p_mis} bra {lbl_scalar};");
+
+                                    // 128-bit Vectorized Coalesced Loop
                                     let lbl_vh = cg.alloc_lbl("CR_VFOR");
-                                    let lbl_ve = cg.alloc_lbl("CR_VEND");
                                     let pv = cg.alloc_p();
                                     let _ = writeln!(&mut cg.body, "{lbl_vh}:");
                                     let _ = writeln!(&mut cg.body, "    setp.ge.s64 {pv}, {iv}, {vec_end};");
-                                    let _ = writeln!(&mut cg.body, "    @{pv} bra {lbl_ve};");
-                                    cg.emit_vec_step(vp, var, Some(&plan.loop_var), &iv, &origins, ibody);
+                                    let _ = writeln!(&mut cg.body, "    @{pv} bra {lbl_tail};");
+                                    cg.emit_vec_step(vp, var, Some(&plan.loop_var), &iv, &origins, ibody, accs);
                                     let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, {stride};");
                                     let _ = writeln!(&mut cg.body, "    bra {lbl_vh};");
-                                    let _ = writeln!(&mut cg.body, "{lbl_ve}:");
+
+                                    // Unaligned Scalar Fallback. Each thread takes the same elements in the same
+                                    // order as above, so a float sum does not depend on the row's alignment.
+                                    cg.vars = vars_snap.clone();
+                                    let lbl_sh = lbl_scalar;
+                                    let ps = cg.alloc_p();
+                                    let _ = writeln!(&mut cg.body, "{lbl_sh}:");
+                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {ps}, {iv}, {vec_end};");
+                                    let _ = writeln!(&mut cg.body, "    @{ps} bra {lbl_tail};");
+                                    for k in 0..vp.width {
+                                        let ivk = if k == 0 { iv.clone() } else { cg.emit_lane_index(&iv, k) };
+                                        cg.vars.insert(var.clone(), (RegKind::I64, ivk));
+                                        for is in ibody {
+                                            cg.emit_stmt(is, false);
+                                        }
+                                    }
+                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, {stride};");
+                                    let _ = writeln!(&mut cg.body, "    bra {lbl_sh};");
 
                                     // Tail Loop (`vec_end .. e64`)
                                     cg.vars = vars_snap.clone();
+                                    let _ = writeln!(&mut cg.body, "{lbl_tail}:");
                                     let iv_t = cg.alloc_rd();
                                     let _ = writeln!(&mut cg.body, "    add.s64 {iv_t}, {vec_end}, {tid64};");
                                     cg.vars.insert(var.clone(), (RegKind::I64, iv_t.clone()));
@@ -2864,26 +3269,7 @@ pub fn emit_ptx_general_kernel(
                                     }
                                     let _ = writeln!(&mut cg.body, "    add.s64 {iv_t}, {iv_t}, 256;");
                                     let _ = writeln!(&mut cg.body, "    bra {lbl_th};");
-                                    let _ = writeln!(&mut cg.body, "{lbl_te}:\n    bra {lbl_done};");
-
-                                    // Unaligned Scalar Fallback
-                                    cg.vars = vars_snap.clone();
-                                    let _ = writeln!(&mut cg.body, "{lbl_scalar}:");
-                                    let iv_s = cg.alloc_rd();
-                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_s}, {s64}, {tid64};");
-                                    cg.vars.insert(var.clone(), (RegKind::I64, iv_s.clone()));
-                                    let lbl_sh = cg.alloc_lbl("CR_SFOR");
-                                    let lbl_se = cg.alloc_lbl("CR_SEND");
-                                    let ps = cg.alloc_p();
-                                    let _ = writeln!(&mut cg.body, "{lbl_sh}:");
-                                    let _ = writeln!(&mut cg.body, "    setp.ge.s64 {ps}, {iv_s}, {e64};");
-                                    let _ = writeln!(&mut cg.body, "    @{ps} bra {lbl_se};");
-                                    for is in ibody {
-                                        cg.emit_stmt(is, false);
-                                    }
-                                    let _ = writeln!(&mut cg.body, "    add.s64 {iv_s}, {iv_s}, 256;");
-                                    let _ = writeln!(&mut cg.body, "    bra {lbl_sh};");
-                                    let _ = writeln!(&mut cg.body, "{lbl_se}:\n{lbl_done}:");
+                                    let _ = writeln!(&mut cg.body, "{lbl_te}:");
                                     cg.vars = vars_snap;
                                 } else {
                                     // Coalesced 256-thread strided inner loop
@@ -2927,7 +3313,7 @@ pub fn emit_ptx_general_kernel(
                                     );
                                     let vars_snap = cg.vars.clone();
                                     let origins = cg.emit_vec_origins(vp, Some(&loop_var_reg));
-                                    let p_mis = cg.emit_vec_align_pred(vp, &origins, &s64);
+                                    let p_mis = cg.emit_vec_align_pred(vp, &origins, &s64, &e64);
                                     let lbl_scalar = cg.alloc_lbl("CE_SCALAR");
                                     let lbl_done = cg.alloc_lbl("CE_DONE");
                                     let _ = writeln!(&mut cg.body, "    @{p_mis} bra {lbl_scalar};");
@@ -2951,7 +3337,7 @@ pub fn emit_ptx_general_kernel(
                                     let _ = writeln!(&mut cg.body, "{lbl_vh}:");
                                     let _ = writeln!(&mut cg.body, "    setp.ge.s64 {pv}, {iv}, {vec_end};");
                                     let _ = writeln!(&mut cg.body, "    @{pv} bra {lbl_ve};");
-                                    cg.emit_vec_step(vp, var, Some(&plan.loop_var), &iv, &origins, ibody);
+                                    cg.emit_vec_step(vp, var, Some(&plan.loop_var), &iv, &origins, ibody, &[]);
                                     let _ = writeln!(&mut cg.body, "    add.s64 {iv}, {iv}, {stride};");
                                     let _ = writeln!(&mut cg.body, "    bra {lbl_vh};");
                                     let _ = writeln!(&mut cg.body, "{lbl_ve}:");
@@ -3029,16 +3415,16 @@ pub fn emit_ptx_general_kernel(
             let vw = vp1d.width as i64;
             let vars_snap = cg.vars.clone();
             let origins = cg.emit_vec_origins(vp1d, None);
-            let p_mis = cg.emit_vec_align_pred(vp1d, &origins, &loop_var_reg);
             let base_end = cg.alloc_rd();
             let p_tail = cg.alloc_p();
             let lbl_tail = cg.alloc_lbl("V1D_TAIL");
             let _ = writeln!(&mut cg.body, "    add.s64 {base_end}, {loop_var_reg}, {vw};");
+            let p_mis = cg.emit_vec_align_pred(vp1d, &origins, &loop_var_reg, &base_end);
             let _ = writeln!(&mut cg.body, "    setp.gt.s64 {p_tail}, {base_end}, {g_end};");
             let _ = writeln!(&mut cg.body, "    @{p_tail} bra {lbl_tail};");
             let _ = writeln!(&mut cg.body, "    @{p_mis} bra {lbl_tail};");
 
-            cg.emit_vec_step(vp1d, &plan.loop_var, None, &loop_var_reg, &origins, body);
+            cg.emit_vec_step(vp1d, &plan.loop_var, None, &loop_var_reg, &origins, body, &[]);
             let _ = writeln!(&mut cg.body, "    bra L_GEN_DONE;");
 
             // Scalar tail / unaligned fallback for `[loop_var_reg .. min(loop_var_reg + vw, g_end))`

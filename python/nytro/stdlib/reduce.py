@@ -1124,87 +1124,66 @@ def get_tp_fixed_order_sum_rmsnorm_f32(backend: str = "c") -> Any:
 
 
 @lru_cache(maxsize=8)
-def get_tp_fixed_order_sum_flat_f32(backend: str = "c") -> Any:
-    """Coalesced 1D fixed-rank-order sum over flat `[tp * n_elems]` -> `[n_elems]` (1 thread/elem)."""
+def get_tp_fixed_order_sum_rmsnorm_coop_f32(backend: str = "cuda") -> Any:
+    """`get_tp_fixed_order_sum_rmsnorm_f32` with loop bodies that CUDA runs as one thread block per row.
+
+    Ranks are still added one by one from 0 to `tp - 1`. The f64 sum of squares is split over the block's
+    256 threads in a way that depends only on `hidden`, so a row's result does not depend on the batch.
+    """
     be = _normalize_backend(backend)
 
     @verified(backend=be, strict_fp=True)
-    def tp_fixed_order_sum_flat_f32(
-        partials: Slice[f32],
-        tp: i64,
-        n_elems: i64,
-        out: MutSlice[f32],
-    ) -> i64:
-        requires(tp >= 1)
-        requires(n_elems >= 1)
-        requires(len(out) == n_elems)
-        requires(len(partials) == tp * n_elems)
-        requires(finite(partials))
-        ensures(result >= 1)
-        n_total: i64 = len(partials)
-        for idx in prange(0, n_elems):
-            s: f32 = f32(0.0)
-            if idx < n_total:
-                s = partials[idx]
-            for r in range(1, tp):
-                pos: i64 = r * n_elems + idx
-                if pos >= 0 and pos < n_total:
-                    s += partials[pos]
-            out[idx] = s
-        return n_elems
-
-    return tp_fixed_order_sum_flat_f32
-
-
-@lru_cache(maxsize=8)
-def get_rmsnorm_coop_row_f32(backend: str = "c") -> Any:
-    """Cooperative CTA-per-row (`grid=rows, block=256`) RMSNorm with `f64` sum-of-squares and status."""
-    be = _normalize_backend(backend)
-
-    @verified(backend=be, strict_fp=True)
-    def rmsnorm_coop_row_f32(
-        x: MutSlice2D[f32],
+    def tp_fixed_order_sum_rmsnorm_coop_f32(
+        partials: Slice3D[f32],
         weight: Slice[f32],
         eps: f32,
+        out: MutSlice2D[f32],
         status: MutSlice[i32],
     ) -> i64:
-        requires(rows(x) >= 1)
-        requires(cols(x) >= 1)
-        requires(len(weight) == cols(x))
-        requires(len(status) == rows(x))
+        requires(dim0(partials) >= 1)
+        requires(dim1(partials) >= 1)
+        requires(dim2(partials) >= 1)
+        requires(rows(out) == dim1(partials))
+        requires(cols(out) == dim2(partials))
+        requires(len(weight) == dim2(partials))
+        requires(len(status) == dim1(partials))
         requires(eps > 0.0)
+        requires(finite(partials))
         requires(finite(weight))
-        ensures(batch_invariant(x))
+        ensures(batch_invariant(out))
+        ensures(finite(out))
         ensures(result >= 1)
-        n_rows: i64 = rows(x)
-        hidden: i64 = cols(x)
-        fmax: f32 = f32(3.4028234663852886e38)
-        fmin: f32 = f32(-3.4028234663852886e38)
+        tp: i64 = dim0(partials)
+        n_rows: i64 = rows(out)
+        hidden: i64 = cols(out)
         for i in prange(0, n_rows):
             ss: f64 = 0.0
             for j in range(0, hidden):
-                v: f32 = x[i, j]
-                ss += f64(v) * f64(v)
-            inv: f32 = f32(0.0)
-            bad: i64 = 1
+                s: f32 = partials[0, i, j]
+                for r in range(1, tp):
+                    s += partials[r, i, j]
+                kept: f32 = f32(0.0)
+                if isfinite(s):
+                    kept = s
+                out[i, j] = kept
+                ss += f64(s) * f64(s)
+            inv: f32 = f32(1.0 / sqrt(ss / f64(hidden) + f64(eps)))
+            n_bad: i64 = 1
             if isfinite(ss):
-                inv = f32(1.0 / sqrt(ss / f64(hidden) + f64(eps)))
-                bad = 0
-            max_abs: f64 = 0.0
+                n_bad = 0
             for j in range(0, hidden):
-                a: f64 = abs(f64(x[i, j]) * f64(inv) * f64(weight[j]))
-                if a > max_abs:
-                    max_abs = a
-            if max_abs > 3.4028234663852886e38 or not isfinite(max_abs):
-                inv = f32(0.0)
-                bad = 1
-            for j in range(0, hidden):
-                vx: f32 = min(max(x[i, j], fmin), fmax)
-                x[i, j] = vx * inv * weight[j]
-            status[i] = i32(bad)
+                y: f32 = out[i, j] * inv * weight[j]
+                bad: i64 = 1
+                scaled: f32 = f32(0.0)
+                if isfinite(y):
+                    bad = 0
+                    scaled = y
+                out[i, j] = scaled
+                n_bad = max(n_bad, bad)
+            status[i] = i32(n_bad)
         return n_rows
 
-    return rmsnorm_coop_row_f32
+    return tp_fixed_order_sum_rmsnorm_coop_f32
 
 
 def tp_fixed_order_sum_rmsnorm_f32(
@@ -1268,17 +1247,9 @@ def tp_fixed_order_sum_rmsnorm_f32(
     if tuple(dst.shape) != shape[1:] or not contiguous:
         raise ValueError(f"out must be contiguous with shape {shape[1:]}, got {tuple(dst.shape)}")
     be = _normalize_backend(backend, is_cuda=bool(getattr(pa, "is_cuda", False)))
-    if be == "cuda":
-        sum_fn = get_tp_fixed_order_sum_flat_f32(be)
-        rms_fn = get_rmsnorm_coop_row_f32(be)
-        _sync_if_cuda(sum_fn, pa)
-        sum_fn(pa.reshape(-1), tp, n_rows * hidden, dst.reshape(-1))
-        _sync_if_cuda(rms_fn, pa)
-        rms_fn(dst.reshape(n_rows, hidden), wa, ep, st)
-    else:
-        fn = get_tp_fixed_order_sum_rmsnorm_f32(be)
-        _sync_if_cuda(fn, pa)
-        fn(pa, wa, ep, dst.reshape(n_rows, hidden), st)
+    fn = (get_tp_fixed_order_sum_rmsnorm_coop_f32 if be == "cuda" else get_tp_fixed_order_sum_rmsnorm_f32)(be)
+    _sync_if_cuda(fn, pa)
+    fn(pa, wa, ep, dst.reshape(n_rows, hidden), st)
     if out_status is None and bool(st.any()):
         raise ValueError("tp_fixed_order_sum_rmsnorm_f32: a rank sum or scaled output left the f32 range")
     return dst

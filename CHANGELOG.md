@@ -1,6 +1,12 @@
 # Changelog
 
 ## Unreleased
+- **Faster CUDA kernels for MXFP decode and the tensor-parallel RMSNorm, and scripts to measure them.** Output bits were checked by running the emitted PTX in software; speed has not been measured on a GPU yet.
+  - **MXFP decode (`cols % 32 == 0`):** computes each value from its bits instead of loading two lookup tables. A thread decodes 4 elements with one load of codes, one load of their shared scale byte and one 128-bit store. Results are bit-identical for every code and scale byte. A `FlexScale` is now rounded to f32 first, so CPU and CUDA agree; values that round to 0 are rejected.
+  - **`reduce.tp_fixed_order_sum_rmsnorm_f32`:** one kernel launch with two passes per row instead of two launches with four, and no intermediate buffer.
+  - **Compiler:** the general CUDA backend vectorizes byte loads, several elements that share a packed byte, sums over the first axis of a 3D buffer, and loops that both write a row and reduce it.
+  - **Fixes:** a float reduction over a row could round differently when the row was not 16-byte aligned, so a row's bits could depend on its position in the batch. Back-to-back block reductions reused one shared-memory slot, where a fast warp could overwrite a result that a slower one had not read.
+  - **`benchmarks/verify_hopper_pdl_live.py` and `verify_rocm_live.py`:** check PDL, graph replay, stack use, output bits and bandwidth on a real NVIDIA or AMD GPU and write a receipt. They skip without one; `--dry-run` tests the scripts on a CPU.
 - **Float comparisons in `ensures` are proved by the range analysis (#76).** The prover and `nytro-check` each tracked float signs separately, with the same two errors: NaN counted as non-negative (`ensures(result >= 0.0)` on `x[0] * x[0]`), and a sign from before a loop was still trusted after it. Both trackers are gone. `fp_range` now decides postconditions and the operands of `/`, `sqrt` and `log`.
   - **Breaking:** NaN satisfies no comparison, so most sign postconditions need `requires(finite(x))`. Products, quotients and `exp` can underflow to 0.0, which no longer counts as `> 0.0` or as a safe divisor.
   - Every comparison of a float result with constants or lengths is proved or rejected, including `<=`, `<`, `==`, `!=`, `0.0 <= result`, `and` and tuple elements. Before, all but `>= 0.0` and `> 0.0` were ignored without a message. Division inside an index expression is checked too.

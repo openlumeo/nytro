@@ -4,6 +4,7 @@
 1. ROCm: zero-copy `kDLROCM` on the active HIP stream, arch-dependent MFMA (incl. `gfx950`), HSACO cache.
 2. CUDA: `.maxnreg` / `.minnctapersm` hints and the statically audited zero-`.local` PTX stack.
 3. CUDA: `cuLaunchKernelEx` + Programmatic Dependent Launch with `cuLaunchKernel` fallback.
+4. The live-hardware scripts skip cleanly without a GPU, and their HSACO check works against the mock.
 
 The mocks check ABI, control flow and launch arguments. They do NOT execute PTX or HIP code.
 Each scenario runs in its own process because driver state is per process.
@@ -21,6 +22,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, List
+from unittest import mock
 
 import numpy as np
 
@@ -247,7 +249,7 @@ def _run(td: Path) -> None:
     e = r["error"]
     assert "live GPU device tensor" in e["msg"] and e["untouched"] and e["cuda_rejected"], e
     assert fin["unchecked"] == 1 and "NYTRO_ROCM_STRICT_FINITE" in fin["strict"], fin
-    print("[PASS] Gate 1/4: kDLROCM zero-copy launch, HIP stream handoff, device restore, fail-closed errors")
+    print("[PASS] Gate 1/5: kDLROCM zero-copy launch, HIP stream handoff, device restore, fail-closed errors")
 
     # 2. Architecture-dependent code and launch shape
     for res, mfma in ((cdna3, True), (r["cdna4"], True), (r["rdna4"], False), (r["unknown"], False)):
@@ -280,7 +282,7 @@ def _run(td: Path) -> None:
     host = run("rocm_host", **env)["log"]
     kinds = [x.split()[0] for x in host if x.split()[0] not in ("set_device", "module")]
     assert kinds == ["malloc", "memcpy", "malloc", "memcpy", "launch", "sync", "memcpy"], host
-    print("[PASS] Gate 2/4: CDNA3/CDNA4 MFMA, RDNA4/unknown fallback shapes, HSACO prebuilt/cache/hiprtc order")
+    print("[PASS] Gate 2/5: CDNA3/CDNA4 MFMA, RDNA4/unknown fallback shapes, HSACO prebuilt/cache/hiprtc order")
 
     # 3. PTX occupancy hints and zero-`.local` audit
     assert plain["info"]["zero_local_stack_proved"] is True and plain["info"]["max_local_bytes_per_thread"] == 0
@@ -302,7 +304,7 @@ def _run(td: Path) -> None:
         pass
     else:
         raise AssertionError("CUDA hints must be rejected on other backends")
-    print("[PASS] Gate 3/4: PTX occupancy hints validated, zero-.local proof and spill telemetry exposed")
+    print("[PASS] Gate 3/5: PTX occupancy hints validated, zero-.local proof and spill telemetry exposed")
 
     # 4. PDL
     for key in ("pdl", "pdl_kw"):
@@ -321,7 +323,22 @@ def _run(td: Path) -> None:
     for res in (plain, r["pdl"]):
         assert not [x for x in res["log"] if not x.startswith("launch")], res["log"]
     assert r["pdl_no_ex"]["info"]["launch_kernel_ex"] is False
-    print("[PASS] Gate 4/4: cuLaunchKernelEx PDL attribute + griddepcontrol.wait, with cuLaunchKernel fallback")
+    print("[PASS] Gate 4/5: cuLaunchKernelEx PDL attribute + griddepcontrol.wait, with cuLaunchKernel fallback")
+
+    # 5. Live-hardware scripts. An empty `torch` module stands in for "no PyTorch" on any machine.
+    import verify_rocm_live
+
+    (td / "no_torch").mkdir()
+    (td / "no_torch" / "torch.py").write_text("raise ImportError\n")
+    for name in ("verify_hopper_pdl_live.py", "verify_rocm_live.py"):
+        for flags, rc in (([], 0), (["--require-gpu"], 1)):
+            env = dict(base, PYTHONPATH=str(td / "no_torch"))
+            p = subprocess.run([sys.executable, str(HERE / name), *flags], env=env, capture_output=True, text=True, timeout=300)
+            assert p.returncode == rc and p.stdout.startswith("SKIP: PyTorch is not installed"), (name, flags, p)
+    mock_env = {"NYTRO_ROCM_LIB": str(td / "hip.so"), "NYTRO_HIPRTC_LIB": str(td / "hip.so"), "MOCK_ARCH": "gfx942"}
+    with mock.patch.dict(os.environ, dict(base, **mock_env), clear=True):
+        verify_rocm_live.check_hsaco()
+    print("[PASS] Gate 5/5: live-hardware scripts skip without a GPU; HSACO compile/cache/prebuilt check")
 
 
 if __name__ == "__main__":
