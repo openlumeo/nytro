@@ -45,6 +45,10 @@ jobs:
         run: pytest -v tests/test_serving_redflag_gates.py
       - name: Run MXFP custom-op opcheck, torch.compile(fullgraph=True) & P1 gates
         run: python benchmarks/test_v103_p1_mxfp_plugins_roofline_tp.py
+      - name: Dry-run the live-hardware scripts on CPU tensors
+        run: |
+          python benchmarks/verify_hopper_pdl_live.py --dry-run --rounds 3
+          python benchmarks/verify_rocm_live.py --dry-run
 
   arrow-polars-duckdb:
     name: Apache Arrow, Polars & DuckDB Verified UDFs (ubuntu-latest)
