@@ -24,6 +24,7 @@
 //! - `AEGRAPH_REWRITE`: exact-identity rewrite rule table check
 
 pub mod ffi;
+pub mod fp_range;
 pub mod ptx_audit;
 pub mod pyvir_audit;
 pub mod sha256;
@@ -566,13 +567,13 @@ fn check_div_nonzero_int(args: &[&str], line: usize) -> Result<CertRule, CheckEr
     }
 }
 
-/// RULE DIV_NONZERO_F64 SIGN <STRICT_POS|STRICT_NEG>
+/// RULE DIV_NONZERO_F64 SIGN <STRICT_POS|STRICT_NEG|NONZERO> (`NONZERO`: proved by `fp_range`, may be NaN)
 fn check_div_nonzero_f64(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     if req_tok(args, 0, line)? != "SIGN" {
         return Err(err(line, "malformed DIV_NONZERO_F64 witness"));
     }
     match req_tok(args, 1, line)? {
-        s @ ("STRICT_POS" | "STRICT_NEG") => Ok(CertRule::DivNonzeroF64 {
+        s @ ("STRICT_POS" | "STRICT_NEG" | "NONZERO") => Ok(CertRule::DivNonzeroF64 {
             sign: s.to_string(),
             line,
         }),

@@ -1,0 +1,1097 @@
+//! Float range analysis behind `RULE FP_FINITE`.
+//!
+//! "Finite inputs give finite outputs" is false for floats: `x * x` overflows at `x = 1e30f`. This
+//! module walks canonical PyVIR with an interval and a may-be-NaN flag per variable and buffer, and
+//! reports every written or returned value that is not proved finite.
+//!
+//! Rules that carry the soundness argument:
+//! - Endpoints are computed in `f64` and rounded to the operation's type. For `+ - * / sqrt` on `f32`
+//!   that equals the directly rounded result, and rounding is monotone, so endpoints bound every value.
+//! - Results within 0.1% of the type's maximum count as overflow unless the exact value cannot exceed
+//!   it. This covers FMA contraction and approximate GPU division.
+//! - A loop invariant is found by joining iterations, then widening whatever still grows. A sum
+//!   `s = s + e` over `n` iterations satisfies `|s| <= |s0| + 2 n |e|`, because rounding to nearest
+//!   never moves `s + e` further than `|e|` (`s` itself is a candidate).
+//! - GPUs may flush subnormal `f32` values to zero, so `f32` divisors and `log` arguments must be normal.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::CheckError;
+use crate::pyvir_audit::{VElem, VExpr, VFn, VStmt, VTy, float_binop_vty, parse_pyvir_module};
+
+/// Result for one PyVIR statement. Reports are listed in pre-order, one per statement.
+#[derive(Clone, Debug, Default)]
+pub struct StmtReport {
+    pub line: usize,
+    /// For `if`: the condition may compare a NaN, so its negation proves nothing.
+    pub cond_may_be_nan: bool,
+    /// Every `/` in the statement has a divisor that cannot be zero. It may still be NaN, as after
+    /// `if d <= 0.0: return`. Never set for loop headers.
+    pub divisors_nonzero: bool,
+    /// Written (`0`) or returned (tuple index) values not proved finite, with the reason.
+    pub non_finite: Vec<(usize, String)>,
+}
+
+/// Analyzes every function in canonical PyVIR.
+pub fn analyze_pyvir(text: &str) -> Result<HashMap<String, Vec<StmtReport>>, CheckError> {
+    Ok(parse_pyvir_module(text)?.iter().map(|f| (f.name.clone(), analyze_fn(f))).collect())
+}
+
+pub(crate) fn analyze_fn(f: &VFn) -> Vec<StmtReport> {
+    let mut a = Analyzer {
+        types: f.params.iter().cloned().collect(),
+        reports: Vec::new(),
+        ids: HashMap::new(),
+        products: HashSet::new(),
+        origins: HashMap::new(),
+        recording: true,
+        frames: Vec::new(),
+        jumps: Vec::new(),
+    };
+    a.number(&f.body);
+    let mut st = State::default();
+    for (name, ty) in &f.params {
+        st.vars.insert(name.clone(), a.top(ty.elem().map(elem_ty).unwrap_or(*ty)));
+    }
+    // Equalities between lengths propagate in both directions, so a few rounds reach chains of them.
+    for _ in 0..3 {
+        for (req, _) in f.requires.iter().filter(|(r, _)| checked_at_entry(r)) {
+            a.refine(&mut st, req, true);
+        }
+    }
+    a.block(&f.body, st);
+    a.reports
+}
+
+const INT_TOP: R = R { lo: -9.3e18, hi: 1.9e19, nan: false };
+const MAX_LEN: f64 = 1e9;
+/// `exp` is accepted up to here on every backend, including those that evaluate it in `f32`.
+const EXP_MAX_ARG: f64 = 80.0;
+const F32_MIN_NORMAL: f64 = 1.2e-38;
+
+/// All non-NaN values lie in `[lo, hi]` (infinities included); `nan` tells whether NaN is possible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct R {
+    lo: f64,
+    hi: f64,
+    nan: bool,
+}
+
+impl R {
+    const TOP: R = R { lo: f64::NEG_INFINITY, hi: f64::INFINITY, nan: true };
+
+    fn of(lo: f64, hi: f64) -> R {
+        R { lo, hi, nan: false }
+    }
+    fn join(self, o: R) -> R {
+        R { lo: self.lo.min(o.lo), hi: self.hi.max(o.hi), nan: self.nan || o.nan }
+    }
+    fn meet(self, o: R) -> R {
+        R { lo: self.lo.max(o.lo), hi: self.hi.min(o.hi), nan: self.nan && o.nan }
+    }
+    fn within(self, o: R) -> bool {
+        self.lo >= o.lo && self.hi <= o.hi && (o.nan || !self.nan)
+    }
+    fn finite(self) -> bool {
+        !self.nan && self.lo.is_finite() && self.hi.is_finite()
+    }
+    fn mag(self) -> f64 {
+        self.lo.abs().max(self.hi.abs())
+    }
+    fn has_zero(self) -> bool {
+        self.lo <= 0.0 && self.hi >= 0.0
+    }
+    fn neg(self) -> R {
+        R { lo: -self.hi, hi: -self.lo, nan: self.nan }
+    }
+    /// Smallest interval around the four endpoint combinations of a function monotone in each argument.
+    fn corners(self, o: R, nan: bool, f: impl Fn(f64, f64) -> f64) -> R {
+        let c = [f(self.lo, o.lo), f(self.lo, o.hi), f(self.hi, o.lo), f(self.hi, o.hi)];
+        R { lo: c.iter().copied().fold(f64::INFINITY, f64::min), hi: c.iter().copied().fold(f64::NEG_INFINITY, f64::max), nan }
+    }
+    /// Counts results that reach past 99.9% of `max` as overflow.
+    fn guard(mut self, max: f64) -> R {
+        if self.hi > max * 0.999 {
+            self.hi = f64::INFINITY;
+        }
+        if self.lo < -max * 0.999 {
+            self.lo = f64::NEG_INFINITY;
+        }
+        self
+    }
+}
+
+#[derive(Clone, Default)]
+struct State {
+    /// Scalars, buffer elements (by buffer name) and lengths (by `dim_key`).
+    vars: HashMap<String, R>,
+    /// `(a, b)`: `a <= b` holds because `b = max(a, _)`.
+    le: HashSet<(String, String)>,
+}
+
+impl State {
+    fn join(mut self, o: &State) -> State {
+        self.vars.retain(|k, _| o.vars.contains_key(k));
+        for (k, r) in self.vars.iter_mut() {
+            *r = r.join(o.vars[k]);
+        }
+        self.le.retain(|p| o.le.contains(p));
+        self
+    }
+}
+
+fn join_opt(a: Option<State>, b: Option<State>) -> Option<State> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.join(&b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// How one loop iteration changes a variable: it is either reset to a bounded value or grows by `v = v + e`.
+#[derive(Clone, Copy)]
+struct Delta {
+    bounded: bool,
+    /// Values assigned by resets.
+    reset: Option<R>,
+    neg: f64,
+    pos: f64,
+    /// Number of `v * a` steps with `|a| <= 1`.
+    scalings: f64,
+}
+
+/// Collects `Delta`s for one enclosing loop. `inner` lists the loops entered below it: their iteration
+/// count and the buffers in which each iteration touches its own elements.
+#[derive(Clone, Default)]
+struct Frame {
+    inner: Vec<(f64, HashSet<String>)>,
+    deltas: HashMap<String, Delta>,
+}
+
+struct Analyzer {
+    types: HashMap<String, VTy>,
+    reports: Vec<StmtReport>,
+    ids: HashMap<*const VStmt, usize>,
+    /// Variables assigned from a product. Contraction may fuse `x * y - m`, so `x * y <= m` gives no sign.
+    products: HashSet<String>,
+    /// Why each scalar was last assigned a value that may not be finite.
+    origins: HashMap<String, String>,
+    /// False while a loop is still searching for its invariant.
+    recording: bool,
+    frames: Vec<Frame>,
+    /// States at `break` and `continue` of each enclosing loop.
+    jumps: Vec<(Option<State>, Option<State>)>,
+}
+
+impl Analyzer {
+    fn number(&mut self, stmts: &[VStmt]) {
+        for s in stmts {
+            self.ids.insert(s as *const VStmt, self.reports.len());
+            self.reports.push(StmtReport { line: stmt_line(s), ..Default::default() });
+            match s {
+                VStmt::Let { name, value, .. } if has_product(value) => drop(self.products.insert(name.clone())),
+                VStmt::AugAssign { name, op, .. } if op == "*" => drop(self.products.insert(name.clone())),
+                VStmt::ForRange { body, .. } | VStmt::While { body, .. } => self.number(body),
+                VStmt::If { then_body, else_body, .. } => {
+                    self.number(then_body);
+                    self.number(else_body);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- types
+
+    fn fmax(&self, ty: VTy) -> f64 {
+        match ty {
+            VTy::F64 => f64::MAX,
+            VTy::F16 => 65504.0,
+            VTy::BF16 => 3.3895313892515355e38,
+            _ => f32::MAX as f64,
+        }
+    }
+
+    /// Every value a variable of type `ty` can hold.
+    fn top(&self, ty: VTy) -> R {
+        match ty {
+            VTy::I32 => R::of(i32::MIN as f64, i32::MAX as f64),
+            VTy::I16 => R::of(-32768.0, 32767.0),
+            VTy::I8 => R::of(-128.0, 127.0),
+            VTy::U32 => R::of(0.0, u32::MAX as f64),
+            VTy::U16 => R::of(0.0, 65535.0),
+            VTy::U8 => R::of(0.0, 255.0),
+            VTy::Bool => R::of(0.0, 1.0),
+            VTy::I64 => R::of(-9.3e18, 9.3e18),
+            VTy::U64 => R::of(0.0, 1.9e19),
+            _ => R::TOP,
+        }
+    }
+
+    /// Converts to `ty`: rounds floats, and gives up on integers that leave the type.
+    fn fit(&self, ty: VTy, r: R) -> R {
+        if !ty.is_float() {
+            let top = self.top(ty);
+            return if r.within(top) { r } else { top };
+        }
+        let max = self.fmax(ty);
+        let (lo, hi) = match ty {
+            VTy::F64 => (r.lo, r.hi),
+            VTy::F16 | VTy::BF16 => {
+                let pad = if ty == VTy::F16 { 1.0 / 1024.0 } else { 1.0 / 128.0 };
+                // Half a step above the largest finite value rounds to infinity.
+                let over = max * (1.0 + pad / 4.0);
+                let out = |x: f64| if x.abs() >= over { x * f64::INFINITY } else { (x * (1.0 + pad)).clamp(-max, max) };
+                // Moving an endpoint towards zero must not lose values, so pad outwards only.
+                (if r.lo < 0.0 { out(r.lo) } else { r.lo * (1.0 - pad) }, if r.hi > 0.0 { out(r.hi) } else { r.hi * (1.0 - pad) })
+            }
+            _ => (r.lo as f32 as f64, r.hi as f32 as f64),
+        };
+        R { lo, hi, nan: r.nan }
+    }
+
+    fn var(&self, st: &State, name: &str) -> R {
+        st.vars.get(name).copied().unwrap_or_else(|| match self.types.get(name) {
+            Some(t) => self.top(t.elem().map(elem_ty).unwrap_or(*t)),
+            None => R::TOP,
+        })
+    }
+
+    // ---------------------------------------------------------------- expressions
+
+    fn eval(&self, st: &State, e: &VExpr) -> (VTy, R) {
+        if let Some(key) = dim_key(e) {
+            return (VTy::I64, st.vars.get(&key).copied().unwrap_or(R::of(0.0, MAX_LEN)));
+        }
+        match e {
+            VExpr::Int(v) => (VTy::I64, R::of(*v as f64, *v as f64)),
+            VExpr::Float(v) if v.is_finite() => (VTy::F64, R::of(*v, *v)),
+            VExpr::Bool(_) => (VTy::Bool, R::of(0.0, 1.0)),
+            VExpr::Var(v) => (self.types.get(v).copied().unwrap_or(VTy::F64), self.var(st, v)),
+            VExpr::Index { buf, .. } | VExpr::Index2D { buf, .. } | VExpr::Index3D { buf, .. } => {
+                let ty = self.types.get(buf).and_then(|t| t.elem()).map(elem_ty).unwrap_or(VTy::F64);
+                (ty, self.var(st, buf))
+            }
+            VExpr::UnaryNeg(x) => {
+                let (t, r) = self.eval(st, x);
+                (t, if t.is_float() { r.neg() } else { self.fit(VTy::I64, r.neg()) })
+            }
+            VExpr::BinOp { op, lhs, rhs } => {
+                let ((lt, a), (rt, b)) = (self.eval(st, lhs), self.eval(st, rhs));
+                if !matches!(op.as_str(), "+" | "-" | "*" | "/" | "//" | "%" | "<<" | ">>" | "&" | "|" | "^" | "**") {
+                    return (VTy::Bool, R::of(0.0, 1.0));
+                }
+                if !(lt.is_float() || rt.is_float() || op == "/") {
+                    // Unsigned operands may wrap, so their results must stay inside the operand type.
+                    let r = int_op(op, a, b);
+                    let fits = [lt, rt].iter().all(|t| r.within(self.top(if self.top(*t).lo == 0.0 { *t } else { VTy::I64 })));
+                    return (VTy::I64, if fits { r } else { INT_TOP });
+                }
+                let ty = if lt.is_float() || rt.is_float() { float_binop_vty(lt, rt, lhs, rhs) } else { VTy::F64 };
+                let (a, b) = (self.fit(ty, a), self.fit(ty, b));
+                let mut r = self.fit(ty, self.float_op(ty, op, a, b, lhs == rhs));
+                if let (true, VExpr::Var(x), VExpr::Var(m)) = (op == "-", lhs.as_ref(), rhs.as_ref()) {
+                    if x == m || st.le.contains(&(x.clone(), m.clone())) {
+                        r.hi = r.hi.min(0.0);
+                    }
+                }
+                (ty, r)
+            }
+            VExpr::Call { name, args } => self.call(st, name, args),
+            _ => (VTy::F64, R::TOP),
+        }
+    }
+
+    fn float_op(&self, ty: VTy, op: &str, a: R, b: R, same: bool) -> R {
+        let max = self.fmax(ty);
+        let nan = a.nan || b.nan;
+        match op {
+            "-" if !same => self.float_op(ty, "+", a, b.neg(), false),
+            "+" => {
+                let nan = nan || (a.hi == f64::INFINITY && b.lo == f64::NEG_INFINITY) || (a.lo == f64::NEG_INFINITY && b.hi == f64::INFINITY);
+                let or = |x: f64, d: f64| if x.is_nan() { d } else { x };
+                let r = R { lo: or(a.lo + b.lo, f64::NEG_INFINITY), hi: or(a.hi + b.hi, f64::INFINITY), nan };
+                // A term too small to matter cannot push a contracted product over the limit.
+                if a.mag().min(b.mag()) > max * 2f64.powi(-30) { r.guard(max) } else { r }
+            }
+            "-" => R { lo: 0.0, hi: 0.0, nan: nan || !a.finite() },
+            "*" => {
+                let nan = nan || (a.has_zero() && b.mag().is_infinite()) || (b.has_zero() && a.mag().is_infinite());
+                let mut r = a.corners(b, nan, |x, y| if x == 0.0 || y == 0.0 { 0.0 } else { x * y });
+                if same {
+                    r.lo = if a.has_zero() { 0.0 } else { a.lo.abs().min(a.hi.abs()).powi(2) };
+                }
+                if a.mag() <= 1.0 || b.mag() <= 1.0 { r } else { r.guard(max) }
+            }
+            // A contracted divisor can be half as large, hence the halved limit.
+            "/" if b.lo.max(-b.hi) >= if ty == VTy::F64 { f64::from_bits(1) } else { F32_MIN_NORMAL } => {
+                let nan = nan || (a.mag().is_infinite() && b.mag().is_infinite());
+                a.corners(b, nan, |x, y| if y.is_infinite() && x.is_infinite() { x * y.signum() } else { x / y }).guard(max / 2.0)
+            }
+            _ => R::TOP,
+        }
+    }
+
+    fn call(&self, st: &State, name: &str, args: &[VExpr]) -> (VTy, R) {
+        let Some((t, a)) = args.first().map(|x| self.eval(st, x)) else { return (VTy::F64, R::TOP) };
+        // Single-argument math runs in f32 for f32 and narrower inputs, else in f64.
+        let ft = if matches!(t, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 };
+        match name {
+            "exp" => {
+                let hi = if a.hi > EXP_MAX_ARG { f64::INFINITY } else if a.hi <= 0.0 { (a.hi.exp() * 1.001).min(1.0) } else { a.hi.exp() * 1.001 };
+                let lo = a.lo.exp() * 0.999;
+                (ft, self.fit(ft, R { lo: if lo < F32_MIN_NORMAL { 0.0 } else { lo }, hi, nan: a.nan }))
+            }
+            "log" => {
+                // GPUs may flush subnormal inputs to zero.
+                let zero = if ft == VTy::F32 { F32_MIN_NORMAL } else { 0.0 };
+                let lo = if a.lo <= zero { f64::NEG_INFINITY } else { a.lo.ln() - 1e-3 };
+                (ft, R { lo, hi: if a.hi <= 0.0 { 0.0 } else { a.hi.ln() + 1e-3 }, nan: a.nan || a.lo < 0.0 })
+            }
+            "sqrt" => {
+                (ft, self.fit(ft, R { lo: a.lo.max(0.0).sqrt() * 0.999999, hi: a.hi.max(0.0).sqrt() * 1.000001, nan: a.nan || a.lo < 0.0 }))
+            }
+            "tanh" => (ft, R { lo: -1.001, hi: 1.001, nan: a.nan }),
+            "sin" | "cos" => (ft, R { lo: -1.001, hi: 1.001, nan: !a.finite() }),
+            "abs" => {
+                let r = R { lo: if a.has_zero() { 0.0 } else { a.lo.abs().min(a.hi.abs()) }, hi: a.mag(), nan: a.nan };
+                if t.is_float() { (if t == VTy::F64 { t } else { VTy::F32 }, r) } else { (VTy::I64, self.fit(VTy::I64, r)) }
+            }
+            // Vector and GPU min/max may return either operand when one is NaN, so NaN is kept.
+            "min" | "max" if args.len() == 2 => {
+                let (u, b) = self.eval(st, &args[1]);
+                let float = t.is_float() || u.is_float();
+                let ty = if float { float_binop_vty(t, u, &args[0], &args[1]) } else { VTy::I64 };
+                let (a, b) = (self.fit(ty, a), self.fit(ty, b));
+                let nan = a.nan || b.nan;
+                let r = if name == "min" { R { lo: a.lo.min(b.lo), hi: a.hi.min(b.hi), nan } } else { R { lo: a.lo.max(b.lo), hi: a.hi.max(b.hi), nan } };
+                (ty, r)
+            }
+            "fp8_e4m3_to_f32" => (VTy::F32, R { lo: -448.0, hi: 448.0, nan: true }),
+            "u32_to_f32" => (VTy::F32, R::TOP),
+            "isfinite" | "isnan" | "isinf" => (VTy::Bool, R::of(0.0, 1.0)),
+            _ => match cast_ty(name) {
+                // A float cast to an integer can give any value of the target type.
+                Some(ty) => (ty, if t.is_float() && !ty.is_float() { self.top(ty) } else { self.fit(ty, a) }),
+                None if matches!(name, "ushr" | "popcount" | "ctz" | "bitrev") => (VTy::I64, R::of(0.0, INT_TOP.hi)),
+                None => (VTy::F64, R::TOP),
+            },
+        }
+    }
+
+    fn divisors_nonzero(&self, st: &State, e: &VExpr) -> bool {
+        match e {
+            VExpr::UnaryNeg(x) | VExpr::UnaryNot(x) => self.divisors_nonzero(st, x),
+            VExpr::BinOp { op, lhs, rhs } => {
+                let d = self.eval(st, rhs).1;
+                (op != "/" || d.lo > 0.0 || d.hi < 0.0) && self.divisors_nonzero(st, lhs) && self.divisors_nonzero(st, rhs)
+            }
+            VExpr::Call { args, .. } => args.iter().all(|x| self.divisors_nonzero(st, x)),
+            _ => true,
+        }
+    }
+
+    // ---------------------------------------------------------------- conditions
+
+    fn may_compare_nan(&self, st: &State, c: &VExpr) -> bool {
+        match c {
+            VExpr::UnaryNot(x) => self.may_compare_nan(st, x),
+            VExpr::BinOp { op, lhs, rhs } if op == "and" || op == "or" => self.may_compare_nan(st, lhs) || self.may_compare_nan(st, rhs),
+            VExpr::BinOp { lhs, rhs, .. } => self.eval(st, lhs).1.nan || self.eval(st, rhs).1.nan,
+            _ => false,
+        }
+    }
+
+    /// Narrows `st` to the states where `c` evaluates to `truth`. Returns false if there are none.
+    fn refine(&self, st: &mut State, c: &VExpr, truth: bool) -> bool {
+        match c {
+            VExpr::UnaryNot(x) => self.refine(st, x, !truth),
+            VExpr::BinOp { op, lhs, rhs } if op == "and" || op == "or" => {
+                if (op == "and") == truth {
+                    return self.refine(st, lhs, truth) && self.refine(st, rhs, truth);
+                }
+                let (mut l, mut r) = (st.clone(), st.clone());
+                let (lk, rk) = (self.refine(&mut l, lhs, truth), self.refine(&mut r, rhs, truth));
+                match join_opt(lk.then_some(l), rk.then_some(r)) {
+                    Some(j) => *st = j,
+                    None => return false,
+                }
+                true
+            }
+            VExpr::BinOp { op, lhs, rhs } => {
+                let (a, b) = (self.eval(st, lhs), self.eval(st, rhs));
+                if matches!((op.as_str(), truth), ("!=", true) | ("==", false)) {
+                    // `n != c` moves an integer endpoint that equals the constant `c`.
+                    if let (VExpr::Var(v), false, true) = (lhs.as_ref(), a.0.is_float() || b.0.is_float(), b.1.lo == b.1.hi && b.1.mag() < 9e15) {
+                        let (c, mut r) = (b.1.lo, a.1);
+                        (r.lo, r.hi) = (if r.lo == c { c + 1.0 } else { r.lo }, if r.hi == c { c - 1.0 } else { r.hi });
+                        st.vars.insert(v.clone(), r);
+                        return r.lo <= r.hi;
+                    }
+                }
+                let op = match (op.as_str(), truth) {
+                    ("<", true) | (">=", false) => "<",
+                    ("<=", true) | (">", false) => "<=",
+                    (">", true) | ("<=", false) => ">",
+                    (">=", true) | ("<", false) => ">=",
+                    ("==", true) | ("!=", false) => "==",
+                    _ => return true,
+                };
+                let flip = match op { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", o => o };
+                // A comparison that came out true had no NaN operand; `==` proved by `!=` being false likewise.
+                let ordered = truth || matches!(c, VExpr::BinOp { op, .. } if op == "!=");
+                self.bound(st, lhs, a.1, op, b, ordered) && self.bound(st, rhs, b.1, flip, a, ordered)
+            }
+            VExpr::Call { name, args } => {
+                let Some(VExpr::Var(v)) = args.first() else { return true };
+                let (ty, old) = (self.types.get(v).map(|t| t.elem().map(elem_ty).unwrap_or(*t)).unwrap_or(VTy::F64), self.var(st, v));
+                let max = self.fmax(ty);
+                let new = match (name.as_str(), truth) {
+                    ("finite" | "isfinite", true) if ty.is_float() => R { nan: false, ..old.meet(R::of(-max, max)) },
+                    ("isnan", false) => R { nan: false, ..old },
+                    // The boundary checks element ranges for every buffer type except these.
+                    ("all_in", true) if args.len() == 3 && ty != VTy::F16 && ty != VTy::BF16 && self.types.get(v).is_some_and(|t| t.elem().is_some()) => R { nan: false, ..old.meet(self.fit(ty, R::of(self.eval(st, &args[1]).1.lo, self.eval(st, &args[2]).1.hi))) },
+                    _ => return true,
+                };
+                st.vars.insert(v.clone(), new);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Applies `e op other` to the variable or length `e`.
+    fn bound(&self, st: &mut State, e: &VExpr, old: R, op: &str, (oty, o): (VTy, R), ordered: bool) -> bool {
+        let (key, ty) = match (dim_key(e), e) {
+            (Some(k), _) => (k, VTy::I64),
+            (None, VExpr::Var(v)) => (v.clone(), self.types.get(v).copied().unwrap_or(VTy::F64)),
+            _ => return true,
+        };
+        if o.nan && !ordered {
+            return true; // The comparison may have failed only because the other side was NaN.
+        }
+        // The limit on `e` given an endpoint of the other side: one step inside it for strict comparisons.
+        let limit = |x: f64, up: bool| -> f64 {
+            let strict = op == "<" || op == ">";
+            if !ty.is_float() && !oty.is_float() {
+                return if strict { if up { x + 1.0 } else { x - 1.0 } } else { x };
+            }
+            let f32ish = ty != VTy::F64;
+            let y = if f32ish { x as f32 as f64 } else { x };
+            if !ty.is_float() || !y.is_finite() {
+                return x;
+            }
+            if y != x {
+                // An inexact constant may be compared in either precision, so allow one extra step.
+                return if f32ish { step32(y, !up) } else { y };
+            }
+            match (strict, f32ish) {
+                (false, _) => y,
+                (true, true) => step32(y, up),
+                (true, false) => step64(y, up),
+            }
+        };
+        let mut new = old;
+        if matches!(op, "<" | "<=" | "==") {
+            new.hi = new.hi.min(limit(o.hi, false));
+        }
+        if matches!(op, ">" | ">=" | "==") {
+            new.lo = new.lo.max(limit(o.lo, true));
+        }
+        new.nan = new.nan && !ordered;
+        let feasible = new.lo <= new.hi || new.nan;
+        if new.lo > new.hi && new.nan {
+            new = R { nan: true, ..old };
+        }
+        st.vars.insert(key, new);
+        feasible
+    }
+
+    // ---------------------------------------------------------------- statements
+
+    fn block(&mut self, stmts: &[VStmt], mut st: State) -> Option<State> {
+        for s in stmts {
+            st = self.stmt(s, st)?;
+        }
+        Some(st)
+    }
+
+    fn report(&mut self, s: &VStmt, f: impl FnOnce(&mut StmtReport)) {
+        if self.recording {
+            f(&mut self.reports[self.ids[&(s as *const VStmt)]]);
+        }
+    }
+
+    fn stmt(&mut self, s: &VStmt, mut st: State) -> Option<State> {
+        let nonzero = match s {
+            VStmt::Let { value, .. } | VStmt::IndexAssign { value, .. } | VStmt::Index2DAssign { value, .. } | VStmt::Index3DAssign { value, .. } => self.divisors_nonzero(&st, value),
+            VStmt::AugAssign { op, value, .. } => op != "/" && self.divisors_nonzero(&st, value),
+            VStmt::If { cond, .. } => self.divisors_nonzero(&st, cond),
+            VStmt::Return { value, .. } => value.iter().all(|v| self.divisors_nonzero(&st, v)),
+            VStmt::ReturnTuple { values, .. } => values.iter().all(|v| self.divisors_nonzero(&st, v)),
+            _ => false,
+        };
+        self.report(s, |rep| rep.divisors_nonzero = nonzero);
+        match s {
+            VStmt::LocalArray { name, elem, .. } => {
+                self.types.insert(name.clone(), VTy::MutSlice(*elem));
+                self.assign(&mut st, name, R::of(0.0, 0.0), R::of(0.0, 0.0), None);
+            }
+            VStmt::Let { name, ty, value, .. } => {
+                let (ety, r) = self.eval(&st, value);
+                let ty = ty.or_else(|| self.types.get(name).copied()).unwrap_or(ety);
+                let delta = self.added(&st, &VExpr::Var(name.clone()), value);
+                let r = self.fit(ty, r);
+                self.note_origin(&st, name, value, ty, r, delta.is_some());
+                self.types.insert(name.clone(), ty);
+                self.assign(&mut st, name, r, r, delta);
+                if let VExpr::Call { name: f, args } = value {
+                    for a in args.iter().filter(|_| f == "max" && args.len() == 2) {
+                        if let VExpr::Var(v) = a {
+                            if v != name && !self.products.contains(v) && self.types.get(v) == Some(&ty) {
+                                st.le.insert((v.clone(), name.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+            VStmt::AugAssign { name, op, value, .. } => {
+                let target = VExpr::Var(name.clone());
+                let full = VExpr::BinOp { op: op.clone(), lhs: Box::new(target.clone()), rhs: Box::new(value.clone()) };
+                let (ty, r) = self.eval(&st, &full);
+                let ty = self.types.get(name).copied().unwrap_or(ty);
+                let delta = self.added(&st, &target, &full);
+                let r = self.fit(ty, r);
+                self.note_origin(&st, name, &full, ty, r, delta.is_some());
+                self.assign(&mut st, name, r, r, delta);
+            }
+            VStmt::IndexAssign { buf, value, .. } | VStmt::Index2DAssign { buf, value, .. } | VStmt::Index3DAssign { buf, value, .. } => {
+                let target = write_target(s);
+                let ty = self.types.get(buf).and_then(|t| t.elem()).map(elem_ty).unwrap_or(VTy::F64);
+                let r = self.fit(ty, self.eval(&st, value).1);
+                if ty.is_float() && !r.finite() {
+                    let why = self.explain(&st, value, ty);
+                    self.report(s, |rep| rep.non_finite = vec![(0, why)]);
+                }
+                let delta = self.added(&st, &target, value);
+                let joined = self.var(&st, buf).join(r);
+                self.assign(&mut st, buf, joined, r, delta);
+            }
+            VStmt::If { cond, then_body, else_body, .. } => {
+                if self.may_compare_nan(&st, cond) {
+                    self.report(s, |rep| rep.cond_may_be_nan = true);
+                }
+                let (mut t, mut e) = (st.clone(), st);
+                let (tk, ek) = (self.refine(&mut t, cond, true), self.refine(&mut e, cond, false));
+                let t = if tk { self.block(then_body, t) } else { None };
+                let e = if ek { self.block(else_body, e) } else { None };
+                return join_opt(t, e);
+            }
+            VStmt::ForRange { var, start, end, step, body, .. } => {
+                let (a, b) = (self.eval(&st, start).1, self.eval(&st, end).1);
+                let n = ((b.hi - a.lo) / step.unwrap_or(1) as f64).ceil().max(0.0);
+                self.types.insert(var.clone(), VTy::I64);
+                let own = collect_writes(body).into_iter().filter(|w| touches_own_elements(body, w, var)).collect();
+                return self.looped(st, Some((var, R::of(a.lo, b.hi - 1.0))), None, n, own, body);
+            }
+            VStmt::While { cond, decreases, body, .. } => {
+                // The measure is proved to start non-negative and to drop by at least one per iteration.
+                let n = decreases.as_ref().map(|m| self.eval(&st, m).1.hi + 1.0).unwrap_or(f64::INFINITY);
+                return self.looped(st, None, Some(cond), n.max(0.0), HashSet::new(), body);
+            }
+            VStmt::Break | VStmt::Continue => {
+                if let Some((brk, cont)) = self.jumps.last_mut() {
+                    let slot = if matches!(s, VStmt::Break) { brk } else { cont };
+                    *slot = join_opt(slot.take(), Some(st));
+                }
+                return None;
+            }
+            VStmt::Return { value, .. } => {
+                self.check_returns(s, &st, value.as_slice());
+                return None;
+            }
+            VStmt::ReturnTuple { values, .. } => {
+                self.check_returns(s, &st, values);
+                return None;
+            }
+        }
+        Some(st)
+    }
+
+    fn check_returns(&mut self, s: &VStmt, st: &State, values: &[VExpr]) {
+        for (i, v) in values.iter().enumerate() {
+            let (ty, r) = self.eval(st, v);
+            if ty.is_float() && !r.finite() {
+                let why = self.explain(st, v, ty);
+                self.report(s, |rep| rep.non_finite.push((i, why)));
+            }
+        }
+    }
+
+    /// Assigns `r`. `value` is what this statement stores, which for a buffer write is only part of `r`.
+    fn assign(&mut self, st: &mut State, name: &str, r: R, value: R, delta: Option<(R, bool)>) {
+        st.le.retain(|(a, b)| a != name && b != name);
+        st.vars.insert(name.to_string(), r);
+        for f in &mut self.frames {
+            let times: f64 = f.inner.iter().filter(|(_, own)| !own.contains(name)).map(|(n, _)| *n).product();
+            let d = f.deltas.entry(name.to_string()).or_insert(Delta { bounded: true, reset: None, neg: 0.0, pos: 0.0, scalings: 0.0 });
+            match delta {
+                Some((e, scaled)) if e.finite() && times.is_finite() => {
+                    d.neg += times * e.lo.min(0.0);
+                    d.pos += times * e.hi.max(0.0);
+                    d.scalings += if scaled { times } else { 0.0 };
+                }
+                _ if value.finite() => d.reset = Some(d.reset.map(|x| x.join(value)).unwrap_or(value)),
+                _ => d.bounded = false,
+            }
+        }
+    }
+
+    /// Splits `value` into `target + e`, or `target * a + e` with `|a| <= 1`. Returns `e` and whether it is scaled.
+    fn added(&self, st: &State, target: &VExpr, value: &VExpr) -> Option<(R, bool)> {
+        if value == target {
+            return Some((R::of(0.0, 0.0), false));
+        }
+        let VExpr::BinOp { op, lhs, rhs } = value else { return None };
+        let other = |x: &VExpr| self.eval(st, x).1;
+        // Negative and positive parts add up separately: `s + 1 - 1` may still drift by rounding.
+        let plus = |(e, s): (R, bool), r: R| (R { lo: e.lo + r.lo.min(0.0), hi: e.hi + r.hi.max(0.0), nan: e.nan || r.nan }, s);
+        match op.as_str() {
+            "+" => self.added(st, target, lhs).map(|d| plus(d, other(rhs))).or_else(|| self.added(st, target, rhs).map(|d| plus(d, other(lhs)))),
+            "-" => self.added(st, target, lhs).map(|d| plus(d, other(rhs).neg())),
+            "*" => {
+                let a = if **lhs == *target { other(rhs) } else if **rhs == *target { other(lhs) } else { return None };
+                (a.lo >= 0.0 && a.hi <= 1.0 && !a.nan).then_some((R::of(0.0, 0.0), true))
+            }
+            _ => None,
+        }
+    }
+
+    // ---------------------------------------------------------------- loops
+
+    /// Runs the body once from `head`; returns the state at the end of the iteration and at `break`.
+    fn pass(&mut self, head: &State, var: Option<(&String, R)>, cond: Option<&VExpr>, body: &[VStmt]) -> (Option<State>, Option<State>) {
+        let mut st = head.clone();
+        if let Some((v, r)) = var {
+            st.vars.insert(v.clone(), r);
+        }
+        self.jumps.push((None, None));
+        let feasible = cond.map(|c| self.refine(&mut st, c, true)).unwrap_or(true);
+        let end = if feasible { self.block(body, st) } else { None };
+        let (brk, cont) = self.jumps.pop().unwrap_or_default();
+        (join_opt(end, cont), brk)
+    }
+
+    fn looped(&mut self, entry: State, var: Option<(&String, R)>, cond: Option<&VExpr>, n: f64, own: HashSet<String>, body: &[VStmt]) -> Option<State> {
+        if n == 0.0 {
+            return Some(entry);
+        }
+        let writes = collect_writes(body);
+        let mut head = entry.clone();
+        head.le.retain(|(a, b)| !writes.contains(a) && !writes.contains(b));
+        // Elements that only the current iteration touches still have their value from before the loop.
+        let after = |end: &Option<State>| {
+            let mut s = end.as_ref().map(|e| entry.clone().join(e)).unwrap_or_else(|| entry.clone());
+            s.vars.extend(own.iter().filter_map(|b| entry.vars.get(b).map(|r| (b.clone(), *r))));
+            s
+        };
+        let (outer, was_recording) = (std::mem::take(&mut self.frames), std::mem::replace(&mut self.recording, false));
+
+        // 1. Join iterations until nothing grows; widen what still grows after two rounds.
+        let mut widened = false;
+        for round in 0.. {
+            let next = after(&self.pass(&head, var, cond, body).0);
+            head.vars.retain(|k, _| next.vars.contains_key(k));
+            let grown: Vec<String> = head.vars.iter().filter(|(k, r)| !next.vars[*k].within(**r)).map(|(k, _)| k.clone()).collect();
+            if grown.is_empty() {
+                break;
+            }
+            widened |= round >= 2;
+            for k in grown {
+                let (old, new) = (head.vars[&k], next.vars[&k]);
+                let ty = self.types.get(&k).map(|t| t.elem().map(elem_ty).unwrap_or(*t));
+                let r = match (round, ty) {
+                    (0 | 1, _) => old.join(new),
+                    // Try a large finite range first, so that `min(max(v, a), b)` in the body can confirm it.
+                    (2, Some(t)) if t.is_float() && old.join(new).mag() < self.fmax(t) * 1e-8 => {
+                        let big = self.fmax(t) * 1e-8;
+                        let grow = |x: f64, y: f64, far: f64| if x == y { x } else if x * far > 0.0 { far } else { 0.0 };
+                        let j = old.join(new);
+                        R { lo: grow(j.lo, old.lo, -big), hi: grow(j.hi, old.hi, big), nan: j.nan }
+                    }
+                    (_, Some(t)) => self.top(t),
+                    _ => R::TOP,
+                };
+                head.vars.insert(k, r);
+            }
+        }
+        // 2. Tighten widened variables with the bound on sums. Each step starts from a sound invariant.
+        let mut sums: HashMap<String, R> = HashMap::new();
+        for _ in 0..if widened { 3 } else { 1 } {
+            self.frames = vec![Frame::default()];
+            let end = self.pass(&head, var, cond, body).0;
+            for (name, d) in self.frames.pop().map(|f| f.deltas).unwrap_or_default() {
+                if let (true, Some(r0)) = (d.bounded, entry.vars.get(&name)) {
+                    let times = if own.contains(&name) { 1.0 } else { n };
+                    let r0 = d.reset.map(|x| r0.join(x)).unwrap_or(*r0);
+                    if let Some(r) = self.sum_bound(&name, r0, d, times) {
+                        let r = sums.get(&name).map(|s| s.meet(r)).unwrap_or(r);
+                        sums.insert(name, r);
+                    }
+                }
+            }
+            let next = after(&end);
+            let before = head.clone();
+            for (k, r) in head.vars.iter_mut() {
+                *r = r.meet(next.vars[k]);
+                if let (Some(s), false) = (sums.get(k), own.contains(k)) {
+                    *r = r.meet(*s);
+                }
+            }
+            if before.vars == head.vars {
+                break;
+            }
+        }
+        // 3. Record results under the final invariant, and feed the sums of the enclosing loops.
+        self.frames = outer;
+        self.recording = was_recording;
+        for f in &mut self.frames {
+            f.inner.push((n, own.clone()));
+        }
+        let (end, brk) = self.pass(&head, var, cond, body);
+        for f in &mut self.frames {
+            f.inner.pop();
+        }
+        let mut exit = end.map(|e| entry.clone().join(&e)).unwrap_or_else(|| entry.clone());
+        exit.le.retain(|p| head.le.contains(p));
+        for (k, s) in &sums {
+            if let Some(r) = exit.vars.get_mut(k) {
+                *r = r.meet(*s);
+            }
+        }
+        if let Some(c) = cond {
+            if !self.refine(&mut exit, c, false) {
+                return brk;
+            }
+        }
+        join_opt(Some(exit), brk)
+    }
+
+    /// Range of `v` after up to `times` iterations that each add at most `d` to `r0`.
+    fn sum_bound(&self, name: &str, r0: R, d: Delta, times: f64) -> Option<R> {
+        let ty = self.types.get(name).map(|t| t.elem().map(elem_ty).unwrap_or(*t))?;
+        if !r0.finite() {
+            return None;
+        }
+        // Integer sums are exact. The extra 0.1% covers rounding of products and of vector lane sums.
+        let k = if ty.is_float() { 2.002 * times } else { times * (1.0 + 1e-12) };
+        let (mut lo, mut hi) = (r0.lo, r0.hi);
+        let mut grow = 1.0;
+        if d.scalings > 0.0 {
+            // Scaling moves values towards zero; an approximate `exp` may exceed 1 by a few ulps.
+            (lo, hi) = (lo.min(0.0), hi.max(0.0));
+            grow = (times * d.scalings * 2f64.powi(-21)).exp();
+        }
+        let r = R::of((lo + k * d.neg) * grow, (hi + k * d.pos) * grow);
+        let limit = if ty.is_float() { self.fmax(ty) * 0.999 } else { 9.2e18 };
+        (r.mag() <= limit).then(|| self.fit(ty, r))
+    }
+
+    // ---------------------------------------------------------------- diagnostics
+
+    fn note_origin(&mut self, st: &State, name: &str, value: &VExpr, ty: VTy, r: R, sum: bool) {
+        if !self.recording || !ty.is_float() || r.finite() {
+            return;
+        }
+        let why = if sum { format!("`{}` is added up in a loop without a proved bound", show_expr(value)) } else { self.explain(st, value, ty) };
+        self.origins.insert(name.to_string(), why);
+    }
+
+    /// Names the innermost sub-expression that leaves the finite range although its operands do not.
+    fn explain(&self, st: &State, e: &VExpr, store: VTy) -> String {
+        let bad = |x: &VExpr| {
+            let (t, r) = self.eval(st, x);
+            t.is_float() && !r.finite()
+        };
+        let operands: Vec<&VExpr> = match e {
+            VExpr::UnaryNeg(x) => vec![x],
+            VExpr::BinOp { lhs, rhs, .. } => vec![lhs, rhs],
+            VExpr::Call { args, .. } => args.iter().collect(),
+            _ => vec![],
+        };
+        if let Some(x) = operands.iter().find(|x| bad(x)) {
+            return self.explain(st, x, self.eval(st, x).0);
+        }
+        let show = |r: R| format!("[{:.3e}, {:.3e}]{}", r.lo, r.hi, if r.nan { " or NaN" } else { "" });
+        let (ty, r) = self.eval(st, e);
+        if operands.is_empty() {
+            let origin = matches!(e, VExpr::Var(_)).then(|| self.origins.get(&show_expr(e))).flatten();
+            return match origin {
+                Some(why) => format!("`{}` may not be finite: {why}", show_expr(e)),
+                None => format!("`{}` has no finite bound (range {})", show_expr(e), show(r)),
+            };
+        }
+        let ranges: Vec<String> = operands.iter().map(|x| format!("`{}` in {}", show_expr(x), show(self.eval(st, x).1))).collect();
+        let what = if r.finite() { format!("does not fit {store:?}") } else { format!("can overflow or be NaN in {ty:?}") };
+        format!("`{}` {what}, with {}", show_expr(e), ranges.join(" and "))
+    }
+}
+
+fn int_op(op: &str, a: R, b: R) -> R {
+    let pad = |r: R| R::of(r.lo - r.lo.abs() * 1e-15, r.hi + r.hi.abs() * 1e-15);
+    match op {
+        "+" => pad(R::of(a.lo + b.lo, a.hi + b.hi)),
+        "-" => pad(R::of(a.lo - b.hi, a.hi - b.lo)),
+        "*" => pad(a.corners(b, false, |x, y| x * y)),
+        "//" if b.lo >= 1.0 => a.corners(b, false, |x, y| (x / y).floor()),
+        "%" if b.lo >= 1.0 => R::of(if a.lo >= 0.0 { 0.0 } else { -b.hi }, b.hi),
+        ">>" if a.lo >= 0.0 => R::of(0.0, a.hi),
+        "&" if a.lo >= 0.0 || b.lo >= 0.0 => R::of(0.0, if a.lo < 0.0 { b.hi } else if b.lo < 0.0 { a.hi } else { a.hi.min(b.hi) }),
+        "|" | "^" if a.lo >= 0.0 && b.lo >= 0.0 => R::of(0.0, a.hi + b.hi),
+        _ => INT_TOP,
+    }
+}
+
+fn step32(x: f64, up: bool) -> f64 {
+    let x = x as f32;
+    let next = if x == 0.0 { f32::from_bits(1) } else if (x > 0.0) == up { f32::from_bits(x.to_bits() + 1) } else { f32::from_bits(x.to_bits() - 1) };
+    (if x == 0.0 && !up { -next } else { next }) as f64
+}
+
+fn step64(x: f64, up: bool) -> f64 {
+    let next = if x == 0.0 { f64::from_bits(1) } else if (x > 0.0) == up { f64::from_bits(x.to_bits() + 1) } else { f64::from_bits(x.to_bits() - 1) };
+    if x == 0.0 && !up { -next } else { next }
+}
+
+fn elem_ty(e: VElem) -> VTy {
+    match e {
+        VElem::F64 => VTy::F64,
+        VElem::F32 => VTy::F32,
+        VElem::F16 => VTy::F16,
+        VElem::BF16 => VTy::BF16,
+        VElem::I64 => VTy::I64,
+        VElem::I32 => VTy::I32,
+        VElem::I16 => VTy::I16,
+        VElem::I8 => VTy::I8,
+        VElem::U64 => VTy::U64,
+        VElem::U32 => VTy::U32,
+        VElem::U16 => VTy::U16,
+        VElem::U8 => VTy::U8,
+        VElem::Bool => VTy::Bool,
+    }
+}
+
+fn cast_ty(name: &str) -> Option<VTy> {
+    Some(match name {
+        "f64" | "float" => VTy::F64,
+        "f32" => VTy::F32,
+        "f16" => VTy::F16,
+        "bf16" => VTy::BF16,
+        "i64" | "int" => VTy::I64,
+        "i32" => VTy::I32,
+        "i16" => VTy::I16,
+        "i8" => VTy::I8,
+        "u64" => VTy::U64,
+        "u32" | "f32_to_u32" => VTy::U32,
+        "u16" => VTy::U16,
+        "u8" => VTy::U8,
+        _ => return None,
+    })
+}
+
+fn dim_key(e: &VExpr) -> Option<String> {
+    Some(match e {
+        VExpr::Len(b) => format!("len {b}"),
+        VExpr::Rows(b) => format!("rows {b}"),
+        VExpr::Cols(b) => format!("cols {b}"),
+        VExpr::Dim0(b) => format!("dim0 {b}"),
+        VExpr::Dim1(b) => format!("dim1 {b}"),
+        VExpr::Dim2(b) => format!("dim2 {b}"),
+        _ => return None,
+    })
+}
+
+/// True for preconditions the generated wrapper tests before calling the kernel.
+fn checked_at_entry(e: &VExpr) -> bool {
+    match e {
+        VExpr::BinOp { op, lhs, rhs } if op == "and" => checked_at_entry(lhs) && checked_at_entry(rhs),
+        VExpr::Call { name, .. } if name == "finite" || name == "all_in" => true,
+        _ => is_entry_predicate(e),
+    }
+}
+
+fn is_entry_predicate(e: &VExpr) -> bool {
+    match e {
+        VExpr::Int(_) | VExpr::Float(_) | VExpr::Var(_) => true,
+        VExpr::UnaryNeg(x) => is_entry_predicate(x),
+        VExpr::BinOp { op, lhs, rhs } => {
+            matches!(op.as_str(), "+" | "-" | "*" | "<" | "<=" | ">" | ">=" | "==" | "!=" | "and" | "or") && is_entry_predicate(lhs) && is_entry_predicate(rhs)
+        }
+        VExpr::Call { name, args } => args.len() == 1 && cast_ty(name).is_some() && is_entry_predicate(&args[0]),
+        _ => dim_key(e).is_some(),
+    }
+}
+
+/// True if `e` is a product, or passes one through a negation or call.
+fn has_product(e: &VExpr) -> bool {
+    match e {
+        VExpr::BinOp { op, .. } => op == "*",
+        VExpr::UnaryNeg(x) => has_product(x),
+        VExpr::Call { args, .. } => args.iter().any(has_product),
+        _ => false,
+    }
+}
+
+fn stmt_line(s: &VStmt) -> usize {
+    match s {
+        VStmt::Let { line, .. }
+        | VStmt::LocalArray { line, .. }
+        | VStmt::AugAssign { line, .. }
+        | VStmt::IndexAssign { line, .. }
+        | VStmt::Index2DAssign { line, .. }
+        | VStmt::Index3DAssign { line, .. }
+        | VStmt::ForRange { line, .. }
+        | VStmt::While { line, .. }
+        | VStmt::If { line, .. }
+        | VStmt::Return { line, .. }
+        | VStmt::ReturnTuple { line, .. } => *line,
+        VStmt::Break | VStmt::Continue => 0,
+    }
+}
+
+/// The element a buffer write stores to, as the expression that reads it back.
+fn write_target(s: &VStmt) -> VExpr {
+    let b = |e: &VExpr| Box::new(e.clone());
+    match s {
+        VStmt::IndexAssign { buf, index, .. } => VExpr::Index { buf: buf.clone(), index: b(index) },
+        VStmt::Index2DAssign { buf, row, col, .. } => VExpr::Index2D { buf: buf.clone(), row: b(row), col: b(col) },
+        VStmt::Index3DAssign { buf, i0, i1, i2, .. } => VExpr::Index3D { buf: buf.clone(), i0: b(i0), i1: b(i1), i2: b(i2) },
+        _ => VExpr::Bool(false),
+    }
+}
+
+/// Names of all variables and buffers assigned anywhere in `stmts`.
+fn collect_writes(stmts: &[VStmt]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for s in stmts {
+        match s {
+            VStmt::Let { name, .. } | VStmt::LocalArray { name, .. } | VStmt::AugAssign { name, .. } => {
+                out.insert(name.clone());
+            }
+            VStmt::IndexAssign { buf, .. } | VStmt::Index2DAssign { buf, .. } | VStmt::Index3DAssign { buf, .. } => {
+                out.insert(buf.clone());
+            }
+            VStmt::ForRange { var, body, .. } => {
+                out.insert(var.clone());
+                out.extend(collect_writes(body));
+            }
+            VStmt::While { body, .. } => out.extend(collect_writes(body)),
+            VStmt::If { then_body, else_body, .. } => {
+                out.extend(collect_writes(then_body));
+                out.extend(collect_writes(else_body));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// True if every access to `buf` in the loop body uses `var` itself as the same index component, so
+/// that no two iterations touch the same element.
+fn touches_own_elements(body: &[VStmt], buf: &str, var: &str) -> bool {
+    let mut accesses: Vec<Vec<&VExpr>> = Vec::new();
+    for s in body {
+        stmt_accesses(s, buf, &mut accesses);
+    }
+    let is_var = |e: Option<&&VExpr>| matches!(e, Some(VExpr::Var(v)) if v == var);
+    !accesses.is_empty() && !collect_writes(body).contains(var) && (0..3).any(|axis| accesses.iter().all(|a| is_var(a.get(axis))))
+}
+
+fn stmt_accesses<'a>(s: &'a VStmt, buf: &str, out: &mut Vec<Vec<&'a VExpr>>) {
+    let mut exprs: Vec<&'a VExpr> = Vec::new();
+    let mut blocks: Vec<&'a [VStmt]> = Vec::new();
+    match s {
+        VStmt::Let { value, .. } | VStmt::AugAssign { value, .. } => exprs.push(value),
+        VStmt::IndexAssign { buf: b, index, value, .. } => {
+            if b == buf {
+                out.push(vec![index]);
+            }
+            exprs.extend([index, value]);
+        }
+        VStmt::Index2DAssign { buf: b, row, col, value, .. } => {
+            if b == buf {
+                out.push(vec![row, col]);
+            }
+            exprs.extend([row, col, value]);
+        }
+        VStmt::Index3DAssign { buf: b, i0, i1, i2, value, .. } => {
+            if b == buf {
+                out.push(vec![i0, i1, i2]);
+            }
+            exprs.extend([i0, i1, i2, value]);
+        }
+        VStmt::ForRange { start, end, body, .. } => {
+            exprs.extend([start, end]);
+            blocks.push(body);
+        }
+        VStmt::While { cond, body, .. } => {
+            exprs.push(cond);
+            blocks.push(body);
+        }
+        VStmt::If { cond, then_body, else_body, .. } => {
+            exprs.push(cond);
+            blocks.extend([then_body.as_slice(), else_body.as_slice()]);
+        }
+        VStmt::Return { value, .. } => exprs.extend(value),
+        VStmt::ReturnTuple { values, .. } => exprs.extend(values),
+        VStmt::LocalArray { name, .. } => {
+            if name == buf {
+                out.push(vec![]); // Re-created in every iteration: not partitioned.
+            }
+        }
+        VStmt::Break | VStmt::Continue => {}
+    }
+    for e in exprs {
+        expr_accesses(e, buf, out);
+    }
+    for b in blocks {
+        for s in b {
+            stmt_accesses(s, buf, out);
+        }
+    }
+}
+
+fn expr_accesses<'a>(e: &'a VExpr, buf: &str, out: &mut Vec<Vec<&'a VExpr>>) {
+    let (b, parts): (Option<&String>, Vec<&'a VExpr>) = match e {
+        VExpr::Index { buf: b, index } => (Some(b), vec![index]),
+        VExpr::Index2D { buf: b, row, col } => (Some(b), vec![row, col]),
+        VExpr::Index3D { buf: b, i0, i1, i2 } => (Some(b), vec![i0, i1, i2]),
+        VExpr::UnaryNeg(x) | VExpr::UnaryNot(x) => (None, vec![x]),
+        VExpr::BinOp { lhs, rhs, .. } => (None, vec![lhs, rhs]),
+        VExpr::Call { args, .. } => (None, args.iter().collect()),
+        _ => (None, vec![]),
+    };
+    for p in &parts {
+        expr_accesses(p, buf, out);
+    }
+    if b.is_some_and(|b| b == buf) {
+        out.push(parts);
+    }
+}
+
+fn show_expr(e: &VExpr) -> String {
+    let list = |v: &[&VExpr]| v.iter().map(|x| show_expr(x)).collect::<Vec<_>>().join(", ");
+    match e {
+        VExpr::Int(v) => v.to_string(),
+        VExpr::Float(v) => v.to_string(),
+        VExpr::Bool(v) => v.to_string(),
+        VExpr::Var(v) => v.clone(),
+        VExpr::Index { buf, index } => format!("{buf}[{}]", show_expr(index)),
+        VExpr::Index2D { buf, row, col } => format!("{buf}[{}]", list(&[row, col])),
+        VExpr::Index3D { buf, i0, i1, i2 } => format!("{buf}[{}]", list(&[i0, i1, i2])),
+        VExpr::UnaryNeg(x) => format!("-{}", show_expr(x)),
+        VExpr::UnaryNot(x) => format!("not {}", show_expr(x)),
+        VExpr::BinOp { op, lhs, rhs } => format!("({} {op} {})", show_expr(lhs), show_expr(rhs)),
+        VExpr::Call { name, args } => format!("{name}({})", list(&args.iter().collect::<Vec<_>>())),
+        _ => dim_key(e).unwrap_or_default(),
+    }
+}
