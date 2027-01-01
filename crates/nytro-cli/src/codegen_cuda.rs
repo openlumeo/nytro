@@ -12022,10 +12022,37 @@ def vec_scale(x: Slice[f32], out: MutSlice[f32], s: f32) -> i64:
         emit_cuda_bundle_tuned(&module, &HashMap::new(), "cafebabe", tuning).expect("bundle")
     }
 
+    /// Verifies and compiles the kernel `name` defined inside a getter of a shipped stdlib file.
+    fn stdlib_bundle(file: &str, name: &str) -> CudaBundle {
+        let start = file.find(&format!("    def {name}(")).expect(name);
+        let end = start + file[start..].find(&format!("\n    return {name}")).expect(name);
+        let def: Vec<&str> = file[start..end].lines().map(|l| l.strip_prefix("    ").unwrap_or(l)).collect();
+        source_bundle(&def.join("\n"))
+    }
+
     fn source_bundle(def: &str) -> CudaBundle {
         let module = crate::frontend::parse_python_module("k", &format!("@verified\n{def}\n")).expect("parse");
         let v = crate::verifier::verify_module(&module).unwrap_or_else(|e| panic!("{}", e.message));
         emit_cuda_bundle(&module, &v.fn_var_types, &v.pyvir_sha256)
+    }
+
+    const MXFP_PY: &str = include_str!("../../../python/nytro/stdlib/mxfp.py");
+
+    #[test]
+    fn flat_mxfp_decode_uses_packed_loads_and_no_tables() {
+        for (name, codes) in [
+            ("stdlib_dequant_mxfp8_flat_f32", "ld.global.u32"),
+            ("stdlib_dequant_mxfp8_clamp_flat_f32", "ld.global.u32"),
+            ("stdlib_dequant_mxfp4_flat_f32", "ld.global.u16"),
+            ("stdlib_dequant_mxfp4_clamp_flat_f32", "ld.global.u16"),
+        ] {
+            let b = stdlib_bundle(MXFP_PY, name);
+            let ptx = &b.ptx_src;
+            let vector = &ptx[..ptx.find("st.global.v4.f32").expect(name)];
+            assert_eq!(vector.matches("ld.global").count(), 2, "{name}: codes and one shared scale byte");
+            assert!(vector.contains(codes) && vector.contains("ld.global.u8"), "{name}");
+            assert!(!ptx.contains("lut") && !ptx.contains(".local") && b.zero_local_stack_proved, "{name}");
+        }
     }
 
     /// Columns of a row run on different threads, so a loop that reads what another column writes must not be split.
