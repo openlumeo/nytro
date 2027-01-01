@@ -688,6 +688,12 @@ def rel_l1_stats_f16(
     return s_diff, s_prev, rel_l1
 
 
+def _cosine(dot_ab: float, norm_a: float, norm_b: float) -> float:
+    """Cosine in [-1, 1] despite rounding, 0.0 for a zero vector. NaN stays NaN."""
+    denom = norm_a * norm_b
+    return min(max(dot_ab / denom, -1.0), 1.0) if denom > 0.0 else 0.0
+
+
 def cosine_l2_stats_f32(
     a: Any,
     b: Any,
@@ -715,9 +721,7 @@ def cosine_l2_stats_f32(
         dot_ab = float(stats[0].item())
         norm_a = math.sqrt(max(0.0, float(stats[1].item())))
         norm_b = math.sqrt(max(0.0, float(stats[2].item())))
-        denom = norm_a * norm_b
-        cosine = (dot_ab / denom) if denom > 0.0 else 0.0
-        return dot_ab, norm_a, norm_b, cosine
+        return dot_ab, norm_a, norm_b, _cosine(dot_ab, norm_a, norm_b)
 
     fn = get_cosine_l2_reduce_f32(_normalize_backend(backend, is_cuda=False))
     aa = _as_contig_f32_1d(a)
@@ -738,9 +742,7 @@ def cosine_l2_stats_f32(
     dot_ab = float(stats[0])
     norm_a = math.sqrt(max(0.0, float(stats[1])))
     norm_b = math.sqrt(max(0.0, float(stats[2])))
-    denom = norm_a * norm_b
-    cosine = (dot_ab / denom) if denom > 0.0 else 0.0
-    return dot_ab, norm_a, norm_b, cosine
+    return dot_ab, norm_a, norm_b, _cosine(dot_ab, norm_a, norm_b)
 
 
 def mean_var_f32(
@@ -1084,12 +1086,13 @@ def get_cosine_similarity_scaled_f64() -> Any:
         denom: f64 = sqrt(na) * sqrt(nb)
         if denom <= 0.0:
             return 0.0
-        cos_val: f64 = dot / denom
-        if cos_val > 1.0:
+        # Rounding can leave the quotient just outside [-1, 1].
+        cosine: f64 = dot / denom
+        if cosine > 1.0:
             return 1.0
-        if cos_val < -1.0:
-            return -1.0
-        return cos_val
+        if cosine >= -1.0:
+            return cosine
+        return -1.0
 
     return stdlib_cosine_similarity_scaled_f64
 
@@ -1104,14 +1107,14 @@ def l2_norm_scaled_f64(a: Any) -> float:
 
 
 def cosine_similarity_scaled_f64(a: Any, b: Any) -> float:
-    """Overflow/underflow-proof scaled cosine similarity in `[-1.0, 1.0]`."""
-    if hasattr(a, "__len__") and hasattr(b, "__len__"):
-        la = len(a)
-        lb = len(b)
-        if la != lb:
-            raise ValueError(f"cosine_similarity_scaled_f64 length mismatch: {la} != {lb}")
-        if la == 0:
-            return 0.0
+    """Overflow/underflow-proof scaled cosine similarity (accepts `list[float]`, `tuple`, `array('d')`, or `np.ndarray`).
+
+    The result is in [-1, 1]. It is 0.0 if both vectors are empty or either one is all zeros.
+    """
+    if hasattr(a, "__len__") and hasattr(b, "__len__") and len(a) != len(b):
+        raise ValueError(f"cosine_similarity_scaled_f64 requires equal-length inputs, got {len(a)} and {len(b)}")
+    if hasattr(a, "__len__") and len(a) == 0:
+        return 0.0
     return float(get_cosine_similarity_scaled_f64()(a, b))
 
 
@@ -1308,53 +1311,48 @@ def tp_fixed_order_sum_rmsnorm_f32(
     if out_status is None and bool(st.any()):
         raise ValueError("tp_fixed_order_sum_rmsnorm_f32: a rank sum or scaled output left the f32 range")
     return dst
+
+
 @lru_cache(maxsize=1)
 def get_batch_cosine_similarity_f64() -> Any:
-    """Return Z3-verified 1-vs-M batched cosine similarity kernel (`f64`)."""
-    from nytro import MutSlice, Slice, f64, i32, requires, sqrt, verified
+    """Return the verified 1-vs-M cosine similarity kernel (`f64`).
+
+    Rows that plain sums of squares cannot handle (zero, tiny, huge or non-finite) get `2.0` in `out`.
+    The kernel returns their number.
+    """
 
     @verified
     def stdlib_batch_cosine_similarity_f64(
         query: Slice[f64],
-        matrix: Slice[f64],
+        matrix: Slice2D[f64],
         out: MutSlice[f64],
-        m: i32,
-        d: i32,
-    ):
-        requires(m >= 0)
-        requires(d > 0)
-        requires(len(query) >= d)
-        requires(len(out) >= m)
-        requires(len(matrix) >= m * d)
+    ) -> i64:
+        requires(cols(matrix) == len(query))
+        requires(len(out) >= rows(matrix))
+        m: i64 = rows(matrix)
+        d: i64 = cols(matrix)
         nq: f64 = 0.0
-        for j in range(d):
-            qv: f64 = query[j]
-            nq = nq + qv * qv
-        norm_q: f64 = sqrt(nq)
-        if norm_q <= 0.0:
-            for r in range(m):
-                out[r] = 0.0
-        else:
-            for r in range(m):
-                base: i32 = r * d
-                dot: f64 = 0.0
-                nv: f64 = 0.0
-                for j in range(d):
-                    qv = query[j]
-                    vv: f64 = matrix[base + j]
-                    dot = dot + qv * vv
-                    nv = nv + vv * vv
-                norm_v: f64 = sqrt(nv)
-                denom: f64 = norm_q * norm_v
-                if denom > 0.0:
-                    val: f64 = dot / denom
-                    if val > 1.0:
-                        val = 1.0
-                    if val < -1.0:
-                        val = -1.0
-                    out[r] = val
-                else:
-                    out[r] = 0.0
+        for j in range(0, d):
+            nq += query[j] * query[j]
+        skipped: i64 = 0
+        for r in range(0, m):
+            dot: f64 = 0.0
+            nv: f64 = 0.0
+            for j in range(0, d):
+                vv: f64 = matrix[r, j]
+                dot += query[j] * vv
+                nv += vv * vv
+            if nq >= 1e-280 and nq <= 1e280 and nv >= 1e-280 and nv <= 1e280:
+                val: f64 = dot / (sqrt(nq) * sqrt(nv))
+                if val > 1.0:
+                    val = 1.0
+                if val < -1.0:
+                    val = -1.0
+                out[r] = val
+            else:
+                out[r] = 2.0
+                skipped += 1
+        return skipped
 
     return stdlib_batch_cosine_similarity_f64
 
@@ -1365,7 +1363,10 @@ def batch_cosine_similarity_f64(
     *,
     out: Optional[Any] = None,
 ) -> Any:
-    """Compute cosine similarity between one query vector and M candidate vectors.
+    """Compute cosine similarity in `[-1, 1]` between one query vector and M candidate vectors.
+
+    Agrees with `cosine_similarity_scaled_f64` for each row, also for tiny, huge and zero vectors.
+    Raises `ValueError` if a value is NaN or infinite.
 
     Uses zero-copy ``np.ascontiguousarray`` for 2D NumPy inputs and
     ``np.fromiter(chain.from_iterable(...))`` for Python ``list[list[float]]``.
@@ -1384,16 +1385,16 @@ def batch_cosine_similarity_f64(
     if isinstance(vectors, np.ndarray):
         if vectors.ndim != 2 or vectors.shape != (m, d):
             raise ValueError(f"vectors shape must be ({m}, {d}), got {vectors.shape}")
-        mat_flat = np.ascontiguousarray(vectors, dtype=np.float64).ravel()
+        mat = np.ascontiguousarray(vectors, dtype=np.float64)
     else:
         if any(len(v) != d for v in vectors):
             raise ValueError(f"all candidate vectors must have length {d}")
-        mat_flat = np.fromiter(
-            chain.from_iterable(vectors), dtype=np.float64, count=m * d
-        )
+        mat = np.fromiter(chain.from_iterable(vectors), dtype=np.float64, count=m * d).reshape(m, d)
     if out is None:
         out_arr = np.empty(m, dtype=np.float64)
     else:
         out_arr = out
-    get_batch_cosine_similarity_f64()(q_arr, mat_flat, out_arr, m, d)
+    if int(get_batch_cosine_similarity_f64()(q_arr, mat, out_arr)):
+        for r in np.flatnonzero(np.asarray(out_arr)[:m] == 2.0):
+            out_arr[r] = cosine_similarity_scaled_f64(q_arr, mat[r])
     return out_arr

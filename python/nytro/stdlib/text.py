@@ -872,7 +872,8 @@ def get_scan_sse_lf_batch_u8() -> Any:
       - `1` (`SSE_INCOMPLETE`): complete events up to `bytes_consumed` emitted; trailing partial event left for caller.
       - `2` (`SSE_UNSUPPORTED_CRLF`): `\\r` found after `bytes_consumed`; caller handles unsupported event & resumes cleanly.
       - `3` (`SSE_UNSUPPORTED_META`): non-`data:` line found after `bytes_consumed`; clean boundary handoff.
-      - `4` (`SSE_CAPACITY_FULL`): `max_events` filled up to `bytes_consumed`; caller drains & resumes.
+      - `4` (`SSE_CAPACITY_FULL`): `max_events` filled up to `bytes_consumed` and input remains, which was
+        not scanned; caller drains & resumes.
     """
 
     @verified
@@ -915,9 +916,6 @@ def get_scan_sse_lf_batch_u8() -> Any:
             if b0 == u8(10):
                 if in_event == 1:
                     ev_end: i64 = pos
-                    if n_events >= max_events:
-                        status = 4
-                        break
                     slot0: i64 = n_events * 2
                     slot1: i64 = slot0 + 1
                     if slot0 >= 0 and slot1 < len(out_offsets):
@@ -928,6 +926,11 @@ def get_scan_sse_lf_batch_u8() -> Any:
                     consumed = pos
                     in_event = 0
                     ev_start = pos
+                    if n_events >= max_events:
+                        # Stop at once: what follows belongs to the next call.
+                        if pos < n:
+                            status = 4
+                        break
                 else:
                     # Empty separator line between events
                     pos += 1
@@ -1024,11 +1027,13 @@ def scan_sse_lf_batch_u8(
 
     Returns `(status, bytes_consumed, num_events)` where `status` is one of
     `SSE_COMPLETE (0)`, `SSE_INCOMPLETE (1)`, `SSE_UNSUPPORTED_CRLF (2)`,
-    `SSE_UNSUPPORTED_META (3)`, `SSE_CAPACITY_FULL (4)`.
+    `SSE_UNSUPPORTED_META (3)`, `SSE_CAPACITY_FULL (4)`. Offsets and `bytes_consumed` count from the
+    start of `buf`. Scanning stops as soon as `out_offsets` is full. A `start_pos` past the end
+    returns `(SSE_COMPLETE, len(buf), 0)`.
     """
     n = len(buf)
-    if n == 0 or start_pos >= n:
-        return SSE_COMPLETE, start_pos, 0
+    if start_pos >= n:
+        return SSE_COMPLETE, n, 0
     cap = (len(out_offsets) // 2) if max_events is None else int(max_events)
     if cap < 1:
         return SSE_CAPACITY_FULL, start_pos, 0
@@ -1162,17 +1167,22 @@ def get_count_words_utf8_u8() -> Any:
     return stdlib_count_words_utf8_u8
 
 
+def _as_bytes_view(data: Any) -> memoryview:
+    """The memory of `data` as contiguous bytes. Copies only a strided view."""
+    mv = memoryview(data)
+    if not mv.c_contiguous or mv.nbytes == 0:
+        return memoryview(mv.tobytes())
+    return mv.cast("B")
+
+
 def count_words_utf8_u8(data: Any) -> int:
     """Count whitespace-delimited words in raw UTF-8 bytes with zero allocations.
 
     100% exact parity with `len(data.decode("utf-8", errors="ignore").split())`.
-    Accepts `bytes`, `bytearray`, `memoryview`, or `numpy.ndarray(uint8)`.
+    Accepts `bytes`, `bytearray`, `memoryview`, or `numpy.ndarray(uint8)`. Only a non-contiguous view is copied.
     """
     if isinstance(data, (bytes, bytearray, memoryview)):
-        raw_mv = memoryview(data)
-        if not raw_mv.c_contiguous:
-            raw_mv = memoryview(raw_mv.tobytes())
-        mv = raw_mv.cast("B")
+        mv = _as_bytes_view(data)
         if len(mv) == 0:
             return 0
         return int(get_count_words_utf8_u8()(mv))
@@ -1745,6 +1755,8 @@ def jaro_winkler_batch(
         for i in range(n_pairs)
     ]
     return np.asarray(res, dtype=np.float64) if np is not None else array("d", res)
+
+
 @lru_cache(maxsize=1)
 def get_jaro_winkler_cdist_u8() -> Any:
     """Return Z3-verified 64-bit bitmask parallel all-pairs ASCII (<=64 B) Jaro-Winkler kernel."""
@@ -1885,7 +1897,10 @@ def jaro_winkler_cdist_u8(
     *,
     out: Optional[Any] = None,
 ) -> Any:
-    """Compute all-pairs ASCII (<=64 B) Jaro-Winkler similarity matrix in parallel C11."""
+    """Compute the all-pairs Jaro-Winkler similarity matrix of ASCII strings in parallel C11.
+
+    Pairs with a string over 64 bytes go through `jaro_winkler_similarity` one at a time.
+    """
     if np is None:
         raise ImportError("jaro_winkler_cdist_u8 requires numpy")
     nq, nr = len(queries), len(refs)
@@ -1908,6 +1923,10 @@ def jaro_winkler_cdist_u8(
     br, sr, lr = _pack(refs)
     out_arr = np.empty((nq, nr), dtype=np.float64) if out is None else out
     get_jaro_winkler_cdist_u8()(bq, sq, lq, br, sr, lr, out_arr, nq, nr)
+    if lq.max() > 64 or lr.max() > 64:
+        # The kernel marks pairs with a string over 64 bytes with -1.0.
+        for i, j in np.argwhere(np.asarray(out_arr)[:nq, :nr] < 0.0):
+            out_arr[i, j] = jaro_winkler_similarity(queries[i], refs[j])
     return out_arr
 
 
@@ -1996,22 +2015,18 @@ _WS_MATCH_BYTES_RE = re.compile(rb"[ \t\n\r\f\v\x1c-\x1f]+")
 
 def collapse_ascii_ws_u8(data: bytes | bytearray | memoryview, *, mode: int = 0) -> bytes:
     """Collapse ASCII whitespace runs to a single space (`mode=0` display, `mode=1` matching)."""
-    n = len(data)
+    mv = _as_bytes_view(data)
+    n = len(mv)
     if n == 0:
         return b""
     if n > 100_000_000:
         raise ValueError(f"collapse_ascii_ws_u8: input length {n} exceeds verified limit 100,000,000")
-    if n < 64:
-        raw_b = bytes(data)
+    if n < 64 or np is None:
+        raw_b = bytes(mv)
         if mode == 0:
             return _WS_DISP_BYTES_RE.sub(b" ", raw_b).strip(b" \t\n\r\f")
         return _WS_MATCH_BYTES_RE.sub(b" ", raw_b)
-    if np is None:
-        raise ImportError("collapse_ascii_ws_u8 requires numpy")
-    mv = memoryview(data)
-    if not mv.c_contiguous:
-        mv = memoryview(mv.tobytes())
-    raw = np.frombuffer(mv.cast("B"), dtype=np.uint8)
+    raw = np.frombuffer(mv, dtype=np.uint8)
     out = np.empty(n, dtype=np.uint8)
     used = int(get_collapse_ascii_ws_u8()(raw, out, n, int(mode)))
     return out[:used].tobytes()
@@ -2095,15 +2110,12 @@ def json_object_span_u8(data: bytes | bytearray | memoryview, *, mode: int = 1) 
     """Return `(start, end)` byte offsets of first balanced `{...}` object, or `(-1, -1)`."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError(f"json_object_span_u8 expects bytes-like object, got {type(data).__name__}")
-    n = len(data)
+    mv_b = _as_bytes_view(data)
+    n = len(mv_b)
     if n == 0:
         return -1, -1
     if n > 1_000_000_000:
         raise ValueError(f"json_object_span_u8: input length {n} exceeds verified limit 1,000,000,000")
-    mv = memoryview(data)
-    if not mv.c_contiguous:
-        mv = memoryview(mv.tobytes())
-    mv_b = mv.cast("B")
     fn = get_json_object_span_u8()
     m = int(mode)
     if n > 512:
