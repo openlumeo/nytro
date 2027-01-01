@@ -1,7 +1,7 @@
 //! Priority #10 (`v0.13.0`) — Live Apple Silicon Metal GPU Backend (`--backend metal`).
 //!
 //! Compiles formally verified frozen `PyVIR` (`PAR_RACE_FREE` / `GPU_RACE_FREE` + `BOUNDS_*`
-//! + `DIV_BOUND` + `LOG_DOMAIN_F64`) directly into:
+//! + `LOG_DOMAIN_F64`) directly into:
 //! 1. **Apple Silicon Metal Shading Language (`.metal`)**:
 //!    - Verified `32x32` (`16x16` threadgroup, `2x2` register-blocked, `+1` bank-conflict-free
 //!      shared memory) Metal GEMM auto-scheduler for `f32` 2D matmul.

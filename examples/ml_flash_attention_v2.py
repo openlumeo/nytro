@@ -6,9 +6,9 @@ verified on frozen `PyVIR` by Tier-0 Flux + independent foundational `nytro-chec
 (`witnesses_bound=true`), and auto-scheduled to our 4x64 NEON-vectorized, LPT work-stealing
 FlashAttention-2 C11 micro-kernel:
   1. `flash_attn_gqa_causal_f32`: Grouped-Query Attention (`H_q = H_kv * kv_groups`) causal
-     prefill with Euclidean division proof `RULE DIV_BOUND` (`kv_h = h // kv_groups < dim0(k)`).
+     prefill with Euclidean division proof `RULE BOUNDS_3D` (`kv_h = h // kv_groups < dim0(k)`).
   2. `flash_attn_gqa_kvcache_f32`: GQA + KV-Cache chunked prefill & speculative decode
-     (`past_len + T_q <= T_kv`), combining `RULE DIV_BOUND` with 3-variable additive
+     (`past_len + T_q <= T_kv`), combining it with 3-variable additive
      causal bounds (`0 <= j <= past_len + i < dim1(k)`).
   3. `flash_attn_gqa_decode_f32`: Zero-copy pre-allocated KV-cache autoregressive decode
      over static `[H_kv, MAX_SEQ, D]` cache buffers with active `1 <= cache_len <= dim1(k)`.
@@ -60,7 +60,7 @@ def flash_attn_gqa_causal_f32(
     head_dim: i64 = dim2(q)
 
     for h in prange(0, heads):
-        # Formally proved `0 <= kv_h < dim0(k)` via `RULE DIV_BOUND` (Euclidean division)!
+        # Formally proved `0 <= kv_h < dim0(k)` via `RULE BOUNDS_3D` (Euclidean division)!
         kv_h: i64 = h // kv_groups
         for i in range(0, seq_len):
             s0: f32 = f32(0.0)

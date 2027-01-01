@@ -14,7 +14,7 @@ Every benchmark on this page was **live-measured** on real hardware — never ex
 
 | Quant Workload | Pure Python | NumPy (Unchecked) | Hand-Written `clang++ -O3` | **Nytro `v3.0.0` (Verified C11)** | What Is Mathematically Proved (on Frozen `PyVIR`) |
 |---|---:|---:|---:|---:|---|
-| **100K-Tick Fixed-Point VWAP** (`examples/finance_engine.py`) | `13,014 µs` | `34.93 µs` (`np.dot`) / `47.41 µs` | `25.12 µs` *(silent wrap risk)* | **`28.23 µs`** (`O(1)` attested; beats `np.dot`, `461×` Py) | `OVERFLOW_INT` + `OVERFLOW_LOOP` (`i128` exact), `DIV_NONZERO_INT`, `ensures(result >= 0)` |
+| **100K-Tick Fixed-Point VWAP** (`examples/finance_engine.py`) | `13,014 µs` | `34.93 µs` (`np.dot`) / `47.41 µs` | `25.12 µs` *(silent wrap risk)* | **`28.23 µs`** (`O(1)` attested; beats `np.dot`, `461×` Py) | `OVERFLOW_INT` (`i128` exact), `DIV_NONZERO_INT`, `ensures(result >= 0)` |
 | **1M-Tick Timestamp Binary Search** (`examples/verified_while_demos.py`) | `3.18 µs` | `1.43 µs` (scalar) | `1.14 µs` (`std::lower_bound`) | **`1.08 µs`** (**`1.06×` faster than raw C++**, 1D fast-path) | `WHILE_TERM` (`decreases`) + `BOUNDS_INT` |
 | **100K Max Drawdown** (`nytro.stdlib.finance`) | `10,911 µs` | `987.0 µs` | `162.7 µs` | **`68.94 µs`** (**`14.3×` NumPy, `2.36×` raw C++**, `--strict-fp`) | `BOUNDS`, `DIV_NONZERO`, `FP_FINITE`, `ensures(result >= 0.0)` |
 | **100K EWMA Volatility** (`nytro.stdlib.finance`) | `27.41 ms` | *(non-vectorizable)* | `0.141 ms` | **`0.313 ms`** (`0.343 ms` `--strict-fp`; `80×` Py) | `FP_FINITE`, `SQRT_DOMAIN`, `ensures(result >= 0.0)` |

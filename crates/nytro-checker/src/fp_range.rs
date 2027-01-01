@@ -24,7 +24,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::CheckError;
-use crate::int_range::{self, IntPosts};
+use crate::int_range::{self, IntPosts, IntReport, IntResult};
 use crate::pyvir_audit::{VElem, VExpr, VFn, VStmt, VTy, float_binop_vty, parse_pyvir_module};
 
 /// The weakest sign witness that holds for every operand of one kind in a statement, or the operand
@@ -65,6 +65,8 @@ pub struct StmtReport {
     pub posts: Vec<Post>,
     /// Written (`0`) or returned (tuple index) values not proved finite, with the reason.
     pub non_finite: Vec<(usize, String)>,
+    /// Integer obligations, and whether the statement can run.
+    pub ints: IntReport,
 }
 
 /// Result for one function.
@@ -73,15 +75,20 @@ pub struct FnReport {
     pub stmts: Vec<StmtReport>,
     /// `ensures` clauses that no statement checks: their position and the reason.
     pub unchecked: Vec<(usize, String)>,
+    /// The preconditions contradict each other.
+    pub vacuous: bool,
+    /// The first statement that gives a name a second meaning, and why that is not allowed.
+    pub reused: Option<(usize, String)>,
 }
 
 /// Analyzes every function in canonical PyVIR.
 pub fn analyze_pyvir(text: &str) -> Result<HashMap<String, FnReport>, CheckError> {
-    Ok(parse_pyvir_module(text)?.iter().map(|f| (f.name.clone(), analyze_fn(f))).collect())
+    Ok(parse_pyvir_module(text)?.iter().map(|f| (f.name.clone(), analyze_fn(f, true))).collect())
 }
 
-pub(crate) fn analyze_fn(f: &VFn) -> FnReport {
-    let (int_posts, int_end) = int_range::analyze(f);
+/// With `vcs`, integer obligations also carry their SMT problems.
+pub(crate) fn analyze_fn(f: &VFn, vcs: bool) -> FnReport {
+    let IntResult { reports: ints, posts: int_posts, end_reachable: int_end, vacuous } = int_range::analyze(f, vcs);
     let mut a = Analyzer {
         func: Some(f),
         types: f.params.iter().cloned().collect(),
@@ -102,7 +109,10 @@ pub(crate) fn analyze_fn(f: &VFn) -> FnReport {
         }
     }
     let falls_through = a.block(&f.body, st).is_some() && int_end;
-    FnReport { stmts: a.reports, unchecked: unchecked_clauses(f, falls_through) }
+    for (r, ints) in a.reports.iter_mut().zip(ints) {
+        r.ints = ints;
+    }
+    FnReport { stmts: a.reports, unchecked: unchecked_clauses(f, falls_through), vacuous, reused: int_range::reused_name(f) }
 }
 
 /// Clauses that are not checked at every exit or at every write, so that nothing proves them.
@@ -142,7 +152,7 @@ fn returns_nothing(stmts: &[VStmt]) -> bool {
 }
 
 const INT_TOP: R = R { lo: -9.3e18, hi: 1.9e19, nan: false };
-const MAX_LEN: f64 = 1e9;
+const MAX_LEN: f64 = int_range::MAX_DIM as f64;
 /// `exp` is accepted up to here on every backend, including those that evaluate it in `f32`.
 const EXP_MAX_ARG: f64 = 80.0;
 const F32_MIN_NORMAL: f64 = 1.2e-38;
@@ -276,6 +286,7 @@ impl Analyzer<'_> {
                 addend_nonneg: false,
                 posts: Vec::new(),
                 non_finite: Vec::new(),
+                ints: IntReport::default(),
             });
             match s {
                 VStmt::ForRange { body, .. } | VStmt::While { body, .. } => self.number(body),
@@ -814,10 +825,21 @@ impl Analyzer<'_> {
             }
             VStmt::ForRange { var, start, end, step, body, .. } => {
                 let (a, b) = (self.eval(&st, start).1, self.eval(&st, end).1);
-                let n = ((b.hi - a.lo) / step.unwrap_or(1) as f64).ceil().max(0.0);
+                let writes = collect_writes(body);
+                let mut n = ((b.hi - a.lo) / step.unwrap_or(1) as f64).ceil().max(0.0);
                 self.types.insert(var.clone(), VTy::I64);
-                let own = collect_writes(body).into_iter().filter(|w| touches_own_elements(body, w, var)).collect();
-                return self.looped(s, st, Some((var, R::of(a.lo, b.hi - 1.0))), None, n, a.hi < b.lo, own, body);
+                let mut range = R::of(a.lo, b.hi - 1.0);
+                let any = self.top(VTy::I64);
+                if writes.contains(var) && n > 0.0 {
+                    // The body moves `var`, so its values and the number of iterations are unknown.
+                    (n, range) = (f64::INFINITY, any);
+                }
+                let own = writes.iter().filter(|w| !writes.contains(var) && touches_own_elements(body, w, var)).cloned().collect();
+                let mut exit = self.looped(s, st, Some((var, range)), None, n, a.hi < b.lo, own, body)?;
+                // The backends give the loop its own variable, so `var` may have an older value here.
+                exit.le.retain(|(x, y)| x != var && y != var);
+                exit.vars.insert(var.clone(), any);
+                return Some(exit);
             }
             VStmt::While { cond, decreases, body, .. } => {
                 // The measure is proved to start non-negative and to drop by at least one per iteration.
@@ -1279,7 +1301,7 @@ fn is_entry_predicate(e: &VExpr) -> bool {
     }
 }
 
-fn stmt_line(s: &VStmt) -> usize {
+pub(crate) fn stmt_line(s: &VStmt) -> usize {
     match s {
         VStmt::Let { line, .. }
         | VStmt::LocalArray { line, .. }
@@ -1297,7 +1319,7 @@ fn stmt_line(s: &VStmt) -> usize {
 }
 
 /// The element a buffer write stores to, as the expression that reads it back.
-fn write_target(s: &VStmt) -> VExpr {
+pub(crate) fn write_target(s: &VStmt) -> VExpr {
     let b = |e: &VExpr| Box::new(e.clone());
     match s {
         VStmt::IndexAssign { buf, index, .. } => VExpr::Index { buf: buf.clone(), index: b(index) },

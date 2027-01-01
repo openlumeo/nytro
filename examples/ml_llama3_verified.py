@@ -1167,7 +1167,7 @@ def flash_attn_gqa_decode_q8_0_f32(
     cache_len: i64,
     scale: f32,
 ) -> i64:
-    """Verified GQA FlashAttention-2 Decode reading 4x-compressed `q8_0` K/V caches (`RULE DIV_BOUND`)."""
+    """Verified GQA FlashAttention-2 Decode reading 4x-compressed `q8_0` K/V caches (`RULE BOUNDS_3D`)."""
     requires(dim0(q) >= 1)
     requires(dim1(q) >= 1)
     requires(dim2(q) >= 32)

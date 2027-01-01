@@ -1,10 +1,10 @@
 """Flagship Nytro v1.1.0 Expressiveness Demos:
-Multi-Value `Tuple[...]` Returns + Tier-1 Z3 SMT Escalation (`RULE BOUNDS_SMT`).
+Multi-Value `Tuple[...]` Returns + Modulo and Nonlinear Index Bounds (`RULE BOUNDS_REL`).
 
 1. `decode_varint_tuple`  — Streaming LEB128 varint decoder returning `(value, next_pos)`
 2. `validate_utf8_stream` — RFC 3629 UTF-8 byte-stream validator returning `(codepoints, err_offset)`
-3. `ring_buffer_sum_smt`  — Modulo circular ring buffer `(head + k) % cap` proved via Tier-1 Z3 SMT
-4. `strided_tile_sum_smt` — Nonlinear `r * stride + c` access (no `shape_2d`) proved via Tier-1 Z3 SMT
+3. `ring_buffer_sum_smt`  — Modulo circular ring buffer `(head + k) % cap`
+4. `strided_tile_sum_smt` — Nonlinear `r * stride + c` access (no `shape_2d`)
 """
 
 from nytro import (

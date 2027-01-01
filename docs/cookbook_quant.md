@@ -17,7 +17,7 @@
 
 | Quant Workload | Pure Python | NumPy (Unchecked) | Hand-Written `clang++ -O3` | **Nytro `v3.0.0`** | Mathematically Proved (Frozen `PyVIR`) |
 |---|---:|---:|---:|---:|---|
-| **100K-Tick Fixed-Point VWAP** | `13,014 µs` | `34.93 µs` (`np.dot`) | `25.12 µs` *(wrap risk)* | **`28.23 µs`** (`O(1)` attested; beats `np.dot`) | `OVERFLOW_INT` + `OVERFLOW_LOOP`, `DIV_NONZERO_INT` |
+| **100K-Tick Fixed-Point VWAP** | `13,014 µs` | `34.93 µs` (`np.dot`) | `25.12 µs` *(wrap risk)* | **`28.23 µs`** (`O(1)` attested; beats `np.dot`) | `OVERFLOW_INT`, `DIV_NONZERO_INT` |
 | **1M-Tick Timestamp Binary Search** | `3.18 µs` | `1.43 µs` | `1.14 µs` | **`1.08 µs`** (`1.06×` faster than raw C++) | `WHILE_TERM` (`decreases`) + `BOUNDS_INT` |
 | **100K Max Drawdown** | `10,911 µs` | `987.0 µs` | `162.7 µs` | **`68.94 µs`** (`14.3×` NumPy, `2.36×` raw C++) | `FP_FINITE`, `DIV_NONZERO`, `ensures(result >= 0.0)` |
 | **100K EWMA Volatility** | `27.41 ms` | *(cannot vectorize)* | `0.141 ms` | **`0.313 ms`** (`0.343 ms` `--strict-fp`; `80×` Py) | `FP_FINITE`, `SQRT_DOMAIN`, `ensures(result >= 0.0)` |

@@ -1030,9 +1030,11 @@ fn emit_c_stmts(
                 }
 
                 // Exact associative 4-lane `i64` reduction unroller (bit-exact even under `--strict-fp`!).
+                // The lanes are unsigned, because one lane alone may leave the range that the whole sum keeps.
                 // Breaks 3-cycle scalar `madd`/`imul+add` chains on ARM64 & x86_64 for fixed-point VWAP/dot loops.
                 if step.unwrap_or(1) == 1 {
-                    if let Some(int_reds) = detect_exact_i64_add_reductions(body, var_types) {
+                    // A body that moves the loop variable is not a reduction.
+                    if let Some(int_reds) = detect_exact_i64_add_reductions(body, var_types).filter(|r| r.iter().all(|(acc, _)| *acc != var.as_str())) {
                         let _ = writeln!(out, "{pad}/* Exact 4-lane associative i64 reduction (breaks madd latency chain) */");
                         let _ = writeln!(out, "{pad}{{");
                         let _ = writeln!(out, "{pad}    const int64_t _r_start = (int64_t)({s});");
@@ -1040,7 +1042,7 @@ fn emit_c_stmts(
                         for (k, _) in int_reds.iter().enumerate() {
                             let _ = writeln!(
                                 out,
-                                "{pad}    int64_t _ia{k}_0 = 0, _ia{k}_1 = 0, _ia{k}_2 = 0, _ia{k}_3 = 0;"
+                                "{pad}    uint64_t _ia{k}_0 = 0, _ia{k}_1 = 0, _ia{k}_2 = 0, _ia{k}_3 = 0;"
                             );
                         }
                         let _ = writeln!(out, "{pad}    int64_t _i = _r_start;");
@@ -1050,7 +1052,7 @@ fn emit_c_stmts(
                             let _ = writeln!(out, "{pad}            const int64_t {cvar} = _i + {lane};");
                             for (k, (_, delta)) in int_reds.iter().enumerate() {
                                 let d_s = emit_c_expr(delta, var_types);
-                                let _ = writeln!(out, "{pad}            _ia{k}_{lane} += (int64_t)({d_s});");
+                                let _ = writeln!(out, "{pad}            _ia{k}_{lane} += (uint64_t)({d_s});");
                             }
                             let _ = writeln!(out, "{pad}        }}");
                         }
@@ -1060,7 +1062,7 @@ fn emit_c_stmts(
                         let _ = writeln!(out, "{pad}        const int64_t {cvar} = _i;");
                         for (k, (_, delta)) in int_reds.iter().enumerate() {
                             let d_s = emit_c_expr(delta, var_types);
-                            let _ = writeln!(out, "{pad}        _ia{k}_0 += (int64_t)({d_s});");
+                            let _ = writeln!(out, "{pad}        _ia{k}_0 += (uint64_t)({d_s});");
                         }
                         let _ = writeln!(out, "{pad}        _i += 1;");
                         let _ = writeln!(out, "{pad}    }}");
@@ -2889,7 +2891,7 @@ fn is_denominator_guard(stmt: &Stmt, s: &str) -> bool {
 ///   - MHA Causal Prefill (`kv_groups = 1`, `j in range(1, i + 1)`)
 ///   - GQA Causal Prefill (`kv_h = h // kv_groups`, `j in range(1, i + 1)`)
 ///   - GQA + KV-Cache Chunked Prefill / Decode (`j in range(1, past_len + i + 1)` or `range(1, dim1(k))`)
-/// All safety proofs (`BOUNDS_3D`, `DIV_BOUND`, `DIV_NONZERO_F64`, `PAR_RACE_FREE`) were already
+/// All safety proofs (`BOUNDS_3D`, `DIV_NONZERO_F64`, `PAR_RACE_FREE`) were already
 /// verified on the unmodified frozen `PyVIR` by Tier-0 Flux + independent `nytro-check`.
 pub(crate) fn detect_verified_flash_attn_3d(
     h_var: &str,
@@ -3760,7 +3762,7 @@ fn expr_mentions_any(e: &Expr, names: &HashSet<&str>) -> bool {
 
 /// Detects pure additive `i64` reductions (`acc += delta` or `acc = acc + delta`) whose
 /// deltas do not read any reduction accumulator. Integer addition without overflow (proved
-/// by `OVERFLOW_LOOP`) is strictly associative, so 4-lane accumulation is bit-exact even
+/// by `OVERFLOW_INT`) is strictly associative, so 4-lane accumulation is bit-exact even
 /// under `--strict-fp` and breaks scalar `madd`/`imul+add` latency chains.
 fn detect_exact_i64_add_reductions<'a>(
     body: &'a [Stmt],

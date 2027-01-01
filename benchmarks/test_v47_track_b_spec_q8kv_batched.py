@@ -4,7 +4,7 @@
 Covers Priority #4 (Verified Fused Multi-Token & Tree Speculative Decoding) and Priority #5
 (Verified `q8_0` 4x-Compressed KV-Cache + 1-Dispatch Batched Multi-Slot Metal Attention):
   Gate 1: Builds `examples/ml_llama3_verified.py` (33 verified kernels, 438 obligations) +
-          `nytro-check` (`witnesses_bound=true`) + live Z3 (`108/108 unsat`) + MSL check.
+          `nytro-check` (`witnesses_bound=true`) + live Z3 (every VC `unsat`) + MSL check.
   Gate 2: Verified `q8_0` KV-cache (`kv_cache_append_q8_0_3d` + `flash_attn_gqa_decode_q8_0_f32`):
           `~3.76x` KV RAM compression, exact dequant parity (`max_err < 2e-2`), and end-to-end
           `VerifiedLLaMA3Model.enable_q8_kv_cache()` decode parity vs `f32` KV-cache.
@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -52,7 +53,7 @@ def _load_mod(so_path: Path, name: str):
 
 
 def run_offline_gates() -> None:
-    print("=== Gate 1: 33-Kernel `ml_llama3_verified` Audit (TCB + 108/108 Z3 + 5 New MSL Shaders) ===")
+    print("=== Gate 1: 33-Kernel `ml_llama3_verified` Audit (TCB + Z3 + 5 New MSL Shaders) ===")
     backend = "metal" if sys.platform == "darwin" else "c"
     with tempfile.TemporaryDirectory(prefix="nytro_v47_") as td:
         out = Path(td)
@@ -70,7 +71,7 @@ def run_offline_gates() -> None:
         chk = subprocess.run(cmd, capture_output=True, text=True, check=True)
         assert "VERIFIED OK" in chk.stdout and any(f"funcs={n}" in chk.stdout for n in (33, 40)) and "witnesses_bound=true" in chk.stdout, chk.stdout
         if os.path.exists(Z3_BIN):
-            assert "EXTERNAL_SMT OK" in chk.stdout and ("108/108" in chk.stdout or "127/127" in chk.stdout), chk.stdout
+            assert "EXTERNAL_SMT OK" in chk.stdout and re.search(r"unsat_vcs=(\d+)/\1 ", chk.stdout), chk.stdout
 
         if backend == "metal":
             msl = (out / "ml_llama3_verified.metal").read_text(encoding="utf-8")
@@ -82,7 +83,7 @@ def run_offline_gates() -> None:
                 "kernel void pyr_mtl_batched_flash_attn_gqa_decode_f32(",
             ):
                 assert sym in msl, f"Missing MSL shader: {sym}"
-        print("  [PASS] 33 verified kernels + TCB + 108/108 Z3 + all 5 new Metal shaders")
+        print("  [PASS] 33 verified kernels + TCB + Z3 + all 5 new Metal shaders")
 
         mod = _load_mod(out / "ml_llama3_verified.abi3.so", "ml_llama3_verified")
 

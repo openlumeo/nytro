@@ -6,22 +6,18 @@
 //! 2. **Fabricated-witness / rule-swapping hole (`WITNESS_FABRICATED` / `WITNESS_MISMATCH`)**:
 //!    instead of trusting `.pyrcert`'s claimed bounds, intervals, loop counts, tolerances, or
 //!    GPU injectivity flags, this module independently parses `.pyvir` into a minimal private AST,
-//!    runs its own self-contained Difference Bound Matrix (`MiniDbm`), `i128` interval & `f64`
-//!    sign abstract interpreter, and checks in lockstep that EVERY popped `.pyrcert` witness
-//!    is **mathematically entailed** by `.pyvir`'s semantic state at that exact program point.
+//!    runs the integer analysis (`int_range`) and the float analysis (`fp_range`) on it, and checks in
+//!    lockstep that EVERY popped `.pyrcert` witness is what they derive at that exact program point.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fmt::Write as _;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
-use crate::fp_range::{FnReport, StmtReport, analyze_fn, conjuncts};
+use crate::fp_range::{FnReport, StmtReport, analyze_fn, conjuncts, elem_ty, stmt_line, write_target};
+use crate::int_range::{Check, Failure};
 use crate::sha256::sha256_hex;
 use crate::{CheckError, err};
-
-const INF: i128 = 1i128 << 100;
-const DEFAULT_MAX_LEN: i128 = 1_000_000_000;
 
 /// Structured, pre-checked `.pyrcert` proof rule collected by `nytro-checker`.
 #[derive(Clone, Debug)]
@@ -31,74 +27,14 @@ pub enum CertRule {
         checks: HashSet<String>,
         line: usize,
     },
-    BoundsRel {
-        buf: String,
-        idx_lo: i128,
-        off: i128,
-        upper_slack: i128,
-        line: usize,
-    },
-    BoundsInt {
-        buf: String,
-        lo: i128,
-        hi: i128,
-        len_min: i128,
-        line: usize,
-    },
-    Bounds2D {
-        buf: String,
-        row_lo: i128,
-        row_slack: i128,
-        col_lo: i128,
-        col_slack: i128,
-        stride_min: i128,
-        line: usize,
-    },
-    Bounds3D {
-        buf: String,
-        d0_lo: i128,
-        d0_slack: i128,
-        d1_lo: i128,
-        d1_slack: i128,
-        d2_lo: i128,
-        d2_slack: i128,
+    /// An integer obligation (`BOUNDS_*`, `OVERFLOW_*`, `DIV_NONZERO_INT`, `WHILE_TERM`), as written
+    /// after `RULE`. `int_range` derives the only text that is accepted.
+    Int {
+        text: String,
         line: usize,
     },
     LogDomainF64 {
         sign: String,
-        line: usize,
-    },
-    DivBound {
-        dst: String,
-        num_lo: i128,
-        den_lo: i128,
-        num_cap: String,
-        quot_cap: String,
-        line: usize,
-    },
-    OverflowInt {
-        op: String,
-        a_lo: i128,
-        a_hi: i128,
-        b_lo: i128,
-        b_hi: i128,
-        t_lo: i128,
-        t_hi: i128,
-        line: usize,
-    },
-    OverflowLoop {
-        init_lo: i128,
-        init_hi: i128,
-        step_lo: i128,
-        step_hi: i128,
-        max_iters: i128,
-        t_lo: i128,
-        t_hi: i128,
-        line: usize,
-    },
-    DivNonzeroInt {
-        lo: i128,
-        hi: i128,
         line: usize,
     },
     DivNonzeroF64 {
@@ -130,18 +66,6 @@ pub enum CertRule {
         var: String,
         line: usize,
     },
-    WhileTerm {
-        #[allow(dead_code)]
-        measure: String,
-        entry_lo: i128,
-        delta_max: i128,
-        line: usize,
-    },
-    BoundsSmt {
-        buf: String,
-        vc_sha256: String,
-        line: usize,
-    },
     FpFinite {
         #[allow(dead_code)]
         sources: usize,
@@ -166,26 +90,17 @@ pub enum CertRule {
 }
 
 impl CertRule {
-    fn kind_name(&self) -> &'static str {
+    fn kind_name(&self) -> &str {
         match self {
             CertRule::NonVacuous { .. } => "NON_VACUOUS",
-            CertRule::BoundsRel { .. } => "BOUNDS_REL",
-            CertRule::BoundsInt { .. } => "BOUNDS_INT",
-            CertRule::Bounds2D { .. } => "BOUNDS_2D",
-            CertRule::Bounds3D { .. } => "BOUNDS_3D",
+            CertRule::Int { text, .. } => text.split(' ').next().unwrap_or(""),
             CertRule::LogDomainF64 { .. } => "LOG_DOMAIN_F64",
-            CertRule::DivBound { .. } => "DIV_BOUND",
-            CertRule::OverflowInt { .. } => "OVERFLOW_INT",
-            CertRule::OverflowLoop { .. } => "OVERFLOW_LOOP",
-            CertRule::DivNonzeroInt { .. } => "DIV_NONZERO_INT",
             CertRule::DivNonzeroF64 { .. } => "DIV_NONZERO_F64",
             CertRule::PostInt { .. } => "POST_INT",
             CertRule::PostF64 { .. } => "POST_F64",
             CertRule::FloatReassocHigham { .. } => "FLOAT_REASSOC_HIGHAM",
             CertRule::GpuRaceFree { .. } => "GPU_RACE_FREE",
             CertRule::ParRaceFree { .. } => "PAR_RACE_FREE",
-            CertRule::WhileTerm { .. } => "WHILE_TERM",
-            CertRule::BoundsSmt { .. } => "BOUNDS_SMT",
             CertRule::FpFinite { .. } => "FP_FINITE",
             CertRule::BatchInvariant { .. } => "BATCH_INVARIANT",
             CertRule::ConstantTime { .. } => "CONSTANT_TIME",
@@ -196,23 +111,14 @@ impl CertRule {
     fn line(&self) -> usize {
         match self {
             CertRule::NonVacuous { line, .. }
-            | CertRule::BoundsRel { line, .. }
-            | CertRule::BoundsInt { line, .. }
-            | CertRule::Bounds2D { line, .. }
-            | CertRule::Bounds3D { line, .. }
+            | CertRule::Int { line, .. }
             | CertRule::LogDomainF64 { line, .. }
-            | CertRule::DivBound { line, .. }
-            | CertRule::OverflowInt { line, .. }
-            | CertRule::OverflowLoop { line, .. }
-            | CertRule::DivNonzeroInt { line, .. }
             | CertRule::DivNonzeroF64 { line, .. }
             | CertRule::PostInt { line, .. }
             | CertRule::PostF64 { line, .. }
             | CertRule::FloatReassocHigham { line, .. }
             | CertRule::GpuRaceFree { line, .. }
             | CertRule::ParRaceFree { line, .. }
-            | CertRule::WhileTerm { line, .. }
-            | CertRule::BoundsSmt { line, .. }
             | CertRule::FpFinite { line, .. }
             | CertRule::BatchInvariant { line, .. }
             | CertRule::ConstantTime { line, .. }
@@ -830,18 +736,18 @@ fn parse_expr(raw: &str, ln: usize) -> Result<VExpr, CheckError> {
     }
     if s.starts_with('(') && s.ends_with(')') && parens_match_outer(s) {
         let inner = &s[1..s.len() - 1];
-        if let Some(u) = inner.strip_prefix('-') {
-            return Ok(VExpr::UnaryNeg(Box::new(parse_expr(u, ln)?)));
-        }
-        if let Some(u) = inner.strip_prefix("not ") {
-            return Ok(VExpr::UnaryNot(Box::new(parse_expr(u, ln)?)));
-        }
         if let Some((lhs, op, rhs)) = split_top_binop(inner) {
             return Ok(VExpr::BinOp {
                 op: op.to_string(),
                 lhs: Box::new(parse_expr(lhs, ln)?),
                 rhs: Box::new(parse_expr(rhs, ln)?),
             });
+        }
+        if let Some(u) = inner.strip_prefix('-') {
+            return Ok(VExpr::UnaryNeg(Box::new(parse_expr(u, ln)?)));
+        }
+        if let Some(u) = inner.strip_prefix("not ") {
+            return Ok(VExpr::UnaryNot(Box::new(parse_expr(u, ln)?)));
         }
         return parse_expr(inner, ln);
     }
@@ -924,258 +830,30 @@ fn parse_expr(raw: &str, ln: usize) -> Result<VExpr, CheckError> {
 }
 
 // ============================================================================
-// 2. Self-Contained Difference Bound Matrix & Semantic Environment (~170 LOC)
+// 2. Environment of the walk. All value ranges come from `fp_range` and `int_range`.
 // ============================================================================
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum MulFactor {
-    Var(String),
-    Const(i128),
-}
-
-#[derive(Clone, Debug)]
-struct MiniDbm {
-    nodes: Vec<String>,
-    idx: HashMap<String, usize>,
-    dist: Vec<Vec<i128>>,
-    sum_le: Vec<(String, String, String)>,
-    /// Recorded multiplicative upper bounds `(lhs, rhs, fac, is_eq)` meaning `lhs <= rhs * fac` (or `==`).
-    mul_le: Vec<(String, String, MulFactor, bool)>,
-    /// Recorded multiplicative lower bounds `(lhs, rhs, fac)` meaning `lhs >= rhs * fac`.
-    mul_ge: Vec<(String, String, MulFactor)>,
-}
-
-impl MiniDbm {
-    fn new() -> Self {
-        let mut d = Self {
-            nodes: Vec::new(),
-            idx: HashMap::new(),
-            dist: Vec::new(),
-            sum_le: Vec::new(),
-            mul_le: Vec::new(),
-            mul_ge: Vec::new(),
-        };
-        d.node("0");
-        d
-    }
-
-    fn node(&mut self, name: &str) -> usize {
-        if let Some(&i) = self.idx.get(name) {
-            return i;
-        }
-        let i = self.nodes.len();
-        self.nodes.push(name.to_string());
-        self.idx.insert(name.to_string(), i);
-        for row in &mut self.dist {
-            row.push(INF);
-        }
-        let mut nr = vec![INF; i + 1];
-        nr[i] = 0;
-        self.dist.push(nr);
-        i
-    }
-
-    /// Constraint `u - v <= w` (edge `v -> u` weight `w`).
-    fn add_diff(&mut self, u: &str, v: &str, w: i128) {
-        let ui = self.node(u);
-        let vi = self.node(v);
-        if w < self.dist[vi][ui] {
-            self.dist[vi][ui] = w;
-        }
-    }
-
-    fn add_upper(&mut self, u: &str, hi: i128) {
-        self.add_diff(u, "0", hi);
-    }
-
-    fn add_lower(&mut self, u: &str, lo: i128) {
-        self.add_diff("0", u, -lo);
-    }
-
-    fn forget_and_set(&mut self, u: &str, lo: i128, hi: i128) {
-        let ui = self.node(u);
-        let n = self.nodes.len();
-        for k in 0..n {
-            if k != ui {
-                self.dist[ui][k] = INF;
-                self.dist[k][ui] = INF;
-            }
-        }
-        self.dist[ui][ui] = 0;
-        self.sum_le.retain(|(a, b, c)| a != u && b != u && c != u);
-        self.mul_le.retain(|(a, b, f, _)| {
-            a != u && b != u && !matches!(f, MulFactor::Var(fv) if fv == u)
-        });
-        self.mul_ge.retain(|(a, b, f)| {
-            a != u && b != u && !matches!(f, MulFactor::Var(fv) if fv == u)
-        });
-        self.add_lower(u, lo);
-        self.add_upper(u, hi);
-    }
-
-    fn shift_var_relational(
-        &mut self,
-        u: &str,
-        step_lo: i128,
-        step_hi: i128,
-        step_var: Option<&str>,
-        new_lo: i128,
-        new_hi: i128,
-    ) {
-        let mut old_v_minus_u = Vec::new();
-        let mut old_u_minus_v = Vec::new();
-        for v in &self.nodes {
-            if v == u || v == "0" {
-                continue;
-            }
-            if let Some(d) = self.max_diff(v, u) {
-                old_v_minus_u.push((v.clone(), d));
-            }
-            if let Some(d) = self.max_diff(u, v) {
-                old_u_minus_v.push((v.clone(), d));
-            }
-        }
-        let mut new_caps = Vec::new();
-        if let Some(sv) = step_var {
-            for (a, b, cap) in &self.sum_le {
-                if (a == u && b == sv) || (b == u && a == sv) {
-                    new_caps.push(cap.clone());
-                }
-            }
-        }
-        self.forget_and_set(u, new_lo, new_hi);
-        for (v, d) in old_v_minus_u {
-            if step_lo > i64::MIN as i128 / 2 && step_lo < i64::MAX as i128 / 2 {
-                self.add_diff(&v, u, d.saturating_sub(step_lo));
-            }
-        }
-        for (v, d) in old_u_minus_v {
-            if step_hi > i64::MIN as i128 / 2 && step_hi < i64::MAX as i128 / 2 {
-                self.add_diff(u, &v, d.saturating_add(step_hi));
-            }
-        }
-        for cap in new_caps {
-            self.add_diff(u, &cap, 0);
-        }
-    }
-
-    fn close(&mut self) -> bool {
-        let n = self.nodes.len();
-        for k in 0..n {
-            for i in 0..n {
-                let dik = self.dist[i][k];
-                if dik >= INF / 2 {
-                    continue;
-                }
-                for j in 0..n {
-                    let dkj = self.dist[k][j];
-                    if dkj >= INF / 2 {
-                        continue;
-                    }
-                    let c = dik.saturating_add(dkj);
-                    if c < self.dist[i][j] {
-                        self.dist[i][j] = c;
-                    }
-                }
-            }
-            if self.dist[k][k] < 0 {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn interval(&self, u: &str) -> (i128, i128) {
-        let Some(&ui) = self.idx.get(u) else {
-            return (i64::MIN as i128, i64::MAX as i128);
-        };
-        let lo = if self.dist[ui][0] >= INF / 2 { i64::MIN as i128 } else { -self.dist[ui][0] };
-        let hi = if self.dist[0][ui] >= INF / 2 { i64::MAX as i128 } else { self.dist[0][ui] };
-        (lo, hi)
-    }
-
-    fn max_diff(&self, u: &str, v: &str) -> Option<i128> {
-        let &ui = self.idx.get(u)?;
-        let &vi = self.idx.get(v)?;
-        let d = self.dist[vi][ui];
-        if d >= INF / 2 { None } else { Some(d) }
-    }
-}
 
 #[derive(Clone, Debug)]
 struct AuditEnv {
     types: HashMap<String, VTy>,
-    dbm: MiniDbm,
-    elem_bounds: HashMap<String, (i128, i128)>,
     fp_reassoc_tol: Option<f64>,
-    shapes_2d: HashMap<String, (String, String)>,
     gpu_grid_var: Option<String>,
-    expr_defs: HashMap<String, VExpr>,
-    /// Float range results by PyVIR line.
+    /// Results of the range analyses by PyVIR line.
     fp_ranges: Rc<HashMap<usize, StmtReport>>,
 }
 
 impl AuditEnv {
-    fn new() -> Self {
-        Self {
-            types: HashMap::new(),
-            dbm: MiniDbm::new(),
-            elem_bounds: HashMap::new(),
-            fp_reassoc_tol: None,
-            shapes_2d: HashMap::new(),
-            gpu_grid_var: None,
-            expr_defs: HashMap::new(),
-            fp_ranges: Rc::default(),
-        }
-    }
-
     /// Why value `idx` written or returned at `line` is not proved finite (`None` if it is).
     fn non_finite(&self, line: usize, idx: usize) -> Option<&str> {
         let Some(report) = self.fp_ranges.get(&line) else { return Some("the range analysis has no result for this line") };
         report.non_finite.iter().find(|(i, _)| *i == idx).map(|(_, why)| why.as_str())
     }
+}
 
-    fn invalidate_expr_def(&mut self, var: &str) {
-        self.expr_defs.remove(var);
-        self.expr_defs.retain(|_, rhs| !vexpr_mentions_var(rhs, var));
-    }
-
-    fn join_from(&mut self, a: &AuditEnv, b: &AuditEnv, mutated: &[String]) {
-        let existing_nodes = self.dbm.nodes.clone();
-        for name in mutated {
-            self.invalidate_expr_def(name);
-            let Some(&ty) = self.types.get(name) else { continue };
-            if ty.is_int() {
-                let (alo, ahi) = a.dbm.interval(name);
-                let (blo, bhi) = b.dbm.interval(name);
-                let mut rel_uv = Vec::new();
-                let mut rel_vu = Vec::new();
-                for other in &existing_nodes {
-                    if other == name || other == "0" {
-                        continue;
-                    }
-                    if let (Some(da), Some(db)) =
-                        (a.dbm.max_diff(name, other), b.dbm.max_diff(name, other))
-                    {
-                        rel_uv.push((other.clone(), da.max(db)));
-                    }
-                    if let (Some(da), Some(db)) =
-                        (a.dbm.max_diff(other, name), b.dbm.max_diff(other, name))
-                    {
-                        rel_vu.push((other.clone(), da.max(db)));
-                    }
-                }
-                self.dbm.forget_and_set(name, alo.min(blo), ahi.max(bhi));
-                for (other, d) in rel_uv {
-                    self.dbm.add_diff(name, &other, d);
-                }
-                for (other, d) in rel_vu {
-                    self.dbm.add_diff(&other, name, d);
-                }
-            }
-        }
-        self.dbm.close();
-    }
+#[derive(Clone, Debug)]
+enum MulFactor {
+    Var(String),
+    Const(i128),
 }
 
 #[derive(Clone, Debug)]
@@ -1232,147 +910,21 @@ impl<'a> RuleCursor<'a> {
 }
 
 fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
-    let mut env = AuditEnv::new();
-    let FnReport { stmts, unchecked } = analyze_fn(vfn);
-    env.fp_ranges = Rc::new(stmts.into_iter().map(|r| (r.line, r)).collect());
-    for (pname, pty) in &vfn.params {
-        env.types.insert(pname.clone(), *pty);
-        match pty {
-            VTy::I64 => {
-                env.dbm.add_lower(pname, i64::MIN as i128);
-                env.dbm.add_upper(pname, i64::MAX as i128);
-            }
-            VTy::I32 => {
-                env.dbm.add_lower(pname, i32::MIN as i128);
-                env.dbm.add_upper(pname, i32::MAX as i128);
-            }
-            VTy::I16 => {
-                env.dbm.add_lower(pname, i16::MIN as i128);
-                env.dbm.add_upper(pname, i16::MAX as i128);
-            }
-            VTy::I8 => {
-                env.dbm.add_lower(pname, -128);
-                env.dbm.add_upper(pname, 127);
-            }
-            VTy::U64 => {
-                env.dbm.add_lower(pname, 0);
-                env.dbm.add_upper(pname, u64::MAX as i128);
-            }
-            VTy::U32 => {
-                env.dbm.add_lower(pname, 0);
-                env.dbm.add_upper(pname, u32::MAX as i128);
-            }
-            VTy::U16 => {
-                env.dbm.add_lower(pname, 0);
-                env.dbm.add_upper(pname, u16::MAX as i128);
-            }
-            VTy::U8 => {
-                env.dbm.add_lower(pname, 0);
-                env.dbm.add_upper(pname, 255);
-            }
-            VTy::Slice(e) | VTy::MutSlice(e) => {
-                let ln = format!("len_{pname}");
-                env.dbm.add_lower(&ln, 0);
-                env.dbm.add_upper(&ln, DEFAULT_MAX_LEN);
-                if let Some(eb) = default_velem_int_bounds(*e) {
-                    env.elem_bounds.insert(pname.clone(), eb);
-                }
-            }
-            VTy::Slice2D(e) | VTy::MutSlice2D(e) => {
-                let rn = format!("rows_{pname}");
-                let cn = format!("cols_{pname}");
-                env.dbm.add_lower(&rn, 0);
-                env.dbm.add_upper(&rn, DEFAULT_MAX_LEN);
-                env.dbm.add_lower(&cn, 0);
-                env.dbm.add_upper(&cn, DEFAULT_MAX_LEN);
-                if let Some(eb) = default_velem_int_bounds(*e) {
-                    env.elem_bounds.insert(pname.clone(), eb);
-                }
-            }
-            VTy::Slice3D(e) | VTy::MutSlice3D(e) => {
-                for prefix in ["dim0", "dim1", "dim2"] {
-                    let dn = format!("{prefix}_{pname}");
-                    env.dbm.add_lower(&dn, 0);
-                    env.dbm.add_upper(&dn, DEFAULT_MAX_LEN);
-                }
-                if let Some(eb) = default_velem_int_bounds(*e) {
-                    env.elem_bounds.insert(pname.clone(), eb);
-                }
-            }
-            VTy::F64 | VTy::F32 | VTy::F16 | VTy::BF16 | VTy::Bool | VTy::Void => {}
-        }
+    let FnReport { stmts, unchecked, vacuous, reused } = analyze_fn(vfn, false);
+    if let Some((i, why)) = reused {
+        return Err(err(stmts[i].line.max(vfn.start_line), format!("NAME_REUSED: function `{}`: {why}", vfn.name)));
     }
-
+    let mut env = AuditEnv {
+        types: vfn.params.iter().cloned().collect(),
+        fp_reassoc_tol: None,
+        gpu_grid_var: None,
+        fp_ranges: Rc::new(stmts.into_iter().map(|r| (r.line, r)).collect()),
+    };
     let mut required_precond_strs = Vec::new();
     for (req, ln) in &vfn.requires {
-        assume_expr(&mut env, req, Some(&mut required_precond_strs), *ln)?;
+        read_precondition(&mut env, req, &mut required_precond_strs, *ln)?;
     }
-    if env.dbm.close() {
-        for (buf, (rv, cv)) in env.shapes_2d.clone() {
-            let (rlo, rhi) = env.dbm.interval(&rv);
-            let (clo, chi) = env.dbm.interval(&cv);
-            let ln = format!("len_{buf}");
-            if rlo >= 0 && clo >= 0 {
-                env.dbm.add_lower(&ln, rlo.saturating_mul(clo));
-            }
-            if rhi >= 0 && chi >= 0 && rhi < 1_000_000 && chi < 1_000_000 {
-                env.dbm.add_upper(&ln, rhi.saturating_mul(chi));
-            }
-        }
-        // Sound linear consequences of `a + b <= lim` (when a, b >= 0) and `lhs == rhs * fac` (when rhs, fac >= 1)!
-        for (a, b, lim) in env.dbm.sum_le.clone() {
-            let (a_lo, _) = env.dbm.interval(&a);
-            let (b_lo, _) = env.dbm.interval(&b);
-            if b_lo >= 0 {
-                env.dbm.add_diff(&a, &lim, -b_lo);
-            }
-            if a_lo >= 0 {
-                env.dbm.add_diff(&b, &lim, -a_lo);
-            }
-        }
-        for (lhs, rhs, fac, is_eq) in env.dbm.mul_le.clone() {
-            if is_eq {
-                let (r_lo, _) = env.dbm.interval(&rhs);
-                match fac {
-                    MulFactor::Var(fv) => {
-                        let (f_lo, _) = env.dbm.interval(&fv);
-                        if r_lo >= 1 && f_lo >= 1 {
-                            env.dbm.add_diff(&rhs, &lhs, 0);
-                            env.dbm.add_diff(&fv, &lhs, 0);
-                        }
-                    }
-                    MulFactor::Const(c) if c >= 1 && r_lo >= 1 => {
-                        env.dbm.add_diff(&rhs, &lhs, 0);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (lhs, rhs, fac) in env.dbm.mul_ge.clone() {
-            let (r_lo, _) = env.dbm.interval(&rhs);
-            match fac {
-                MulFactor::Var(fv) => {
-                    let (f_lo, _) = env.dbm.interval(&fv);
-                    if r_lo >= 0 && f_lo >= 0 {
-                        env.dbm.add_lower(&lhs, r_lo.saturating_mul(f_lo));
-                    }
-                    if r_lo >= 1 && f_lo >= 1 {
-                        env.dbm.add_diff(&rhs, &lhs, 0);
-                        env.dbm.add_diff(&fv, &lhs, 0);
-                    }
-                }
-                MulFactor::Const(c) => {
-                    if r_lo >= 0 && c >= 0 {
-                        env.dbm.add_lower(&lhs, r_lo.saturating_mul(c));
-                    }
-                    if c >= 1 && r_lo >= 1 {
-                        env.dbm.add_diff(&rhs, &lhs, 0);
-                    }
-                }
-            }
-        }
-    }
-    if !env.dbm.close() {
+    if vacuous {
         return Err(err(
             vfn.start_line,
             format!(
@@ -1418,7 +970,7 @@ fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
 
     // 2. Walk statements in lockstep with `.pyrcert` rule stream!
     let mut saw_higham = false;
-    audit_block(&mut env, &vfn.body, &vfn.ensures, None, &mut cur, &mut saw_higham)?;
+    audit_block(&mut env, &vfn.body, &vfn.ensures, false, &mut cur, &mut saw_higham)?;
 
     if env.fp_reassoc_tol.is_some() && !saw_higham {
         return Err(err(
@@ -1588,104 +1140,61 @@ fn audit_block(
     env: &mut AuditEnv,
     stmts: &[VStmt],
     ensures: &[(VExpr, usize)],
-    loop_max_iters: Option<i128>,
+    in_loop: bool,
     cur: &mut RuleCursor<'_>,
     saw_higham: &mut bool,
 ) -> Result<(), CheckError> {
     for stmt in stmts {
-        audit_stmt(env, stmt, ensures, loop_max_iters, cur, saw_higham)?;
+        if matches!(stmt, VStmt::Break | VStmt::Continue) {
+            return Ok(());
+        }
+        let line = stmt_line(stmt);
+        let report = env.fp_ranges.get(&line).ok_or_else(|| err(line, "statement without a range report"))?;
+        // Code that cannot run needs no proof, and nothing after it in this block can run.
+        if !report.ints.reachable {
+            return Ok(());
+        }
+        bind_ints(&report.ints.checks, line, cur)?;
+        audit_stmt(env, stmt, ensures, in_loop, cur, saw_higham)?;
     }
     Ok(())
 }
 
-fn audit_block_collecting_leaves(
-    env: &mut AuditEnv,
-    stmts: &[VStmt],
-    ensures: &[(VExpr, usize)],
-    cur: &mut RuleCursor<'_>,
-    saw_higham: &mut bool,
-    leaves: &mut Vec<AuditEnv>,
-) -> Result<(), CheckError> {
-    for (idx, stmt) in stmts.iter().enumerate() {
-        match stmt {
-            VStmt::Return { .. } | VStmt::ReturnTuple { .. } | VStmt::Break => {
-                audit_stmt(env, stmt, ensures, None, cur, saw_higham)?;
-                return Ok(());
-            }
-            VStmt::Continue => {
-                leaves.push(env.clone());
-                return Ok(());
-            }
-            VStmt::If { cond, then_body, else_body, line }
-                if else_body.is_empty() && then_body.iter().any(|s| matches!(s, VStmt::Continue)) =>
-            {
-                let _ = audit_expr(env, cond, *line, cur)?;
-                let mut then_env = env.clone();
-                assume_expr(&mut then_env, cond, None, *line)?;
-                if then_env.dbm.close() {
-                    audit_block_collecting_leaves(
-                        &mut then_env,
-                        then_body,
-                        ensures,
-                        cur,
-                        saw_higham,
-                        leaves,
-                    )?;
-                }
-                let mut else_env = env.clone();
-                if !is_float_cmp(cond, env) {
-                    if let Some(neg) = negate_cmp(cond) {
-                        assume_expr(&mut else_env, &neg, None, *line)?;
-                    }
-                }
-                if else_env.dbm.close() {
-                    *env = else_env;
-                } else {
-                    return Ok(());
-                }
-            }
-            VStmt::If { cond, then_body, else_body, line } if idx + 1 == stmts.len() => {
-                let _ = audit_expr(env, cond, *line, cur)?;
-                let mut then_env = env.clone();
-                assume_expr(&mut then_env, cond, None, *line)?;
-                if then_env.dbm.close() {
-                    audit_block_collecting_leaves(
-                        &mut then_env,
-                        then_body,
-                        ensures,
-                        cur,
-                        saw_higham,
-                        leaves,
-                    )?;
-                }
-                let mut else_env = env.clone();
-                if !is_float_cmp(cond, env) {
-                    if let Some(neg) = negate_cmp(cond) {
-                        assume_expr(&mut else_env, &neg, None, *line)?;
-                    }
-                }
-                if else_env.dbm.close() {
-                    if else_body.is_empty() {
-                        leaves.push(else_env);
-                    } else {
-                        audit_block_collecting_leaves(
-                            &mut else_env,
-                            else_body,
-                            ensures,
-                            cur,
-                            saw_higham,
-                            leaves,
-                        )?;
-                    }
-                }
-                return Ok(());
-            }
+/// Binds the integer obligations of one statement to the rules that `int_range` derives for them.
+fn bind_ints(checks: &[Check], line: usize, cur: &mut RuleCursor<'_>) -> Result<(), CheckError> {
+    for check in checks {
+        let not_proved = |f: &Failure| err(line, format!("WITNESS_FABRICATED: PyVIR line {line} is not proved: {} ({})", f.message, f.detail));
+        let (expected, vc) = match (&check.rule, &check.vc) {
+            (Ok(rule), _) => (rule.clone(), None),
+            // Only an SMT solver may still prove it.
+            (Err(Failure { buf: Some(buf), .. }), Some(vc)) => (format!("BOUNDS_SMT {buf} VC_SHA256 {}", sha256_hex(vc.text.as_bytes())), Some(vc)),
+            (Err(f), _) => return Err(not_proved(f)),
+        };
+        let rule = cur.pop(&expected, line)?;
+        let kind = expected.split(' ').next().unwrap_or("");
+        let text = match rule {
+            CertRule::Int { text, .. } if rule.kind_name() == kind => text,
             _ => {
-                audit_stmt(env, stmt, ensures, None, cur, saw_higham)?;
+                if let (Err(f), CertRule::Int { .. }) = (&check.rule, rule) {
+                    return Err(not_proved(f));
+                }
+                return Err(err(
+                    rule.line(),
+                    format!("OBLIGATION_OMITTED: expected `{expected}` at PyVIR line {line}, found `{}`", rule.kind_name()),
+                ));
+            }
+        };
+        if *text != expected {
+            let buf = |t: &str| t.split(' ').nth(1).map(str::to_string);
+            let code = if kind.starts_with("BOUNDS") && buf(text) != buf(&expected) { "WITNESS_MISMATCH" } else { "WITNESS_FABRICATED" };
+            return Err(err(rule.line(), format!("{code}: certificate claims `{text}` at PyVIR line {line}, but the analysis gives `{expected}`")));
+        }
+        if let (Some(vc), Err(f)) = (vc, &check.rule) {
+            if !run_z3_unsat_audit(&vc.script()) {
+                return Err(not_proved(f));
             }
         }
     }
-    leaves.push(env.clone());
     Ok(())
 }
 
@@ -1693,367 +1202,42 @@ fn audit_stmt(
     env: &mut AuditEnv,
     stmt: &VStmt,
     ensures: &[(VExpr, usize)],
-    loop_max_iters: Option<i128>,
+    in_loop: bool,
     cur: &mut RuleCursor<'_>,
     saw_higham: &mut bool,
 ) -> Result<(), CheckError> {
     match stmt {
         VStmt::Break | VStmt::Continue => Ok(()),
-        VStmt::LocalArray { name, elem, len, .. } => {
-            let len_node = format!("len_{name}");
+        VStmt::LocalArray { name, elem, .. } => {
             env.types.insert(name.clone(), VTy::MutSlice(*elem));
-            env.dbm.forget_and_set(&len_node, *len as i128, *len as i128);
-            env.dbm.close();
             Ok(())
         }
         VStmt::Let { name, ty, value, line } => {
-            let (vty, viv) = audit_expr(env, value, *line, cur)?;
-            let rty = ty.unwrap_or(vty);
-            env.types.insert(name.clone(), rty);
-            if rty.is_int() {
-                let (lo, hi) = viv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                // Derive Euclidean floor-division quotient bound BEFORE overwriting `name` in DBM!
-                let div_bound = if let VExpr::BinOp { op, lhs, rhs } = value {
-                    if op == "//" {
-                        derive_div_bound_audit(env, lhs, rhs)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                // Midpoint theorem: `mid = lo + (hi - lo) // 2` with `lo < hi` => `lo <= mid <= hi - 1`
-                let midpoint_pair = match value {
-                    VExpr::BinOp { op, lhs, rhs } if op == "+" => {
-                        if let (
-                            VExpr::Var(a),
-                            VExpr::BinOp { op: dop, lhs: num, rhs: den },
-                        ) = (lhs.as_ref(), rhs.as_ref())
-                        {
-                            if dop == "//" && matches!(den.as_ref(), VExpr::Int(2)) {
-                                if let VExpr::BinOp { op: sop, lhs: b_e, rhs: a2_e } = num.as_ref() {
-                                    if sop == "-" {
-                                        if let (VExpr::Var(b), VExpr::Var(a2)) = (b_e.as_ref(), a2_e.as_ref()) {
-                                            if a == a2 && env.dbm.max_diff(a, b).map(|d| d <= -1).unwrap_or(false) {
-                                                Some((a.clone(), b.clone()))
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        }
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                let self_shift = match value {
-                    VExpr::Var(v) if v == name => Some((0, 0, None)),
-                    VExpr::BinOp { op, lhs, rhs }
-                        if op == "+" && matches!(lhs.as_ref(), VExpr::Var(v) if v == name) =>
-                    {
-                        match rhs.as_ref() {
-                            VExpr::Int(c) => Some((*c, *c, None)),
-                            VExpr::Var(s) => {
-                                let (rlo, rhi) = env.dbm.interval(s);
-                                Some((rlo, rhi, Some(s.clone())))
-                            }
-                            _ => None,
-                        }
-                    }
-                    VExpr::BinOp { op, lhs, rhs }
-                        if op == "-" && matches!(lhs.as_ref(), VExpr::Var(v) if v == name) =>
-                    {
-                        match rhs.as_ref() {
-                            VExpr::Int(c) => Some((-*c, -*c, None)),
-                            VExpr::Var(s) => {
-                                let (rlo, rhi) = env.dbm.interval(s);
-                                Some((-rhi, -rlo, None))
-                            }
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some((slo, shi, sv)) = self_shift {
-                    env.dbm.shift_var_relational(name, slo, shi, sv.as_deref(), lo, hi);
-                } else {
-                    env.dbm.forget_and_set(name, lo, hi);
-                    if let Some(Lin::VarPlus(rv, off)) = extract_lin(value) {
-                        if rv != *name {
-                            env.dbm.add_diff(name, &rv, off);
-                            env.dbm.add_diff(&rv, name, -off);
-                        }
-                    }
-                }
-                if let Some((a, b)) = midpoint_pair {
-                    env.dbm.add_diff(&a, name, 0);
-                    env.dbm.add_diff(name, &b, -1);
-                }
-                if let Some((act_num_lo, act_den_lo, act_num_cap, act_quot_cap)) = div_bound {
-                    let rule = cur.pop(&format!("DIV_BOUND {name}"), *line)?;
-                    match rule {
-                        CertRule::DivBound {
-                            dst,
-                            num_lo,
-                            den_lo,
-                            num_cap,
-                            quot_cap,
-                            line: rln,
-                        } => {
-                            if dst != name
-                                || *num_lo > act_num_lo
-                                || *den_lo > act_den_lo
-                                || num_cap != &act_num_cap
-                                || quot_cap != &act_quot_cap
-                            {
-                                return Err(err(
-                                    *rln,
-                                    format!(
-                                        "WITNESS_FABRICATED: DIV_BOUND `{dst}` ({num_lo}, {den_lo}, {num_cap}->{quot_cap}) disagrees with PyVIR `{name}` ({act_num_lo}, {act_den_lo}, {act_num_cap}->{act_quot_cap}) at line {line}"
-                                    ),
-                                ));
-                            }
-                            env.dbm.add_lower(name, 0);
-                            env.dbm.add_diff(name, &act_quot_cap, -1);
-                        }
-                        other => {
-                            return Err(err(
-                                other.line(),
-                                format!(
-                                    "OBLIGATION_OMITTED: expected DIV_BOUND for `{name}` at PyVIR line {line}, found `{}`",
-                                    other.kind_name()
-                                ),
-                            ));
-                        }
-                    }
-                }
-                env.dbm.close();
-                env.invalidate_expr_def(name);
-                if !vexpr_mentions_var(value, name) {
-                    env.expr_defs.insert(name.clone(), value.clone());
-                }
-            }
+            let vty = audit_expr(env, value, *line, cur)?;
+            env.types.insert(name.clone(), ty.unwrap_or(vty));
             Ok(())
         }
-        VStmt::AugAssign { name, op, value, line } => {
-            let vty = env
-                .types
-                .get(name)
-                .copied()
-                .ok_or_else(|| err(*line, format!("unbound variable `{name}` in PyVIR")))?;
-            let (_, r_iv) = audit_expr(env, value, *line, cur)?;
-            if vty.is_float() {
-                return Ok(());
+        VStmt::AugAssign { name, value, line, .. } => {
+            if !env.types.contains_key(name) {
+                return Err(err(*line, format!("unbound variable `{name}` in PyVIR")));
             }
-            if vty.is_int() {
-                env.invalidate_expr_def(name);
-                let (cur_lo, cur_hi) = env.dbm.interval(name);
-                let (r_lo, r_hi) = r_iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                match op.as_str() {
-                    "+" | "-" => {
-                        let (step_lo, step_hi) =
-                            if op == "+" { (r_lo, r_hi) } else { (-r_hi, -r_lo) };
-                        if let Some(act_iters) = loop_max_iters {
-                            let rule = cur.pop("OVERFLOW_LOOP", *line)?;
-                            match rule {
-                                CertRule::OverflowLoop {
-                                    init_lo,
-                                    init_hi,
-                                    step_lo: c_slo,
-                                    step_hi: c_shi,
-                                    max_iters: c_iters,
-                                    t_lo,
-                                    t_hi,
-                                    line: rln,
-                                } => {
-                                    if cur_lo < *init_lo
-                                        || cur_hi > *init_hi
-                                        || step_lo < *c_slo
-                                        || step_hi > *c_shi
-                                        || act_iters > *c_iters
-                                        || *t_lo < i64::MIN as i128
-                                        || *t_hi > i64::MAX as i128
-                                    {
-                                        return Err(err(
-                                            *rln,
-                                            format!(
-                                                "WITNESS_FABRICATED: OVERFLOW_LOOP for `{name}` at PyVIR line {line} does not cover derived init=[{cur_lo},{cur_hi}], step=[{step_lo},{step_hi}], iters={act_iters}"
-                                            ),
-                                        ));
-                                    }
-                                    let min_d =
-                                        if step_lo < 0 { step_lo.saturating_mul(act_iters) } else { 0 };
-                                    let max_d =
-                                        if step_hi > 0 { step_hi.saturating_mul(act_iters) } else { 0 };
-                                    let fin_lo = cur_lo.saturating_add(min_d);
-                                    let fin_hi = cur_hi.saturating_add(max_d);
-                                    env.dbm.forget_and_set(name, fin_lo, fin_hi);
-                                    env.dbm.close();
-                                }
-                                other => {
-                                    return Err(err(
-                                        other.line(),
-                                        format!(
-                                            "OBLIGATION_OMITTED: expected OVERFLOW_LOOP for `{name}` at PyVIR line {line}, found `{}`",
-                                            other.kind_name()
-                                        ),
-                                    ));
-                                }
-                            }
-                        } else {
-                            let op_name = if op == "+" { "add" } else { "sub" };
-                            let (nlo, nhi) =
-                                bind_overflow_int(op_name, cur_lo, cur_hi, r_lo, r_hi, *line, cur)?;
-                            let step_var = if op == "+" {
-                                match value {
-                                    VExpr::Var(sv) => Some(sv.as_str()),
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
-                            env.dbm.shift_var_relational(name, step_lo, step_hi, step_var, nlo, nhi);
-                            env.dbm.close();
-                        }
-                    }
-                    "*" => {
-                        let (nlo, nhi) =
-                            bind_overflow_int("mul", cur_lo, cur_hi, r_lo, r_hi, *line, cur)?;
-                        env.dbm.forget_and_set(name, nlo, nhi);
-                        env.dbm.close();
-                    }
-                    "|" | "^" => {
-                        let nlo = if cur_lo >= 0 && r_lo >= 0 { 0 } else { i64::MIN as i128 };
-                        env.dbm.forget_and_set(name, nlo, i64::MAX as i128);
-                        env.dbm.close();
-                    }
-                    _ => {}
-                }
-            }
+            audit_expr(env, value, *line, cur)?;
             Ok(())
         }
-        VStmt::IndexAssign { buf, index, value, line } => {
-            let bty = env
-                .types
-                .get(buf)
-                .copied()
-                .ok_or_else(|| err(*line, format!("unknown buffer `{buf}` in PyVIR")))?;
-            if !bty.is_mut_slice() {
-                return Err(err(
-                    *line,
-                    format!("IMMUTABLE_WRITE_IN_PYVIR: write to read-only Slice `{buf}`"),
-                ));
+        VStmt::IndexAssign { buf, value, line, .. } | VStmt::Index2DAssign { buf, value, line, .. } | VStmt::Index3DAssign { buf, value, line, .. } => {
+            audit_expr(env, &write_target(stmt), *line, cur)?;
+            if !env.types.get(buf).is_some_and(|t| t.is_mut_slice()) {
+                return Err(err(*line, format!("IMMUTABLE_WRITE_IN_PYVIR: write to read-only buffer `{buf}`")));
             }
-            bind_bounds(env, buf, index, *line, cur)?;
-            let _ = audit_expr(env, value, *line, cur)?;
-            bind_ensured_buf_finite(ensures, env, buf, *line, cur)?;
-            Ok(())
+            audit_expr(env, value, *line, cur)?;
+            bind_ensured_buf_finite(ensures, env, buf, *line, cur)
         }
-        VStmt::Index2DAssign { buf, row, col, value, line } => {
-            let bty = env
-                .types
-                .get(buf)
-                .copied()
-                .ok_or_else(|| err(*line, format!("unknown 2D buffer `{buf}` in PyVIR")))?;
-            if !bty.is_slice_2d() {
-                return Err(err(*line, format!("2D write on non-2D buffer `{buf}` in PyVIR")));
-            }
-            if !bty.is_mut_slice() {
-                return Err(err(
-                    *line,
-                    format!("IMMUTABLE_WRITE_IN_PYVIR: write to read-only Slice2D `{buf}`"),
-                ));
-            }
-            bind_bounds_2d_native(env, buf, row, col, *line, cur)?;
-            let _ = audit_expr(env, value, *line, cur)?;
-            bind_ensured_buf_finite(ensures, env, buf, *line, cur)?;
-            Ok(())
-        }
-        VStmt::Index3DAssign { buf, i0, i1, i2, value, line } => {
-            let bty = env
-                .types
-                .get(buf)
-                .copied()
-                .ok_or_else(|| err(*line, format!("unknown 3D buffer `{buf}` in PyVIR")))?;
-            if !bty.is_slice_3d() {
-                return Err(err(*line, format!("3D write on non-Slice3D `{buf}` in PyVIR")));
-            }
-            if !bty.is_mut_slice() {
-                return Err(err(
-                    *line,
-                    format!("IMMUTABLE_WRITE_IN_PYVIR: write to read-only Slice3D `{buf}`"),
-                ));
-            }
-            bind_bounds_3d_native(env, buf, i0, i1, i2, *line, cur)?;
-            let _ = audit_expr(env, value, *line, cur)?;
-            bind_ensured_buf_finite(ensures, env, buf, *line, cur)?;
-            Ok(())
-        }
-        VStmt::ForRange { var, start, end, step, parallel, body, line } => {
-            let (_, st_iv) = audit_expr(env, start, *line, cur)?;
-            let (_, end_iv) = audit_expr(env, end, *line, cur)?;
-            let (st_lo, _) = st_iv.unwrap_or((0, 0));
-            let (_, end_hi) = end_iv.unwrap_or((DEFAULT_MAX_LEN, DEFAULT_MAX_LEN));
-            let step_i = step.unwrap_or(1).max(1) as i128;
-            let max_iters = ((end_hi - st_lo).max(0) + step_i - 1) / step_i;
-
+        VStmt::ForRange { var, start, end, parallel, body, line, .. } => {
+            audit_expr(env, start, *line, cur)?;
+            audit_expr(env, end, *line, cur)?;
             let mut body_env = env.clone();
-            body_env.invalidate_expr_def(var);
             body_env.types.insert(var.clone(), VTy::I64);
-            body_env.dbm.forget_and_set(var, st_lo, (end_hi - 1).max(st_lo));
-            for ub in extract_upper_lins(end) {
-                match ub {
-                    Lin::VarPlus(ev, e_off) => {
-                        body_env.dbm.add_diff(var, &ev, e_off - 1);
-                    }
-                    Lin::VarPlusVar(a, b, off) => {
-                        // Sound 3-var sum upper bound: if `a <= sa + d1`, `b <= sb + d2`, and `sa + sb <= slim`,
-                        // then `var <= (a + b + off) - 1 <= slim + d1 + d2 + off - 1`!
-                        for (sa, sb, slim) in &env.dbm.sum_le {
-                            let d_direct = match (env.dbm.max_diff(&a, sa), env.dbm.max_diff(&b, sb)) {
-                                (Some(d1), Some(d2)) => Some(d1 + d2),
-                                _ => None,
-                            };
-                            let d_swap = match (env.dbm.max_diff(&a, sb), env.dbm.max_diff(&b, sa)) {
-                                (Some(d1), Some(d2)) => Some(d1 + d2),
-                                _ => None,
-                            };
-                            let best_d = match (d_direct, d_swap) {
-                                (Some(x), Some(y)) => Some(x.min(y)),
-                                (Some(x), None) | (None, Some(x)) => Some(x),
-                                (None, None) => None,
-                            };
-                            if let Some(d_sum) = best_d {
-                                body_env.dbm.add_diff(var, slim, d_sum + off - 1);
-                            }
-                        }
-                    }
-                    Lin::Const(_) => {}
-                }
-            }
-            if let Some(Lin::VarPlus(sv, s_off)) = extract_lin(start) {
-                body_env.dbm.add_diff(&sv, var, -s_off);
-            }
-            if !body_env.dbm.close() {
-                return Ok(());
-            }
-
-            let eff_iters = match loop_max_iters {
-                Some(outer) => outer.saturating_mul(max_iters.max(1)),
-                None => max_iters,
-            };
-            audit_block(&mut body_env, body, ensures, Some(eff_iters), cur, saw_higham)?;
+            audit_block(&mut body_env, body, ensures, true, cur, saw_higham)?;
 
             // Independently verify multi-core CPU `prange` data-race freedom & bind PAR_RACE_FREE!
             if *parallel {
@@ -2086,7 +1270,7 @@ fn audit_stmt(
             }
 
             // Independently verify GPU race-freedom for outermost grid loop!
-            if env.gpu_grid_var.is_some() && loop_max_iters.is_none() {
+            if env.gpu_grid_var.is_some() && !in_loop {
                 let mut written = Vec::new();
                 verify_gpu_writes_injective(var, body, env, &mut written)?;
                 for wbuf in written {
@@ -2114,7 +1298,7 @@ fn audit_stmt(
                         let rule = cur.pop("FLOAT_REASSOC_HIGHAM", *line)?;
                         match rule {
                             CertRule::FloatReassocHigham { max_n, lanes, tol, line: rln } => {
-                                let act_max_n = max_iters.max(0) as u64;
+                                let act_max_n = env.fp_ranges.get(line).map_or(u64::MAX, |r| r.ints.iterations.clamp(0, u64::MAX as i128) as u64);
                                 if *max_n < act_max_n
                                     || *tol > actual_tol * (1.0 + 1e-12)
                                     || *lanes < 2
@@ -2142,235 +1326,26 @@ fn audit_stmt(
                 }
             }
 
-            // Propagate mutated loop-carried variables back into `env`
-            let mut mutated = Vec::new();
-            collect_assigned_vars(body, &mut mutated);
-            for name in mutated {
-                if name == *var {
-                    continue;
-                }
-                env.invalidate_expr_def(&name);
-                let Some(&ty) = env.types.get(&name) else { continue };
-                if ty.is_int() {
-                    let (pre_lo, pre_hi) = env.dbm.interval(&name);
-                    let (post_lo, post_hi) = body_env.dbm.interval(&name);
-                    if pre_lo != post_lo || pre_hi != post_hi {
-                        env.dbm.forget_and_set(&name, pre_lo.min(post_lo), pre_hi.max(post_hi));
-                    }
-                }
-            }
-            env.dbm.close();
             Ok(())
         }
         VStmt::While { cond, invariants, decreases, body, line } => {
-            // 1. Base case: prove every declared `invariant(...)` holds BEFORE entering the loop!
-            for inv in invariants {
-                let _ = audit_expr(env, inv, *line, cur)?;
-                if !prove_int_cond_audit(env, inv) {
-                    return Err(err(
-                        *line,
-                        format!(
-                            "WITNESS_FABRICATED: while-loop invariant not proved at loop entry (PyVIR line {line})"
-                        ),
-                    ));
-                }
+            for e in invariants.iter().chain([cond]).chain(decreases) {
+                audit_expr(env, e, *line, cur)?;
             }
-
-            let mut mutated = Vec::new();
-            collect_assigned_vars(body, &mut mutated);
-
-            let mut body_env = env.clone();
-            let has_loop_specs = !invariants.is_empty() || decreases.is_some();
-            for v in &mutated {
-                body_env.invalidate_expr_def(v);
-                if body_env.types.get(v).map(|t| t.is_int()).unwrap_or(false) {
-                    if has_loop_specs {
-                        body_env.dbm.forget_and_set(v, i64::MIN as i128, i64::MAX as i128);
-                    } else {
-                        let (lo, _) = body_env.dbm.interval(v);
-                        let slo = if lo >= 0 { 0 } else { i64::MIN as i128 };
-                        let shi = if lo >= 0 { DEFAULT_MAX_LEN } else { i64::MAX as i128 };
-                        body_env.dbm.forget_and_set(v, slo, shi);
-                    }
-                }
-            }
-            for inv in invariants {
-                assume_expr(&mut body_env, inv, None, *line)?;
-            }
-            body_env.dbm.close();
-            let _ = audit_expr(&body_env, cond, *line, cur)?;
-            assume_expr(&mut body_env, cond, None, *line)?;
-
-            if body_env.dbm.close() {
-                let mut act_entry_lo = 0i128;
-                if let Some(meas) = decreases {
-                    let _ = audit_expr(&body_env, meas, *line, cur)?;
-                    let Some(mlo) = eval_measure_lo_audit(&body_env, meas) else {
-                        return Err(err(
-                            *line,
-                            format!(
-                                "WITNESS_FABRICATED: cannot lower-bound while termination measure at PyVIR line {line}"
-                            ),
-                        ));
-                    };
-                    if mlo < 0 {
-                        return Err(err(
-                            *line,
-                            format!(
-                                "WITNESS_FABRICATED: while termination measure may be negative (min={mlo}) at PyVIR line {line}"
-                            ),
-                        ));
-                    }
-                    act_entry_lo = mlo;
-                    let mut mvars = Vec::new();
-                    collect_vexpr_vars(meas, &mut mvars);
-                    for mv in &mvars {
-                        let ghost = format!("_pyr_old_{mv}");
-                        let (glo, ghi) = body_env.dbm.interval(mv);
-                        body_env.dbm.forget_and_set(&ghost, glo, ghi);
-                        body_env.dbm.add_diff(&ghost, mv, 0);
-                        body_env.dbm.add_diff(mv, &ghost, 0);
-                    }
-                    body_env.dbm.close();
-                }
-
-                let mut leaf_envs = Vec::new();
-                if invariants.is_empty() && decreases.is_none() {
-                    audit_block(&mut body_env, body, ensures, None, cur, saw_higham)?;
-                } else {
-                    audit_block_collecting_leaves(
-                        &mut body_env,
-                        body,
-                        ensures,
-                        cur,
-                        saw_higham,
-                        &mut leaf_envs,
-                    )?;
-                }
-
-                if !invariants.is_empty() || decreases.is_some() {
-                    let mut act_worst_delta: i128 = -1;
-                    for leaf in &leaf_envs {
-                        for inv in invariants {
-                            if !prove_int_cond_audit(leaf, inv) {
-                                return Err(err(
-                                    *line,
-                                    format!(
-                                        "WITNESS_FABRICATED: while-loop invariant not preserved across body at PyVIR line {line}"
-                                    ),
-                                ));
-                            }
-                        }
-                        if let Some(meas) = decreases {
-                            let Some(dmax) = measure_delta_max_audit(leaf, meas) else {
-                                return Err(err(
-                                    *line,
-                                    format!(
-                                        "WITNESS_FABRICATED: while termination measure change unbounded at PyVIR line {line}"
-                                    ),
-                                ));
-                            };
-                            if dmax >= 0 {
-                                return Err(err(
-                                    *line,
-                                    format!(
-                                        "WITNESS_FABRICATED: while termination measure fails to strictly decrease (delta_max={dmax}) at PyVIR line {line}"
-                                    ),
-                                ));
-                            }
-                            if dmax > act_worst_delta {
-                                act_worst_delta = dmax;
-                            }
-                        }
-                    }
-                    if decreases.is_some() {
-                        let rule = cur.pop("WHILE_TERM", *line)?;
-                        match rule {
-                            CertRule::WhileTerm { entry_lo, delta_max, line: rln, .. } => {
-                                if *entry_lo > act_entry_lo
-                                    || *delta_max < act_worst_delta
-                                    || *entry_lo < 0
-                                    || *delta_max > -1
-                                {
-                                    return Err(err(
-                                        *rln,
-                                        format!(
-                                            "WITNESS_FABRICATED: WHILE_TERM claims entry_lo={entry_lo}, delta_max={delta_max}, but PyVIR line {line} has entry_lo={act_entry_lo}, delta_max={act_worst_delta}"
-                                        ),
-                                    ));
-                                }
-                            }
-                            other => {
-                                return Err(err(
-                                    other.line(),
-                                    format!(
-                                        "OBLIGATION_OMITTED: expected WHILE_TERM at PyVIR line {line}, found `{}`",
-                                        other.kind_name()
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-
-            for v in &mutated {
-                env.invalidate_expr_def(v);
-                if env.types.get(v).map(|t| t.is_int()).unwrap_or(false) {
-                    if has_loop_specs {
-                        env.dbm.forget_and_set(v, i64::MIN as i128, i64::MAX as i128);
-                    } else {
-                        let (lo, _) = env.dbm.interval(v);
-                        let slo = if lo >= 0 { 0 } else { i64::MIN as i128 };
-                        let shi = if lo >= 0 { DEFAULT_MAX_LEN } else { i64::MAX as i128 };
-                        env.dbm.forget_and_set(v, slo, shi);
-                    }
-                }
-            }
-            for inv in invariants {
-                assume_expr(env, inv, None, *line)?;
-            }
-            if !is_float_cmp(cond, env) {
-                if let Some(neg) = negate_cmp(cond) {
-                    assume_expr(env, &neg, None, *line)?;
-                }
-            }
-            env.dbm.close();
-            Ok(())
+            audit_block(&mut env.clone(), body, ensures, in_loop, cur, saw_higham)
         }
         VStmt::If { cond, then_body, else_body, line } => {
-            let _ = audit_expr(env, cond, *line, cur)?;
-            let mut then_env = env.clone();
-            assume_expr(&mut then_env, cond, None, *line)?;
-            let then_ok = then_env.dbm.close();
-            if then_ok {
-                audit_block(&mut then_env, then_body, ensures, loop_max_iters, cur, saw_higham)?;
-            }
-            let mut else_env = env.clone();
-            if !is_float_cmp(cond, env) || env.fp_ranges.get(line).is_some_and(|r| !r.cond_may_be_nan) {
-                if let Some(neg) = negate_cmp(cond) {
-                    assume_expr(&mut else_env, &neg, None, *line)?;
-                }
-            }
-            let else_ok = else_env.dbm.close();
-            if else_ok && !else_body.is_empty() {
-                audit_block(&mut else_env, else_body, ensures, loop_max_iters, cur, saw_higham)?;
-            }
-            let then_exits = block_always_exits(then_body);
-            let else_exits = !else_body.is_empty() && block_always_exits(else_body);
-            if then_exits && !else_exits && else_ok {
-                *env = else_env;
-            } else if else_exits && !then_exits && then_ok {
-                *env = then_env;
-            } else if then_ok && !else_ok && !then_exits {
-                *env = then_env;
-            } else if else_ok && !then_ok && !else_exits {
-                *env = else_env;
-            } else if then_ok && else_ok {
-                let mut mutated = Vec::new();
-                collect_assigned_vars(then_body, &mut mutated);
-                collect_assigned_vars(else_body, &mut mutated);
-                env.join_from(&then_env, &else_env, &mutated);
+            audit_expr(env, cond, *line, cur)?;
+            let (mut then_env, mut else_env) = (env.clone(), env.clone());
+            audit_block(&mut then_env, then_body, ensures, in_loop, cur, saw_higham)?;
+            audit_block(&mut else_env, else_body, ensures, in_loop, cur, saw_higham)?;
+            // If only one branch goes on, its variables stay defined.
+            let skipped = |b: &[VStmt]| b.first().is_some_and(|s| !matches!(s, VStmt::Break | VStmt::Continue) && !env.fp_ranges.get(&stmt_line(s)).is_some_and(|r| r.ints.reachable));
+            let ends = |b: &[VStmt]| skipped(b) || block_always_exits(b);
+            match (ends(then_body), ends(else_body)) {
+                (true, false) => *env = else_env,
+                (false, true) => *env = then_env,
+                _ => {}
             }
             Ok(())
         }
@@ -2392,116 +1367,46 @@ fn audit_stmt(
     }
 }
 
-fn audit_expr(
-    env: &AuditEnv,
-    expr: &VExpr,
-    line: usize,
-    cur: &mut RuleCursor<'_>,
-) -> Result<(VTy, Option<(i128, i128)>), CheckError> {
+/// Returns the type of `expr` and binds the rules of its floating-point operations.
+fn audit_expr(env: &AuditEnv, expr: &VExpr, line: usize, cur: &mut RuleCursor<'_>) -> Result<VTy, CheckError> {
+    let buffer = |buf: &str, what: &str, ok: fn(VTy) -> bool| match env.types.get(buf) {
+        Some(t) if ok(*t) => Ok(*t),
+        _ => Err(err(line, format!("{what} on `{buf}`, which has no such dimensions in PyVIR"))),
+    };
+    let element = |t: VTy| t.elem().map(elem_ty).ok_or_else(|| err(line, "element type missing in PyVIR"));
     match expr {
-        VExpr::Int(v) => Ok((VTy::I64, Some((*v, *v)))),
-        VExpr::Float(_) => Ok((VTy::F64, None)),
-        VExpr::Bool(_) => Ok((VTy::Bool, None)),
-        VExpr::Var(name) => {
-            let ty = env
-                .types
-                .get(name)
-                .copied()
-                .ok_or_else(|| err(line, format!("undefined variable `{name}` in PyVIR")))?;
-            if ty.is_int() {
-                Ok((ty, Some(env.dbm.interval(name))))
-            } else if ty.is_float() {
-                Ok((ty, None))
-            } else {
-                Ok((ty, None))
-            }
-        }
-        VExpr::Len(buf) => {
-            if !env.types.get(buf).map(|t| t.is_slice()).unwrap_or(false) {
-                return Err(err(line, format!("`len({buf})` on non-slice in PyVIR")));
-            }
-            Ok((VTy::I64, Some(env.dbm.interval(&format!("len_{buf}")))))
-        }
-        VExpr::Rows(buf) => {
-            if !env.types.get(buf).map(|t| t.is_slice_2d()).unwrap_or(false) {
-                return Err(err(line, format!("`rows({buf})` on non-Slice2D in PyVIR")));
-            }
-            Ok((VTy::I64, Some(env.dbm.interval(&format!("rows_{buf}")))))
-        }
-        VExpr::Cols(buf) => {
-            if !env.types.get(buf).map(|t| t.is_slice_2d()).unwrap_or(false) {
-                return Err(err(line, format!("`cols({buf})` on non-Slice2D in PyVIR")));
-            }
-            Ok((VTy::I64, Some(env.dbm.interval(&format!("cols_{buf}")))))
-        }
-        VExpr::Dim0(buf) | VExpr::Dim1(buf) | VExpr::Dim2(buf) => {
-            if !env.types.get(buf).map(|t| t.is_slice_3d()).unwrap_or(false) {
-                return Err(err(line, format!("`dim0/dim1/dim2({buf})` on non-Slice3D in PyVIR")));
-            }
-            let prefix = match expr {
-                VExpr::Dim0(_) => "dim0",
-                VExpr::Dim1(_) => "dim1",
-                _ => "dim2",
-            };
-            Ok((VTy::I64, Some(env.dbm.interval(&format!("{prefix}_{buf}")))))
-        }
-        VExpr::Index3D { buf, i0, i1, i2 } => {
-            let bty = env
-                .types
-                .get(buf)
-                .copied()
-                .ok_or_else(|| err(line, format!("unknown 3D buffer `{buf}` in PyVIR")))?;
-            if !bty.is_slice_3d() {
-                return Err(err(line, format!("3D index on non-Slice3D `{buf}` in PyVIR")));
-            }
-            let ety = bty.elem().unwrap();
-            bind_bounds_3d_native(env, buf, i0, i1, i2, line, cur)?;
-            Ok(velem_read_result(env, buf, ety))
+        VExpr::Int(_) => Ok(VTy::I64),
+        VExpr::Float(_) => Ok(VTy::F64),
+        VExpr::Bool(_) => Ok(VTy::Bool),
+        VExpr::Var(name) => env.types.get(name).copied().ok_or_else(|| err(line, format!("undefined variable `{name}` in PyVIR"))),
+        VExpr::Len(buf) => buffer(buf, "`len`", VTy::is_slice).map(|_| VTy::I64),
+        VExpr::Rows(buf) | VExpr::Cols(buf) => buffer(buf, "`rows`/`cols`", VTy::is_slice_2d).map(|_| VTy::I64),
+        VExpr::Dim0(buf) | VExpr::Dim1(buf) | VExpr::Dim2(buf) => buffer(buf, "`dim0`/`dim1`/`dim2`", VTy::is_slice_3d).map(|_| VTy::I64),
+        VExpr::Index { buf, index } => {
+            audit_expr(env, index, line, cur)?;
+            element(buffer(buf, "1D index", |t| t.elem().is_some())?)
         }
         VExpr::Index2D { buf, row, col } => {
-            let bty = env
-                .types
-                .get(buf)
-                .copied()
-                .ok_or_else(|| err(line, format!("unknown 2D buffer `{buf}` in PyVIR")))?;
-            if !bty.is_slice_2d() {
-                return Err(err(line, format!("2D index on non-Slice2D `{buf}` in PyVIR")));
-            }
-            let ety = bty.elem().unwrap();
-            bind_bounds_2d_native(env, buf, row, col, line, cur)?;
-            Ok(velem_read_result(env, buf, ety))
+            audit_expr(env, row, line, cur)?;
+            audit_expr(env, col, line, cur)?;
+            element(buffer(buf, "2D index", VTy::is_slice_2d)?)
         }
-        VExpr::Index { buf, index } => {
-            let bty = env
-                .types
-                .get(buf)
-                .copied()
-                .ok_or_else(|| err(line, format!("unknown buffer `{buf}` in PyVIR")))?;
-            let ety = bty
-                .elem()
-                .ok_or_else(|| err(line, format!("`{buf}` is not indexable in PyVIR")))?;
-            bind_bounds(env, buf, index, line, cur)?;
-            Ok(velem_read_result(env, buf, ety))
+        VExpr::Index3D { buf, i0, i1, i2 } => {
+            for i in [i0, i1, i2] {
+                audit_expr(env, i, line, cur)?;
+            }
+            element(buffer(buf, "3D index", VTy::is_slice_3d)?)
         }
         VExpr::UnaryNeg(inner) => {
-            let (ty, iv) = audit_expr(env, inner, line, cur)?;
-            if ty.is_int() {
-                let (lo, hi) = iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                let (nlo, nhi) = bind_overflow_int("sub", 0, 0, lo, hi, line, cur)?;
-                Ok((VTy::I64, Some((nlo, nhi))))
-            } else {
-                Ok((math_ty(ty), None))
-            }
+            let ty = audit_expr(env, inner, line, cur)?;
+            Ok(if ty.is_int() { VTy::I64 } else { math_ty(ty) })
         }
-        VExpr::UnaryNot(inner) => {
-            let _ = audit_expr(env, inner, line, cur)?;
-            Ok((VTy::Bool, None))
-        }
+        VExpr::UnaryNot(inner) => audit_expr(env, inner, line, cur).map(|_| VTy::Bool),
         VExpr::BinOp { op, lhs, rhs } => {
-            let (lt, li) = audit_expr(env, lhs, line, cur)?;
-            let (rt, ri) = audit_expr(env, rhs, line, cur)?;
+            let lt = audit_expr(env, lhs, line, cur)?;
+            let rt = audit_expr(env, rhs, line, cur)?;
             if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "and" | "or") {
-                return Ok((VTy::Bool, None));
+                return Ok(VTy::Bool);
             }
             if lt.is_float() || rt.is_float() {
                 let res_ty = float_binop_vty(lt, rt, lhs, rhs);
@@ -2527,1051 +1432,68 @@ fn audit_expr(
                         }
                     }
                 }
-                return Ok((res_ty, None));
+                return Ok(res_ty);
             }
-
-            // Integer arithmetic
-            let is_u64_op = lt == VTy::U64 || rt == VTy::U64;
-            let (alo, ahi) = li.unwrap_or(if lt == VTy::U64 {
-                (0, u64::MAX as i128)
-            } else {
-                (i64::MIN as i128, i64::MAX as i128)
-            });
-            let (blo, bhi) = ri.unwrap_or(if rt == VTy::U64 {
-                (0, u64::MAX as i128)
-            } else {
-                (i64::MIN as i128, i64::MAX as i128)
-            });
-            match op.as_str() {
-                "+" => {
-                    if is_u64_op {
-                        let lo = alo.saturating_add(blo);
-                        let hi = ahi.saturating_add(bhi);
-                        if lo < 0 || hi > u64::MAX as i128 {
-                            return Err(err(line, format!("WITNESS_FABRICATED: u64 add overflow [{lo}, {hi}] at PyVIR line {line}")));
-                        }
-                        Ok((VTy::U64, Some((lo, hi))))
-                    } else {
-                        let (lo, hi) = bind_overflow_int("add", alo, ahi, blo, bhi, line, cur)?;
-                        Ok((VTy::I64, Some((lo, hi))))
-                    }
-                }
-                "-" => {
-                    if is_u64_op {
-                        let lo = alo.saturating_sub(bhi);
-                        let hi = ahi.saturating_sub(blo);
-                        if lo < 0 || hi > u64::MAX as i128 {
-                            return Err(err(line, format!("WITNESS_FABRICATED: u64 sub overflow [{lo}, {hi}] at PyVIR line {line}")));
-                        }
-                        Ok((VTy::U64, Some((lo, hi))))
-                    } else {
-                        let (mut lo, mut hi) = bind_overflow_int("sub", alo, ahi, blo, bhi, line, cur)?;
-                        if let (Some(Lin::VarPlus(a, oa)), Some(Lin::VarPlus(b, ob))) =
-                            (extract_lin(lhs), extract_lin(rhs))
-                        {
-                            if let Some(d) = env.dbm.max_diff(&b, &a) {
-                                lo = lo.max((-d).saturating_add(oa - ob));
-                            }
-                            if let Some(d) = env.dbm.max_diff(&a, &b) {
-                                hi = hi.min(d.saturating_add(oa - ob));
-                            }
-                            if lo > hi {
-                                lo = hi;
-                            }
-                        }
-                        Ok((VTy::I64, Some((lo, hi))))
-                    }
-                }
-                "*" => {
-                    if is_u64_op {
-                        let lo = alo.saturating_mul(blo);
-                        let hi = ahi.saturating_mul(bhi);
-                        if alo < 0 || blo < 0 || hi > u64::MAX as i128 {
-                            return Err(err(line, format!("WITNESS_FABRICATED: u64 mul overflow [{lo}, {hi}] at PyVIR line {line}")));
-                        }
-                        Ok((VTy::U64, Some((lo, hi))))
-                    } else {
-                        let (mut lo, mut hi) = bind_overflow_int("mul", alo, ahi, blo, bhi, line, cur)?;
-                        if lhs == rhs {
-                            let a2 = alo.saturating_mul(alo);
-                            let b2 = ahi.saturating_mul(ahi);
-                            hi = a2.max(b2);
-                            lo = if alo <= 0 && ahi >= 0 { 0 } else { a2.min(b2) };
-                        }
-                        Ok((VTy::I64, Some((lo, hi))))
-                    }
-                }
-                "/" | "//" | "%" => {
-                    let rule = cur.pop("DIV_NONZERO_INT", line)?;
-                    match rule {
-                        CertRule::DivNonzeroInt { lo: c_lo, hi: c_hi, line: rln } => {
-                            if blo < *c_lo || bhi > *c_hi {
-                                return Err(err(
-                                    *rln,
-                                    format!(
-                                        "WITNESS_FABRICATED: DIV_NONZERO_INT claims [{c_lo}, {c_hi}] at PyVIR line {line}, but actual divisor range is [{blo}, {bhi}]"
-                                    ),
-                                ));
-                            }
-                        }
-                        other => {
-                            return Err(err(
-                                other.line(),
-                                format!(
-                                    "OBLIGATION_OMITTED: expected DIV_NONZERO_INT at PyVIR line {line}, found `{}`",
-                                    other.kind_name()
-                                ),
-                            ));
-                        }
-                    }
-                    let (lo, hi) = if op == "%" && blo > 0 {
-                        (0, bhi - 1)
-                    } else if alo >= 0 && blo > 0 {
-                        (alo / bhi, ahi / blo)
-                    } else if is_u64_op {
-                        (0, u64::MAX as i128)
-                    } else {
-                        (i64::MIN as i128, i64::MAX as i128)
-                    };
-                    Ok((if is_u64_op { VTy::U64 } else { VTy::I64 }, Some((lo, hi))))
-                }
-                "&" => {
-                    let iv = if blo >= 0 && bhi >= 0 {
-                        (0, bhi)
-                    } else if alo >= 0 && ahi >= 0 {
-                        (0, ahi)
-                    } else if is_u64_op {
-                        (0, u64::MAX as i128)
-                    } else {
-                        (i64::MIN as i128, i64::MAX as i128)
-                    };
-                    Ok((if is_u64_op { VTy::U64 } else { VTy::I64 }, Some(iv)))
-                }
-                "|" | "^" => {
-                    if is_u64_op {
-                        let m = ahi.max(bhi).max(0);
-                        let pow2_mask = if m <= 0 {
-                            0
-                        } else {
-                            let bits = 128 - m.leading_zeros();
-                            if bits >= 64 { u64::MAX as i128 } else { (1i128 << bits) - 1 }
-                        };
-                        Ok((VTy::U64, Some((0, pow2_mask.min(u64::MAX as i128)))))
-                    } else {
-                        let lo = if alo >= 0 && blo >= 0 { 0 } else { i64::MIN as i128 };
-                        let hi = if alo >= 0 && blo >= 0 {
-                            let m = ahi.max(bhi);
-                            let pow2_mask = if m <= 0 {
-                                0
-                            } else {
-                                let bits = 128 - m.leading_zeros();
-                                if bits >= 63 { i64::MAX as i128 } else { (1i128 << bits) - 1 }
-                            };
-                            pow2_mask.min(i64::MAX as i128)
-                        } else {
-                            i64::MAX as i128
-                        };
-                        Ok((VTy::I64, Some((lo, hi))))
-                    }
-                }
-                "<<" | ">>" => {
-                    if blo < 0 || bhi > 63 {
+            Ok(if lt == VTy::U64 || rt == VTy::U64 { VTy::U64 } else { VTy::I64 })
+        }
+        VExpr::Call { name, args } => {
+            let tys = args.iter().map(|a| audit_expr(env, a, line, cur)).collect::<Result<Vec<_>, _>>()?;
+            match (name.as_str(), &tys[..]) {
+                ("sqrt", &[at]) => {
+                    if !env.fp_ranges.get(&line).is_some_and(|r| r.sqrt_args.is_ok()) {
                         return Err(err(
                             line,
-                            format!(
-                                "WITNESS_FABRICATED: shift amount [{blo}, {bhi}] outside safe [0, 63] at PyVIR line {line}"
-                            ),
+                            format!("WITNESS_FABRICATED: `sqrt(...)` argument not proved non-negative at PyVIR line {line}"),
                         ));
                     }
-                    if is_u64_op {
-                        let iv = if op == ">>" && alo >= 0 {
-                            (alo >> bhi.min(63), ahi >> blo.min(63))
-                        } else if op == "<<" && alo >= 0 && bhi <= 63 {
-                            if let Some(shi) = ahi.checked_shl(bhi as u32) {
-                                if shi <= u64::MAX as i128 {
-                                    (alo << (blo as u32), shi)
-                                } else {
-                                    (0, u64::MAX as i128)
-                                }
-                            } else {
-                                (0, u64::MAX as i128)
-                            }
-                        } else {
-                            (0, u64::MAX as i128)
-                        };
-                        Ok((VTy::U64, Some(iv)))
-                    } else {
-                        let iv = if op == ">>" && alo >= 0 {
-                            (alo >> bhi.min(62), ahi >> blo.min(62))
-                        } else if op == "<<" && alo >= 0 && bhi <= 62 {
-                            if let Some(shi) = ahi.checked_shl(bhi as u32) {
-                                if shi <= i64::MAX as i128 {
-                                    (alo << (blo as u32), shi)
-                                } else {
-                                    (i64::MIN as i128, i64::MAX as i128)
-                                }
-                            } else {
-                                (i64::MIN as i128, i64::MAX as i128)
-                            }
-                        } else {
-                            (i64::MIN as i128, i64::MAX as i128)
-                        };
-                        Ok((VTy::I64, Some(iv)))
+                    Ok(math_ty(at))
+                }
+                ("log", &[at]) => {
+                    let proved = env.fp_ranges.get(&line).and_then(|r| r.log_args.clone().ok());
+                    let rule = cur.pop("LOG_DOMAIN_F64", line)?;
+                    match rule {
+                        CertRule::LogDomainF64 { sign, .. } if proved == Some(sign.as_str()) => Ok(math_ty(at)),
+                        CertRule::LogDomainF64 { sign, line: rln } => Err(err(
+                            *rln,
+                            format!("WITNESS_FABRICATED: LOG_DOMAIN_F64 claims `{sign}` at PyVIR line {line}, but the arguments are proved `{proved:?}`"),
+                        )),
+                        other => Err(err(
+                            other.line(),
+                            format!(
+                                "OBLIGATION_OMITTED: expected LOG_DOMAIN_F64 at PyVIR line {line}, found `{}`",
+                                other.kind_name()
+                            ),
+                        )),
                     }
                 }
-                _ => Ok((VTy::I64, Some((i64::MIN as i128, i64::MAX as i128)))),
+                ("exp" | "tanh" | "sin" | "cos", &[at]) => Ok(math_ty(at)),
+                ("abs", &[t]) => Ok(if !t.is_float() { VTy::I64 } else { math_ty(t) }),
+                ("isfinite" | "isnan" | "isinf", [_]) => Ok(VTy::Bool),
+                ("f32" | "u32_to_f32" | "fp8_e4m3_to_f32", [_]) => Ok(VTy::F32),
+                ("f64" | "float", [_]) => Ok(VTy::F64),
+                ("f16", [_]) => Ok(VTy::F16),
+                ("bf16", [_]) => Ok(VTy::BF16),
+                ("i64" | "int" | "u32" | "popcount" | "ctz", [_]) | ("ushr", [_, _]) => Ok(VTy::I64),
+                ("i32", [_]) => Ok(VTy::I32),
+                ("i16", [_]) => Ok(VTy::I16),
+                ("i8", [_]) => Ok(VTy::I8),
+                ("u64", [_]) => Ok(VTy::U64),
+                ("f32_to_u32", [_]) => Ok(VTy::U32),
+                ("u16", [_]) => Ok(VTy::U16),
+                ("u8", [_]) => Ok(VTy::U8),
+                ("bitrev", [_, _]) => match const_int(&args[1]) {
+                    Some(1..=16) => Ok(VTy::I64),
+                    _ => Err(err(line, "WITNESS_FABRICATED: bitrev nbits must be a constant in 1..=16")),
+                },
+                ("min" | "max", &[lt, rt]) => Ok(if lt.is_float() || rt.is_float() { float_binop_vty(lt, rt, &args[0], &args[1]) } else { VTy::I64 }),
+                _ => Err(err(line, format!("unsupported builtin call `{name}` in PyVIR"))),
             }
         }
-        VExpr::Call { name, args } => match name.as_str() {
-            "exp" if args.len() == 1 => {
-                let (at, _) = audit_expr(env, &args[0], line, cur)?;
-                Ok((math_ty(at), None))
-            }
-            "sqrt" if args.len() == 1 => {
-                let (at, _) = audit_expr(env, &args[0], line, cur)?;
-                if !env.fp_ranges.get(&line).is_some_and(|r| r.sqrt_args.is_ok()) {
-                    return Err(err(
-                        line,
-                        format!("WITNESS_FABRICATED: `sqrt(...)` argument not proved non-negative at PyVIR line {line}"),
-                    ));
-                }
-                Ok((math_ty(at), None))
-            }
-            "log" if args.len() == 1 => {
-                let (at, _) = audit_expr(env, &args[0], line, cur)?;
-                let proved = env.fp_ranges.get(&line).and_then(|r| r.log_args.clone().ok());
-                let rule = cur.pop("LOG_DOMAIN_F64", line)?;
-                match rule {
-                    CertRule::LogDomainF64 { sign, .. } if proved == Some(sign.as_str()) => Ok((math_ty(at), None)),
-                    CertRule::LogDomainF64 { sign, line: rln } => Err(err(
-                        *rln,
-                        format!("WITNESS_FABRICATED: LOG_DOMAIN_F64 claims `{sign}` at PyVIR line {line}, but the arguments are proved `{proved:?}`"),
-                    )),
-                    other => Err(err(
-                        other.line(),
-                        format!(
-                            "OBLIGATION_OMITTED: expected LOG_DOMAIN_F64 at PyVIR line {line}, found `{}`",
-                            other.kind_name()
-                        ),
-                    )),
-                }
-            }
-            "tanh" | "sin" | "cos" if args.len() == 1 => {
-                let (at, _) = audit_expr(env, &args[0], line, cur)?;
-                Ok((math_ty(at), None))
-            }
-            "abs" if args.len() == 1 => {
-                let (t, iv) = audit_expr(env, &args[0], line, cur)?;
-                if t.is_float() {
-                    Ok((if matches!(t, VTy::F16 | VTy::BF16) { VTy::F32 } else { t }, None))
-                } else {
-                    let (lo, hi) = iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                    Ok((VTy::I64, Some((0, lo.abs().max(hi.abs()).min(i64::MAX as i128)))))
-                }
-            }
-            "isfinite" | "isnan" | "isinf" if args.len() == 1 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::Bool, None))
-            }
-            "f32_to_u32" if args.len() == 1 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::U32, Some((0, u32::MAX as i128))))
-            }
-            "u32_to_f32" if args.len() == 1 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::F32, None))
-            }
-            "fp8_e4m3_to_f32" if args.len() == 1 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::F32, None))
-            }
-            "f64" | "float" | "f32" | "f16" | "bf16" if args.len() == 1 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                let dst = match name.as_str() {
-                    "f32" => VTy::F32,
-                    "f16" => VTy::F16,
-                    "bf16" => VTy::BF16,
-                    _ => VTy::F64,
-                };
-                Ok((dst, None))
-            }
-            "i64" | "int" if args.len() == 1 => {
-                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::I64, iv))
-            }
-            "i32" if args.len() == 1 => {
-                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
-                let clamped = match iv {
-                    Some((lo, hi)) if lo >= i32::MIN as i128 && hi <= i32::MAX as i128 => (lo, hi),
-                    _ => (i32::MIN as i128, i32::MAX as i128),
-                };
-                Ok((VTy::I32, Some(clamped)))
-            }
-            "i16" if args.len() == 1 => {
-                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
-                let clamped = match iv {
-                    Some((lo, hi)) if lo >= i16::MIN as i128 && hi <= i16::MAX as i128 => (lo, hi),
-                    _ => (i16::MIN as i128, i16::MAX as i128),
-                };
-                Ok((VTy::I16, Some(clamped)))
-            }
-            "u16" if args.len() == 1 => {
-                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
-                let clamped = match iv {
-                    Some((lo, hi)) if lo >= 0 && hi <= u16::MAX as i128 => (lo, hi),
-                    _ => (0, u16::MAX as i128),
-                };
-                Ok((VTy::U16, Some(clamped)))
-            }
-            "u32" if args.len() == 1 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::I64, Some((0, 0xFFFF_FFFF))))
-            }
-            "u64" if args.len() == 1 => {
-                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
-                let clamped = match iv {
-                    Some((lo, hi)) if lo >= 0 && hi <= u64::MAX as i128 => (lo, hi),
-                    _ => (0, u64::MAX as i128),
-                };
-                Ok((VTy::U64, Some(clamped)))
-            }
-            "ushr" if args.len() == 2 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                let (_, siv) = audit_expr(env, &args[1], line, cur)?;
-                let (slo, shi) = siv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                if slo < 0 || shi > 63 {
-                    return Err(err(
-                        line,
-                        format!("WITNESS_FABRICATED: ushr shift [{slo}, {shi}] outside [0, 63] at PyVIR line {line}"),
-                    ));
-                }
-                let hi = if slo >= 1 {
-                    ((1u128 << (64 - slo.min(63) as u32)) - 1) as i128
-                } else {
-                    i64::MAX as i128
-                };
-                Ok((VTy::I64, Some((0, hi.min(i64::MAX as i128)))))
-            }
-            "popcount" | "ctz" if args.len() == 1 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::I64, Some((0, 64))))
-            }
-            "bitrev" if args.len() == 2 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                let Some(nb) = const_int(&args[1]) else {
-                    return Err(err(line, "WITNESS_FABRICATED: bitrev nbits must be constant"));
-                };
-                if !(1..=16).contains(&nb) {
-                    return Err(err(line, format!("WITNESS_FABRICATED: bitrev nbits={nb} outside 1..=16")));
-                }
-                Ok((VTy::I64, Some((0, (1i128 << nb) - 1))))
-            }
-            "i8" if args.len() == 1 => {
-                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
-                let clamped = match iv {
-                    Some((lo, hi)) if lo >= -128 && hi <= 127 => (lo, hi),
-                    _ => (-128, 127),
-                };
-                Ok((VTy::I8, Some(clamped)))
-            }
-            "u8" if args.len() == 1 => {
-                let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::U8, Some((0, 255))))
-            }
-            "min" | "max" if args.len() == 2 => {
-                let (lt, li) = audit_expr(env, &args[0], line, cur)?;
-                let (rt, ri) = audit_expr(env, &args[1], line, cur)?;
-                if lt.is_float() || rt.is_float() {
-                    let ft = float_binop_vty(lt, rt, &args[0], &args[1]);
-                    return Ok((ft, None));
-                }
-                let (alo, ahi) = li.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                let (blo, bhi) = ri.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                let pair = if name == "min" {
-                    (alo.min(blo), ahi.min(bhi))
-                } else {
-                    (alo.max(blo), ahi.max(bhi))
-                };
-                Ok((VTy::I64, Some(pair)))
-            }
-            other => Err(err(line, format!("unsupported builtin call `{other}` in PyVIR"))),
-        },
     }
 }
 
-fn bind_bounds(
-    env: &AuditEnv,
-    buf: &str,
-    index: &VExpr,
-    line: usize,
-    cur: &mut RuleCursor<'_>,
-) -> Result<(), CheckError> {
-    let (_, idx_iv) = audit_expr(env, index, line, cur)?;
-    let len_node = format!("len_{buf}");
-    let (act_len_lo, _) = env.dbm.interval(&len_node);
-
-    let rule = cur.pop(&format!("BOUNDS_* {buf}"), line)?;
-    match rule {
-        CertRule::BoundsInt { buf: rbuf, lo, hi, len_min, line: rln } => {
-            if rbuf != buf {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_MISMATCH: expected bounds proof for `{buf}` at PyVIR line {line}, found BOUNDS_INT `{rbuf}`"
-                    ),
-                ));
-            }
-            let (act_lo, act_hi) = idx_iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-            if act_lo < *lo || act_hi > *hi || *len_min > act_len_lo {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: BOUNDS_INT `{buf}` claims idx=[{lo},{hi}], len_min={len_min}, but PyVIR line {line} has idx=[{act_lo},{act_hi}], len_min={act_len_lo}"
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        CertRule::BoundsRel { buf: rbuf, idx_lo, off, upper_slack, line: rln } => {
-            if rbuf != buf {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_MISMATCH: expected bounds proof for `{buf}` at PyVIR line {line}, found BOUNDS_REL `{rbuf}`"
-                    ),
-                ));
-            }
-            let claimed_lo = idx_lo.saturating_add(*off);
-            let entailed = match extract_lin(index) {
-                Some(Lin::VarPlus(v, act_off)) => {
-                    let (v_lo, _) = env.dbm.interval(&v);
-                    let act_lo = v_lo.saturating_add(act_off);
-                    let act_slack = env.dbm.max_diff(&v, &len_node).map(|d| -(d + act_off));
-                    act_lo >= claimed_lo && act_slack.map(|s| s >= *upper_slack).unwrap_or(false)
-                }
-                Some(Lin::VarPlusVar(a, b, act_off)) => {
-                    let (alo, _) = env.dbm.interval(&a);
-                    let (blo, _) = env.dbm.interval(&b);
-                    let act_lo = alo.saturating_add(blo).saturating_add(act_off);
-                    if act_lo < claimed_lo {
-                        false
-                    } else {
-                        let mut ok = false;
-                        for (sa, sb, slim) in &env.dbm.sum_le {
-                            let ls_opt = if slim == &len_node {
-                                Some(0)
-                            } else {
-                                env.dbm.max_diff(slim, &len_node)
-                            };
-                            if let Some(ls) = ls_opt {
-                                let pd_opt = if a == *sa {
-                                    env.dbm.max_diff(&b, sb)
-                                } else if b == *sa {
-                                    env.dbm.max_diff(&a, sb)
-                                } else if a == *sb {
-                                    env.dbm.max_diff(&b, sa)
-                                } else if b == *sb {
-                                    env.dbm.max_diff(&a, sa)
-                                } else {
-                                    None
-                                };
-                                if let Some(pd) = pd_opt {
-                                    let act_slack = -(ls + pd + act_off);
-                                    if act_slack >= *upper_slack {
-                                        ok = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        ok
-                    }
-                }
-                _ => false,
-            };
-            if !entailed {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: BOUNDS_REL `{buf}` (idx_lo={idx_lo}, off={off}, slack={upper_slack}) is NOT entailed by PyVIR line {line}"
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        CertRule::Bounds2D {
-            buf: rbuf,
-            row_lo,
-            row_slack,
-            col_lo,
-            col_slack,
-            stride_min,
-            line: rln,
-        } => {
-            if rbuf != buf {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_MISMATCH: expected bounds proof for `{buf}` at PyVIR line {line}, found BOUNDS_2D `{rbuf}`"
-                    ),
-                ));
-            }
-            let entailed = (*row_lo >= 0
-                && *row_slack >= 1
-                && *col_lo >= 0
-                && *col_slack >= 1
-                && *stride_min >= 1)
-                && ((|| {
-                    let (m_lhs, m_rhs, c_var) =
-                        extract_2d_index_resolved(index, &env.expr_defs)?;
-                    let mut shape_candidates: Vec<(String, String)> = Vec::new();
-                    if let Some((rv, cv)) = env.shapes_2d.get(buf) {
-                        shape_candidates.push((rv.clone(), cv.clone()));
-                    }
-                    for (lhs, rhs, fac) in &env.dbm.mul_ge {
-                        if let MulFactor::Var(fv) = fac {
-                            if lhs == &len_node
-                                || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
-                            {
-                                shape_candidates.push((rhs.clone(), fv.clone()));
-                            }
-                        }
-                    }
-                    for (lhs, rhs, fac, is_eq) in &env.dbm.mul_le {
-                        if *is_eq {
-                            if let MulFactor::Var(fv) = fac {
-                                if lhs == &len_node
-                                    || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0)
-                                {
-                                    shape_candidates.push((rhs.clone(), fv.clone()));
-                                    if fv != rhs {
-                                        shape_candidates.push((fv.clone(), rhs.clone()));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let (act_c_lo, _) = env.dbm.interval(&c_var);
-                    for (rows_v, cols_v) in &shape_candidates {
-                        let r_var = if m_rhs == *cols_v {
-                            &m_lhs
-                        } else if m_lhs == *cols_v {
-                            &m_rhs
-                        } else {
-                            continue;
-                        };
-                        let (act_r_lo, _) = env.dbm.interval(r_var);
-                        let (act_s_lo, _) = env.dbm.interval(cols_v);
-                        let Some(rd) = env.dbm.max_diff(r_var, rows_v) else {
-                            continue;
-                        };
-                        let Some(cd) = env.dbm.max_diff(&c_var, cols_v) else {
-                            continue;
-                        };
-                        let act_r_slack = -rd;
-                        let act_c_slack = -cd;
-                        if act_r_lo >= *row_lo
-                            && act_r_slack >= *row_slack
-                            && act_c_lo >= *col_lo
-                            && act_c_slack >= *col_slack
-                            && act_s_lo >= *stride_min
-                        {
-                            return Some(());
-                        }
-                    }
-                    None
-                })()
-                .is_some()
-                || (|| {
-                    let (r_var, stride_k, off_c) =
-                        extract_const_stride_index_resolved(index, &env.expr_defs)?;
-                    if stride_k < 1 || off_c < 0 || off_c >= stride_k {
-                        return None;
-                    }
-                    let mut rows_candidates: Vec<String> = Vec::new();
-                    for (lhs, rhs, fac) in &env.dbm.mul_ge {
-                        if let MulFactor::Const(c) = fac {
-                            if *c == stride_k
-                                && (lhs == &len_node
-                                    || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0))
-                            {
-                                rows_candidates.push(rhs.clone());
-                            }
-                        }
-                    }
-                    for (lhs, rhs, fac, is_eq) in &env.dbm.mul_le {
-                        if *is_eq {
-                            if let MulFactor::Const(c) = fac {
-                                if *c == stride_k
-                                    && (lhs == &len_node
-                                        || env.dbm.max_diff(lhs, &len_node).is_some_and(|d| d <= 0))
-                                {
-                                    rows_candidates.push(rhs.clone());
-                                }
-                            }
-                        }
-                    }
-                    let (act_r_lo, _) = env.dbm.interval(&r_var);
-                    let act_c_lo = off_c;
-                    let act_c_slack = stride_k - off_c;
-                    for rows_v in &rows_candidates {
-                        let Some(rd) = env.dbm.max_diff(&r_var, rows_v) else {
-                            continue;
-                        };
-                        let act_r_slack = -rd;
-                        if act_r_lo >= *row_lo
-                            && act_r_slack >= *row_slack
-                            && act_c_lo >= *col_lo
-                            && act_c_slack >= *col_slack
-                            && stride_k >= *stride_min
-                        {
-                            return Some(());
-                        }
-                    }
-                    None
-                })()
-                .is_some());
-            if !entailed {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: BOUNDS_2D `{buf}` is NOT entailed by PyVIR shape_2d/indices at line {line}"
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        CertRule::BoundsSmt { buf: rbuf, vc_sha256, line: rln } => {
-            if rbuf != buf {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_MISMATCH: expected bounds proof for `{buf}` at PyVIR line {line}, found BOUNDS_SMT `{rbuf}`"
-                    ),
-                ));
-            }
-            let Some(act_vc) = build_bounds_smt_vc_audit(env, buf, index) else {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: cannot reconstruct SMT bounds VC for `{buf}` at PyVIR line {line}"
-                    ),
-                ));
-            };
-            let act_sha = sha256_hex(act_vc.as_bytes());
-            if act_sha != *vc_sha256 {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: BOUNDS_SMT `{buf}` VC_SHA256 mismatch at PyVIR line {line} (cert={vc_sha256}, actual={act_sha})"
-                    ),
-                ));
-            }
-            if !run_z3_unsat_audit(&act_vc) {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: BOUNDS_SMT `{buf}` VC at PyVIR line {line} NOT proved unsat by independent Z3"
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        other => Err(err(
-            other.line(),
-            format!(
-                "OBLIGATION_OMITTED: expected BOUNDS_* for `{buf}` at PyVIR line {line}, found `{}`",
-                other.kind_name()
-            ),
-        )),
-    }
-}
-
-fn bind_bounds_2d_native(
-    env: &AuditEnv,
-    buf: &str,
-    row: &VExpr,
-    col: &VExpr,
-    line: usize,
-    cur: &mut RuleCursor<'_>,
-) -> Result<(), CheckError> {
-    let (_, row_iv) = audit_expr(env, row, line, cur)?;
-    let (_, col_iv) = audit_expr(env, col, line, cur)?;
-    let rows_node = format!("rows_{buf}");
-    let cols_node = format!("cols_{buf}");
-
-    let prove_dim = |expr: &VExpr, iv: Option<(i128, i128)>, dim_node: &str| -> Option<(i128, i128)> {
-        let (dim_lo, _) = env.dbm.interval(dim_node);
-        if let Some((lo, hi)) = iv {
-            if lo >= 0 && lo <= hi && hi < dim_lo {
-                return Some((lo, dim_lo - hi));
-            }
-        }
-        if let Some(lin) = extract_lin(expr) {
-            match lin {
-                Lin::VarPlus(v, off) => {
-                    let (v_lo, _) = env.dbm.interval(&v);
-                    if let Some(d) = env.dbm.max_diff(&v, dim_node) {
-                        let lo = v_lo.saturating_add(off);
-                        let slack = -(d + off);
-                        if lo >= 0 && slack >= 1 {
-                            return Some((lo, slack));
-                        }
-                    }
-                }
-                Lin::VarPlusVar(a, b, off) => {
-                    let (a_lo, _) = env.dbm.interval(&a);
-                    let (b_lo, _) = env.dbm.interval(&b);
-                    let lo = a_lo.saturating_add(b_lo).saturating_add(off);
-                    if lo >= 0 {
-                        for (sa, sb, slim) in &env.dbm.sum_le {
-                            let lim_slack = if slim == dim_node {
-                                Some(0)
-                            } else {
-                                env.dbm.max_diff(slim, dim_node)
-                            };
-                            if let Some(ls) = lim_slack {
-                                let pair_d = if let (Some(d1), Some(d2)) =
-                                    (env.dbm.max_diff(&a, sa), env.dbm.max_diff(&b, sb))
-                                {
-                                    Some(d1 + d2)
-                                } else if let (Some(d1), Some(d2)) =
-                                    (env.dbm.max_diff(&a, sb), env.dbm.max_diff(&b, sa))
-                                {
-                                    Some(d1 + d2)
-                                } else {
-                                    None
-                                };
-                                if let Some(pd) = pair_d {
-                                    let slack = -(ls + pd + off);
-                                    if slack >= 1 {
-                                        return Some((lo, slack));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Lin::Const(_) => {}
-            }
-        }
-        None
-    };
-
-    let rule = cur.pop(&format!("BOUNDS_2D {buf}"), line)?;
-    match rule {
-        CertRule::Bounds2D {
-            buf: rbuf,
-            row_lo,
-            row_slack,
-            col_lo,
-            col_slack,
-            stride_min,
-            line: rln,
-        } => {
-            if rbuf != buf {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_MISMATCH: expected BOUNDS_2D for `{buf}` at PyVIR line {line}, found BOUNDS_2D `{rbuf}`"
-                    ),
-                ));
-            }
-            let Some((act_r_lo, act_r_slack)) = prove_dim(row, row_iv, &rows_node) else {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: BOUNDS_2D `{buf}` row index at PyVIR line {line} is NOT proved in [0, rows({buf}))"
-                    ),
-                ));
-            };
-            let Some((act_c_lo, act_c_slack)) = prove_dim(col, col_iv, &cols_node) else {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: BOUNDS_2D `{buf}` col index at PyVIR line {line} is NOT proved in [0, cols({buf}))"
-                    ),
-                ));
-            };
-            let (act_cols_lo, _) = env.dbm.interval(&cols_node);
-            let act_stride = act_cols_lo.max(1);
-            if act_r_lo < *row_lo
-                || act_r_slack < *row_slack
-                || act_c_lo < *col_lo
-                || act_c_slack < *col_slack
-                || act_stride < *stride_min
-            {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: BOUNDS_2D `{buf}` witness exceeds derived bounds at PyVIR line {line}"
-                    ),
-                ));
-            }
-            Ok(())
-        }
-        other => Err(err(
-            other.line(),
-            format!(
-                "OBLIGATION_OMITTED: expected BOUNDS_2D for `{buf}` at PyVIR line {line}, found `{}`",
-                other.kind_name()
-            ),
-        )),
-    }
-}
-
-fn bind_bounds_3d_native(
-    env: &AuditEnv,
-    buf: &str,
-    i0: &VExpr,
-    i1: &VExpr,
-    i2: &VExpr,
-    line: usize,
-    cur: &mut RuleCursor<'_>,
-) -> Result<(), CheckError> {
-    let (_, iv0) = audit_expr(env, i0, line, cur)?;
-    let (_, iv1) = audit_expr(env, i1, line, cur)?;
-    let (_, iv2) = audit_expr(env, i2, line, cur)?;
-
-    let prove_dim = |expr: &VExpr, iv: Option<(i128, i128)>, dim_node: &str| -> Option<(i128, i128)> {
-        let (dim_lo, _) = env.dbm.interval(dim_node);
-        if let Some((lo, hi)) = iv {
-            if lo >= 0 && lo <= hi && hi < dim_lo {
-                return Some((lo, dim_lo - hi));
-            }
-        }
-        if let Some(lin) = extract_lin(expr) {
-            match lin {
-                Lin::VarPlus(v, off) => {
-                    let (v_lo, _) = env.dbm.interval(&v);
-                    if let Some(d) = env.dbm.max_diff(&v, dim_node) {
-                        let lo = v_lo.saturating_add(off);
-                        let slack = -(d + off);
-                        if lo >= 0 && slack >= 1 {
-                            return Some((lo, slack));
-                        }
-                    }
-                }
-                Lin::VarPlusVar(a, b, off) => {
-                    let (a_lo, _) = env.dbm.interval(&a);
-                    let (b_lo, _) = env.dbm.interval(&b);
-                    let lo = a_lo.saturating_add(b_lo).saturating_add(off);
-                    if lo >= 0 {
-                        for (sa, sb, slim) in &env.dbm.sum_le {
-                            let lim_slack = if slim == dim_node {
-                                Some(0)
-                            } else {
-                                env.dbm.max_diff(slim, dim_node)
-                            };
-                            if let Some(ls) = lim_slack {
-                                let pair_d = if let (Some(d1), Some(d2)) =
-                                    (env.dbm.max_diff(&a, sa), env.dbm.max_diff(&b, sb))
-                                {
-                                    Some(d1 + d2)
-                                } else if let (Some(d1), Some(d2)) =
-                                    (env.dbm.max_diff(&a, sb), env.dbm.max_diff(&b, sa))
-                                {
-                                    Some(d1 + d2)
-                                } else {
-                                    None
-                                };
-                                if let Some(pd) = pair_d {
-                                    let slack = -(ls + pd + off);
-                                    if slack >= 1 {
-                                        return Some((lo, slack));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Lin::Const(_) => {}
-            }
-        }
-        None
-    };
-
-    let rule = cur.pop(&format!("BOUNDS_3D {buf}"), line)?;
-    match rule {
-        CertRule::Bounds3D {
-            buf: rbuf,
-            d0_lo,
-            d0_slack,
-            d1_lo,
-            d1_slack,
-            d2_lo,
-            d2_slack,
-            line: rln,
-        } => {
-            if rbuf != buf {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_MISMATCH: expected BOUNDS_3D for `{buf}` at PyVIR line {line}, found BOUNDS_3D `{rbuf}`"
-                    ),
-                ));
-            }
-            let Some((a0_lo, a0_sl)) = prove_dim(i0, iv0, &format!("dim0_{buf}")) else {
-                return Err(err(*rln, format!("WITNESS_FABRICATED: BOUNDS_3D `{buf}` dim0 not proved at line {line}")));
-            };
-            let Some((a1_lo, a1_sl)) = prove_dim(i1, iv1, &format!("dim1_{buf}")) else {
-                return Err(err(*rln, format!("WITNESS_FABRICATED: BOUNDS_3D `{buf}` dim1 not proved at line {line}")));
-            };
-            let Some((a2_lo, a2_sl)) = prove_dim(i2, iv2, &format!("dim2_{buf}")) else {
-                return Err(err(*rln, format!("WITNESS_FABRICATED: BOUNDS_3D `{buf}` dim2 not proved at line {line}")));
-            };
-            if a0_lo < *d0_lo
-                || a0_sl < *d0_slack
-                || a1_lo < *d1_lo
-                || a1_sl < *d1_slack
-                || a2_lo < *d2_lo
-                || a2_sl < *d2_slack
-            {
-                return Err(err(
-                    *rln,
-                    format!("WITNESS_FABRICATED: BOUNDS_3D `{buf}` witness exceeds derived bounds at line {line}"),
-                ));
-            }
-            Ok(())
-        }
-        other => Err(err(
-            other.line(),
-            format!(
-                "OBLIGATION_OMITTED: expected BOUNDS_3D for `{buf}` at PyVIR line {line}, found `{}`",
-                other.kind_name()
-            ),
-        )),
-    }
-}
-
-fn bind_overflow_int(
-    expected_op: &str,
-    act_a_lo: i128,
-    act_a_hi: i128,
-    act_b_lo: i128,
-    act_b_hi: i128,
-    line: usize,
-    cur: &mut RuleCursor<'_>,
-) -> Result<(i128, i128), CheckError> {
-    let rule = cur.pop(&format!("OVERFLOW_INT {expected_op}"), line)?;
-    match rule {
-        CertRule::OverflowInt { op, a_lo, a_hi, b_lo, b_hi, t_lo, t_hi, line: rln } => {
-            if op != expected_op {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_MISMATCH: expected OVERFLOW_INT `{expected_op}` at PyVIR line {line}, found `{op}`"
-                    ),
-                ));
-            }
-            if act_a_lo < *a_lo
-                || act_a_hi > *a_hi
-                || act_b_lo < *b_lo
-                || act_b_hi > *b_hi
-                || *t_lo < i64::MIN as i128
-                || *t_hi > i64::MAX as i128
-            {
-                return Err(err(
-                    *rln,
-                    format!(
-                        "WITNESS_FABRICATED: OVERFLOW_INT `{op}` claims A=[{a_lo},{a_hi}] B=[{b_lo},{b_hi}] at PyVIR line {line}, but derived operands are A=[{act_a_lo},{act_a_hi}] B=[{act_b_lo},{act_b_hi}]"
-                    ),
-                ));
-            }
-            let (rlo, rhi) = match expected_op {
-                "add" => (act_a_lo.saturating_add(act_b_lo), act_a_hi.saturating_add(act_b_hi)),
-                "sub" => (act_a_lo.saturating_sub(act_b_hi), act_a_hi.saturating_sub(act_b_lo)),
-                "mul" => {
-                    let p1 = act_a_lo.saturating_mul(act_b_lo);
-                    let p2 = act_a_lo.saturating_mul(act_b_hi);
-                    let p3 = act_a_hi.saturating_mul(act_b_lo);
-                    let p4 = act_a_hi.saturating_mul(act_b_hi);
-                    (p1.min(p2).min(p3).min(p4), p1.max(p2).max(p3).max(p4))
-                }
-                _ => (i64::MIN as i128, i64::MAX as i128),
-            };
-            Ok((rlo, rhi))
-        }
-        other => Err(err(
-            other.line(),
-            format!(
-                "OBLIGATION_OMITTED: expected OVERFLOW_INT `{expected_op}` at PyVIR line {line}, found `{}`",
-                other.kind_name()
-            ),
-        )),
-    }
-}
-
-fn default_velem_int_bounds(ety: VElem) -> Option<(i128, i128)> {
-    match ety {
-        VElem::U8 => Some((0, 255)),
-        VElem::I8 => Some((-128, 127)),
-        VElem::U16 => Some((0, u16::MAX as i128)),
-        VElem::I16 => Some((i16::MIN as i128, i16::MAX as i128)),
-        VElem::U32 => Some((0, u32::MAX as i128)),
-        VElem::I32 => Some((i32::MIN as i128, i32::MAX as i128)),
-        VElem::U64 => Some((0, u64::MAX as i128)),
-        VElem::I64 | VElem::F64 | VElem::F32 | VElem::F16 | VElem::BF16 | VElem::Bool => None,
-    }
-}
-
-/// Result type of `exp`, `sqrt` and the like.
 fn math_ty(arg: VTy) -> VTy {
     if matches!(arg, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 }
-}
-
-fn velem_read_result(env: &AuditEnv, buf: &str, ety: VElem) -> (VTy, Option<(i128, i128)>) {
-    match ety {
-        VElem::F64 => (VTy::F64, None),
-        VElem::F32 => (VTy::F32, None),
-        VElem::F16 => (VTy::F16, None),
-        VElem::BF16 => (VTy::BF16, None),
-        VElem::Bool => (VTy::Bool, None),
-        VElem::I8 => {
-            let b = env.elem_bounds.get(buf).copied().unwrap_or((-128, 127));
-            (VTy::I8, Some((b.0.max(-128), b.1.min(127))))
-        }
-        VElem::U8 => {
-            let b = env.elem_bounds.get(buf).copied().unwrap_or((0, 255));
-            (VTy::U8, Some((b.0.max(0), b.1.min(255))))
-        }
-        VElem::I16 => {
-            let b = env
-                .elem_bounds
-                .get(buf)
-                .copied()
-                .unwrap_or((i16::MIN as i128, i16::MAX as i128));
-            (VTy::I16, Some((b.0.max(i16::MIN as i128), b.1.min(i16::MAX as i128))))
-        }
-        VElem::U16 => {
-            let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u16::MAX as i128));
-            (VTy::U16, Some((b.0.max(0), b.1.min(u16::MAX as i128))))
-        }
-        VElem::I32 => {
-            let b = env
-                .elem_bounds
-                .get(buf)
-                .copied()
-                .unwrap_or((i32::MIN as i128, i32::MAX as i128));
-            (VTy::I32, Some(b))
-        }
-        VElem::U32 => {
-            let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u32::MAX as i128));
-            (VTy::U32, Some((b.0.max(0), b.1.min(u32::MAX as i128))))
-        }
-        VElem::I64 => {
-            let b = env
-                .elem_bounds
-                .get(buf)
-                .copied()
-                .unwrap_or((i64::MIN as i128, i64::MAX as i128));
-            (VTy::I64, Some(b))
-        }
-        VElem::U64 => {
-            let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u64::MAX as i128));
-            (VTy::U64, Some((b.0.max(0), b.1.min(u64::MAX as i128))))
-        }
-    }
 }
 
 fn bind_ensured_buf_finite(
@@ -3685,32 +1607,18 @@ fn bind_ensures(
 // 4. Semantic Helpers (Assumptions, GPU Injectivity, Higham Pure-Sum Detection)
 // ============================================================================
 
-fn assume_expr(
-    env: &mut AuditEnv,
-    expr: &VExpr,
-    mut record_preconds: Option<&mut Vec<String>>,
-    line: usize,
-) -> Result<(), CheckError> {
+/// Reads the preconditions that are not about ranges, and lists the conditions that the witness must check.
+fn read_precondition(env: &mut AuditEnv, expr: &VExpr, checks: &mut Vec<String>, line: usize) -> Result<(), CheckError> {
     match expr {
         VExpr::BinOp { op, lhs, rhs } if op == "and" => {
-            assume_expr(env, lhs, record_preconds.as_deref_mut(), line)?;
-            assume_expr(env, rhs, record_preconds, line)?;
-            Ok(())
+            read_precondition(env, lhs, checks, line)?;
+            read_precondition(env, rhs, checks, line)?;
         }
-        VExpr::Call { name, args } if name == "shape_2d" && args.len() == 3 => {
-            if let (VExpr::Var(buf), VExpr::Var(r), VExpr::Var(c)) = (&args[0], &args[1], &args[2]) {
-                env.shapes_2d.insert(buf.clone(), (r.clone(), c.clone()));
-            }
-            Ok(())
-        }
-        VExpr::Call { name, args } if name == "gpu_grid" && args.len() == 1 => {
-            match &args[0] {
-                VExpr::Var(v) => env.gpu_grid_var = Some(v.clone()),
-                VExpr::Len(b) => env.gpu_grid_var = Some(format!("len_{b}")),
-                _ => {}
-            }
-            Ok(())
-        }
+        VExpr::Call { name, args } if name == "gpu_grid" && args.len() == 1 => match &args[0] {
+            VExpr::Var(v) => env.gpu_grid_var = Some(v.clone()),
+            VExpr::Len(b) => env.gpu_grid_var = Some(format!("len_{b}")),
+            _ => {}
+        },
         VExpr::Call { name, args } if name == "fp_reassoc_tol" && args.len() == 1 => {
             if let Some(tol) = const_float(&args[0]) {
                 if !tol.is_finite() || tol <= 0.0 {
@@ -3718,204 +1626,52 @@ fn assume_expr(
                 }
                 env.fp_reassoc_tol = Some(tol);
             }
-            Ok(())
-        }
-        VExpr::Call { name, args } if matches!(name.as_str(), "finite" | "isfinite") && args.len() == 1 => {
-            Ok(())
         }
         VExpr::Call { name, args } if name == "all_in" && args.len() == 3 => {
-            if let (VExpr::Var(buf), Some(lo), Some(hi)) =
-                (&args[0], const_int(&args[1]), const_int(&args[2]))
-            {
+            if let (VExpr::Var(buf), Some(lo), Some(hi)) = (&args[0], const_int(&args[1]), const_int(&args[2])) {
                 if lo > hi {
-                    return Err(err(
-                        line,
-                        format!("WITNESS_FABRICATED: vacuous all_in({buf}, {lo}, {hi}) in PyVIR"),
-                    ));
+                    return Err(err(line, format!("WITNESS_FABRICATED: vacuous all_in({buf}, {lo}, {hi}) in PyVIR")));
                 }
-                env.elem_bounds.insert(buf.clone(), (lo, hi));
             }
-            Ok(())
         }
-        VExpr::BinOp { op, lhs, rhs }
-            if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=") =>
-        {
-            // Comparisons with floats are left to `fp_range`; as integer facts they would be off by one.
+        VExpr::BinOp { op, lhs, rhs } if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=") => {
             let is_float = |e: &VExpr| matches!(e, VExpr::Var(v) if env.types.get(v).is_some_and(|t| t.is_float()));
-            if is_float(lhs) || is_float(rhs) {
-                return Ok(());
+            if !is_float(lhs) && !is_float(rhs) {
+                checks.extend(witness_check(op, lhs, rhs));
             }
-            assume_int_cmp(env, op, lhs, rhs, record_preconds);
-            Ok(())
         }
-        _ => Ok(()),
+        _ => {}
     }
+    Ok(())
 }
 
-fn assume_int_cmp(
-    env: &mut AuditEnv,
-    op: &str,
-    lhs: &VExpr,
-    rhs: &VExpr,
-    record_preconds: Option<&mut Vec<String>>,
-) {
+/// The form in which NON_VACUOUS lists `lhs op rhs`, if it has one.
+fn witness_check(op: &str, lhs: &VExpr, rhs: &VExpr) -> Option<String> {
+    let flipped = match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        other => other,
+    };
     match (extract_lin(lhs), extract_lin(rhs)) {
-        (Some(Lin::VarPlus(u, u_off)), Some(Lin::Const(c))) => {
-            let rhs_c = c - u_off;
-            match op {
-                "<" => env.dbm.add_upper(&u, rhs_c - 1),
-                "<=" => env.dbm.add_upper(&u, rhs_c),
-                ">" => env.dbm.add_lower(&u, rhs_c + 1),
-                ">=" => env.dbm.add_lower(&u, rhs_c),
-                "==" => {
-                    env.dbm.add_lower(&u, rhs_c);
-                    env.dbm.add_upper(&u, rhs_c);
-                }
-                _ => {}
-            }
-            if u_off == 0 {
-                if let Some(rec) = record_preconds {
-                    rec.push(format!("{u}{op}{c}"));
-                }
-            }
-        }
-        (Some(Lin::Const(_)), Some(Lin::VarPlus(_, _))) => {
-            let flipped = match op {
-                "<" => ">",
-                "<=" => ">=",
-                ">" => "<",
-                ">=" => "<=",
-                other => other,
+        (Some(Lin::VarPlus(u, 0)), Some(Lin::Const(c))) => Some(format!("{u}{op}{c}")),
+        (Some(Lin::Const(c)), Some(Lin::VarPlus(u, 0))) => Some(format!("{u}{flipped}{c}")),
+        (Some(Lin::VarPlus(u, 0)), Some(Lin::VarPlus(v, 0))) => Some(format!("{u}{op}{v}")),
+        (Some(Lin::VarPlusVar(a, b, 0)), Some(Lin::VarPlus(lim, 0))) if matches!(op, "<=" | "<" | "==") => Some(format!("{a}+{b}{op}{lim}")),
+        (Some(Lin::VarPlus(lim, 0)), Some(Lin::VarPlusVar(a, b, 0))) if matches!(op, ">=" | ">" | "==") => Some(format!("{a}+{b}{flipped}{lim}")),
+        (left, right) => {
+            // `a <= b * c`, `a == b * c` and `a >= b * c`, also with the sides swapped.
+            let (a, (b, fac), op) = match (left, extract_mul_rhs(rhs), extract_mul_rhs(lhs), right) {
+                (Some(Lin::VarPlus(a, 0)), Some(m), _, _) => (a, m, op),
+                (_, _, Some(m), Some(Lin::VarPlus(a, 0))) => (a, m, flipped),
+                _ => return None,
             };
-            assume_int_cmp(env, flipped, rhs, lhs, record_preconds);
-        }
-        (Some(Lin::VarPlus(u, u_off)), Some(Lin::VarPlus(v, v_off))) => {
-            let diff = v_off - u_off;
-            match op {
-                "<" => env.dbm.add_diff(&u, &v, diff - 1),
-                "<=" => env.dbm.add_diff(&u, &v, diff),
-                ">" => env.dbm.add_diff(&v, &u, -diff - 1),
-                ">=" => env.dbm.add_diff(&v, &u, -diff),
-                "==" => {
-                    env.dbm.add_diff(&u, &v, diff);
-                    env.dbm.add_diff(&v, &u, -diff);
-                }
-                _ => {}
-            }
-            if u_off == 0 && v_off == 0 {
-                if let Some(rec) = record_preconds {
-                    rec.push(format!("{u}{op}{v}"));
-                }
-            }
-        }
-        (Some(Lin::VarPlusVar(a, b, 0)), Some(Lin::VarPlus(lim, 0)))
-            if matches!(op, "<=" | "<" | "==") =>
-        {
-            if let Some(rec) = record_preconds {
-                rec.push(format!("{a}+{b}{op}{lim}"));
-            }
-            env.dbm.sum_le.push((a, b, lim));
-        }
-        (Some(Lin::VarPlus(lim, 0)), Some(Lin::VarPlusVar(a, b, 0)))
-            if matches!(op, ">=" | ">" | "==") =>
-        {
-            let norm_op = match op {
-                ">=" => "<=",
-                ">" => "<",
-                _ => "==",
+            let fac = match fac {
+                MulFactor::Var(v) => v,
+                MulFactor::Const(c) => c.to_string(),
             };
-            if let Some(rec) = record_preconds {
-                rec.push(format!("{a}+{b}{norm_op}{lim}"));
-            }
-            env.dbm.sum_le.push((a, b, lim));
-        }
-        _ => {
-            // Multiplicative GQA/tiling bounds: `A == B * C` or `A <= B * C` (and flipped `B * C >= A` / `B * C == A`)
-            let mul_pair = if let (Some(Lin::VarPlus(a, 0)), Some((b, fac))) =
-                (extract_lin(lhs), extract_mul_rhs(rhs))
-            {
-                if matches!(op, "<=" | "==") {
-                    Some((a, b, fac, op == "=="))
-                } else {
-                    None
-                }
-            } else if let (Some((b, fac)), Some(Lin::VarPlus(a, 0))) =
-                (extract_mul_rhs(lhs), extract_lin(rhs))
-            {
-                if matches!(op, ">=" | "==") {
-                    Some((a, b, fac, op == "=="))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some((a, b, fac, is_eq)) = mul_pair {
-                if let Some(rec) = record_preconds {
-                    let sym = if is_eq { "==" } else { "<=" };
-                    let f_s = match &fac {
-                        MulFactor::Var(v) => v.clone(),
-                        MulFactor::Const(c) => c.to_string(),
-                    };
-                    rec.push(format!("{a}{sym}{b}*{f_s}"));
-                }
-                let comm = if let MulFactor::Var(ref fv) = fac {
-                    if fv != &b {
-                        Some((a.clone(), fv.clone(), MulFactor::Var(b.clone()), is_eq))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                env.dbm.mul_le.push((a, b, fac, is_eq));
-                if let Some(c) = comm {
-                    env.dbm.mul_le.push(c);
-                }
-            } else {
-                // Multiplicative lower bounds: `A >= B * C` or flipped `B * C <= A`
-                let mul_ge_pair = if let (Some(Lin::VarPlus(a, 0)), Some((b, fac))) =
-                    (extract_lin(lhs), extract_mul_rhs(rhs))
-                {
-                    if op == ">=" {
-                        Some((a, b, fac))
-                    } else {
-                        None
-                    }
-                } else if let (Some((b, fac)), Some(Lin::VarPlus(a, 0))) =
-                    (extract_mul_rhs(lhs), extract_lin(rhs))
-                {
-                    if op == "<=" {
-                        Some((a, b, fac))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some((a, b, fac)) = mul_ge_pair {
-                    if let Some(rec) = record_preconds {
-                        let f_s = match &fac {
-                            MulFactor::Var(v) => v.clone(),
-                            MulFactor::Const(c) => c.to_string(),
-                        };
-                        rec.push(format!("{a}>={b}*{f_s}"));
-                    }
-                    let comm = if let MulFactor::Var(ref fv) = fac {
-                        if fv != &b {
-                            Some((a.clone(), fv.clone(), MulFactor::Var(b.clone())))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                    env.dbm.mul_ge.push((a, b, fac));
-                    if let Some(c) = comm {
-                        env.dbm.mul_ge.push(c);
-                    }
-                }
-            }
+            matches!(op, "<=" | "==" | ">=").then(|| format!("{a}{op}{b}*{fac}"))
         }
     }
 }
@@ -4272,34 +2028,6 @@ fn const_float(e: &VExpr) -> Option<f64> {
     }
 }
 
-fn is_float_cmp(e: &VExpr, env: &AuditEnv) -> bool {
-    let VExpr::BinOp { op, lhs, rhs } = e else { return false };
-    if matches!(op.as_str(), "and" | "or") {
-        return is_float_cmp(lhs, env) || is_float_cmp(rhs, env);
-    }
-    if !matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=") {
-        return false;
-    }
-    let expr_is_float = |x: &VExpr| match x {
-        VExpr::Float(_) => true,
-        VExpr::Var(v) => env.types.get(v).map(|t| t.is_float()).unwrap_or(false),
-        VExpr::Call { name, .. } if matches!(name.as_str(), "f32" | "f64" | "f16" | "bf16" | "float") => true,
-        _ => false,
-    };
-    expr_is_float(lhs) || expr_is_float(rhs)
-}
-
-fn extract_upper_lins(e: &VExpr) -> Vec<Lin> {
-    if let VExpr::Call { name, args } = e {
-        if name == "min" && args.len() == 2 {
-            let mut out = extract_upper_lins(&args[0]);
-            out.extend(extract_upper_lins(&args[1]));
-            return out;
-        }
-    }
-    extract_lin(e).into_iter().collect()
-}
-
 fn extract_lin(e: &VExpr) -> Option<Lin> {
     match e {
         VExpr::Int(v) => Some(Lin::Const(*v)),
@@ -4330,146 +2058,10 @@ fn extract_lin(e: &VExpr) -> Option<Lin> {
     }
 }
 
-fn extract_const_stride_index_resolved(
-    e: &VExpr,
-    expr_defs: &HashMap<String, VExpr>,
-) -> Option<(String, i128, i128)> {
-    let const_i = |x: &VExpr| -> Option<i128> {
-        let xr = match x {
-            VExpr::Var(v) => expr_defs.get(v).unwrap_or(x),
-            _ => x,
-        };
-        match xr {
-            VExpr::Int(k) => Some(*k),
-            _ => None,
-        }
-    };
-    let resolved = match e {
-        VExpr::Var(v) => expr_defs.get(v).unwrap_or(e),
-        _ => e,
-    };
-    let match_const_mul = |m: &VExpr| -> Option<(String, i128)> {
-        let m_res = match m {
-            VExpr::Var(v) => expr_defs.get(v).unwrap_or(m),
-            _ => m,
-        };
-        if let VExpr::BinOp { op: mop, lhs, rhs } = m_res {
-            if mop == "*" {
-                return match (lhs.as_ref(), rhs.as_ref()) {
-                    (VExpr::Var(v), r) => const_i(r).map(|k| (v.clone(), k)),
-                    (l, VExpr::Var(v)) => const_i(l).map(|k| (v.clone(), k)),
-                    _ => None,
-                };
-            }
-        }
-        None
-    };
-    if let VExpr::BinOp { op, lhs, rhs } = resolved {
-        if op == "+" {
-            if let (Some((v, k)), Some(off)) = (match_const_mul(lhs), const_i(rhs)) {
-                return Some((v, k, off));
-            }
-            if let (Some(off), Some((v, k))) = (const_i(lhs), match_const_mul(rhs)) {
-                return Some((v, k, off));
-            }
-            return None;
-        }
-    }
-    match_const_mul(resolved).map(|(v, k)| (v, k, 0))
-}
-
-fn extract_2d_index_resolved(
-    e: &VExpr,
-    expr_defs: &HashMap<String, VExpr>,
-) -> Option<(String, String, String)> {
-    let resolved = match e {
-        VExpr::Var(v) => expr_defs.get(v).unwrap_or(e),
-        _ => e,
-    };
-    let VExpr::BinOp { op, lhs, rhs } = resolved else {
-        return None;
-    };
-    if op != "+" {
-        return None;
-    }
-    let match_mul = |m: &VExpr| -> Option<(String, String)> {
-        let m_res = match m {
-            VExpr::Var(v) => expr_defs.get(v).unwrap_or(m),
-            _ => m,
-        };
-        if let VExpr::BinOp { op: mop, lhs: a, rhs: b } = m_res {
-            if mop == "*" {
-                if let (VExpr::Var(u), VExpr::Var(v)) = (a.as_ref(), b.as_ref()) {
-                    return Some((u.clone(), v.clone()));
-                }
-            }
-        }
-        None
-    };
-    if let (Some((r, s)), VExpr::Var(c)) = (match_mul(lhs), rhs.as_ref()) {
-        return Some((r, s, c.clone()));
-    }
-    if let (VExpr::Var(c), Some((r, s))) = (lhs.as_ref(), match_mul(rhs)) {
-        return Some((r, s, c.clone()));
-    }
-    None
-}
-
-fn negate_cmp(e: &VExpr) -> Option<VExpr> {
-    match e {
-        VExpr::BinOp { op, lhs, rhs } if op == "or" => {
-            match (negate_cmp(lhs), negate_cmp(rhs)) {
-                (Some(l), Some(r)) => Some(VExpr::BinOp {
-                    op: "and".to_string(),
-                    lhs: Box::new(l),
-                    rhs: Box::new(r),
-                }),
-                (Some(l), None) => Some(l),
-                (None, Some(r)) => Some(r),
-                (None, None) => None,
-            }
-        }
-        VExpr::UnaryNot(inner) => Some((**inner).clone()),
-        VExpr::BinOp { op, lhs, rhs } => {
-            let inv = match op.as_str() {
-                "<" => ">=",
-                "<=" => ">",
-                ">" => "<=",
-                ">=" => "<",
-                "==" => "!=",
-                "!=" => "==",
-                _ => return None,
-            };
-            Some(VExpr::BinOp { op: inv.to_string(), lhs: lhs.clone(), rhs: rhs.clone() })
-        }
-        _ => None,
-    }
-}
-
 fn block_always_exits(stmts: &[VStmt]) -> bool {
     stmts
         .iter()
         .any(|s| matches!(s, VStmt::Return { .. } | VStmt::ReturnTuple { .. } | VStmt::Break | VStmt::Continue))
-}
-
-fn collect_assigned_vars(stmts: &[VStmt], out: &mut Vec<String>) {
-    for s in stmts {
-        match s {
-            VStmt::Let { name, .. } | VStmt::AugAssign { name, .. } => {
-                if !out.contains(name) {
-                    out.push(name.clone());
-                }
-            }
-            VStmt::ForRange { body, .. } | VStmt::While { body, .. } => {
-                collect_assigned_vars(body, out);
-            }
-            VStmt::If { then_body, else_body, .. } => {
-                collect_assigned_vars(then_body, out);
-                collect_assigned_vars(else_body, out);
-            }
-            _ => {}
-        }
-    }
 }
 
 // ============================================================================
@@ -4588,445 +2180,6 @@ fn extract_mul_rhs(e: &VExpr) -> Option<(String, MulFactor)> {
         (Lin::Const(c), Lin::VarPlus(b, 0)) if c >= 1 => Some((b, MulFactor::Const(c))),
         _ => None,
     }
-}
-
-fn derive_div_bound_audit(
-    env: &AuditEnv,
-    lhs: &VExpr,
-    rhs: &VExpr,
-) -> Option<(i128, i128, String, String)> {
-    let Lin::VarPlus(x_var, x_off) = extract_lin(lhs)? else {
-        return None;
-    };
-    let (xv_lo, _) = env.dbm.interval(&x_var);
-    let x_lo = xv_lo.saturating_add(x_off);
-    if x_lo < 0 {
-        return None;
-    }
-    let (den_var_opt, den_lo) = match extract_lin(rhs)? {
-        Lin::Const(c) if c >= 1 => (None, c),
-        Lin::VarPlus(dv, d_off) => {
-            let (dv_lo, _) = env.dbm.interval(&dv);
-            let lo = dv_lo.saturating_add(d_off);
-            if lo < 1 {
-                return None;
-            }
-            (if d_off == 0 { Some(dv) } else { None }, lo)
-        }
-        _ => return None,
-    };
-    let mut best: Option<(i128, (i128, i128, String, String))> = None;
-    for (num_cap, quot_cap, fac, _) in &env.dbm.mul_le {
-        let Some(d) = env.dbm.max_diff(&x_var, num_cap) else {
-            continue;
-        };
-        if d + x_off > -1 {
-            continue;
-        }
-        let score: Option<i128> = match fac {
-            MulFactor::Const(c) if den_lo >= *c => Some(*c),
-            MulFactor::Var(fv) => match &den_var_opt {
-                Some(dv) if dv == fv => Some(i128::MAX),
-                Some(dv) if env.dbm.max_diff(fv, dv).map(|diff| diff <= 0).unwrap_or(false) => {
-                    Some(i128::MAX - 1)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(sc) = score {
-            if best.as_ref().map(|(bsc, _)| sc > *bsc).unwrap_or(true) {
-                best = Some((sc, (x_lo, den_lo, num_cap.clone(), quot_cap.clone())));
-            }
-        }
-    }
-    best.map(|(_, r)| r)
-}
-
-fn prove_int_cond_audit(env: &AuditEnv, cond: &VExpr) -> bool {
-    match cond {
-        VExpr::BinOp { op, lhs, rhs } if op == "and" => {
-            prove_int_cond_audit(env, lhs) && prove_int_cond_audit(env, rhs)
-        }
-        VExpr::BinOp { op, lhs, rhs }
-            if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==") =>
-        {
-            let check_le = |a_e: &VExpr, b_e: &VExpr, slack: i128| -> bool {
-                if let (Some(la), Some(ra)) = (extract_lin(a_e), extract_lin(b_e)) {
-                    match (la, ra) {
-                        (Lin::Const(c1), Lin::Const(c2)) => return c1 - c2 <= slack,
-                        (Lin::VarPlus(v, o), Lin::Const(c)) => {
-                            let (_, hi) = env.dbm.interval(&v);
-                            return hi.saturating_add(o).saturating_sub(c) <= slack;
-                        }
-                        (Lin::Const(c), Lin::VarPlus(v, o)) => {
-                            let (lo, _) = env.dbm.interval(&v);
-                            return c.saturating_sub(lo.saturating_add(o)) <= slack;
-                        }
-                        (Lin::VarPlus(v1, o1), Lin::VarPlus(v2, o2)) => {
-                            if v1 == v2 {
-                                return o1 - o2 <= slack;
-                            }
-                            if let Some(d) = env.dbm.max_diff(&v1, &v2) {
-                                if d.saturating_add(o1 - o2) <= slack {
-                                    return true;
-                                }
-                            }
-                            let (_, hi1) = env.dbm.interval(&v1);
-                            let (lo2, _) = env.dbm.interval(&v2);
-                            if hi1 < i64::MAX as i128 / 2 && lo2 > i64::MIN as i128 / 2 {
-                                return hi1.saturating_add(o1).saturating_sub(lo2.saturating_add(o2)) <= slack;
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                false
-            };
-            match op.as_str() {
-                "<=" => check_le(lhs, rhs, 0),
-                "<" => check_le(lhs, rhs, -1),
-                ">=" => check_le(rhs, lhs, 0),
-                ">" => check_le(rhs, lhs, -1),
-                "==" => check_le(lhs, rhs, 0) && check_le(rhs, lhs, 0),
-                _ => false,
-            }
-        }
-        _ => false,
-    }
-}
-
-fn eval_measure_lo_audit(env: &AuditEnv, meas: &VExpr) -> Option<i128> {
-    match meas {
-        VExpr::Int(c) => Some(*c),
-        VExpr::Var(v) => Some(env.dbm.interval(v).0),
-        VExpr::Len(b) => Some(env.dbm.interval(&format!("len_{b}")).0),
-        VExpr::BinOp { op, lhs, rhs } if op == "-" => {
-            if let (Some(Lin::VarPlus(a, oa)), Some(Lin::VarPlus(b, ob))) =
-                (extract_lin(lhs), extract_lin(rhs))
-            {
-                if a == b {
-                    return Some(oa - ob);
-                }
-                if let Some(d) = env.dbm.max_diff(&b, &a) {
-                    return Some((-d).saturating_add(oa - ob));
-                }
-            }
-            let l_lo = eval_measure_lo_audit(env, lhs)?;
-            let r_hi = eval_measure_hi_audit(env, rhs)?;
-            if l_lo > i64::MIN as i128 / 2 && r_hi < i64::MAX as i128 / 2 {
-                Some(l_lo - r_hi)
-            } else {
-                None
-            }
-        }
-        VExpr::BinOp { op, lhs, rhs } if op == "+" => {
-            let a = eval_measure_lo_audit(env, lhs)?;
-            let b = eval_measure_lo_audit(env, rhs)?;
-            if a > i64::MIN as i128 / 2 && b > i64::MIN as i128 / 2 {
-                Some(a.saturating_add(b))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn eval_measure_hi_audit(env: &AuditEnv, meas: &VExpr) -> Option<i128> {
-    match meas {
-        VExpr::Int(c) => Some(*c),
-        VExpr::Var(v) => Some(env.dbm.interval(v).1),
-        VExpr::Len(b) => Some(env.dbm.interval(&format!("len_{b}")).1),
-        VExpr::BinOp { op, lhs, rhs } if op == "+" => {
-            Some(eval_measure_hi_audit(env, lhs)?.saturating_add(eval_measure_hi_audit(env, rhs)?))
-        }
-        VExpr::BinOp { op, lhs, rhs } if op == "-" => {
-            Some(eval_measure_hi_audit(env, lhs)?.saturating_sub(eval_measure_lo_audit(env, rhs)?))
-        }
-        _ => None,
-    }
-}
-
-fn measure_delta_max_audit(leaf: &AuditEnv, meas: &VExpr) -> Option<i128> {
-    match meas {
-        VExpr::Int(_) | VExpr::Len(_) => Some(0),
-        VExpr::Var(v) => {
-            let ghost = format!("_pyr_old_{v}");
-            leaf.dbm.max_diff(v, &ghost)
-        }
-        VExpr::BinOp { op, lhs, rhs } if op == "-" => {
-            let dl = measure_delta_max_audit(leaf, lhs)?;
-            let dr_neg = measure_neg_delta_max_audit(leaf, rhs)?;
-            Some(dl.saturating_add(dr_neg))
-        }
-        VExpr::BinOp { op, lhs, rhs } if op == "+" => {
-            let dl = measure_delta_max_audit(leaf, lhs)?;
-            let dr = measure_delta_max_audit(leaf, rhs)?;
-            Some(dl.saturating_add(dr))
-        }
-        _ => None,
-    }
-}
-
-fn measure_neg_delta_max_audit(leaf: &AuditEnv, meas: &VExpr) -> Option<i128> {
-    match meas {
-        VExpr::Int(_) | VExpr::Len(_) => Some(0),
-        VExpr::Var(v) => {
-            let ghost = format!("_pyr_old_{v}");
-            leaf.dbm.max_diff(&ghost, v)
-        }
-        VExpr::BinOp { op, lhs, rhs } if op == "+" => {
-            Some(measure_neg_delta_max_audit(leaf, lhs)?.saturating_add(measure_neg_delta_max_audit(leaf, rhs)?))
-        }
-        VExpr::BinOp { op, lhs, rhs } if op == "-" => {
-            Some(measure_neg_delta_max_audit(leaf, lhs)?.saturating_add(measure_delta_max_audit(leaf, rhs)?))
-        }
-        _ => None,
-    }
-}
-
-fn collect_vexpr_vars(expr: &VExpr, out: &mut Vec<String>) {
-    match expr {
-        VExpr::Var(v) => {
-            if !out.contains(v) {
-                out.push(v.clone());
-            }
-        }
-        VExpr::BinOp { lhs, rhs, .. } => {
-            collect_vexpr_vars(lhs, out);
-            collect_vexpr_vars(rhs, out);
-        }
-        VExpr::UnaryNeg(e) | VExpr::UnaryNot(e) => collect_vexpr_vars(e, out),
-        VExpr::Call { args, .. } => {
-            for a in args {
-                collect_vexpr_vars(a, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn smt_int_audit(v: i128) -> String {
-    if v < 0 {
-        format!("(- {})", -v)
-    } else {
-        v.to_string()
-    }
-}
-
-fn vexpr_mentions_var(expr: &VExpr, target: &str) -> bool {
-    match expr {
-        VExpr::Var(v) => v == target,
-        VExpr::BinOp { lhs, rhs, .. } => {
-            vexpr_mentions_var(lhs, target) || vexpr_mentions_var(rhs, target)
-        }
-        VExpr::UnaryNeg(e) | VExpr::UnaryNot(e) => vexpr_mentions_var(e, target),
-        VExpr::Call { args, .. } => args.iter().any(|a| vexpr_mentions_var(a, target)),
-        VExpr::Index { index, .. } => vexpr_mentions_var(index, target),
-        VExpr::Index2D { row, col, .. } => {
-            vexpr_mentions_var(row, target) || vexpr_mentions_var(col, target)
-        }
-        VExpr::Index3D { i0, i1, i2, .. } => {
-            vexpr_mentions_var(i0, target)
-                || vexpr_mentions_var(i1, target)
-                || vexpr_mentions_var(i2, target)
-        }
-        _ => false,
-    }
-}
-
-fn vexpr_to_smt_int(
-    env: &AuditEnv,
-    expr: &VExpr,
-    syms: &mut BTreeSet<String>,
-    depth: usize,
-) -> Option<String> {
-    if depth > 6 {
-        return None;
-    }
-    match expr {
-        VExpr::Int(v) => Some(smt_int_audit(*v)),
-        VExpr::Var(v) => {
-            if let Some(def) = env.expr_defs.get(v) {
-                if let Some(expanded) = vexpr_to_smt_int(env, def, syms, depth + 1) {
-                    return Some(expanded);
-                }
-            }
-            syms.insert(v.clone());
-            Some(v.clone())
-        }
-        VExpr::Len(b) => {
-            let n = format!("len_{b}");
-            syms.insert(n.clone());
-            Some(n)
-        }
-        VExpr::Rows(b) => {
-            let n = format!("rows_{b}");
-            syms.insert(n.clone());
-            Some(n)
-        }
-        VExpr::Cols(b) => {
-            let n = format!("cols_{b}");
-            syms.insert(n.clone());
-            Some(n)
-        }
-        VExpr::Dim0(b) => {
-            let n = format!("dim0_{b}");
-            syms.insert(n.clone());
-            Some(n)
-        }
-        VExpr::Dim1(b) => {
-            let n = format!("dim1_{b}");
-            syms.insert(n.clone());
-            Some(n)
-        }
-        VExpr::Dim2(b) => {
-            let n = format!("dim2_{b}");
-            syms.insert(n.clone());
-            Some(n)
-        }
-        VExpr::UnaryNeg(inner) => {
-            Some(format!("(- {})", vexpr_to_smt_int(env, inner, syms, depth + 1)?))
-        }
-        VExpr::BinOp { op, lhs, rhs } => {
-            let ls = vexpr_to_smt_int(env, lhs, syms, depth + 1)?;
-            let rs = vexpr_to_smt_int(env, rhs, syms, depth + 1)?;
-            match op.as_str() {
-                "+" => Some(format!("(+ {ls} {rs})")),
-                "-" => Some(format!("(- {ls} {rs})")),
-                "*" => Some(format!("(* {ls} {rs})")),
-                "//" => {
-                    let l_lo = eval_measure_lo_audit(env, lhs)?;
-                    let r_lo = eval_measure_lo_audit(env, rhs)?;
-                    if l_lo >= 0 && r_lo >= 1 {
-                        Some(format!("(div {ls} {rs})"))
-                    } else {
-                        None
-                    }
-                }
-                "%" => {
-                    let l_lo = eval_measure_lo_audit(env, lhs)?;
-                    let r_lo = eval_measure_lo_audit(env, rhs)?;
-                    if l_lo >= 0 && r_lo >= 1 {
-                        Some(format!("(mod {ls} {rs})"))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-fn build_bounds_smt_vc_audit(env: &AuditEnv, buf: &str, index: &VExpr) -> Option<String> {
-    let mut syms: BTreeSet<String> = BTreeSet::new();
-    let len_node = format!("len_{buf}");
-    syms.insert(len_node.clone());
-    let idx_smt = vexpr_to_smt_int(env, index, &mut syms, 0)?;
-
-    let mut added = true;
-    for _ in 0..2 {
-        if !added {
-            break;
-        }
-        added = false;
-        for (a, b, c) in &env.dbm.sum_le {
-            if syms.contains(a) || syms.contains(b) || syms.contains(c) {
-                added |= syms.insert(a.clone());
-                added |= syms.insert(b.clone());
-                added |= syms.insert(c.clone());
-            }
-        }
-        for (lhs, rhs, fac, _) in &env.dbm.mul_le {
-            let fac_in = match fac {
-                MulFactor::Var(fv) => syms.contains(fv),
-                MulFactor::Const(_) => false,
-            };
-            if syms.contains(lhs) || syms.contains(rhs) || fac_in {
-                added |= syms.insert(lhs.clone());
-                added |= syms.insert(rhs.clone());
-                if let MulFactor::Var(fv) = fac {
-                    added |= syms.insert(fv.clone());
-                }
-            }
-        }
-        for (lhs, rhs, fac) in &env.dbm.mul_ge {
-            let fac_in = match fac {
-                MulFactor::Var(fv) => syms.contains(fv),
-                MulFactor::Const(_) => false,
-            };
-            if syms.contains(lhs) || syms.contains(rhs) || fac_in {
-                added |= syms.insert(lhs.clone());
-                added |= syms.insert(rhs.clone());
-                if let MulFactor::Var(fv) = fac {
-                    added |= syms.insert(fv.clone());
-                }
-            }
-        }
-    }
-
-    let mut full = String::new();
-    let _ = writeln!(&mut full, "(set-logic QF_NIA)");
-    for s in &syms {
-        let _ = writeln!(&mut full, "(declare-const {s} Int)");
-    }
-
-    let mut asserts: BTreeSet<String> = BTreeSet::new();
-    for s in &syms {
-        let (lo, hi) = env.dbm.interval(s);
-        if lo > i64::MIN as i128 / 2 {
-            asserts.insert(format!("(assert (>= {s} {}))", smt_int_audit(lo)));
-        }
-        if hi < i64::MAX as i128 / 2 {
-            asserts.insert(format!("(assert (<= {s} {}))", smt_int_audit(hi)));
-        }
-    }
-    for u in &syms {
-        for v in &syms {
-            if u != v {
-                if let Some(d) = env.dbm.max_diff(u, v) {
-                    if d > i64::MIN as i128 / 2 && d < i64::MAX as i128 / 2 {
-                        asserts.insert(format!("(assert (<= (- {u} {v}) {}))", smt_int_audit(d)));
-                    }
-                }
-            }
-        }
-    }
-    for (a, b, c) in &env.dbm.sum_le {
-        if syms.contains(a) && syms.contains(b) && syms.contains(c) {
-            asserts.insert(format!("(assert (<= (+ {a} {b}) {c}))"));
-        }
-    }
-    for (lhs, rhs, fac, is_eq) in &env.dbm.mul_le {
-        let fac_s = match fac {
-            MulFactor::Var(fv) if syms.contains(fv) => fv.clone(),
-            MulFactor::Const(c) => smt_int_audit(*c),
-            _ => continue,
-        };
-        if syms.contains(lhs) && syms.contains(rhs) {
-            let op_s = if *is_eq { "=" } else { "<=" };
-            asserts.insert(format!("(assert ({op_s} {lhs} (* {rhs} {fac_s})))"));
-        }
-    }
-    for (lhs, rhs, fac) in &env.dbm.mul_ge {
-        let fac_s = match fac {
-            MulFactor::Var(fv) if syms.contains(fv) => fv.clone(),
-            MulFactor::Const(c) => smt_int_audit(*c),
-            _ => continue,
-        };
-        if syms.contains(lhs) && syms.contains(rhs) {
-            asserts.insert(format!("(assert (>= {lhs} (* {rhs} {fac_s})))"));
-        }
-    }
-    for a in &asserts {
-        let _ = writeln!(&mut full, "{a}");
-    }
-    let _ = writeln!(&mut full, "(assert (not (and (>= {idx_smt} 0) (< {idx_smt} {len_node}))))");
-    let _ = writeln!(&mut full, "(check-sat)");
-    Some(full)
 }
 
 fn find_z3_bin_audit() -> Option<String> {

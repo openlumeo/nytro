@@ -11,7 +11,7 @@
 
 use std::fmt::Write;
 
-use crate::codegen_c_abi3::{c_const_f64, finite_implied_by_range, float_range_consts};
+use crate::codegen_c_abi3::{c_const_f64, emit_c_shape_2d, emit_c_unless, finite_implied_by_range, float_range_consts, PRECONDITION_C};
 use crate::pyvir::{BinOp, ElemTy, Expr, Function, Module, StructDef, StructParamGroup, Ty, UnaryOp};
 
 const EMBEDDED_C11_RUNTIME: &str = include_str!("../../nytro-runtime/csrc/nytro_runtime.c");
@@ -60,7 +60,7 @@ pub fn emit_native_c_header_with_gpu(
          * PyVIR SHA256: {pyvir_sha256}\n\
          * Strict FP:    {strict_fp}\n\
          *\n\
-         * No Proof, No Binary: verified by Nytro's 22-rule verifier and independent\n\
+         * No Proof, No Binary: verified by Nytro's 21-rule verifier and independent\n\
          * nytro-checker TCB before emission. Zero Python / libpython dependency.\n\
          */",
         gpu.as_str()
@@ -513,7 +513,8 @@ pub fn emit_native_c_source_with_options(
     // Portable overflow & f16 helpers (matching abi3 seam, zero Python.h)
     let _ = writeln!(
         &mut out,
-        "static inline int pyr_mul_overflow_size(size_t a, size_t b, size_t *out) {{\n\
+        "{PRECONDITION_C}\
+         static inline int pyr_mul_overflow_size(size_t a, size_t b, size_t *out) {{\n\
          \x20   if (a != 0 && b > ((size_t)-1) / a) return 1;\n\
          \x20   *out = a * b; return 0;\n\
          }}\n\
@@ -968,6 +969,7 @@ pub fn emit_native_inline_header(
          #else\n\
          #  define NYTRO_INLINE_RESTRICT restrict\n\
          #endif\n\n\
+         {PRECONDITION_C}\
          static inline int pyr_inl_{m}_mul_ovf_sz(size_t a, size_t b, size_t *out) {{\n\
          \x20   if (a != 0 && b > ((size_t)-1) / a) return 1;\n\
          \x20   *out = a * b; return 0;\n\
@@ -1153,7 +1155,7 @@ fn emit_native_c_wrapper(out: &mut String, mod_ident: &str, f: &Function) {
             Ty::Slice(_) | Ty::MutSlice(_) => {
                 let _ = writeln!(
                     out,
-                    "    if ({pname}_len > (size_t)INT64_MAX) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
+                    "    if ({pname}_len > ((size_t)1 << 48)) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
                      \x20   if ({pname}_len > 0 && !{pname}_ptr) {{ _status = NYTRO_ERR_NULL_PTR; goto cleanup; }}\n\
                      \x20   if (pyr_mul_overflow_size({pname}_len, (size_t){itemsize}, &_blen_{idx})) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
                      \x20   _blo_{idx} = (uintptr_t){pname}_ptr;\n\
@@ -1168,7 +1170,7 @@ fn emit_native_c_wrapper(out: &mut String, mod_ident: &str, f: &Function) {
                     out,
                     "    if ({pname}_rows > (size_t)INT64_MAX || {pname}_cols > (size_t)INT64_MAX) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
                      \x20   int64_t _tot_{idx} = 0;\n\
-                     \x20   if (pyr_mul_overflow_i64_nonneg((int64_t){pname}_rows, (int64_t){pname}_cols, &_tot_{idx})) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
+                     \x20   if (!pyr_dims_ok((int64_t){pname}_rows, (int64_t){pname}_cols, 1) || pyr_mul_overflow_i64_nonneg((int64_t){pname}_rows, (int64_t){pname}_cols, &_tot_{idx})) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
                      \x20   if (_tot_{idx} > 0 && !{pname}_ptr) {{ _status = NYTRO_ERR_NULL_PTR; goto cleanup; }}\n\
                      \x20   if (pyr_mul_overflow_size((size_t)_tot_{idx}, (size_t){itemsize}, &_blen_{idx})) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
                      \x20   _blo_{idx} = (uintptr_t){pname}_ptr;\n\
@@ -1185,7 +1187,7 @@ fn emit_native_c_wrapper(out: &mut String, mod_ident: &str, f: &Function) {
                     out,
                     "    if ({pname}_d0 > (size_t)INT64_MAX || {pname}_d1 > (size_t)INT64_MAX || {pname}_d2 > (size_t)INT64_MAX) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
                      \x20   int64_t _d12_{idx} = 0, _tot_{idx} = 0;\n\
-                     \x20   if (pyr_mul_overflow_i64_nonneg((int64_t){pname}_d1, (int64_t){pname}_d2, &_d12_{idx}) ||\n\
+                     \x20   if (!pyr_dims_ok((int64_t){pname}_d0, (int64_t){pname}_d1, (int64_t){pname}_d2) || pyr_mul_overflow_i64_nonneg((int64_t){pname}_d1, (int64_t){pname}_d2, &_d12_{idx}) ||\n\
                      \x20       pyr_mul_overflow_i64_nonneg((int64_t){pname}_d0, _d12_{idx}, &_tot_{idx})) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
                      \x20   if (_tot_{idx} > 0 && !{pname}_ptr) {{ _status = NYTRO_ERR_NULL_PTR; goto cleanup; }}\n\
                      \x20   if (pyr_mul_overflow_size((size_t)_tot_{idx}, (size_t){itemsize}, &_blen_{idx})) {{ _status = NYTRO_ERR_OVERFLOW; goto cleanup; }}\n\
@@ -1229,6 +1231,7 @@ fn emit_native_c_wrapper(out: &mut String, mod_ident: &str, f: &Function) {
             out,
             req,
             &slice_info,
+            &f.params,
             true,
             "{ _status = NYTRO_ERR_PRECONDITION; goto cleanup; }",
         );
@@ -1374,7 +1377,7 @@ fn emit_native_c_rt_wrapper(
             Ty::Slice(_) | Ty::MutSlice(_) => {
                 let _ = writeln!(
                     out,
-                    "    if ({pname}_len > (size_t)INT64_MAX) return NYTRO_ERR_OVERFLOW;\n\
+                    "    if ({pname}_len > ((size_t)1 << 48)) return NYTRO_ERR_OVERFLOW;\n\
                      \x20   if ({pname}_len > 0 && !{pname}_ptr) return NYTRO_ERR_NULL_PTR;\n\
                      \x20   size_t _blen_{idx} = 0;\n\
                      \x20   if (pyr_mul_overflow_size({pname}_len, (size_t){itemsize}, &_blen_{idx})) return NYTRO_ERR_OVERFLOW;\n\
@@ -1395,7 +1398,7 @@ fn emit_native_c_rt_wrapper(
                     out,
                     "    if ({pname}_rows > (size_t)INT64_MAX || {pname}_cols > (size_t)INT64_MAX) return NYTRO_ERR_OVERFLOW;\n\
                      \x20   int64_t _tot_{idx} = 0;\n\
-                     \x20   if (pyr_mul_overflow_i64_nonneg((int64_t){pname}_rows, (int64_t){pname}_cols, &_tot_{idx})) return NYTRO_ERR_OVERFLOW;\n\
+                     \x20   if (!pyr_dims_ok((int64_t){pname}_rows, (int64_t){pname}_cols, 1) || pyr_mul_overflow_i64_nonneg((int64_t){pname}_rows, (int64_t){pname}_cols, &_tot_{idx})) return NYTRO_ERR_OVERFLOW;\n\
                      \x20   if (_tot_{idx} > 0 && !{pname}_ptr) return NYTRO_ERR_NULL_PTR;\n\
                      \x20   size_t _blen_{idx} = 0;\n\
                      \x20   if (pyr_mul_overflow_size((size_t)_tot_{idx}, (size_t){itemsize}, &_blen_{idx})) return NYTRO_ERR_OVERFLOW;\n\
@@ -1418,7 +1421,7 @@ fn emit_native_c_rt_wrapper(
                     out,
                     "    if ({pname}_d0 > (size_t)INT64_MAX || {pname}_d1 > (size_t)INT64_MAX || {pname}_d2 > (size_t)INT64_MAX) return NYTRO_ERR_OVERFLOW;\n\
                      \x20   int64_t _d12_{idx} = 0, _tot_{idx} = 0;\n\
-                     \x20   if (pyr_mul_overflow_i64_nonneg((int64_t){pname}_d1, (int64_t){pname}_d2, &_d12_{idx}) ||\n\
+                     \x20   if (!pyr_dims_ok((int64_t){pname}_d0, (int64_t){pname}_d1, (int64_t){pname}_d2) || pyr_mul_overflow_i64_nonneg((int64_t){pname}_d1, (int64_t){pname}_d2, &_d12_{idx}) ||\n\
                      \x20       pyr_mul_overflow_i64_nonneg((int64_t){pname}_d0, _d12_{idx}, &_tot_{idx})) return NYTRO_ERR_OVERFLOW;\n\
                      \x20   if (_tot_{idx} > 0 && !{pname}_ptr) return NYTRO_ERR_NULL_PTR;\n\
                      \x20   size_t _blen_{idx} = 0;\n\
@@ -1483,6 +1486,7 @@ fn emit_native_c_rt_wrapper(
             out,
             req,
             &slice_info,
+            &f.params,
             !inline_mode,
             "return NYTRO_ERR_PRECONDITION;",
         );
@@ -1570,6 +1574,7 @@ fn emit_native_requires_check(
     out: &mut String,
     req: &Expr,
     slices: &[(usize, &str, ElemTy, bool)],
+    params: &[crate::pyvir::Param],
     use_attest: bool,
     on_fail: &str,
 ) {
@@ -1580,17 +1585,12 @@ fn emit_native_requires_check(
             rhs,
             ..
         } => {
-            emit_native_requires_check(out, lhs, slices, use_attest, on_fail);
-            emit_native_requires_check(out, rhs, slices, use_attest, on_fail);
+            emit_native_requires_check(out, lhs, slices, params, use_attest, on_fail);
+            emit_native_requires_check(out, rhs, slices, params, use_attest, on_fail);
         }
         Expr::Call { name, args, .. } if name == "shape_2d" && args.len() == 3 => {
-            if let (Expr::Var(buf, _), Expr::Var(r, _), Expr::Var(c, _)) =
-                (&args[0], &args[1], &args[2])
-            {
-                let _ = writeln!(
-                    out,
-                    "    if (arg_{r} < 0 || arg_{c} < 0 || len_{buf} != (arg_{r}) * (arg_{c})) {on_fail}"
-                );
+            if let Some(check) = emit_c_shape_2d(args, params) {
+                let _ = writeln!(out, "    {check} {on_fail} }}");
             }
         }
         Expr::Call { name, args, .. } if name == "finite" && args.len() == 1 => {
@@ -1739,11 +1739,8 @@ fn emit_native_requires_check(
             }
         }
         _ => {
-            if let Some(cond_c) = emit_c_pred(req) {
-                let _ = writeln!(
-                    out,
-                    "    if (!({cond_c})) {on_fail}"
-                );
+            if let Some(check) = emit_c_unless(req, params) {
+                let _ = writeln!(out, "    {check} {on_fail} }}");
             }
         }
     }
@@ -3788,50 +3785,6 @@ fn rs_ident(name: &str) -> String {
         | "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use"
         | "where" | "while" => format!("r#{name}"),
         other => other.replace('-', "_"),
-    }
-}
-
-fn emit_c_pred(e: &Expr) -> Option<String> {
-    match e {
-        Expr::Int(v, _) => Some(format!("{v}LL")),
-        Expr::Float(v, _) => Some(format!("{v:.17e}")),
-        Expr::Var(v, _) => Some(format!("arg_{v}")),
-        Expr::Len(buf, _) => Some(format!("len_{buf}")),
-        Expr::Rows(buf, _) => Some(format!("rows_{buf}")),
-        Expr::Cols(buf, _) => Some(format!("cols_{buf}")),
-        Expr::Dim0(buf, _) => Some(format!("dim0_{buf}")),
-        Expr::Dim1(buf, _) => Some(format!("dim1_{buf}")),
-        Expr::Dim2(buf, _) => Some(format!("dim2_{buf}")),
-        Expr::UnaryOp {
-            op: UnaryOp::Neg,
-            expr,
-            ..
-        } => Some(format!("(-({}))", emit_c_pred(expr)?)),
-        Expr::Call { name, args, .. }
-            if matches!(name.as_str(), "f32" | "f64" | "i64" | "i32") && args.len() == 1 =>
-        {
-            emit_c_pred(&args[0])
-        }
-        Expr::BinOp { op, lhs, rhs, .. } => {
-            let l = emit_c_pred(lhs)?;
-            let r = emit_c_pred(rhs)?;
-            let s = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-                BinOp::Eq => "==",
-                BinOp::Ne => "!=",
-                BinOp::And => "&&",
-                BinOp::Or => "||",
-                _ => return None,
-            };
-            Some(format!("(({l}) {s} ({r}))"))
-        }
-        _ => None,
     }
 }
 

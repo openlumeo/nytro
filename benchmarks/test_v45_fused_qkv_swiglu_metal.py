@@ -2,7 +2,7 @@
 """Nytro v2.6.0 Verification Suite (`test_v45_fused_qkv_swiglu_metal.py`):
 
 1. Builds `examples/ml_llama3_verified.py` (28 verified kernels, 305 obligations) and audits it
-   via `nytro-check` (`witnesses_bound=true`) + live Z3 (`69/69 unsat`).
+   via `nytro-check` (`witnesses_bound=true`) + live Z3 (every VC `unsat`).
 2. Verifies MSL emission of all 4 fused kernels (`q4_0_gate_up_swiglu_{gemv,gemm}_f32`,
    `q4_0_qkv_{gemv,gemm}_f32`) and the `8x32` `simdgroup_float8x8` small-T GEMM (`Xs[8 * 32]`).
 3. Differential parity of fused kernels vs unfused verified kernels AND `f64` reference across
@@ -17,6 +17,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -68,7 +69,7 @@ def test_1_build_audit_and_msl() -> None:
         chk = subprocess.run(cmd, capture_output=True, text=True, check=True)
         assert any(f"funcs={n}" in chk.stdout for n in (28, 33, 40)) and "witnesses_bound=true" in chk.stdout, chk.stdout
         if os.path.exists(Z3_BIN):
-            assert "EXTERNAL_SMT OK" in chk.stdout and any(x in chk.stdout for x in ("69/69", "108/108", "127/127")), chk.stdout
+            assert "EXTERNAL_SMT OK" in chk.stdout and re.search(r"unsat_vcs=(\d+)/\1 ", chk.stdout), chk.stdout
 
         if backend == "metal":
             msl = (out / "ml_llama3_verified.metal").read_text(encoding="utf-8")

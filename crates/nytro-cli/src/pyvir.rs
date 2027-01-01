@@ -427,6 +427,28 @@ pub enum Stmt {
     ReturnTuple(Vec<Expr>, Span),
 }
 
+impl Stmt {
+    pub fn span(&self) -> Span {
+        match self {
+            Stmt::Requires(_, s)
+            | Stmt::Ensures(_, s)
+            | Stmt::Let { span: s, .. }
+            | Stmt::LocalArray { span: s, .. }
+            | Stmt::AugAssign { span: s, .. }
+            | Stmt::IndexAssign { span: s, .. }
+            | Stmt::Index2DAssign { span: s, .. }
+            | Stmt::Index3DAssign { span: s, .. }
+            | Stmt::ForRange { span: s, .. }
+            | Stmt::While { span: s, .. }
+            | Stmt::If { span: s, .. }
+            | Stmt::Break(s)
+            | Stmt::Continue(s)
+            | Stmt::Return(_, s)
+            | Stmt::ReturnTuple(_, s) => *s,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Param {
     pub name: String,

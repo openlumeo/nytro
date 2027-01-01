@@ -73,6 +73,35 @@ impl std::fmt::Display for ParseError {
     }
 }
 
+/// Writes the type into the first assignment of each name, so that PyVIR shows what the backends use.
+fn add_types(stmts: &mut [Stmt], types: &mut HashMap<String, Ty>) {
+    for s in stmts {
+        match s {
+            Stmt::Let { name, ty, value, .. } => {
+                if ty.is_none() && !types.contains_key(name) {
+                    *ty = Some(crate::codegen_c_kernels::infer_expr_ty(value, types));
+                }
+                if let Some(t) = ty {
+                    types.insert(name.clone(), *t);
+                }
+            }
+            Stmt::LocalArray { name, elem, .. } => {
+                types.insert(name.clone(), Ty::MutSlice(*elem));
+            }
+            Stmt::ForRange { var, body, .. } => {
+                types.insert(var.clone(), Ty::I64);
+                add_types(body, types);
+            }
+            Stmt::While { body, .. } => add_types(body, types),
+            Stmt::If { then_body, else_body, .. } => {
+                add_types(then_body, types);
+                add_types(else_body, types);
+            }
+            _ => {}
+        }
+    }
+}
+
 pub fn parse_python_module(module_name: &str, src: &str) -> Result<Module, ParseError> {
     let tokens = tokenize(src)?;
     let mut parser = Parser {
@@ -86,6 +115,9 @@ pub fn parse_python_module(module_name: &str, src: &str) -> Result<Module, Parse
     };
     let mut module = parser.parse_module(module_name)?;
     crate::inline::inline_module_helpers(&mut module)?;
+    for f in &mut module.functions {
+        add_types(&mut f.body, &mut f.params.iter().map(|p| (p.name.clone(), p.ty)).collect());
+    }
     Ok(module)
 }
 

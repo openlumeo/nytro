@@ -8,7 +8,7 @@ Nytro compiles everyday `@verified` Python functions and `@verified_struct` reco
 
 - **Zero external runtime dependencies** (`~2.32 MiB` self-contained wheel; no `rustc`, no `numpy`, no CUDA SDK required for core).
 - **No-Proof-No-Run:** Flip even **1 single bit** in a compiled `.abi3.so` binary or `.pyvir` IR and `nytro-check` rejects it in microseconds before `dlopen`.
-- **30/30 modules, 2,504 obligations, 1,397/1,397 live Z3 SMT VCs `unsat`** across 22 formal proof rules (verified on both macOS ARM64 and Linux `x86_64`).
+- **30/30 modules, 2,504 obligations, 1,397/1,397 live Z3 SMT VCs `unsat`** across 21 formal proof rules (verified on both macOS ARM64 and Linux `x86_64`).
 
 ---
 
@@ -35,7 +35,7 @@ Want to inspect every benchmark table across all 5 personas in one place? Jump s
 | Dimension | PyTorch (`torch` / Triton) | NumPy / Pandas | Raw C++ / Cython | **Nytro (`v3.0.0`)** |
 |---|---|---|---|---|
 | **Primary Job** | Deep-learning training & model authoring | Vectorized array & DataFrame math | Manual native speed | **Formally verified native Python kernel compiler** |
-| **Safety Proofs** | None (custom ops risk OOB, NaNs, GPU races) | None (silent `i64` wrap, NaN propagation) | None (CVEs, segfaults, UB, infinite loops) | **22 formal rules proved on frozen `PyVIR` + live Z3 `unsat`** |
+| **Safety Proofs** | None (custom ops risk OOB, NaNs, GPU races) | None (silent `i64` wrap, NaN propagation) | None (CVEs, segfaults, UB, infinite loops) | **21 formal rules proved on frozen `PyVIR` + live Z3 `unsat`** |
 | **Compliance & Tamper Audit** | None | None | Manual code review only | **`.pyrcert` + `.smt2` + pre-`dlopen` SHA-256 + `nytro audit-report`** |
 | **Install Footprint** | `~2–4 GB` + CUDA libs | `~30–100 MB` | Separate C++/CMake toolchain | **`2.32 MiB` wheel, 0 external deps, 0 CUDA SDK** |
 | **Stateful / Branching Logic** | Weak (order books, EWMA, DEFLATE, risk rules) | Cannot vectorize stateful loops | Fast, unproved | **Native (`while + decreases`, `LocalArray`, `Slice[Struct]`, `i64`)** |

@@ -71,6 +71,7 @@ def cut_cross_entropy_fwd_f32(
 ) -> i64:
     requires(rows(hidden) >= 1)
     requires(cols(hidden) >= 1)
+    requires(cols(hidden) <= 1000000000)
     requires(rows(weight) >= 1)
     requires(rows(weight) <= 10000000)
     requires(cols(weight) == cols(hidden))
@@ -164,7 +165,9 @@ def cut_cross_entropy_bwd_dh_f32(
 ) -> i64:
     requires(rows(hidden) >= 1)
     requires(cols(hidden) >= 1)
+    requires(cols(hidden) <= 1000000000)
     requires(rows(weight) >= 1)
+    requires(rows(weight) <= 10000000)
     requires(cols(weight) == cols(hidden))
     requires(len(targets) == rows(hidden))
     requires(len(lse) == rows(hidden))
@@ -218,7 +221,9 @@ def cut_cross_entropy_bwd_dw_f32(
     ignore_index: i64,
 ) -> i64:
     requires(rows(hidden) >= 1)
+    requires(rows(hidden) <= 1000000000)
     requires(cols(hidden) >= 1)
+    requires(cols(hidden) <= 1000000000)
     requires(rows(weight) >= 1)
     requires(cols(weight) == cols(hidden))
     requires(len(targets) == rows(hidden))
@@ -268,7 +273,9 @@ def cut_cross_entropy_bwd_dw_tgt_kahan_f32(
     ignore_index: i64,
 ) -> i64:
     requires(rows(hidden) >= 1)
+    requires(rows(hidden) <= 1000000000)
     requires(cols(hidden) >= 1)
+    requires(cols(hidden) <= 1000000000)
     requires(rows(weight) >= 1)
     requires(cols(weight) == cols(hidden))
     requires(len(targets) == rows(hidden))
@@ -335,6 +342,7 @@ def cut_cross_entropy_opts_fwd_f32(
 ) -> i64:
     requires(rows(hidden) >= 1)
     requires(cols(hidden) >= 1)
+    requires(cols(hidden) <= 1000000000)
     requires(rows(weight) >= 1)
     requires(rows(weight) <= 10000000)
     requires(cols(weight) == cols(hidden))

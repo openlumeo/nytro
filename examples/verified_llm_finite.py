@@ -47,6 +47,7 @@ def rmsnorm_2d_finite_f32(
     """2D RMSNorm with mathematically proved `ensures(finite(out))`."""
     requires(rows(x) >= 1)
     requires(cols(x) >= 1)
+    requires(cols(x) <= 1000000000)
     requires(len(w) == cols(x))
     requires(rows(out) == rows(x))
     requires(cols(out) == cols(x))
@@ -117,6 +118,7 @@ def flash_attn_gqa_decode_finite_f32(
     requires(dim0(q) >= 1)
     requires(dim1(q) >= 1)
     requires(dim2(q) >= 1)
+    requires(dim2(q) <= 1000000000)
     requires(dim0(k) >= 1)
     requires(dim1(k) >= 1)
     requires(kv_groups >= 1)

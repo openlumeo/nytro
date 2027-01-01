@@ -17,7 +17,7 @@ identical frozen `PyVIR` SHA-256 and foundational `nytro-check` (`witnesses_boun
      (`Slice2D[i8]` statically bounded to `[-128, 127]`).
   6. `q4_0_gemv_f32`: Verified GGUF-style 4-bit `q4_0` block-quantized (`group_size=32`,
      2 signed nibbles/byte, `f16` block scales) LLM GEMV proving `k // 2 < cols(w_q4)` and
-     `k // 32 < cols(scales)` (`RULE DIV_BOUND`) plus shift-UB freedom (`shift in [0, 4]`).
+     `k // 32 < cols(scales)` (`RULE BOUNDS_2D`) plus shift-UB freedom (`shift in [0, 4]`).
 """
 
 from nytro import (
@@ -255,8 +255,8 @@ def q4_0_gemv_f32(
       - Exponent never overflows (`RULE FP_FINITE`)
 
     Statically proves:
-      - `k // 2 < cols(w_q4)` (`RULE DIV_BOUND`)
-      - `k // 32 < cols(scales)` (`RULE DIV_BOUND`)
+      - `k // 2 < cols(w_q4)` (`RULE BOUNDS_2D`)
+      - `k // 32 < cols(scales)` (`RULE BOUNDS_2D`)
       - Safe nibble shift `shift = (k & 1) * 4 in [0, 4]` (zero shift UB!)
       - Multi-core & GPU race freedom (`RULE PAR_RACE_FREE out AXIS d0 VAR r`)
     """
