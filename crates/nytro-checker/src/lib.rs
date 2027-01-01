@@ -25,6 +25,7 @@
 
 pub mod ffi;
 pub mod fp_range;
+mod int_range;
 pub mod ptx_audit;
 pub mod pyvir_audit;
 pub mod sha256;
@@ -581,39 +582,29 @@ fn check_div_nonzero_f64(args: &[&str], line: usize) -> Result<CertRule, CheckEr
     }
 }
 
-/// RULE POST_INT OP <ge|gt|le|lt> BOUND <i128> RET <lo> <hi>
+/// RULE POST_INT OP <ge|gt|le|lt|eq|ne> BOUND <i128> RET <lo> <hi> [OF <expression>]
+///
+/// `RET` is the range of the returned value, or of `expression` if there is one.
 fn check_post_int(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    if req_tok(args, 0, line)? != "OP"
-        || req_tok(args, 2, line)? != "BOUND"
-        || req_tok(args, 4, line)? != "RET"
-    {
+    let of = args.iter().skip(7).take_while(|a| !a.starts_with('#')).count();
+    if req_tok(args, 0, line)? != "OP" || req_tok(args, 2, line)? != "BOUND" || req_tok(args, 4, line)? != "RET" || !(of == 0 || of == 2 && args[7] == "OF") {
         return Err(err(line, "malformed POST_INT witness"));
     }
-    let op = req_tok(args, 1, line)?;
-    let bound = parse_i128(req_tok(args, 3, line)?, line)?;
-    let ret_lo = parse_i128(req_tok(args, 5, line)?, line)?;
-    let ret_hi = parse_i128(req_tok(args, 6, line)?, line)?;
+    let num = |i: usize| parse_i128(req_tok(args, i, line)?, line);
+    let (op, bound, lo, hi) = (req_tok(args, 1, line)?, num(3)?, num(5)?, num(6)?);
     let ok = match op {
-        "ge" => ret_lo >= bound,
-        "gt" => ret_lo > bound,
-        "le" => ret_hi <= bound,
-        "lt" => ret_hi < bound,
+        "ge" => lo >= bound,
+        "gt" => lo > bound,
+        "le" => hi <= bound,
+        "lt" => hi < bound,
+        "eq" => lo == bound && hi == bound,
+        "ne" => lo > bound || hi < bound,
         _ => false,
     };
-    if ok && ret_lo <= ret_hi {
-        Ok(CertRule::PostInt {
-            op: op.to_string(),
-            bound,
-            ret_lo,
-            ret_hi,
-            line,
-        })
-    } else {
-        Err(err(
-            line,
-            format!("POST_INT failed: [{ret_lo}, {ret_hi}] does not entail {op} {bound}"),
-        ))
+    if !ok || lo > hi {
+        return Err(err(line, format!("POST_INT failed: [{lo}, {hi}] does not entail {op} {bound}")));
     }
+    Ok(CertRule::PostInt { witness: args[..7 + of].join(" "), line })
 }
 
 /// RULE POST_F64 OP <ge|gt|le|lt|eq|ne> BOUND <f64> RET <lo> <hi>

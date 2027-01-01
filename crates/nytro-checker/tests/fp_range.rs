@@ -7,7 +7,7 @@ fn reasons(params: &str, requires: &[&str], body: &str) -> Vec<String> {
     let reqs: String = requires.iter().map(|r| format!("  requires {r};\n")).collect();
     let text = format!("pyvir v1 module m\nfn k({params}) -> f32 {{\n{reqs}  ensures finite(result);\n{body}\n}}\n");
     let reports = analyze_pyvir(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-    reports["k"].iter().flat_map(|r| r.non_finite.iter().map(|(_, why)| why.clone())).collect()
+    reports["k"].stmts.iter().flat_map(|r| r.non_finite.iter().map(|(_, why)| why.clone())).collect()
 }
 
 fn accepts(params: &str, requires: &[&str], body: &str) {
@@ -104,9 +104,9 @@ fn preconditions_without_a_runtime_check_are_ignored() {
 #[test]
 fn divisor_may_be_nan_but_not_zero() {
     let text = "pyvir v1 module m\nfn k(x: f32, d: f32) -> f32 {\n  requires finite(x);\n  if (d <= 0.00000000000000000e0) {\n    return 0.00000000000000000e0;\n  }\n  return (x / d);\n}\n";
-    let r = &analyze_pyvir(text).unwrap()["k"];
+    let r = &analyze_pyvir(text).unwrap()["k"].stmts;
     assert!(r[0].cond_may_be_nan && r[2].divisors == Ok("NONZERO"));
-    let r = &analyze_pyvir(&text.replace("(d <= ", "(d < ")).unwrap()["k"];
+    let r = &analyze_pyvir(&text.replace("(d <= ", "(d < ")).unwrap()["k"].stmts;
     assert_eq!(r[2].divisors, Err("d".to_string()));
 }
 
@@ -115,7 +115,7 @@ fn post(params: &str, requires: &[&str], ensures: &str, body: &str) -> Result<St
     let reqs: String = requires.iter().map(|r| format!("  requires {r};\n")).collect();
     let text = format!("pyvir v1 module m\nfn k({params}) -> f32 {{\n{reqs}  ensures {ensures};\n{body}\n}}\n");
     let reports = analyze_pyvir(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
-    reports["k"].iter().flat_map(|r| &r.posts).last().expect("a float postcondition").witness.clone()
+    reports["k"].stmts.iter().flat_map(|r| &r.posts).last().expect("a float postcondition").witness.clone()
 }
 
 const Z: &str = "0.00000000000000000e0";
@@ -194,7 +194,7 @@ fn signs_do_not_survive_a_loop_that_changes_them() {
 fn domains_cover_every_subexpression() {
     let report = |req: &str, e: &str| {
         let text = format!("pyvir v1 module m\nfn k(x: f32, d: f32) -> f32 {{\n{req}  return {e};\n}}\n");
-        analyze_pyvir(&text).unwrap()["k"][0].clone()
+        analyze_pyvir(&text).unwrap()["k"].stmts[0].clone()
     };
     let pos = "  requires (d > 0.00000000000000000e0);\n";
     assert_eq!(report(pos, "(x / d)").divisors, Ok("STRICT_POS"));
