@@ -39,10 +39,10 @@ jobs:
           python benchmarks/test_v26_hf_serve_cuda2d.py --require-torch
       # The two suites below skip their torch checks when torch is missing. Keep them after the
       # `--require-torch` step, which fails the job in that case.
-      - name: Run serving red-flag gates (torch.library.opcheck)
+      - name: Run pytest suites (serving red-flag gates with torch.library.opcheck, stdlib, dispatcher, audit)
         env:
           PYTHONPATH: python
-        run: pytest -v tests/test_serving_redflag_gates.py
+        run: pytest -v tests
       - name: Run MXFP custom-op opcheck, torch.compile(fullgraph=True) & P1 gates
         run: python benchmarks/test_v103_p1_mxfp_plugins_roofline_tp.py
       - name: Dry-run the live-hardware scripts on CPU tensors

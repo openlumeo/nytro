@@ -70,13 +70,25 @@ Linux Python 3.9–3.12, or custom `SIGCHLD` setups, it uses a bounded-output
 Invalid timeouts raise `ValueError`; verification, timeout, or import failures
 raise `nytro.VerificationError`.
 
+### Errors
+- `nytro.VerificationError`: the proof or its certificate was rejected. `code` names the rule.
+- `nytro.ToolchainError`: the C, Rust, Metal, CUDA or ROCm toolchain is missing or failed (`code == "TOOLCHAIN_ERROR"`). It is a subclass of `VerificationError`, so catch it first to tell the two apart.
+
+### `nytro.AdaptiveDispatcher`
+`AdaptiveDispatcher(native_fn, fallback_fn, *, min_size=0, size_fn=None, window=16, max_fallback_rate=0.5, reprobe_every=32)` calls `native_fn` and falls back to `fallback_fn`. `native_fn` declines an input by returning `None`, or by returning or raising `FallbackSignal(reason)`. Other exceptions reach the caller. `min_size` applies to the first argument, passed by position or keyword. If too many calls in a window decline, native calls are skipped and tried again every `reprobe_every` calls. `stats()` returns the counters.
+
 ## Pre-Verified Standard Library (`nytro.stdlib`)
 - `nytro.stdlib.finance` (**19 APIs**, `--strict-fp` by default): `vwap`, `rolling_vwap`, `sharpe_ratio`, `sortino_ratio`, `max_drawdown`, `ewma_volatility`, `weighted_mid_price`, `order_book_imbalance`, `match_order_book`, `black_scholes_call`, `black_scholes_put`, `black_scholes_chain`, `implied_volatility`, `monte_carlo_var_cvar`, `check_pretrade_risk`, `pro_rata_allocate`, `apply_bps_fee`, `mul_div_floor`, `margin_requirement`.
 - `nytro.stdlib.risk`: Curated alias exporting `check_pretrade_risk`, `RISK_DECISION_NAMES`, `monte_carlo_var_cvar`, `max_drawdown`, `ewma_volatility`, `margin_requirement`, `pro_rata_allocate`, `apply_bps_fee`, `mul_div_floor`.
 - `nytro.stdlib.ml`: `rmsnorm`, `softmax`, `gelu`.
 - `nytro.stdlib.codecs`: `crc32`, `validate_utf8`, `tokenize_json`, `deflate_decode_fixed`, `scan_protobuf`.
 - `nytro.stdlib.data`: `nullable_sum_count`, `nullable_zscore`, `string_ascii_upper`.
-- `nytro.stdlib.text`: `has_supplementary`, `has_supplementary_or`, `stem_english`, `stem_english_batch`, `get_porter2_batch_u8`.
+- `nytro.stdlib.text`: `has_supplementary`, `has_supplementary_or`, `stem_english`, `stem_english_batch`, `get_porter2_batch_u8`, `normalize_text`, `collapse_ascii_ws_u8`, `extract_first_json_object`, `json_object_span_u8`, `jaro_winkler_cdist_u8`.
+- `nytro.stdlib.stats`: `binary_average_precision_u8`, `hamming_distance_matrix_u8`, `group_advantage_norm_f64`, `csr_scatter_f32`, `inv_freq_weights_f64`.
+- `nytro.stdlib.audio`: `pcm16_mix_gain_clip_u8`, `pcm16_rms_dbfs_u8` (raw bytes or `int16` arrays).
+- `nytro.stdlib.vision`: `box_iou_matrix_f32`, `polygon_contains_points_f32`.
+- `nytro.stdlib.serving`: `sliding_window_rate_check_i64`.
+- `nytro.stdlib.reduce`: `cosine_similarity_scaled_f64`, `batch_cosine_similarity_f64`.
 - `nytro.stdlib.mxfp`: `dequant_mxfp8_f32`, `quant_mxfp8_u8`, `dequant_mxfp4_f32`, `quant_mxfp4_u8`, `mxfp8_gemm_f32`, `mxfp8_matvec_f32`, `BlockScale`, `FlexScale`.
 - `nytro.stdlib.reduce.tp_fixed_order_sum_rmsnorm_f32`: see below.
 
