@@ -726,6 +726,20 @@ def gate_5_cce_kahan_and_versioned_ops() -> None:
             f"rel={rel_loss:.2e}), dw[0,0]={dw_out[0,0]:.6e} (ref={dw_ref[0,0]:.6e})"
         )
 
+    # Sweep the target margin. Fast-math rewrites of `(1 + u) - 1` (#64) already skew the loss from
+    # z_tgt ~ 7 upwards, long before it collapses to exactly 0.0 at +30.
+    zs = np.linspace(-40.0, 40.0, 161)
+    hz = np.stack([zs, np.full_like(zs, 0.3), np.full_like(zs, -0.2), np.full_like(zs, 0.1)], axis=1).astype(np.float32)
+    wz = np.eye(4, dtype=np.float32)
+    tz = np.zeros((len(zs),), dtype=np.int64)
+    ref_z, _, _ = _cce_float64_ref(hz, wz, tz)
+    for be in ("c", "auto"):
+        got_z = np.asarray(cce.cut_cross_entropy(hz, wz, tz, reduction="none", backend=be), dtype=np.float64)
+        rel_z = np.abs(got_z - ref_z) / ref_z
+        worst = int(np.argmax(rel_z))
+        assert rel_z[worst] < 1e-4, f"[{be}] z_tgt={zs[worst]}: loss {got_z[worst]} vs {ref_z[worst]}"
+        print(f"  [PASS] CCE [{be}] z_tgt in [-40, 40]: max relative error {rel_z[worst]:.2e}")
+
     # PyTorch autograd + versioned `torch.library.custom_op` check (if torch installed)
     try:
         import torch  # type: ignore

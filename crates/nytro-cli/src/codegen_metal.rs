@@ -4577,6 +4577,28 @@ fn elem_to_ty_m(e: ElemTy) -> Ty {
     }
 }
 
+/// Objective-C helper returning the options every generated Metal library is compiled with.
+///
+/// Metal defaults to fast math, which may rewrite `(1 + u) - 1` to `u` and assume that no NaN or Inf
+/// exists. Verified kernels rely on IEEE-754 semantics (compensated `log1p`, `isfinite` guards), so the
+/// shader must evaluate the expressions that were proved. The fast `exp` / `log` variants stay enabled
+/// on macOS 15+; they are accurate enough and the algebraic rewrites are what break kernels.
+pub(crate) const METAL_COMPILE_OPTIONS_OBJC: &str = r#"__attribute__((unused)) static MTLCompileOptions *pyr_mtl_compile_options(void) {
+    MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15.0, *)) {
+        opts.mathMode = MTLMathModeSafe;
+        return opts;
+    }
+#endif
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    return opts;
+}
+"#;
+
 /// Emits the Objective-C `Metal.framework` zero-copy unified-memory runtime, `nytro_fn_*`
 /// dispatchers (with verified C11 CPU fallback), and `__nytro_metal_info__()` introspection.
 fn emit_objc_metal_runtime_and_dispatch(
@@ -4722,7 +4744,8 @@ fn emit_objc_metal_runtime_and_dispatch(
 
     let _ = writeln!(
         &mut out,
-        "static void pyr_mtl_init(void) {{\n\
+        "{METAL_COMPILE_OPTIONS_OBJC}\n\
+         static void pyr_mtl_init(void) {{\n\
          \x20   dispatch_once(&pyr_mtl_once, ^{{\n\
          \x20       @autoreleasepool {{\n\
          \x20           pthread_key_create(&pyr_mtl_tls_key, pyr_mtl_tls_dtor);\n\
@@ -4742,7 +4765,7 @@ fn emit_objc_metal_runtime_and_dispatch(
             &mut out,
             "            NSError *err = nil;\n\
              \x20           NSString *src = [NSString stringWithUTF8String:pyr_mtl_shader_src];\n\
-             \x20           MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];\n\
+             \x20           MTLCompileOptions *opts = pyr_mtl_compile_options();\n\
              \x20           pyr_mtl_lib = [pyr_mtl_dev newLibraryWithSource:src options:opts error:&err];\n\
              \x20           if (!pyr_mtl_lib) {{\n\
              \x20               if (err) snprintf(pyr_mtl_last_error, sizeof(pyr_mtl_last_error), \"%s\", [[err localizedDescription] UTF8String]);\n\
@@ -8853,5 +8876,10 @@ mod tests {
         assert!(bundle.metal_msl.contains("float _buf_tmp[4] = {0};"));
         assert!(bundle.metal_msl.contains("pyr_bf16_to_f32(_buf_x[(ulong)(i)])"));
         assert!(bundle.metal_msl.contains("pyr_f32_to_bf16("));
+
+        // Shaders must be compiled with IEEE semantics, never with Metal's default fast math (#64).
+        assert!(bundle.objc_runtime_and_dispatch.contains("opts.mathMode = MTLMathModeSafe;"));
+        assert!(bundle.objc_runtime_and_dispatch.contains("opts.fastMathEnabled = NO;"));
+        assert!(bundle.objc_runtime_and_dispatch.contains("MTLCompileOptions *opts = pyr_mtl_compile_options();"));
     }
 }

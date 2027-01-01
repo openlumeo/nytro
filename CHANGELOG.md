@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- **Metal kernels are compiled with IEEE math (#64).** Shaders used Metal's default fast math, which rewrote `(1 + u) - 1` to `u` in the compensated `log1p` of `nytro.cce`. Losses of confident tokens were wrong from a target margin of about 7 and exactly 0.0 from +30. They now match float64 within 3e-6 over margins -40..40, and timings on an Apple M-series GPU are unchanged within noise. Delete cached modules built by an earlier development build of this version.
 - **Portable MXFP, plugin registry, benchmark receipts, fixed-order TP reduction (`benchmarks/test_v103_p1_mxfp_plugins_roofline_tp.py`).** CUDA kernels were checked by evaluating their emitted PTX in software and `nytro.testing` against a mock driver; not yet run on a GPU. No change to `crates/nytro-checker`.
   - **`nytro.stdlib.mxfp`:** OCP MXFP8 (E4M3FN) and MXFP4 (E2M1) quantize / decode with E8M0 block scales, and MXFP8 GEMM / matvec, on CPU and any CUDA device (no `sm_100` instructions). Decode is checked bit for bit for every code at every scale byte. NaN codes, NaN scales and overflow raise by default. `register_mxfp_ops` adds `torch.library` ops.
   - **`nytro.plugins`:** entry-point groups `nytro.backends` and `nytro.stdlib_packs`. Every kernel is bound to its PyVIR hash, replayed through `nytro-check`, and has its PTX audited by the new `nytro ptx-audit` command, with no opt-out.
