@@ -82,3 +82,25 @@ def test_cuda_graph_capture_and_replay():
     exact = float((y_ref.view(torch.uint8) == y_out.view(torch.uint8)).float().mean().item())
     assert exact >= 0.985
     assert float((s_ref - s_out).abs().max().item()) <= 1e-6
+
+
+@pytest.mark.skipif(not _has_cuda_fp8(), reason="requires CUDA sm_89+ with torch.float8_e4m3fn and triton")
+def test_add_rmsnorm_and_swiglu_fp8_parity():
+    import torch
+
+    torch.manual_seed(7)
+    x = torch.randn((128, 3584), dtype=torch.bfloat16, device="cuda:0")
+    r = torch.randn((128, 3584), dtype=torch.bfloat16, device="cuda:0")
+    w = torch.randn((3584,), dtype=torch.bfloat16, device="cuda:0")
+    hr, yr, sr = fn.add_rmsnorm_fp8_reference(x, r, w)
+    hf, yf, sf = fn.add_rmsnorm_fp8_quant(x, r, w)
+    assert torch.equal(hr, hf)
+    assert float((yr.view(torch.uint8) == yf.view(torch.uint8)).float().mean().item()) >= 0.97
+    assert float((sr - sf).abs().max().item()) <= 1e-3
+
+    g = torch.randn((128, 14336), dtype=torch.bfloat16, device="cuda:0")
+    u = torch.randn((128, 14336), dtype=torch.bfloat16, device="cuda:0")
+    ysr, ssr = fn.swiglu_fp8_reference(g, u)
+    ysf, ssf = fn.swiglu_fp8_quant(g, u)
+    assert float((ysr.view(torch.uint8) == ysf.view(torch.uint8)).float().mean().item()) >= 0.99
+    assert float((ssr - ssf).abs().max().item()) <= 1e-6
