@@ -11,16 +11,29 @@ Addresses real-world mixed/fallback-heavy streaming workloads (see issue #50):
 
 from __future__ import annotations
 
+import inspect
 import threading
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 
 
 class FallbackSignal(Exception):
-    """Lightweight exception or sentinel indicating a native call declined an input."""
+    """Raised or returned by a native function that declines an input. Returning `None` also declines."""
 
     def __init__(self, reason: str = "unsupported") -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+def _first_param(*fns: Callable[..., Any]) -> Optional[str]:
+    """Name of the first parameter, from the first function with a readable signature."""
+    for fn in fns:
+        try:
+            params = list(inspect.signature(fn).parameters.values())
+        except (TypeError, ValueError):
+            continue
+        if params and params[0].kind is params[0].POSITIONAL_OR_KEYWORD:
+            return params[0].name
+    return None
 
 
 class AdaptiveDispatcher:
@@ -34,26 +47,30 @@ class AdaptiveDispatcher:
             size_fn=len,
         )
         out = disp(buf)
+
+    `min_size` applies to the first argument, passed by position or by keyword. An instance can be
+    shared between threads.
     """
 
     __slots__ = (
         "_native_fn",
         "_fallback_fn",
         "_size_fn",
+        "_first_param",
+        "_lock",
         "_min_size",
         "_window",
         "_max_fallback_rate",
         "_reprobe_every",
-        "_lock",
         "_bypass_remaining",
         "_win_total",
         "_win_fallbacks",
         "_native_calls",
         "_fallback_calls",
-        "_bypassed_calls",
-        "_reprobes",
+        "_adaptive_bypasses",
         "_early_returns",
         "_execution_errors",
+        "_reprobes",
         "_reasons",
     )
 
@@ -78,99 +95,119 @@ class AdaptiveDispatcher:
         self._fallback_fn = fallback_fn
         self._size_fn = size_fn
         self._min_size = int(min_size)
+        self._first_param = _first_param(native_fn, fallback_fn) if self._min_size > 0 else None
+        self._lock = threading.Lock()
         self._window = int(window)
         self._max_fallback_rate = float(max_fallback_rate)
         self._reprobe_every = int(reprobe_every)
-        self._lock = threading.Lock()
         self._bypass_remaining = 0
         self._win_total = 0
         self._win_fallbacks = 0
         self._native_calls = 0
         self._fallback_calls = 0
-        self._bypassed_calls = 0
-        self._reprobes = 0
+        self._adaptive_bypasses = 0
         self._early_returns = 0
         self._execution_errors = 0
+        self._reprobes = 0
         self._reasons: Dict[str, int] = {}
 
-    def _record_outcome(self, fell_back: bool, reason: Optional[str] = None, reprobed: bool = False) -> None:
-        with self._lock:
-            self._win_total += 1
-            if fell_back:
-                self._win_fallbacks += 1
-                self._fallback_calls += 1
-                if reason is not None:
-                    self._reasons[reason] = self._reasons.get(reason, 0) + 1
-                if reprobed:
-                    self._bypass_remaining = self._reprobe_every
-            else:
-                self._native_calls += 1
+    def _record_reason(self, reason: str) -> None:
+        self._reasons[reason] = self._reasons.get(reason, 0) + 1
 
-            if self._win_total >= self._window:
-                rate = self._win_fallbacks / self._win_total
-                self._win_total = 0
-                self._win_fallbacks = 0
-                if rate >= self._max_fallback_rate:
-                    self._bypass_remaining = self._reprobe_every
-                elif not (fell_back and reprobed):
-                    self._bypass_remaining = 0
+    def _record_outcome(self, reason: Optional[str], probe: bool) -> None:
+        """Count one native attempt. `reason` is `None` on success. Call with the lock held."""
+        self._win_total += 1
+        if reason is not None:
+            self._win_fallbacks += 1
+            self._record_reason(reason)
+
+        if self._win_total >= self._window:
+            rate = self._win_fallbacks / self._win_total
+            self._win_total = 0
+            self._win_fallbacks = 0
+            self._bypass_remaining = self._reprobe_every if rate >= self._max_fallback_rate else 0
+        if probe and reason is not None:
+            # The re-probe still saw unsupported traffic: re-arm the bypass at once.
+            self._bypass_remaining = self._reprobe_every
+
+    def _too_small(self, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> bool:
+        """Apply `min_size` to the first argument, passed by position or by keyword."""
+        if args:
+            value = args[0]
+        elif self._first_param in kwargs:
+            value = kwargs[self._first_param]
+        elif kwargs:
+            value = next(iter(kwargs.values()))
+            if self._size_fn is None and not hasattr(value, "__len__"):
+                return False
+        else:
+            return False
+        size = len(value) if self._size_fn is None else self._size_fn(value)
+        return size < self._min_size
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        # Lock only around state transitions; never hold lock across user callbacks.
-        reprobed = False
-        if self._bypass_remaining > 0:
+        # The lock guards only the counters. It is never held while a callback runs. The unlocked reads
+        # of `_bypass_remaining` are hints that are checked again with the lock held.
+        if self._bypass_remaining > 1:
             with self._lock:
-                rem = self._bypass_remaining
-                if rem > 1:
-                    self._bypass_remaining = rem - 1
-                    self._bypassed_calls += 1
-                    rem_action = 1
-                elif rem == 1:
-                    self._bypass_remaining = 0
-                    self._reprobes += 1
-                    reprobed = True
-                    rem_action = 2
-                else:
-                    rem_action = 0
-            if rem_action == 1:
+                skip = self._take_bypass()
+            if skip:
                 return self._fallback_fn(*args, **kwargs)
 
-        if self._min_size > 0 and args:
-            sz_fn = self._size_fn
-            sz = sz_fn(args[0]) if sz_fn is not None else len(args[0])
-            if sz < self._min_size:
-                with self._lock:
-                    self._bypassed_calls += 1
-                    self._early_returns += 1
-                    self._reasons["below_min_size"] = self._reasons.get("below_min_size", 0) + 1
+        # Check the size before a scheduled re-probe is used up, so that a small input leaves it pending.
+        if self._min_size > 0 and self._too_small(args, kwargs):
+            with self._lock:
+                self._early_returns += 1
+                self._record_reason("below_min_size")
+            return self._fallback_fn(*args, **kwargs)
+
+        probe = False
+        if self._bypass_remaining > 0:
+            with self._lock:
+                skip = self._take_bypass()
+                if not skip and self._bypass_remaining == 1:
+                    self._bypass_remaining = 0
+                    self._reprobes += 1
+                    probe = True
+            if skip:
                 return self._fallback_fn(*args, **kwargs)
 
         try:
             res = self._native_fn(*args, **kwargs)
         except FallbackSignal as sig:
-            self._record_outcome(True, sig.reason, reprobed=reprobed)
-            return self._fallback_fn(*args, **kwargs)
+            reason = str(sig.reason)
         except Exception:
             with self._lock:
                 self._execution_errors += 1
-            self._record_outcome(True, "execution_error", reprobed=reprobed)
+                self._record_outcome("execution_error", probe)
             raise
-
-        if res is None:
-            self._record_outcome(True, "returned_none", reprobed=reprobed)
-            return self._fallback_fn(*args, **kwargs)
-
-        with self._lock:
-            self._native_calls += 1
-            wt = self._win_total + 1
-            if wt >= self._window:
-                rate = self._win_fallbacks / wt
-                self._win_total = 0
-                self._win_fallbacks = 0
-                self._bypass_remaining = self._reprobe_every if rate >= self._max_fallback_rate else 0
+        else:
+            if res is None:
+                reason = "returned_none"
+            elif isinstance(res, FallbackSignal):
+                reason = str(res.reason)
+            elif res is FallbackSignal:
+                reason = FallbackSignal().reason
             else:
-                self._win_total = wt
-        return res
+                with self._lock:
+                    self._native_calls += 1
+                    if self._win_total + 1 < self._window:
+                        self._win_total += 1
+                    else:
+                        self._record_outcome(None, probe)
+                return res
+        with self._lock:
+            self._fallback_calls += 1
+            self._record_outcome(reason, probe)
+        return self._fallback_fn(*args, **kwargs)
+
+    def _take_bypass(self) -> bool:
+        """Use up one bypassed call, but not the last one: that is the re-probe. Call with the lock held."""
+        if self._bypass_remaining <= 1:
+            return False
+        self._bypass_remaining -= 1
+        self._adaptive_bypasses += 1
+        return True
 
     def reset(self) -> None:
         """Reset adaptive bypass state and counters."""
@@ -180,21 +217,27 @@ class AdaptiveDispatcher:
             self._win_fallbacks = 0
             self._native_calls = 0
             self._fallback_calls = 0
-            self._bypassed_calls = 0
-            self._reprobes = 0
+            self._adaptive_bypasses = 0
             self._early_returns = 0
             self._execution_errors = 0
+            self._reprobes = 0
             self._reasons.clear()
 
     def stats(self) -> Dict[str, Any]:
-        """Return aggregate dispatch telemetry and fallback reason counts."""
+        """Return aggregate dispatch telemetry and fallback reason counts.
+
+        `native_calls` counts successes, `fallback_calls` declined attempts and `reprobes` the scheduled
+        attempts that ran. `execution_errors` counts exceptions from the native function, which reach the
+        caller. `bypassed_calls` is `early_returns` plus `adaptive_bypasses`.
+        """
         with self._lock:
             return {
                 "native_calls": self._native_calls,
                 "fallback_calls": self._fallback_calls,
-                "bypassed_calls": self._bypassed_calls,
+                "bypassed_calls": self._early_returns + self._adaptive_bypasses,
                 "early_returns": self._early_returns,
                 "execution_errors": self._execution_errors,
+                "adaptive_bypasses": self._adaptive_bypasses,
                 "reprobes": self._reprobes,
                 "bypass_active": self._bypass_remaining > 0,
                 "reasons": dict(self._reasons),
