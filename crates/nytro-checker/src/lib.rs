@@ -219,6 +219,7 @@ fn verify_inner(
                     "DIV_NONZERO_INT" => check_div_nonzero_int(&tokens[2..], line_no)?,
                     "DIV_NONZERO_F64" => check_div_nonzero_f64(&tokens[2..], line_no)?,
                     "POST_INT" => check_post_int(&tokens[2..], line_no)?,
+                    "POST_INT_REL" => check_post_int_rel(&tokens[2..], line_no)?,
                     "POST_F64" => check_post_f64(&tokens[2..], line_no)?,
                     "FLOAT_REASSOC_HIGHAM" => check_float_reassoc_higham(&tokens[2..], line_no)?,
                     "AEGRAPH_REWRITE" => check_aegraph_rewrite(&tokens[2..], line_no)?,
@@ -612,6 +613,22 @@ fn check_post_int(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
             line,
             format!("POST_INT failed: [{ret_lo}, {ret_hi}] does not entail {op} {bound}"),
         ))
+    }
+}
+
+/// RULE POST_INT_REL OP <ge|gt|le|lt|eq>
+fn check_post_int_rel(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
+    if req_tok(args, 0, line)? != "OP" {
+        return Err(err(line, "malformed POST_INT_REL witness"));
+    }
+    let op = req_tok(args, 1, line)?;
+    if matches!(op, "ge" | "gt" | "le" | "lt" | "eq") {
+        Ok(CertRule::PostIntRel {
+            op: op.to_string(),
+            line,
+        })
+    } else {
+        Err(err(line, format!("POST_INT_REL failed: unsupported op `{op}`")))
     }
 }
 
@@ -1726,5 +1743,57 @@ fn bad_ring(buf: Slice[i64], head: i64, cap: i64) -> i64 {
         );
         let err_oob = verify_certificate(&c_oob, Some(oob_pyvir)).unwrap_err();
         assert!(err_oob.message.contains("WITNESS_FABRICATED"), "unexpected: {err_oob}");
+    }
+
+    #[test]
+    fn rejects_unproved_and_accepts_valid_symbolic_post_int() {
+        // 1. Positive: `ensures (result <= len(x))` with `return len(x)` MUST pass.
+        let ok_pyvir = "\
+pyvir v1 module sym_post_ok
+fn ok_len(x: Slice[i64]) -> i64 {
+  ensures (result <= len(x));
+  return len(x);
+}
+";
+        let d_ok = sha256::sha256_hex(ok_pyvir.as_bytes());
+        let c_ok = format!(
+            "NYTRO_CERT v1\nMODULE sym_post_ok\nPYVIR_SHA256 {d_ok}\n\
+             FUNC ok_len OBLIGATIONS 2\n\
+             RULE NON_VACUOUS WITNESS len_x=0 CHECKS NONE\n\
+             RULE POST_INT_REL OP le\n\
+             END_FUNC\n"
+        );
+        verify_certificate(&c_ok, Some(ok_pyvir)).expect("valid symbolic ensures must verify");
+
+        // 2. Negative (#78 reproducer): `ensures (result <= len(x))` with `return len(x) + 5` MUST fail closed!
+        let bad_pyvir = "\
+pyvir v1 module sym_post_bad
+fn bad_len(x: Slice[i64]) -> i64 {
+  requires (len(x) <= 1000000);
+  ensures (result <= len(x));
+  return (len(x) + 5);
+}
+";
+        let d_bad = sha256::sha256_hex(bad_pyvir.as_bytes());
+        let c_bad = format!(
+            "NYTRO_CERT v1\nMODULE sym_post_bad\nPYVIR_SHA256 {d_bad}\n\
+             FUNC bad_len OBLIGATIONS 3\n\
+             RULE NON_VACUOUS WITNESS len_x=0 CHECKS len_x<=1000000\n\
+             RULE OVERFLOW_INT add A 0 1000000 B 5 5 TARGET -9223372036854775808 9223372036854775807\n\
+             RULE POST_INT_REL OP le\n\
+             END_FUNC\n"
+        );
+        let err_bad = verify_certificate(&c_bad, Some(bad_pyvir)).unwrap_err();
+        assert!(err_bad.message.contains("WITNESS_FABRICATED"), "unexpected: {err_bad}");
+
+        // 3. Negative (omitted witness): omitting POST_INT_REL MUST fail closed!
+        let c_omit = format!(
+            "NYTRO_CERT v1\nMODULE sym_post_ok\nPYVIR_SHA256 {d_ok}\n\
+             FUNC ok_len OBLIGATIONS 1\n\
+             RULE NON_VACUOUS WITNESS len_x=0 CHECKS NONE\n\
+             END_FUNC\n"
+        );
+        let err_omit = verify_certificate(&c_omit, Some(ok_pyvir)).unwrap_err();
+        assert!(err_omit.message.contains("OBLIGATION_OMITTED"), "unexpected: {err_omit}");
     }
 }

@@ -110,6 +110,10 @@ pub enum CertRule {
         ret_hi: i128,
         line: usize,
     },
+    PostIntRel {
+        op: String,
+        line: usize,
+    },
     PostF64 {
         prop: String,
         sign: String,
@@ -181,6 +185,7 @@ impl CertRule {
             CertRule::DivNonzeroInt { .. } => "DIV_NONZERO_INT",
             CertRule::DivNonzeroF64 { .. } => "DIV_NONZERO_F64",
             CertRule::PostInt { .. } => "POST_INT",
+            CertRule::PostIntRel { .. } => "POST_INT_REL",
             CertRule::PostF64 { .. } => "POST_F64",
             CertRule::FloatReassocHigham { .. } => "FLOAT_REASSOC_HIGHAM",
             CertRule::GpuRaceFree { .. } => "GPU_RACE_FREE",
@@ -208,6 +213,7 @@ impl CertRule {
             | CertRule::DivNonzeroInt { line, .. }
             | CertRule::DivNonzeroF64 { line, .. }
             | CertRule::PostInt { line, .. }
+            | CertRule::PostIntRel { line, .. }
             | CertRule::PostF64 { line, .. }
             | CertRule::FloatReassocHigham { line, .. }
             | CertRule::GpuRaceFree { line, .. }
@@ -2462,7 +2468,7 @@ fn audit_stmt(
             if let Some(expr) = value {
                 let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
                 let rfin = is_vexpr_finite(env, expr);
-                bind_ensures(ensures, None, rty, r_iv, r_fs, rfin, *line, cur)?;
+                bind_ensures(ensures, env, None, Some(expr), rty, r_iv, r_fs, rfin, *line, cur)?;
             }
             Ok(())
         }
@@ -2471,7 +2477,7 @@ fn audit_stmt(
                 let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
                 let rfin = is_vexpr_finite(env, expr);
                 let target = format!("__pyr_ret_{idx}");
-                bind_ensures(ensures, Some(&target), rty, r_iv, r_fs, rfin, *line, cur)?;
+                bind_ensures(ensures, env, Some(&target), Some(expr), rty, r_iv, r_fs, rfin, *line, cur)?;
             }
             Ok(())
         }
@@ -3929,7 +3935,9 @@ fn bind_ensured_buf_finite(
 
 fn bind_ensures(
     ensures: &[(VExpr, usize)],
+    env: &AuditEnv,
     target_var: Option<&str>,
+    ret_expr: Option<&VExpr>,
     rty: VTy,
     r_iv: Option<(i128, i128)>,
     r_fs: FSign,
@@ -4003,6 +4011,55 @@ fn bind_ensures(
                                     other.line(),
                                     format!(
                                         "OBLIGATION_OMITTED: expected POST_INT at PyVIR line {line}, found `{}`",
+                                        other.kind_name()
+                                    ),
+                                ));
+                            }
+                        }
+                    } else {
+                        // Issue #78: symbolic integer postcondition (e.g. result <= len(x), result < n).
+                        // Independently prove against AuditEnv DBM and fail closed if unproved.
+                        let exp_op = match op.as_str() {
+                            ">=" => "ge",
+                            ">" => "gt",
+                            "<=" => "le",
+                            "<" => "lt",
+                            "==" => "eq",
+                            _ => {
+                                return Err(err(
+                                    line,
+                                    format!("OBLIGATION_UNSUPPORTED: unsupported symbolic integer ensures operator `{op}` at PyVIR line {line}"),
+                                ));
+                            }
+                        };
+                        let cond_ok = match ret_expr {
+                            Some(re) => prove_int_cond_audit(
+                                env,
+                                &VExpr::BinOp {
+                                    op: op.clone(),
+                                    lhs: Box::new(re.clone()),
+                                    rhs: rhs.clone(),
+                                },
+                            ),
+                            None => false,
+                        };
+                        let rule = cur.pop("POST_INT_REL", line)?;
+                        match rule {
+                            CertRule::PostIntRel { op: cop, line: rln } => {
+                                if cop != exp_op || !cond_ok {
+                                    return Err(err(
+                                        *rln,
+                                        format!(
+                                            "WITNESS_FABRICATED: POST_INT_REL ({cop}) does not soundly entail PyVIR symbolic ensures ({exp_op}) at line {line}"
+                                        ),
+                                    ));
+                                }
+                            }
+                            other => {
+                                return Err(err(
+                                    other.line(),
+                                    format!(
+                                        "OBLIGATION_OMITTED: expected POST_INT_REL at PyVIR line {line}, found `{}`",
                                         other.kind_name()
                                     ),
                                 ));

@@ -2309,7 +2309,7 @@ impl<'a> FnVerifier<'a> {
                 if let Some(expr) = expr_opt {
                     let (rty, rint, rf64) = self.verify_expr(env, expr, *span)?;
                     let rfin = is_expr_finite(env, expr);
-                    self.check_ensures(None, rty, rint, rf64, rfin, env.finite_vars.len(), *span)?;
+                    self.check_ensures(env, None, Some(expr), rty, rint, rf64, rfin, env.finite_vars.len(), *span)?;
                 }
                 Ok(())
             }
@@ -2332,7 +2332,9 @@ impl<'a> FnVerifier<'a> {
                     let rfin = is_expr_finite(env, expr);
                     let target = format!("__pyr_ret_{idx}");
                     self.check_ensures(
+                        env,
                         Some(&target),
+                        Some(expr),
                         rty,
                         rint,
                         rf64,
@@ -3646,7 +3648,9 @@ impl<'a> FnVerifier<'a> {
 
     fn check_ensures(
         &mut self,
+        env: &FluxEnv,
         target_var: Option<&str>,
+        ret_expr: Option<&Expr>,
         rty: Ty,
         rint: Option<(i128, i128)>,
         rf64: F64Sign,
@@ -3707,6 +3711,51 @@ impl<'a> FnVerifier<'a> {
                             self.rules.push(format!(
                                 "RULE POST_INT OP {op_str} BOUND {bound} RET {rlo} {rhi}"
                             ));
+                        } else {
+                            // Issue #78: prove symbolic integer postconditions (e.g. result <= len(x))
+                            // using DBM relational constraints, and fail closed if unproved.
+                            let op_str = match op {
+                                BinOp::Ge => "ge",
+                                BinOp::Gt => "gt",
+                                BinOp::Le => "le",
+                                BinOp::Lt => "lt",
+                                BinOp::Eq => "eq",
+                                _ => {
+                                    return Err(self.fail(
+                                        "POSTCONDITION",
+                                        *esp,
+                                        format!(
+                                            "unsupported symbolic integer postcondition `ensures({})`",
+                                            ens.format_canonical()
+                                        ),
+                                        Some(format!("unsupported operator at line {}", span.line)),
+                                    ));
+                                }
+                            };
+                            let rel_ok = match ret_expr {
+                                Some(re) => prove_int_cond(
+                                    env,
+                                    &Expr::BinOp {
+                                        op: *op,
+                                        lhs: Box::new(re.clone()),
+                                        rhs: rhs.clone(),
+                                        span: *esp,
+                                    },
+                                ),
+                                None => false,
+                            };
+                            if !rel_ok {
+                                return Err(self.fail(
+                                    "POSTCONDITION",
+                                    *esp,
+                                    format!(
+                                        "return expression does not prove symbolic `ensures({})`",
+                                        ens.format_canonical()
+                                    ),
+                                    Some(format!("unproved symbolic postcondition at line {}", span.line)),
+                                ));
+                            }
+                            self.rules.push(format!("RULE POST_INT_REL OP {op_str}"));
                         }
                     } else if rty.is_float() {
                         if let Some(fb) = const_float_expr(rhs) {
