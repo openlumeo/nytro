@@ -1742,6 +1742,170 @@ def jaro_winkler_batch(
         for i in range(n_pairs)
     ]
     return np.asarray(res, dtype=np.float64) if np is not None else array("d", res)
+@lru_cache(maxsize=1)
+def get_jaro_winkler_cdist_u8() -> Any:
+    """Return Z3-verified 64-bit bitmask parallel all-pairs ASCII (<=64 B) Jaro-Winkler kernel."""
+    from nytro import (
+        MutSlice2D,
+        cols,
+        decreases,
+        f64,
+        i32,
+        invariant,
+        prange,
+        rows,
+        u64,
+    )
+
+    @verified
+    def stdlib_jaro_winkler_cdist_u8(
+        buf_q: Slice[u8],
+        starts_q: Slice[i64],
+        lens_q: Slice[i64],
+        buf_r: Slice[u8],
+        starts_r: Slice[i64],
+        lens_r: Slice[i64],
+        out: MutSlice2D[f64],
+        nq: i32,
+        nr: i32,
+    ):
+        requires(nq >= 0)
+        requires(nr >= 0)
+        requires(nq <= 100000)
+        requires(nr <= 100000)
+        requires(len(buf_q) >= 1)
+        requires(len(buf_r) >= 1)
+        requires(len(starts_q) >= nq)
+        requires(len(lens_q) >= nq)
+        requires(len(starts_r) >= nr)
+        requires(len(lens_r) >= nr)
+        requires(rows(out) >= nq)
+        requires(cols(out) >= nr)
+        for qi in prange(0, nq):
+            sq: i64 = starts_q[qi]
+            lq: i64 = lens_q[qi]
+            for rj in range(nr):
+                sr: i64 = starts_r[rj]
+                lr: i64 = lens_r[rj]
+                if lq == 0 and lr == 0:
+                    out[qi, rj] = 1.0
+                elif lq == 0 or lr == 0:
+                    out[qi, rj] = 0.0
+                elif (
+                    sq >= 0
+                    and sq <= 1000000000
+                    and lq > 0
+                    and lq <= 64
+                    and sr >= 0
+                    and sr <= 1000000000
+                    and lr > 0
+                    and lr <= 64
+                ):
+                    if sq + lq <= len(buf_q) and sr + lr <= len(buf_r):
+                        max_len: i64 = lq
+                        if lr > max_len:
+                            max_len = lr
+                        match_dist: i64 = (max_len // 2) - 1
+                        if match_dist < 0:
+                            match_dist = 0
+                        ma: u64 = u64(0)
+                        mb: u64 = u64(0)
+                        matches: i64 = 0
+                        for i in range(lq):
+                            lo: i64 = i - match_dist
+                            if lo < 0:
+                                lo = 0
+                            hi: i64 = i + match_dist + 1
+                            if hi > lr:
+                                hi = lr
+                            ch: u8 = buf_q[sq + i]
+                            for k in range(lo, hi):
+                                bit_k: u64 = u64(1) << u64(k & 63)
+                                if (mb & bit_k) == u64(0) and ch == buf_r[sr + k]:
+                                    ma = ma | (u64(1) << u64(i & 63))
+                                    mb = mb | bit_k
+                                    if matches < 64:
+                                        matches += 1
+                                    break
+                        if matches == 0:
+                            out[qi, rj] = 0.0
+                        else:
+                            t: i64 = 0
+                            k_pos: i64 = 0
+                            for i in range(lq):
+                                if (ma & (u64(1) << u64(i & 63))) != u64(0):
+                                    while k_pos < lr and (mb & (u64(1) << u64(k_pos & 63))) == u64(0):
+                                        invariant(k_pos >= 0)
+                                        invariant(k_pos <= lr)
+                                        decreases(lr - k_pos)
+                                        k_pos += 1
+                                    if k_pos < lr:
+                                        if buf_q[sq + i] != buf_r[sr + k_pos]:
+                                            if t < 64:
+                                                t += 1
+                                        k_pos += 1
+                            m_f: f64 = float(matches)
+                            if m_f > 0.0:
+                                jaro: f64 = (
+                                    m_f / float(lq)
+                                    + m_f / float(lr)
+                                    + (m_f - float(t // 2)) / m_f
+                                ) / 3.0
+                                if jaro > 0.7:
+                                    pref: i64 = 0
+                                    max_p: i64 = 4
+                                    if lq < max_p:
+                                        max_p = lq
+                                    if lr < max_p:
+                                        max_p = lr
+                                    for p in range(max_p):
+                                        if buf_q[sq + p] == buf_r[sr + p]:
+                                            pref += 1
+                                        else:
+                                            break
+                                    out[qi, rj] = jaro + float(pref) * 0.1 * (1.0 - jaro)
+                                else:
+                                    out[qi, rj] = jaro
+                            else:
+                                out[qi, rj] = 0.0
+                    else:
+                        out[qi, rj] = -1.0
+                else:
+                    out[qi, rj] = -1.0
+
+    return stdlib_jaro_winkler_cdist_u8
+
+
+def jaro_winkler_cdist_u8(
+    queries: Sequence[str],
+    refs: Sequence[str],
+    *,
+    out: Optional[Any] = None,
+) -> Any:
+    """Compute all-pairs ASCII (<=64 B) Jaro-Winkler similarity matrix in parallel C11."""
+    if np is None:
+        raise ImportError("jaro_winkler_cdist_u8 requires numpy")
+    nq, nr = len(queries), len(refs)
+    if nq == 0 or nr == 0:
+        return np.empty((nq, nr), dtype=np.float64)
+
+    def _pack(strs: Sequence[str]):
+        enc = [s.encode("ascii") for s in strs]
+        raw = b"".join(enc)
+        if not raw:
+            raw = b"\x00"
+        buf = np.frombuffer(raw, dtype=np.uint8)
+        lens = np.array([len(b) for b in enc], dtype=np.int64)
+        starts = np.zeros(len(enc), dtype=np.int64)
+        if len(enc) > 1:
+            np.cumsum(lens[:-1], out=starts[1:])
+        return buf, starts, lens
+
+    bq, sq, lq = _pack(queries)
+    br, sr, lr = _pack(refs)
+    out_arr = np.empty((nq, nr), dtype=np.float64) if out is None else out
+    get_jaro_winkler_cdist_u8()(bq, sq, lq, br, sr, lr, out_arr, nq, nr)
+    return out_arr
 
 
 __all__ = [
@@ -1757,6 +1921,7 @@ __all__ = [
     "get_jaro_winkler_batch_u8",
     "get_jaro_winkler_pair_i32",
     "get_jaro_winkler_pair_u8",
+    "get_jaro_winkler_cdist_u8",
     "get_porter2_batch_u8",
     "get_scan_sse_lf_batch_u8",
     "has_supplementary",
@@ -1764,6 +1929,7 @@ __all__ = [
     "jaro_similarity",
     "jaro_winkler_batch",
     "jaro_winkler_similarity",
+    "jaro_winkler_cdist_u8",
     "scan_sse_lf_batch_u8",
     "stem_english",
     "stem_english_batch",

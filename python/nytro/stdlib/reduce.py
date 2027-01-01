@@ -1308,3 +1308,92 @@ def tp_fixed_order_sum_rmsnorm_f32(
     if out_status is None and bool(st.any()):
         raise ValueError("tp_fixed_order_sum_rmsnorm_f32: a rank sum or scaled output left the f32 range")
     return dst
+@lru_cache(maxsize=1)
+def get_batch_cosine_similarity_f64() -> Any:
+    """Return Z3-verified 1-vs-M batched cosine similarity kernel (`f64`)."""
+    from nytro import MutSlice, Slice, f64, i32, requires, sqrt, verified
+
+    @verified
+    def stdlib_batch_cosine_similarity_f64(
+        query: Slice[f64],
+        matrix: Slice[f64],
+        out: MutSlice[f64],
+        m: i32,
+        d: i32,
+    ):
+        requires(m >= 0)
+        requires(d > 0)
+        requires(len(query) >= d)
+        requires(len(out) >= m)
+        requires(len(matrix) >= m * d)
+        nq: f64 = 0.0
+        for j in range(d):
+            qv: f64 = query[j]
+            nq = nq + qv * qv
+        norm_q: f64 = sqrt(nq)
+        if norm_q <= 0.0:
+            for r in range(m):
+                out[r] = 0.0
+        else:
+            for r in range(m):
+                base: i32 = r * d
+                dot: f64 = 0.0
+                nv: f64 = 0.0
+                for j in range(d):
+                    qv = query[j]
+                    vv: f64 = matrix[base + j]
+                    dot = dot + qv * vv
+                    nv = nv + vv * vv
+                norm_v: f64 = sqrt(nv)
+                denom: f64 = norm_q * norm_v
+                if denom > 0.0:
+                    val: f64 = dot / denom
+                    if val > 1.0:
+                        val = 1.0
+                    if val < -1.0:
+                        val = -1.0
+                    out[r] = val
+                else:
+                    out[r] = 0.0
+
+    return stdlib_batch_cosine_similarity_f64
+
+
+def batch_cosine_similarity_f64(
+    query: Any,
+    vectors: Any,
+    *,
+    out: Optional[Any] = None,
+) -> Any:
+    """Compute cosine similarity between one query vector and M candidate vectors.
+
+    Uses zero-copy ``np.ascontiguousarray`` for 2D NumPy inputs and
+    ``np.fromiter(chain.from_iterable(...))`` for Python ``list[list[float]]``.
+    """
+    if np is None:
+        raise ImportError("batch_cosine_similarity_f64 requires numpy")
+    from itertools import chain
+
+    q_arr = np.ascontiguousarray(query, dtype=np.float64).ravel()
+    d = int(q_arr.shape[0])
+    m = len(vectors)
+    if m == 0:
+        return np.empty(0, dtype=np.float64)
+    if d == 0:
+        return np.zeros(m, dtype=np.float64)
+    if isinstance(vectors, np.ndarray):
+        if vectors.ndim != 2 or vectors.shape != (m, d):
+            raise ValueError(f"vectors shape must be ({m}, {d}), got {vectors.shape}")
+        mat_flat = np.ascontiguousarray(vectors, dtype=np.float64).ravel()
+    else:
+        if any(len(v) != d for v in vectors):
+            raise ValueError(f"all candidate vectors must have length {d}")
+        mat_flat = np.fromiter(
+            chain.from_iterable(vectors), dtype=np.float64, count=m * d
+        )
+    if out is None:
+        out_arr = np.empty(m, dtype=np.float64)
+    else:
+        out_arr = out
+    get_batch_cosine_similarity_f64()(q_arr, mat_flat, out_arr, m, d)
+    return out_arr

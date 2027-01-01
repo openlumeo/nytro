@@ -3079,6 +3079,149 @@ def group_advantage_norm_f64(
     return out_arr
 
 
+@lru_cache(maxsize=1)
+def get_csr_scatter_f32() -> Any:
+    """Return Z3-verified sparse CSR row scatter kernel (`f32`)."""
+    from nytro import MutSlice, Slice, f32, i32, requires, verified
+
+    @verified
+    def stdlib_csr_scatter_f32(
+        data: Slice[f32],
+        indices: Slice[i32],
+        out: MutSlice[f32],
+        n_nnz: i32,
+        n_out: i32,
+    ):
+        requires(n_nnz >= 0)
+        requires(n_out >= 0)
+        requires(len(data) >= n_nnz)
+        requires(len(indices) >= n_nnz)
+        requires(len(out) >= n_out)
+        for i in range(n_out):
+            out[i] = 0.0
+        for j in range(n_nnz):
+            idx: i32 = indices[j]
+            if idx >= 0 and idx < n_out:
+                out[idx] = data[j]
+
+    return stdlib_csr_scatter_f32
+
+
+@lru_cache(maxsize=1)
+def get_csr_scatter_remapped_f32() -> Any:
+    """Return Z3-verified sparse CSR row scatter kernel with index remap (`f32`)."""
+    from nytro import MutSlice, Slice, f32, i32, requires, verified
+
+    @verified
+    def stdlib_csr_scatter_remapped_f32(
+        data: Slice[f32],
+        indices: Slice[i32],
+        index_map: Slice[i32],
+        out: MutSlice[f32],
+        n_nnz: i32,
+        n_out: i32,
+    ):
+        requires(n_nnz >= 0)
+        requires(n_out >= 0)
+        requires(len(data) >= n_nnz)
+        requires(len(indices) >= n_nnz)
+        requires(len(out) >= n_out)
+        for i in range(n_out):
+            out[i] = 0.0
+        for j in range(n_nnz):
+            idx: i32 = indices[j]
+            if idx >= 0 and idx < len(index_map):
+                dst: i32 = index_map[idx]
+                if dst >= 0 and dst < n_out:
+                    out[dst] = data[j]
+
+    return stdlib_csr_scatter_remapped_f32
+
+
+def csr_scatter_f32(
+    data: Any,
+    indices: Any,
+    n_out: int,
+    *,
+    index_map: Optional[Any] = None,
+    out: Optional[Any] = None,
+) -> Any:
+    """Scatter a single sparse CSR row into a dense ``float32`` vector (with optional remap)."""
+    if np is None:
+        raise ImportError("csr_scatter_f32 requires numpy")
+    d32 = np.ascontiguousarray(data, dtype=np.float32).ravel()
+    idx32 = np.ascontiguousarray(indices, dtype=np.int32).ravel()
+    n_out_i = int(n_out)
+    out_arr = np.empty(n_out_i, dtype=np.float32) if out is None else out
+    if index_map is None:
+        get_csr_scatter_f32()(d32, idx32, out_arr, int(d32.shape[0]), n_out_i)
+    else:
+        imap32 = np.ascontiguousarray(index_map, dtype=np.int32).ravel()
+        get_csr_scatter_remapped_f32()(d32, idx32, imap32, out_arr, int(d32.shape[0]), n_out_i)
+    return out_arr
+
+
+@lru_cache(maxsize=1)
+def get_inv_freq_weights_f64() -> Any:
+    """Return Z3-verified division-by-zero-free inverse-frequency weight kernel (`f64`)."""
+    from nytro import MutSlice, Slice, f64, i32, i64, requires, verified
+
+    @verified
+    def stdlib_inv_freq_weights_f64(
+        codes: Slice[i32],
+        counts: Slice[i64],
+        out: MutSlice[f64],
+        n: i32,
+        use_scaler: i32,
+        scaler: f64,
+    ):
+        requires(n >= 0)
+        requires(len(codes) >= n)
+        requires(len(out) >= n)
+        requires(len(counts) >= 1)
+        requires(scaler >= 0.0)
+        for i in range(n):
+            c: i32 = codes[i]
+            cnt: i64 = 1
+            if c >= 0 and c < len(counts):
+                cnt = counts[c]
+            if cnt <= 0:
+                cnt = 1
+            cnt_f: f64 = float(cnt)
+            if use_scaler != 0:
+                denom: f64 = cnt_f + scaler
+                if denom > 0.0:
+                    out[i] = scaler / denom
+                else:
+                    out[i] = 0.0
+            else:
+                out[i] = 1.0 / cnt_f
+
+    return stdlib_inv_freq_weights_f64
+
+
+def inv_freq_weights_f64(
+    codes: Any,
+    counts: Any,
+    *,
+    scaler: Optional[float] = None,
+    out: Optional[Any] = None,
+) -> Any:
+    """Compute per-element inverse-frequency weights from integer category codes."""
+    if np is None:
+        raise ImportError("inv_freq_weights_f64 requires numpy")
+    c32 = np.ascontiguousarray(codes, dtype=np.int32).ravel()
+    cnt64 = np.ascontiguousarray(counts, dtype=np.int64).ravel()
+    n = int(c32.shape[0])
+    out_arr = np.empty(n, dtype=np.float64) if out is None else out
+    use_scaler = 1 if scaler is not None else 0
+    s_val = float(scaler) if scaler is not None else 0.0
+    if s_val < 0.0:
+        raise ValueError(f"scaler must be >= 0.0, got {s_val}")
+    get_inv_freq_weights_f64()(c32, cnt64, out_arr, n, use_scaler, s_val)
+    return out_arr
+
+
 __all__ = [
     "get_finite_count_f64",
     "get_finite_count_f32",
@@ -3101,6 +3244,9 @@ __all__ = [
     "get_binary_average_precision_u8",
     "get_hamming_distance_matrix_u8",
     "get_group_advantage_norm_f64",
+    "get_csr_scatter_f32",
+    "get_csr_scatter_remapped_f32",
+    "get_inv_freq_weights_f64",
     "all_finite_f64",
     "percentiles_f64",
     "top_k_f32",
@@ -3119,4 +3265,6 @@ __all__ = [
     "binary_average_precision_u8",
     "hamming_distance_matrix_u8",
     "group_advantage_norm_f64",
+    "csr_scatter_f32",
+    "inv_freq_weights_f64",
 ]

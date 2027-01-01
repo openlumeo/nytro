@@ -172,6 +172,8 @@ def catalog() -> Dict[str, list[str]]:
             "binary_average_precision_u8",
             "hamming_distance_matrix_u8",
             "group_advantage_norm_f64",
+            "csr_scatter_f32",
+            "inv_freq_weights_f64",
         ],
         "audio": [
             "pcm_clamp_f32",
@@ -252,6 +254,8 @@ def catalog() -> Dict[str, list[str]]:
             "rel_l1_stats_bf16",
             "rel_l1_stats_f16",
             "cosine_l2_stats_f32",
+            "cosine_similarity_scaled_f64",
+            "batch_cosine_similarity_f64",
             "mean_var_f32",
             "row_logsumexp_max_f32",
             "cfg_combine_rescale_f32",
@@ -300,6 +304,7 @@ def catalog() -> Dict[str, list[str]]:
             "jaro_winkler_similarity",
             "jaro_winkler_batch",
             "damerau_levenshtein_le1",
+            "jaro_winkler_cdist_u8",
         ],
     }
 

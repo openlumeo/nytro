@@ -134,6 +134,26 @@ def get_validate_utf8() -> Any:
             invariant(cps >= 0)
             invariant(cps <= pos)
             decreases(n - pos)
+            if pos + 16 <= n:
+                ored16: i64 = (
+                    i64(src[pos]) | i64(src[pos + 1]) | i64(src[pos + 2]) | i64(src[pos + 3])
+                    | i64(src[pos + 4]) | i64(src[pos + 5]) | i64(src[pos + 6]) | i64(src[pos + 7])
+                    | i64(src[pos + 8]) | i64(src[pos + 9]) | i64(src[pos + 10]) | i64(src[pos + 11])
+                    | i64(src[pos + 12]) | i64(src[pos + 13]) | i64(src[pos + 14]) | i64(src[pos + 15])
+                )
+                if (ored16 & 128) == 0:
+                    pos += 16
+                    cps += 16
+                    continue
+            if pos + 8 <= n:
+                ored8: i64 = (
+                    i64(src[pos]) | i64(src[pos + 1]) | i64(src[pos + 2]) | i64(src[pos + 3])
+                    | i64(src[pos + 4]) | i64(src[pos + 5]) | i64(src[pos + 6]) | i64(src[pos + 7])
+                )
+                if (ored8 & 128) == 0:
+                    pos += 8
+                    cps += 8
+                    continue
             b0: i64 = i64(src[pos])
             if b0 < 128:
                 pos += 1
