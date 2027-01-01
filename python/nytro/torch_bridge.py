@@ -127,6 +127,16 @@ def register_custom_op(
     )
 
 
+def fake_contiguous_like(torch: Any, t: Any) -> Any:
+    """Output metadata for a kernel that returns a fresh C-contiguous tensor shaped like `t`.
+
+    `torch.empty_like(t)` keeps the strides of a transposed input. Nytro kernels always write
+    contiguous buffers, so a fake built that way disagrees with the real op, and `torch.compile`
+    fails with a stride assertion (#70).
+    """
+    return torch.empty(t.shape, dtype=t.dtype, device=t.device)
+
+
 def register_transformer_ops(
     autograd_mod: Any,
     fwd_mod: Any,
@@ -170,7 +180,7 @@ def register_transformer_ops(
         return dx, dw
 
     def rmsnorm_bwd_fake(grad_out: Any, x: Any, w: Any, rstd: Any) -> Tuple[Any, Any]:
-        return torch.empty_like(x), torch.empty_like(w)
+        return fake_contiguous_like(torch, x), fake_contiguous_like(torch, w)
 
     rmsnorm_bwd_spec = register_custom_op(
         f"{namespace}::rmsnorm_2d_bwd",
@@ -192,7 +202,7 @@ def register_transformer_ops(
         return out, rstd
 
     def rmsnorm_fake(x: Any, w: Any, eps: float) -> Tuple[Any, Any]:
-        return torch.empty_like(x), torch.empty((x.shape[0],), dtype=x.dtype, device=x.device)
+        return fake_contiguous_like(torch, x), torch.empty((x.shape[0],), dtype=x.dtype, device=x.device)
 
     def rmsnorm_setup(ctx: Any, inputs: Tuple[Any, ...], output: Tuple[Any, Any]) -> None:
         x, w, _eps = inputs
@@ -216,7 +226,7 @@ def register_transformer_ops(
         return dx
 
     def gelu_bwd_fake(grad_out: Any, x: Any) -> Any:
-        return torch.empty_like(x)
+        return fake_contiguous_like(torch, x)
 
     gelu_bwd_spec = register_custom_op(
         f"{namespace}::gelu_tanh_bwd",
@@ -237,7 +247,7 @@ def register_transformer_ops(
         return out
 
     def gelu_fake(x: Any) -> Any:
-        return torch.empty_like(x)
+        return fake_contiguous_like(torch, x)
 
     def gelu_setup(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
         del output
@@ -260,7 +270,7 @@ def register_transformer_ops(
         return dx
 
     def lsm_bwd_fake(grad_out: Any, y: Any) -> Any:
-        return torch.empty_like(y)
+        return fake_contiguous_like(torch, y)
 
     lsm_bwd_spec = register_custom_op(
         f"{namespace}::log_softmax_2d_bwd",
@@ -281,7 +291,7 @@ def register_transformer_ops(
         return out
 
     def lsm_fake(x: Any) -> Any:
-        return torch.empty_like(x)
+        return fake_contiguous_like(torch, x)
 
     def lsm_setup(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
         del inputs
@@ -316,7 +326,7 @@ def register_transformer_ops(
     def fa_bwd_fake(
         grad_out: Any, q: Any, k: Any, v: Any, out: Any, lse: Any, scale: float
     ) -> Tuple[Any, Any, Any]:
-        return torch.empty_like(q), torch.empty_like(k), torch.empty_like(v)
+        return fake_contiguous_like(torch, q), fake_contiguous_like(torch, k), fake_contiguous_like(torch, v)
 
     fa_bwd_spec = register_custom_op(
         f"{namespace}::flash_attn_causal_bwd",
@@ -338,7 +348,7 @@ def register_transformer_ops(
         return out, lse
 
     def fa_fake(q: Any, k: Any, v: Any, scale: float) -> Tuple[Any, Any]:
-        return torch.empty_like(q), torch.empty((q.shape[0], q.shape[1]), dtype=q.dtype, device=q.device)
+        return fake_contiguous_like(torch, q), torch.empty((q.shape[0], q.shape[1]), dtype=q.dtype, device=q.device)
 
     def fa_setup(ctx: Any, inputs: Tuple[Any, ...], output: Tuple[Any, Any]) -> None:
         q, k, v, scale = inputs
@@ -451,7 +461,7 @@ def register_vllm_omni_ops(
         return gpu_ops.snake1d(x, alpha, eps=eps, backend=be)
 
     def _snk_fake(x: Any, alpha: Any, eps: float) -> Any:
-        return torch.empty_like(x)
+        return fake_contiguous_like(torch, x)
 
     def _s2l_fwd(rgb: Any) -> Any:
         return gpu_ops.seedvr2_srgb_to_lab(rgb, backend=be)
@@ -473,11 +483,14 @@ def register_vllm_omni_ops(
         return torch.empty(x.shape, dtype=torch.float32, device=x.device)
 
     def _rl1_fwd(cur: Any, prev: Any) -> Any:
+        # Without `out_stats` the CPU path returns a NumPy array, which is not a valid op result.
+        stats = torch.empty((2,), dtype=torch.float32, device=cur.device)
+        kernel = nreduce.rel_l1_stats_f32
         if cur.dtype == torch.bfloat16:
-            return nreduce.rel_l1_stats_bf16(cur, prev, backend=be, return_tensors=True)
-        if cur.dtype == torch.float16:
-            return nreduce.rel_l1_stats_f16(cur, prev, backend=be, return_tensors=True)
-        return nreduce.rel_l1_stats_f32(cur, prev, backend=be, return_tensors=True)
+            kernel = nreduce.rel_l1_stats_bf16
+        elif cur.dtype == torch.float16:
+            kernel = nreduce.rel_l1_stats_f16
+        return kernel(cur, prev, backend=be, out_stats=stats, return_tensors=True)
 
     def _rl1_fake(cur: Any, prev: Any) -> Any:
         return torch.empty((2,), dtype=torch.float32, device=cur.device)
@@ -488,7 +501,7 @@ def register_vllm_omni_ops(
         return nreduce.cfg_combine_rescale_2d_f32(cond, uncond, gs, rf, ddof=ddof, eps=eps, backend=be)
 
     def _cfg_fake(cond: Any, uncond: Any, gs: float, rf: float, ddof: int, eps: float) -> Any:
-        return torch.empty_like(cond)
+        return fake_contiguous_like(torch, cond)
 
     return {
         "video_bcthw_to_bthwc_u8": register_custom_op(

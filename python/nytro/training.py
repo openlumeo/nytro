@@ -35,7 +35,12 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import nytro
-from nytro.torch_bridge import RegisteredOpSpec, register_custom_op, verify_module_manifest
+from nytro.torch_bridge import (
+    RegisteredOpSpec,
+    fake_contiguous_like,
+    register_custom_op,
+    verify_module_manifest,
+)
 
 _VERIFIED_TRAINING_SRC = '''"""Self-contained Nytro formally verified LLM training & RLVR/GRPO/DPO kernels."""
 from nytro import (
@@ -649,7 +654,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
 
     def swiglu_bwd_fake(grad_out: Any, gate: Any, up: Any) -> Tuple[Any, Any]:
         del grad_out
-        return torch.empty_like(gate), torch.empty_like(up)
+        return fake_contiguous_like(torch, gate), fake_contiguous_like(torch, up)
 
     swiglu_bwd_spec = register_custom_op(
         f"{ns}::swiglu_bwd",
@@ -671,7 +676,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
 
     def swiglu_fwd_fake(gate: Any, up: Any) -> Any:
         del up
-        return torch.empty_like(gate)
+        return fake_contiguous_like(torch, gate)
 
     def swiglu_setup(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
         del output
@@ -707,7 +712,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
 
     def rope_bwd_fake(grad_out: Any, cos_tab: Any, sin_tab: Any) -> Any:
         del cos_tab, sin_tab
-        return torch.empty_like(grad_out)
+        return fake_contiguous_like(torch, grad_out)
 
     rope_bwd_spec = register_custom_op(
         f"{ns}::rope_3d_bwd",
@@ -730,7 +735,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
 
     def rope_fwd_fake(x: Any, cos_tab: Any, sin_tab: Any) -> Any:
         del cos_tab, sin_tab
-        return torch.empty_like(x)
+        return fake_contiguous_like(torch, x)
 
     def rope_setup(ctx: Any, inputs: Tuple[Any, ...], output: Any) -> None:
         del output
@@ -787,7 +792,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
         beta_kl: float,
     ) -> Any:
         del grad_loss, old_logp, ref_logp, advantages, mask, eps_clip, beta_kl
-        return torch.empty_like(policy_logp)
+        return fake_contiguous_like(torch, policy_logp)
 
     grpo_bwd_spec = register_custom_op(
         f"{ns}::grpo_loss_bwd",
@@ -835,7 +840,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
         beta_kl: float,
     ) -> Tuple[Any, Any]:
         del old_logp, ref_logp, advantages, mask, eps_clip, beta_kl
-        return torch.empty_like(policy_logp), torch.empty_like(policy_logp)
+        return fake_contiguous_like(torch, policy_logp), fake_contiguous_like(torch, policy_logp)
 
     def grpo_setup(ctx: Any, inputs: Tuple[Any, ...], output: Tuple[Any, Any]) -> None:
         del output
@@ -899,7 +904,7 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
         beta: float,
     ) -> Tuple[Any, Any]:
         del grad_loss, ref_chosen, ref_rejected, beta
-        return torch.empty_like(pol_chosen), torch.empty_like(pol_rejected)
+        return fake_contiguous_like(torch, pol_chosen), fake_contiguous_like(torch, pol_rejected)
 
     dpo_bwd_spec = register_custom_op(
         f"{ns}::dpo_loss_bwd",
@@ -945,9 +950,9 @@ def _ensure_torch_training_ops(backend: str = "auto") -> Tuple[str, Dict[str, Re
     ) -> Tuple[Any, Any, Any]:
         del pol_rejected, ref_chosen, ref_rejected, beta
         return (
-            torch.empty_like(pol_chosen),
-            torch.empty_like(pol_chosen),
-            torch.empty_like(pol_chosen),
+            fake_contiguous_like(torch, pol_chosen),
+            fake_contiguous_like(torch, pol_chosen),
+            fake_contiguous_like(torch, pol_chosen),
         )
 
     def dpo_setup(ctx: Any, inputs: Tuple[Any, ...], output: Tuple[Any, Any, Any]) -> None:

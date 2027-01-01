@@ -113,7 +113,7 @@ def _get_nytro_bench_softmax_op(torch: Any) -> Any:
 
     @_nytro_row_softmax.register_fake
     def _(t: Any) -> Any:
-        return torch.empty_like(t)
+        return torch.empty(t.shape, dtype=t.dtype, device=t.device)  # the kernel output is always contiguous
 
     _NYTRO_BENCH_SOFTMAX_OP = _nytro_row_softmax
     return _NYTRO_BENCH_SOFTMAX_OP

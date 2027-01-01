@@ -30,7 +30,13 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
 import nytro
-from nytro.torch_bridge import RegisteredOpSpec, register_custom_op, sync_cuda_stream, verify_module_manifest
+from nytro.torch_bridge import (
+    RegisteredOpSpec,
+    fake_contiguous_like,
+    register_custom_op,
+    sync_cuda_stream,
+    verify_module_manifest,
+)
 
 _VERIFIED_CCE_SRC = '''"""Self-contained Nytro formally verified Cut Cross-Entropy kernels (fwd + bwd)."""
 from nytro import (
@@ -774,7 +780,7 @@ def _ensure_torch_cce_ops(backend: str = "auto") -> Tuple[str, RegisteredOpSpec,
         ignore_index: int,
     ) -> Tuple[Any, Any]:
         del grad_losses, targets, lse, losses, ignore_index
-        return torch.empty_like(hidden), torch.empty_like(weight)
+        return fake_contiguous_like(torch, hidden), fake_contiguous_like(torch, weight)
 
     bwd_spec = register_custom_op(
         f"{ns}::cut_cross_entropy_bwd_{pyvir_prefix}",

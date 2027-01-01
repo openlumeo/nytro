@@ -205,7 +205,7 @@ def test_torch_custom_op_opcheck_and_batch_invariance() -> None:
 
     @_nytro_row_softmax.register_fake
     def _(x: torch.Tensor) -> torch.Tensor:
-        return torch.empty_like(x)
+        return torch.empty(x.shape, dtype=x.dtype, device=x.device)  # the kernel output is always contiguous
 
     x1 = torch.randn(1, 64, dtype=torch.float32)
     x32 = x1.repeat(32, 1).contiguous()
@@ -213,3 +213,128 @@ def test_torch_custom_op_opcheck_and_batch_invariance() -> None:
     y32 = _nytro_row_softmax(x32)
     assert float((y1[0] - y32[0]).abs().max().item()) == 0.0
     torch.library.opcheck(_nytro_row_softmax, (x32,))
+    torch.library.opcheck(_nytro_row_softmax, (x32.t().contiguous().t(),))
+
+
+def _strided(t):
+    """Same values as `t`, stored in reversed dimension order (what `.t()` / `.permute()` produce)."""
+    dims = tuple(reversed(range(t.ndim)))
+    return t.permute(dims).contiguous().permute(dims)
+
+
+def _noncontiguous_op_cases():
+    """`(op name, op, tensor + scalar args, differentiable)` for every op the package registers."""
+    import torch
+
+    from nytro import cce, torch_nn, training
+    from nytro.torch_bridge import register_mxfp_ops, register_vllm_omni_ops
+
+    g = torch.Generator().manual_seed(70)
+
+    def rnd(*shape):
+        return torch.randn(*shape, generator=g)
+
+    omni = register_vllm_omni_ops(namespace="nytro_gate_omni", backend="c")
+    mx = register_mxfp_ops(namespace="nytro_gate_mxfp", backend="c")
+    nn_ns, nn = torch_nn._ensure_registered("c")
+    tr_ns, tr = training._ensure_torch_training_ops("c")
+    _, cce_fwd, cce_bwd = cce._ensure_torch_cce_ops("c")
+
+    def bwd(ns, name):
+        return getattr(getattr(torch.ops, ns), name).default
+
+    x, w = rnd(6, 8), rnd(8)
+    q, k, v = rnd(2, 5, 4), rnd(2, 5, 4), rnd(2, 5, 4)
+    rope_x, cos, sin = rnd(2, 5, 8), rnd(5, 4), rnd(5, 4)
+    logp = [rnd(4, 6) for _ in range(5)]
+    hidden, weight, targets = rnd(6, 8), rnd(10, 8), torch.arange(6)
+    with torch.no_grad():
+        _, rstd = nn["rmsnorm_2d"].op_callable(x, w, 1e-6)
+        fa_out, fa_lse = nn["flash_attn_causal"].op_callable(q, k, v, 0.5)
+        losses, lse = cce_fwd.op_callable(hidden, weight, targets, -100)
+        lsm_y = nn["log_softmax_2d"].op_callable(x)
+        codes8, scales8 = mx["quant_mxfp8"].op_callable(rnd(3, 64))
+        codes4, scales4 = mx["quant_mxfp4"].op_callable(rnd(3, 64))
+
+    cases = [
+        ("video_bcthw_to_bthwc_u8", omni, (rnd(1, 3, 2, 4, 6).clamp(-1, 1), -1.0, 1.0), False),
+        ("snake1d", omni, (rnd(2, 4, 16), rnd(4).abs() + 0.5, 1e-9), False),
+        ("seedvr2_srgb_to_lab", omni, (rnd(3, 4, 6).sigmoid(),), False),
+        ("seedvr2_lab_to_srgb_u8_hwc", omni, (rnd(3, 4, 6),), False),
+        ("seedvr2_atrous_lowpass_121", omni, (rnd(3, 8, 10), 1), False),
+        ("rel_l1_stats", omni, (rnd(6, 8), rnd(6, 8)), False),
+        ("rel_l1_stats", omni, (rnd(6, 8).bfloat16(), rnd(6, 8).bfloat16()), False),
+        ("rel_l1_stats", omni, (rnd(6, 8).half(), rnd(6, 8).half()), False),
+        ("cfg_combine_rescale_2d", omni, (rnd(6, 8), rnd(6, 8), 3.0, 0.7, 1, 1e-6), False),
+        ("cfg_combine_rescale_2d", omni, (rnd(6, 8).bfloat16(), rnd(6, 8).bfloat16(), 3.0, 0.7, 1, 1e-6), False),
+        ("dequant_mxfp8", mx, (codes8, scales8, "clamp"), False),
+        ("dequant_mxfp4", mx, (codes4, scales4, "clamp"), False),
+        ("quant_mxfp8", mx, (rnd(3, 64),), False),
+        ("quant_mxfp4", mx, (rnd(3, 64),), False),
+        ("rmsnorm_2d", nn, (x, w, 1e-6), True),
+        ("gelu_tanh", nn, (x,), True),
+        ("log_softmax_2d", nn, (x,), True),
+        ("flash_attn_causal", nn, (q, k, v, 0.5), True),
+        ("swiglu", tr, (x, rnd(6, 8)), True),
+        ("rope_3d", tr, (rope_x, cos, sin), False),
+        ("grpo_loss", tr, (*logp, 0.2, 0.04), False),
+        ("dpo_loss", tr, (*logp[:4], 0.1), False),
+    ]
+    out = [(name, specs[name].op_callable, args, diff) for name, specs, args, diff in cases]
+    out += [
+        ("cut_cross_entropy_fwd", cce_fwd.op_callable, (hidden, weight, targets, -100), True),
+        ("cut_cross_entropy_bwd", cce_bwd.op_callable,
+         (torch.ones(6), hidden, weight, targets, lse, losses, -100), False),
+        ("rmsnorm_2d_bwd", bwd(nn_ns, "rmsnorm_2d_bwd"), (rnd(6, 8), x, w, rstd), False),
+        ("gelu_tanh_bwd", bwd(nn_ns, "gelu_tanh_bwd"), (rnd(6, 8), x), False),
+        ("log_softmax_2d_bwd", bwd(nn_ns, "log_softmax_2d_bwd"), (rnd(6, 8), lsm_y), False),
+        ("flash_attn_causal_bwd", bwd(nn_ns, "flash_attn_causal_bwd"),
+         (rnd(2, 5, 4), q, k, v, fa_out, fa_lse, 0.5), False),
+        ("swiglu_bwd", bwd(tr_ns, "swiglu_bwd"), (rnd(6, 8), x, rnd(6, 8)), False),
+        ("rope_3d_bwd", bwd(tr_ns, "rope_3d_bwd"), (rope_x, cos, sin), False),
+        ("grpo_loss_bwd", bwd(tr_ns, "grpo_loss_bwd"), (rnd(4, 6), *logp, 0.2, 0.04), False),
+        ("dpo_loss_bwd", bwd(tr_ns, "dpo_loss_bwd"), (rnd(4, 6), *logp[:4], 0.1), False),
+    ]
+    return out
+
+
+@pytest.mark.skipif(not _has_torch(), reason="torch not installed")
+def test_torch_ops_accept_noncontiguous_inputs(monkeypatch, tmp_path) -> None:
+    """Fakes must declare the contiguous output the kernels return, not the input's strides (#70)."""
+    import torch
+
+    if not hasattr(torch.library, "custom_op") or not hasattr(torch.library, "opcheck"):
+        pytest.skip("torch.library.custom_op/opcheck requires PyTorch >= 2.4")
+
+    # Inductor's on-disk cache key ignores fake-kernel strides, so entries from older code would be reused.
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+
+    def tensors(ret):
+        return list(ret) if isinstance(ret, (tuple, list)) else [ret]
+
+    failures = []
+    for name, op, args, differentiable in _noncontiguous_op_cases():
+        strided = tuple(_strided(a) if isinstance(a, torch.Tensor) and a.ndim > 1 else a for a in args)
+        assert any(isinstance(a, torch.Tensor) and not a.is_contiguous() for a in strided), name
+        try:
+            want = tensors(op(*args))
+            got = tensors(op(*strided))
+            torch._dynamo.reset()  # one shared code object: past the recompile limit Dynamo would run eagerly
+
+            # `* 2` makes Inductor generate code that reads the op's output through the declared strides.
+            def graph(*a, _op=op):
+                return [t * 2 for t in tensors(_op(*a))]
+
+            compiled = torch.compile(graph, fullgraph=True)(*strided)
+            assert len(want) == len(got) == len(compiled)
+            for w, g, c in zip(want, got, compiled):
+                assert g.is_contiguous() and torch.equal(w, g) and torch.equal(w * 2, c)
+            if differentiable:
+                strided = tuple(
+                    a.detach().requires_grad_() if isinstance(a, torch.Tensor) and a.is_floating_point() else a
+                    for a in strided
+                )
+            torch.library.opcheck(op, strided)
+        except Exception as exc:  # noqa: BLE001 - report every broken op, not just the first
+            failures.append(f"{name}: {type(exc).__name__}: {str(exc).strip().splitlines()[0][:200]}")
+    assert not failures, "\n".join(failures)
