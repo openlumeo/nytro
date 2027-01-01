@@ -105,7 +105,103 @@ fn preconditions_without_a_runtime_check_are_ignored() {
 fn divisor_may_be_nan_but_not_zero() {
     let text = "pyvir v1 module m\nfn k(x: f32, d: f32) -> f32 {\n  requires finite(x);\n  if (d <= 0.00000000000000000e0) {\n    return 0.00000000000000000e0;\n  }\n  return (x / d);\n}\n";
     let r = &analyze_pyvir(text).unwrap()["k"];
-    assert!(r[0].cond_may_be_nan && r[2].divisors_nonzero);
+    assert!(r[0].cond_may_be_nan && r[2].divisors == Ok("NONZERO"));
     let r = &analyze_pyvir(&text.replace("(d <= ", "(d < ")).unwrap()["k"];
-    assert!(!r[2].divisors_nonzero);
+    assert_eq!(r[2].divisors, Err("d".to_string()));
+}
+
+/// The witness, or the reason for its absence, of `ensures` at the last return.
+fn post(params: &str, requires: &[&str], ensures: &str, body: &str) -> Result<String, String> {
+    let reqs: String = requires.iter().map(|r| format!("  requires {r};\n")).collect();
+    let text = format!("pyvir v1 module m\nfn k({params}) -> f32 {{\n{reqs}  ensures {ensures};\n{body}\n}}\n");
+    let reports = analyze_pyvir(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    reports["k"].iter().flat_map(|r| &r.posts).last().expect("a float postcondition").witness.clone()
+}
+
+const Z: &str = "0.00000000000000000e0";
+const GE0: &str = "(result >= 0.00000000000000000e0)";
+const GT0: &str = "(result > 0.00000000000000000e0)";
+
+#[test]
+fn nan_satisfies_no_comparison() {
+    for op in [">=", ">", "<=", "<", "==", "!="] {
+        post(X, &[], &format!("(result {op} {Z})"), "  return (x * x);").expect_err(op);
+    }
+    // Every operation passes NaN on.
+    for e in ["(abs(x) + 1.00000000000000000e0)", "(1.00000000000000000e0 - (x * x))", "(1.00000000000000000e0 / (1.00000000000000000e0 + (x * x)))", "sqrt((x * x))", "exp(x)", "max(x, 1.00000000000000000e0)", "min(abs(x), 1.00000000000000000e0)"] {
+        let why = post(X, &[], GE0, &format!("  return {e};")).expect_err(e);
+        assert!(why.contains("or NaN"), "{e}: {why}");
+    }
+    // Inf is not NaN: the square may overflow.
+    assert!(post(X, &["finite(x)"], GE0, "  return (x * x);").unwrap().starts_with("OP ge BOUND 0"));
+}
+
+#[test]
+fn comparisons_are_decided_by_the_range() {
+    let b = ["(x >= 1.00000000000000000e0)", "(x <= 2.00000000000000000e0)"];
+    for (ens, ok) in [
+        ("(result >= 1.00000000000000000e0)", true),
+        ("(result > 1.00000000000000000e0)", false),
+        ("(result <= 2.00000000000000000e0)", true),
+        ("(result < 2.00000000000000000e0)", false),
+        ("(3.00000000000000000e0 > result)", true),
+        ("(1.50000000000000000e0 >= result)", false),
+        ("(result != 0.00000000000000000e0)", true),
+        ("(result != 1.50000000000000000e0)", false),
+        ("(result == 1.00000000000000000e0)", false),
+    ] {
+        assert_eq!(post(X, &b, ens, "  return x;").is_ok(), ok, "{ens}");
+    }
+    // What cannot be decided is rejected, not ignored.
+    for ens in ["(result >= y)", "((result > 0.00000000000000000e0) or (result < 0.00000000000000000e0))", "all_in(x, 0.00000000000000000e0, 1.00000000000000000e0)"] {
+        assert!(post(XY, &b, ens, "  return x;").unwrap_err().contains("supported"), "{ens}");
+    }
+}
+
+#[test]
+fn underflow_reaches_zero() {
+    let pos = ["finite(x)", "finite(y)", "(x > 0.00000000000000000e0)", "(y > 0.00000000000000000e0)"];
+    for e in ["(x * y)", "(x / y)", "exp(x)", "f32((f64(x) * 1.00000000000000006e-300))"] {
+        let body = if e == "exp(x)" { "  return exp((-x));".to_string() } else { format!("  return {e};") };
+        post(XY, &pos, GT0, &body).expect_err(e);
+        // GPUs flush a subnormal divisor to zero, so the quotient may even be 0/0.
+        assert_eq!(post(XY, &pos, GE0, &body).is_ok(), e != "(x / y)", "{e}");
+    }
+}
+
+#[test]
+fn signs_do_not_survive_a_loop_that_changes_them() {
+    let n = ["(len(x) >= 1)"];
+    let body = |init: &str, step: &str| format!("  let s: f32 = {init};\n  for i in range(0, len(x)) {{\n    {step}\n  }}\n  return s;");
+    let one = "1.00000000000000000e0";
+    for step in ["s = (-1.00000000000000000e0);", "s = (-s);", "s = (s - 1.00000000000000000e0);", "s = x[i];"] {
+        post(BUF, &n, GT0, &body(one, step)).expect_err(step);
+        post(BUF, &n, GE0, &body(one, step)).expect_err(step);
+    }
+    let fin = ["(len(x) >= 1)", "finite(x)"];
+    post(BUF, &fin, GE0, &body(Z, "s += abs(x[i]);")).unwrap();
+    post(BUF, &fin, GT0, &body(one, "s += abs(x[i]);")).unwrap();
+    // The first iteration makes this positive, but only if there is one.
+    let count = body(Z, "s += 1.00000000000000000e0;");
+    post(BUF, &n, GT0, &count).unwrap();
+    post(BUF, &[], GT0, &count).expect_err("empty buffer");
+    // The change may come several iterations late.
+    let late = "  let a: f32 = 1.00000000000000000e0;\n  let b: f32 = 1.00000000000000000e0;\n  let c: f32 = 1.00000000000000000e0;\n  for i in range(0, len(x)) {\n    a = b;\n    b = c;\n    c = (-1.00000000000000000e0);\n  }\n  return a;";
+    post(BUF, &n, GT0, late).expect_err("negative after three iterations");
+}
+
+#[test]
+fn domains_cover_every_subexpression() {
+    let report = |req: &str, e: &str| {
+        let text = format!("pyvir v1 module m\nfn k(x: f32, d: f32) -> f32 {{\n{req}  return {e};\n}}\n");
+        analyze_pyvir(&text).unwrap()["k"][0].clone()
+    };
+    let pos = "  requires (d > 0.00000000000000000e0);\n";
+    assert_eq!(report(pos, "(x / d)").divisors, Ok("STRICT_POS"));
+    assert_eq!(report("", "max(x, (x / d))").divisors, Err("d".to_string()));
+    assert_eq!(report(pos, "((x / d) / x)").divisors, Err("x".to_string()));
+    assert_eq!(report(pos, "sqrt((d - 1.00000000000000000e0))").sqrt_args, Err("(d - 1)".to_string()));
+    assert_eq!(report(pos, "log(d)").log_args, Ok("STRICT_POS"));
+    assert_eq!(report("", "log((1.00000000000000000e0 + (x * x)))").log_args, Ok("STRICT_POS_OR_NAN"));
+    assert!(report(pos, "log(exp(x))").log_args.is_err());
 }

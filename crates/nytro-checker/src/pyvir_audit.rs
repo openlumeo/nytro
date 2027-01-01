@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
-use crate::fp_range::{StmtReport, analyze_fn};
+use crate::fp_range::{StmtReport, analyze_fn, conjuncts};
 use crate::sha256::sha256_hex;
 use crate::{CheckError, err};
 
@@ -113,8 +113,8 @@ pub enum CertRule {
         line: usize,
     },
     PostF64 {
-        prop: String,
-        sign: String,
+        /// `OP <op> BOUND <c> RET <lo> <hi>`
+        witness: String,
         line: usize,
     },
     FloatReassocHigham {
@@ -417,7 +417,9 @@ pub(crate) struct VFn {
     pub(crate) params: Vec<(String, VTy)>,
     secret_params: Vec<String>,
     pub(crate) requires: Vec<(VExpr, usize)>,
-    ensures: Vec<(VExpr, usize)>,
+    pub(crate) ensures: Vec<(VExpr, usize)>,
+    /// Return types; one per element for a tuple.
+    pub(crate) ret: Vec<VTy>,
     pub(crate) body: Vec<VStmt>,
 }
 
@@ -438,6 +440,7 @@ pub(crate) fn parse_pyvir_module(text: &str) -> Result<Vec<VFn>, CheckError> {
         }
         if let Some(rest) = line.strip_prefix("fn ") {
             let (name, params, secret_params) = parse_fn_header(rest, ln)?;
+            let ret = parse_return_types(rest, ln)?;
             i += 1;
             let mut requires = Vec::new();
             let mut ensures = Vec::new();
@@ -453,6 +456,7 @@ pub(crate) fn parse_pyvir_module(text: &str) -> Result<Vec<VFn>, CheckError> {
                 secret_params,
                 requires,
                 ensures,
+                ret,
                 body,
             });
             continue;
@@ -491,6 +495,14 @@ fn parse_fn_header(
         }
     }
     Ok((name, params, secret_params))
+}
+
+/// `... -> f64 {` or `... -> Tuple[f64, i64] {`
+fn parse_return_types(rest: &str, ln: usize) -> Result<Vec<VTy>, CheckError> {
+    let (_, ret) = rest.rsplit_once("->").ok_or_else(|| err(ln, "malformed PyVIR fn header"))?;
+    let ret = ret.trim().trim_end_matches('{').trim();
+    let parts = ret.strip_prefix("Tuple[").and_then(|r| r.strip_suffix(']')).unwrap_or(ret);
+    parts.split(',').map(|t| parse_ty(t.trim(), ln)).collect()
 }
 
 fn parse_elem_ty(s: &str, ln: usize) -> Result<VElem, CheckError> {
@@ -917,25 +929,6 @@ fn parse_expr(raw: &str, ln: usize) -> Result<VExpr, CheckError> {
 // 2. Self-Contained Difference Bound Matrix & Semantic Environment (~170 LOC)
 // ============================================================================
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FSign {
-    Any,
-    NonNeg,
-    StrictPos,
-    StrictNeg,
-}
-
-impl FSign {
-    fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (FSign::StrictPos, FSign::StrictPos) => FSign::StrictPos,
-            (FSign::StrictNeg, FSign::StrictNeg) => FSign::StrictNeg,
-            (FSign::NonNeg | FSign::StrictPos, FSign::NonNeg | FSign::StrictPos) => FSign::NonNeg,
-            _ => FSign::Any,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum MulFactor {
     Var(String),
@@ -1116,7 +1109,6 @@ struct AuditEnv {
     types: HashMap<String, VTy>,
     dbm: MiniDbm,
     elem_bounds: HashMap<String, (i128, i128)>,
-    f64_signs: HashMap<String, FSign>,
     fp_reassoc_tol: Option<f64>,
     shapes_2d: HashMap<String, (String, String)>,
     gpu_grid_var: Option<String>,
@@ -1131,7 +1123,6 @@ impl AuditEnv {
             types: HashMap::new(),
             dbm: MiniDbm::new(),
             elem_bounds: HashMap::new(),
-            f64_signs: HashMap::new(),
             fp_reassoc_tol: None,
             shapes_2d: HashMap::new(),
             gpu_grid_var: None,
@@ -1183,10 +1174,6 @@ impl AuditEnv {
                 for (other, d) in rel_vu {
                     self.dbm.add_diff(&other, name, d);
                 }
-            } else if ty.is_float() {
-                let sa = a.f64_signs.get(name).copied().unwrap_or(FSign::Any);
-                let sb = b.f64_signs.get(name).copied().unwrap_or(FSign::Any);
-                self.f64_signs.insert(name.clone(), sa.join(sb));
             }
         }
         self.dbm.close();
@@ -1284,9 +1271,6 @@ fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
                 env.dbm.add_lower(pname, 0);
                 env.dbm.add_upper(pname, 255);
             }
-            VTy::F64 | VTy::F32 | VTy::F16 | VTy::BF16 => {
-                env.f64_signs.insert(pname.clone(), FSign::Any);
-            }
             VTy::Slice(e) | VTy::MutSlice(e) => {
                 let ln = format!("len_{pname}");
                 env.dbm.add_lower(&ln, 0);
@@ -1316,7 +1300,7 @@ fn audit_function(vfn: &VFn, cert: &CertFnRecord) -> Result<(), CheckError> {
                     env.elem_bounds.insert(pname.clone(), eb);
                 }
             }
-            VTy::Bool | VTy::Void => {}
+            VTy::F64 | VTy::F32 | VTy::F16 | VTy::BF16 | VTy::Bool | VTy::Void => {}
         }
     }
 
@@ -1719,7 +1703,7 @@ fn audit_stmt(
             Ok(())
         }
         VStmt::Let { name, ty, value, line } => {
-            let (vty, viv, vfs) = audit_expr(env, value, *line, cur)?;
+            let (vty, viv) = audit_expr(env, value, *line, cur)?;
             let rty = ty.unwrap_or(vty);
             env.types.insert(name.clone(), rty);
             if rty.is_int() {
@@ -1855,8 +1839,6 @@ fn audit_stmt(
                 if !vexpr_mentions_var(value, name) {
                     env.expr_defs.insert(name.clone(), value.clone());
                 }
-            } else if rty.is_float() {
-                env.f64_signs.insert(name.clone(), vfs);
             }
             Ok(())
         }
@@ -1866,19 +1848,8 @@ fn audit_stmt(
                 .get(name)
                 .copied()
                 .ok_or_else(|| err(*line, format!("unbound variable `{name}` in PyVIR")))?;
-            let (_, r_iv, r_fs) = audit_expr(env, value, *line, cur)?;
+            let (_, r_iv) = audit_expr(env, value, *line, cur)?;
             if vty.is_float() {
-                let c = env.f64_signs.get(name).copied().unwrap_or(FSign::Any);
-                let next = match op.as_str() {
-                    "+" => match (c, r_fs) {
-                        (FSign::StrictPos, FSign::NonNeg | FSign::StrictPos)
-                        | (FSign::NonNeg, FSign::StrictPos) => FSign::StrictPos,
-                        (FSign::NonNeg, FSign::NonNeg) => FSign::NonNeg,
-                        _ => FSign::Any,
-                    },
-                    _ => FSign::Any,
-                };
-                env.f64_signs.insert(name.clone(), next);
                 return Ok(());
             }
             if vty.is_int() {
@@ -2026,8 +1997,8 @@ fn audit_stmt(
             Ok(())
         }
         VStmt::ForRange { var, start, end, step, parallel, body, line } => {
-            let (_, st_iv, _) = audit_expr(env, start, *line, cur)?;
-            let (_, end_iv, _) = audit_expr(env, end, *line, cur)?;
+            let (_, st_iv) = audit_expr(env, start, *line, cur)?;
+            let (_, end_iv) = audit_expr(env, end, *line, cur)?;
             let (st_lo, _) = st_iv.unwrap_or((0, 0));
             let (_, end_hi) = end_iv.unwrap_or((DEFAULT_MAX_LEN, DEFAULT_MAX_LEN));
             let step_i = step.unwrap_or(1).max(1) as i128;
@@ -2134,9 +2105,8 @@ fn audit_stmt(
 
             // Independently verify Higham 4-lane SIMD reassociation witness!
             if let Some(actual_tol) = env.fp_reassoc_tol {
-                if let Some(delta_expr) = detect_pure_f64_sum_loop(body, env) {
-                    let delta_sign = infer_f64_sign_readonly(&body_env, delta_expr);
-                    if matches!(delta_sign, FSign::NonNeg | FSign::StrictPos) {
+                if let Some(sum_line) = detect_pure_f64_sum_loop(body, env) {
+                    if env.fp_ranges.get(&sum_line).is_some_and(|r| r.addend_nonneg) {
                         let rule = cur.pop("FLOAT_REASSOC_HIGHAM", *line)?;
                         match rule {
                             CertRule::FloatReassocHigham { max_n, lanes, tol, line: rln } => {
@@ -2182,22 +2152,6 @@ fn audit_stmt(
                     let (post_lo, post_hi) = body_env.dbm.interval(&name);
                     if pre_lo != post_lo || pre_hi != post_hi {
                         env.dbm.forget_and_set(&name, pre_lo.min(post_lo), pre_hi.max(post_hi));
-                    }
-                } else if ty.is_float() {
-                    let s_pre = env.f64_signs.get(&name).copied().unwrap_or(FSign::Any);
-                    let s_post = body_env.f64_signs.get(&name).copied().unwrap_or(FSign::Any);
-                    let guaranteed_nonempty = match (extract_lin(start), extract_lin(end)) {
-                        (Some(Lin::Const(s)), Some(Lin::VarPlus(ev, e_off))) => {
-                            let (ev_lo, _) = env.dbm.interval(&ev);
-                            ev_lo + e_off > s
-                        }
-                        (Some(Lin::Const(s)), Some(Lin::Const(e))) => e > s,
-                        _ => false,
-                    };
-                    if guaranteed_nonempty && s_post == FSign::StrictPos {
-                        env.f64_signs.insert(name, FSign::StrictPos);
-                    } else {
-                        env.f64_signs.insert(name, s_pre.join(s_post));
                     }
                 }
             }
@@ -2418,18 +2372,16 @@ fn audit_stmt(
         }
         VStmt::Return { value, line } => {
             if let Some(expr) = value {
-                let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
-                let why = env.non_finite(*line, 0);
-                bind_ensures(ensures, None, rty, r_iv, r_fs, why, *line, cur)?;
+                let (rty, r_iv) = audit_expr(env, expr, *line, cur)?;
+                bind_ensures(ensures, env, 0, None, rty, r_iv, *line, cur)?;
             }
             Ok(())
         }
         VStmt::ReturnTuple { values, line } => {
             for (idx, expr) in values.iter().enumerate() {
-                let (rty, r_iv, r_fs) = audit_expr(env, expr, *line, cur)?;
-                let why = env.non_finite(*line, idx);
+                let (rty, r_iv) = audit_expr(env, expr, *line, cur)?;
                 let target = format!("__pyr_ret_{idx}");
-                bind_ensures(ensures, Some(&target), rty, r_iv, r_fs, why, *line, cur)?;
+                bind_ensures(ensures, env, idx, Some(&target), rty, r_iv, *line, cur)?;
             }
             Ok(())
         }
@@ -2441,22 +2393,11 @@ fn audit_expr(
     expr: &VExpr,
     line: usize,
     cur: &mut RuleCursor<'_>,
-) -> Result<(VTy, Option<(i128, i128)>, FSign), CheckError> {
+) -> Result<(VTy, Option<(i128, i128)>), CheckError> {
     match expr {
-        VExpr::Int(v) => Ok((VTy::I64, Some((*v, *v)), FSign::Any)),
-        VExpr::Float(v) => {
-            let s = if *v > 0.0 {
-                FSign::StrictPos
-            } else if *v == 0.0 {
-                FSign::NonNeg
-            } else if *v < 0.0 {
-                FSign::StrictNeg
-            } else {
-                FSign::Any
-            };
-            Ok((VTy::F64, None, s))
-        }
-        VExpr::Bool(_) => Ok((VTy::Bool, None, FSign::Any)),
+        VExpr::Int(v) => Ok((VTy::I64, Some((*v, *v)))),
+        VExpr::Float(_) => Ok((VTy::F64, None)),
+        VExpr::Bool(_) => Ok((VTy::Bool, None)),
         VExpr::Var(name) => {
             let ty = env
                 .types
@@ -2464,30 +2405,30 @@ fn audit_expr(
                 .copied()
                 .ok_or_else(|| err(line, format!("undefined variable `{name}` in PyVIR")))?;
             if ty.is_int() {
-                Ok((ty, Some(env.dbm.interval(name)), FSign::Any))
+                Ok((ty, Some(env.dbm.interval(name))))
             } else if ty.is_float() {
-                Ok((ty, None, env.f64_signs.get(name).copied().unwrap_or(FSign::Any)))
+                Ok((ty, None))
             } else {
-                Ok((ty, None, FSign::Any))
+                Ok((ty, None))
             }
         }
         VExpr::Len(buf) => {
             if !env.types.get(buf).map(|t| t.is_slice()).unwrap_or(false) {
                 return Err(err(line, format!("`len({buf})` on non-slice in PyVIR")));
             }
-            Ok((VTy::I64, Some(env.dbm.interval(&format!("len_{buf}"))), FSign::Any))
+            Ok((VTy::I64, Some(env.dbm.interval(&format!("len_{buf}")))))
         }
         VExpr::Rows(buf) => {
             if !env.types.get(buf).map(|t| t.is_slice_2d()).unwrap_or(false) {
                 return Err(err(line, format!("`rows({buf})` on non-Slice2D in PyVIR")));
             }
-            Ok((VTy::I64, Some(env.dbm.interval(&format!("rows_{buf}"))), FSign::Any))
+            Ok((VTy::I64, Some(env.dbm.interval(&format!("rows_{buf}")))))
         }
         VExpr::Cols(buf) => {
             if !env.types.get(buf).map(|t| t.is_slice_2d()).unwrap_or(false) {
                 return Err(err(line, format!("`cols({buf})` on non-Slice2D in PyVIR")));
             }
-            Ok((VTy::I64, Some(env.dbm.interval(&format!("cols_{buf}"))), FSign::Any))
+            Ok((VTy::I64, Some(env.dbm.interval(&format!("cols_{buf}")))))
         }
         VExpr::Dim0(buf) | VExpr::Dim1(buf) | VExpr::Dim2(buf) => {
             if !env.types.get(buf).map(|t| t.is_slice_3d()).unwrap_or(false) {
@@ -2498,7 +2439,7 @@ fn audit_expr(
                 VExpr::Dim1(_) => "dim1",
                 _ => "dim2",
             };
-            Ok((VTy::I64, Some(env.dbm.interval(&format!("{prefix}_{buf}"))), FSign::Any))
+            Ok((VTy::I64, Some(env.dbm.interval(&format!("{prefix}_{buf}")))))
         }
         VExpr::Index3D { buf, i0, i1, i2 } => {
             let bty = env
@@ -2539,105 +2480,50 @@ fn audit_expr(
             Ok(velem_read_result(env, buf, ety))
         }
         VExpr::UnaryNeg(inner) => {
-            let (ty, iv, fs) = audit_expr(env, inner, line, cur)?;
+            let (ty, iv) = audit_expr(env, inner, line, cur)?;
             if ty.is_int() {
                 let (lo, hi) = iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                 let (nlo, nhi) = bind_overflow_int("sub", 0, 0, lo, hi, line, cur)?;
-                Ok((VTy::I64, Some((nlo, nhi)), FSign::Any))
+                Ok((VTy::I64, Some((nlo, nhi))))
             } else {
-                let nfs = match fs {
-                    FSign::StrictPos => FSign::StrictNeg,
-                    FSign::StrictNeg => FSign::StrictPos,
-                    _ => FSign::Any,
-                };
-                Ok((if matches!(ty, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 }, None, nfs))
+                Ok((math_ty(ty), None))
             }
         }
         VExpr::UnaryNot(inner) => {
             let _ = audit_expr(env, inner, line, cur)?;
-            Ok((VTy::Bool, None, FSign::Any))
+            Ok((VTy::Bool, None))
         }
         VExpr::BinOp { op, lhs, rhs } => {
-            let (lt, li, lfs) = audit_expr(env, lhs, line, cur)?;
-            let (rt, ri, rfs) = audit_expr(env, rhs, line, cur)?;
+            let (lt, li) = audit_expr(env, lhs, line, cur)?;
+            let (rt, ri) = audit_expr(env, rhs, line, cur)?;
             if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=" | "and" | "or") {
-                return Ok((VTy::Bool, None, FSign::Any));
+                return Ok((VTy::Bool, None));
             }
             if lt.is_float() || rt.is_float() {
                 let res_ty = float_binop_vty(lt, rt, lhs, rhs);
-                let sign = match op.as_str() {
-                    "+" => match (lfs, rfs) {
-                        (FSign::StrictPos, FSign::NonNeg | FSign::StrictPos)
-                        | (FSign::NonNeg, FSign::StrictPos) => FSign::StrictPos,
-                        (FSign::NonNeg, FSign::NonNeg) => FSign::NonNeg,
-                        _ => FSign::Any,
-                    },
-                    "*" => {
-                        if lhs == rhs {
-                            FSign::NonNeg
-                        } else {
-                            match (lfs, rfs) {
-                                (FSign::StrictPos, FSign::StrictPos)
-                                | (FSign::StrictNeg, FSign::StrictNeg) => FSign::StrictPos,
-                                (
-                                    FSign::NonNeg | FSign::StrictPos,
-                                    FSign::NonNeg | FSign::StrictPos,
-                                ) => FSign::NonNeg,
-                                _ => FSign::Any,
-                            }
+                if op == "/" {
+                    let rule = cur.pop("DIV_NONZERO_F64", line)?;
+                    let proved = env.fp_ranges.get(&line).and_then(|r| r.divisors.clone().ok());
+                    match rule {
+                        CertRule::DivNonzeroF64 { sign, .. } if proved == Some(sign.as_str()) => {}
+                        CertRule::DivNonzeroF64 { sign, line: rln } => {
+                            return Err(err(
+                                *rln,
+                                format!("WITNESS_FABRICATED: DIV_NONZERO_F64 claims `{sign}` at PyVIR line {line}, but the divisors are proved `{proved:?}`"),
+                            ));
+                        }
+                        other => {
+                            return Err(err(
+                                other.line(),
+                                format!(
+                                    "OBLIGATION_OMITTED: expected DIV_NONZERO_F64 at PyVIR line {line}, found `{}`",
+                                    other.kind_name()
+                                ),
+                            ));
                         }
                     }
-                    "/" => {
-                        let effective_rfs = if rfs == FSign::Any && rt.is_int() && res_ty != VTy::F16 {
-                            match ri {
-                                Some((lo, _)) if lo > 0 => FSign::StrictPos,
-                                Some((_, hi)) if hi < 0 => FSign::StrictNeg,
-                                _ => rfs,
-                            }
-                        } else {
-                            rfs
-                        };
-                        let rule = cur.pop("DIV_NONZERO_F64", line)?;
-                        match rule {
-                            CertRule::DivNonzeroF64 { sign: c_sign, line: rln } => {
-                                let ok = match (c_sign.as_str(), effective_rfs) {
-                                    ("STRICT_POS", FSign::StrictPos) => true,
-                                    ("STRICT_NEG", FSign::StrictNeg) => true,
-                                    ("NONZERO", _) => env.fp_ranges.get(&line).is_some_and(|r| r.divisors_nonzero),
-                                    _ => false,
-                                };
-                                if !ok {
-                                    return Err(err(
-                                        *rln,
-                                        format!(
-                                            "WITNESS_FABRICATED: DIV_NONZERO_F64 claims `{c_sign}` at PyVIR line {line}, but divisor sign is `{effective_rfs:?}`"
-                                        ),
-                                    ));
-                                }
-                                if effective_rfs == FSign::StrictPos {
-                                    match lfs {
-                                        FSign::StrictPos => FSign::StrictPos,
-                                        FSign::NonNeg => FSign::NonNeg,
-                                        _ => FSign::Any,
-                                    }
-                                } else {
-                                    FSign::Any
-                                }
-                            }
-                            other => {
-                                return Err(err(
-                                    other.line(),
-                                    format!(
-                                        "OBLIGATION_OMITTED: expected DIV_NONZERO_F64 at PyVIR line {line}, found `{}`",
-                                        other.kind_name()
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                    _ => FSign::Any,
-                };
-                return Ok((res_ty, None, sign));
+                }
+                return Ok((res_ty, None));
             }
 
             // Integer arithmetic
@@ -2660,10 +2546,10 @@ fn audit_expr(
                         if lo < 0 || hi > u64::MAX as i128 {
                             return Err(err(line, format!("WITNESS_FABRICATED: u64 add overflow [{lo}, {hi}] at PyVIR line {line}")));
                         }
-                        Ok((VTy::U64, Some((lo, hi)), FSign::Any))
+                        Ok((VTy::U64, Some((lo, hi))))
                     } else {
                         let (lo, hi) = bind_overflow_int("add", alo, ahi, blo, bhi, line, cur)?;
-                        Ok((VTy::I64, Some((lo, hi)), FSign::Any))
+                        Ok((VTy::I64, Some((lo, hi))))
                     }
                 }
                 "-" => {
@@ -2673,7 +2559,7 @@ fn audit_expr(
                         if lo < 0 || hi > u64::MAX as i128 {
                             return Err(err(line, format!("WITNESS_FABRICATED: u64 sub overflow [{lo}, {hi}] at PyVIR line {line}")));
                         }
-                        Ok((VTy::U64, Some((lo, hi)), FSign::Any))
+                        Ok((VTy::U64, Some((lo, hi))))
                     } else {
                         let (mut lo, mut hi) = bind_overflow_int("sub", alo, ahi, blo, bhi, line, cur)?;
                         if let (Some(Lin::VarPlus(a, oa)), Some(Lin::VarPlus(b, ob))) =
@@ -2689,7 +2575,7 @@ fn audit_expr(
                                 lo = hi;
                             }
                         }
-                        Ok((VTy::I64, Some((lo, hi)), FSign::Any))
+                        Ok((VTy::I64, Some((lo, hi))))
                     }
                 }
                 "*" => {
@@ -2699,7 +2585,7 @@ fn audit_expr(
                         if alo < 0 || blo < 0 || hi > u64::MAX as i128 {
                             return Err(err(line, format!("WITNESS_FABRICATED: u64 mul overflow [{lo}, {hi}] at PyVIR line {line}")));
                         }
-                        Ok((VTy::U64, Some((lo, hi)), FSign::Any))
+                        Ok((VTy::U64, Some((lo, hi))))
                     } else {
                         let (mut lo, mut hi) = bind_overflow_int("mul", alo, ahi, blo, bhi, line, cur)?;
                         if lhs == rhs {
@@ -2708,7 +2594,7 @@ fn audit_expr(
                             hi = a2.max(b2);
                             lo = if alo <= 0 && ahi >= 0 { 0 } else { a2.min(b2) };
                         }
-                        Ok((VTy::I64, Some((lo, hi)), FSign::Any))
+                        Ok((VTy::I64, Some((lo, hi))))
                     }
                 }
                 "/" | "//" | "%" => {
@@ -2743,7 +2629,7 @@ fn audit_expr(
                     } else {
                         (i64::MIN as i128, i64::MAX as i128)
                     };
-                    Ok((if is_u64_op { VTy::U64 } else { VTy::I64 }, Some((lo, hi)), FSign::Any))
+                    Ok((if is_u64_op { VTy::U64 } else { VTy::I64 }, Some((lo, hi))))
                 }
                 "&" => {
                     let iv = if blo >= 0 && bhi >= 0 {
@@ -2755,7 +2641,7 @@ fn audit_expr(
                     } else {
                         (i64::MIN as i128, i64::MAX as i128)
                     };
-                    Ok((if is_u64_op { VTy::U64 } else { VTy::I64 }, Some(iv), FSign::Any))
+                    Ok((if is_u64_op { VTy::U64 } else { VTy::I64 }, Some(iv)))
                 }
                 "|" | "^" => {
                     if is_u64_op {
@@ -2766,7 +2652,7 @@ fn audit_expr(
                             let bits = 128 - m.leading_zeros();
                             if bits >= 64 { u64::MAX as i128 } else { (1i128 << bits) - 1 }
                         };
-                        Ok((VTy::U64, Some((0, pow2_mask.min(u64::MAX as i128))), FSign::Any))
+                        Ok((VTy::U64, Some((0, pow2_mask.min(u64::MAX as i128)))))
                     } else {
                         let lo = if alo >= 0 && blo >= 0 { 0 } else { i64::MIN as i128 };
                         let hi = if alo >= 0 && blo >= 0 {
@@ -2781,7 +2667,7 @@ fn audit_expr(
                         } else {
                             i64::MAX as i128
                         };
-                        Ok((VTy::I64, Some((lo, hi)), FSign::Any))
+                        Ok((VTy::I64, Some((lo, hi))))
                     }
                 }
                 "<<" | ">>" => {
@@ -2809,7 +2695,7 @@ fn audit_expr(
                         } else {
                             (0, u64::MAX as i128)
                         };
-                        Ok((VTy::U64, Some(iv), FSign::Any))
+                        Ok((VTy::U64, Some(iv)))
                     } else {
                         let iv = if op == ">>" && alo >= 0 {
                             (alo >> bhi.min(62), ahi >> blo.min(62))
@@ -2826,47 +2712,37 @@ fn audit_expr(
                         } else {
                             (i64::MIN as i128, i64::MAX as i128)
                         };
-                        Ok((VTy::I64, Some(iv), FSign::Any))
+                        Ok((VTy::I64, Some(iv)))
                     }
                 }
-                _ => Ok((VTy::I64, Some((i64::MIN as i128, i64::MAX as i128)), FSign::Any)),
+                _ => Ok((VTy::I64, Some((i64::MIN as i128, i64::MAX as i128)))),
             }
         }
         VExpr::Call { name, args } => match name.as_str() {
             "exp" if args.len() == 1 => {
-                let (at, _, _) = audit_expr(env, &args[0], line, cur)?;
-                Ok((if matches!(at, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 }, None, FSign::StrictPos))
+                let (at, _) = audit_expr(env, &args[0], line, cur)?;
+                Ok((math_ty(at), None))
             }
             "sqrt" if args.len() == 1 => {
-                let (at, _, s) = audit_expr(env, &args[0], line, cur)?;
-                let ft = if matches!(at, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 };
-                match s {
-                    FSign::StrictPos => Ok((ft, None, FSign::StrictPos)),
-                    FSign::NonNeg => Ok((ft, None, FSign::NonNeg)),
-                    _ => Err(err(
+                let (at, _) = audit_expr(env, &args[0], line, cur)?;
+                if !env.fp_ranges.get(&line).is_some_and(|r| r.sqrt_args.is_ok()) {
+                    return Err(err(
                         line,
-                        format!(
-                            "WITNESS_FABRICATED: `sqrt(...)` argument not proved non-negative at PyVIR line {line}"
-                        ),
-                    )),
+                        format!("WITNESS_FABRICATED: `sqrt(...)` argument not proved non-negative at PyVIR line {line}"),
+                    ));
                 }
+                Ok((math_ty(at), None))
             }
             "log" if args.len() == 1 => {
-                let (at, _, s) = audit_expr(env, &args[0], line, cur)?;
-                let ft = if matches!(at, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 };
+                let (at, _) = audit_expr(env, &args[0], line, cur)?;
+                let proved = env.fp_ranges.get(&line).and_then(|r| r.log_args.clone().ok());
                 let rule = cur.pop("LOG_DOMAIN_F64", line)?;
                 match rule {
-                    CertRule::LogDomainF64 { sign, line: rln } => {
-                        if sign != "STRICT_POS" || s != FSign::StrictPos {
-                            return Err(err(
-                                *rln,
-                                format!(
-                                    "WITNESS_FABRICATED: LOG_DOMAIN_F64 claims `{sign}` at PyVIR line {line}, but argument sign is `{s:?}`"
-                                ),
-                            ));
-                        }
-                        Ok((ft, None, FSign::Any))
-                    }
+                    CertRule::LogDomainF64 { sign, .. } if proved == Some(sign.as_str()) => Ok((math_ty(at), None)),
+                    CertRule::LogDomainF64 { sign, line: rln } => Err(err(
+                        *rln,
+                        format!("WITNESS_FABRICATED: LOG_DOMAIN_F64 claims `{sign}` at PyVIR line {line}, but the arguments are proved `{proved:?}`"),
+                    )),
                     other => Err(err(
                         other.line(),
                         format!(
@@ -2876,112 +2752,88 @@ fn audit_expr(
                     )),
                 }
             }
-            "tanh" if args.len() == 1 => {
-                let (at, _, s) = audit_expr(env, &args[0], line, cur)?;
-                let ft = if matches!(at, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 };
-                Ok((ft, None, s))
-            }
-            "sin" | "cos" if args.len() == 1 => {
-                let (at, _, _) = audit_expr(env, &args[0], line, cur)?;
-                let ft = if matches!(at, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 };
-                Ok((ft, None, FSign::Any))
+            "tanh" | "sin" | "cos" if args.len() == 1 => {
+                let (at, _) = audit_expr(env, &args[0], line, cur)?;
+                Ok((math_ty(at), None))
             }
             "abs" if args.len() == 1 => {
-                let (t, iv, _) = audit_expr(env, &args[0], line, cur)?;
+                let (t, iv) = audit_expr(env, &args[0], line, cur)?;
                 if t.is_float() {
-                    Ok((if matches!(t, VTy::F16 | VTy::BF16) { VTy::F32 } else { t }, None, FSign::NonNeg))
+                    Ok((if matches!(t, VTy::F16 | VTy::BF16) { VTy::F32 } else { t }, None))
                 } else {
                     let (lo, hi) = iv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
-                    Ok((VTy::I64, Some((0, lo.abs().max(hi.abs()).min(i64::MAX as i128))), FSign::Any))
+                    Ok((VTy::I64, Some((0, lo.abs().max(hi.abs()).min(i64::MAX as i128)))))
                 }
             }
             "isfinite" | "isnan" | "isinf" if args.len() == 1 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::Bool, None, FSign::Any))
+                Ok((VTy::Bool, None))
             }
             "f32_to_u32" if args.len() == 1 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::U32, Some((0, u32::MAX as i128)), FSign::Any))
+                Ok((VTy::U32, Some((0, u32::MAX as i128))))
             }
             "u32_to_f32" if args.len() == 1 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::F32, None, FSign::Any))
+                Ok((VTy::F32, None))
             }
             "fp8_e4m3_to_f32" if args.len() == 1 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::F32, None, FSign::Any))
+                Ok((VTy::F32, None))
             }
             "f64" | "float" | "f32" | "f16" | "bf16" if args.len() == 1 => {
-                let (t, iv, fs) = audit_expr(env, &args[0], line, cur)?;
+                let _ = audit_expr(env, &args[0], line, cur)?;
                 let dst = match name.as_str() {
                     "f32" => VTy::F32,
                     "f16" => VTy::F16,
                     "bf16" => VTy::BF16,
                     _ => VTy::F64,
                 };
-                let is_narrow = matches!(dst, VTy::F16 | VTy::BF16);
-                if t.is_float() {
-                    let out_s = if is_narrow {
-                        match fs {
-                            FSign::StrictPos | FSign::NonNeg => FSign::NonNeg,
-                            _ => FSign::Any,
-                        }
-                    } else {
-                        fs
-                    };
-                    return Ok((dst, None, out_s));
-                }
-                let s = match iv {
-                    Some((lo, _)) if lo > 0 && !is_narrow => FSign::StrictPos,
-                    Some((lo, _)) if lo >= 0 => FSign::NonNeg,
-                    Some((_, hi)) if hi < 0 && !is_narrow => FSign::StrictNeg,
-                    _ => FSign::Any,
-                };
-                Ok((dst, None, s))
+                Ok((dst, None))
             }
             "i64" | "int" if args.len() == 1 => {
-                let (_, iv, _) = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::I64, iv, FSign::Any))
+                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
+                Ok((VTy::I64, iv))
             }
             "i32" if args.len() == 1 => {
-                let (_, iv, _) = audit_expr(env, &args[0], line, cur)?;
+                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
                 let clamped = match iv {
                     Some((lo, hi)) if lo >= i32::MIN as i128 && hi <= i32::MAX as i128 => (lo, hi),
                     _ => (i32::MIN as i128, i32::MAX as i128),
                 };
-                Ok((VTy::I32, Some(clamped), FSign::Any))
+                Ok((VTy::I32, Some(clamped)))
             }
             "i16" if args.len() == 1 => {
-                let (_, iv, _) = audit_expr(env, &args[0], line, cur)?;
+                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
                 let clamped = match iv {
                     Some((lo, hi)) if lo >= i16::MIN as i128 && hi <= i16::MAX as i128 => (lo, hi),
                     _ => (i16::MIN as i128, i16::MAX as i128),
                 };
-                Ok((VTy::I16, Some(clamped), FSign::Any))
+                Ok((VTy::I16, Some(clamped)))
             }
             "u16" if args.len() == 1 => {
-                let (_, iv, _) = audit_expr(env, &args[0], line, cur)?;
+                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
                 let clamped = match iv {
                     Some((lo, hi)) if lo >= 0 && hi <= u16::MAX as i128 => (lo, hi),
                     _ => (0, u16::MAX as i128),
                 };
-                Ok((VTy::U16, Some(clamped), FSign::Any))
+                Ok((VTy::U16, Some(clamped)))
             }
             "u32" if args.len() == 1 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::I64, Some((0, 0xFFFF_FFFF)), FSign::Any))
+                Ok((VTy::I64, Some((0, 0xFFFF_FFFF))))
             }
             "u64" if args.len() == 1 => {
-                let (_, iv, _) = audit_expr(env, &args[0], line, cur)?;
+                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
                 let clamped = match iv {
                     Some((lo, hi)) if lo >= 0 && hi <= u64::MAX as i128 => (lo, hi),
                     _ => (0, u64::MAX as i128),
                 };
-                Ok((VTy::U64, Some(clamped), FSign::Any))
+                Ok((VTy::U64, Some(clamped)))
             }
             "ushr" if args.len() == 2 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
-                let (_, siv, _) = audit_expr(env, &args[1], line, cur)?;
+                let (_, siv) = audit_expr(env, &args[1], line, cur)?;
                 let (slo, shi) = siv.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                 if slo < 0 || shi > 63 {
                     return Err(err(
@@ -2994,11 +2846,11 @@ fn audit_expr(
                 } else {
                     i64::MAX as i128
                 };
-                Ok((VTy::I64, Some((0, hi.min(i64::MAX as i128))), FSign::Any))
+                Ok((VTy::I64, Some((0, hi.min(i64::MAX as i128)))))
             }
             "popcount" | "ctz" if args.len() == 1 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::I64, Some((0, 64)), FSign::Any))
+                Ok((VTy::I64, Some((0, 64))))
             }
             "bitrev" if args.len() == 2 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
@@ -3008,35 +2860,26 @@ fn audit_expr(
                 if !(1..=16).contains(&nb) {
                     return Err(err(line, format!("WITNESS_FABRICATED: bitrev nbits={nb} outside 1..=16")));
                 }
-                Ok((VTy::I64, Some((0, (1i128 << nb) - 1)), FSign::Any))
+                Ok((VTy::I64, Some((0, (1i128 << nb) - 1))))
             }
             "i8" if args.len() == 1 => {
-                let (_, iv, _) = audit_expr(env, &args[0], line, cur)?;
+                let (_, iv) = audit_expr(env, &args[0], line, cur)?;
                 let clamped = match iv {
                     Some((lo, hi)) if lo >= -128 && hi <= 127 => (lo, hi),
                     _ => (-128, 127),
                 };
-                Ok((VTy::I8, Some(clamped), FSign::Any))
+                Ok((VTy::I8, Some(clamped)))
             }
             "u8" if args.len() == 1 => {
                 let _ = audit_expr(env, &args[0], line, cur)?;
-                Ok((VTy::U8, Some((0, 255)), FSign::Any))
+                Ok((VTy::U8, Some((0, 255))))
             }
             "min" | "max" if args.len() == 2 => {
-                let (lt, li, lfs) = audit_expr(env, &args[0], line, cur)?;
-                let (rt, ri, rfs) = audit_expr(env, &args[1], line, cur)?;
+                let (lt, li) = audit_expr(env, &args[0], line, cur)?;
+                let (rt, ri) = audit_expr(env, &args[1], line, cur)?;
                 if lt.is_float() || rt.is_float() {
                     let ft = float_binop_vty(lt, rt, &args[0], &args[1]);
-                    let fsign = if name == "max" {
-                        match (lfs, rfs) {
-                            (FSign::StrictPos, _) | (_, FSign::StrictPos) => FSign::StrictPos,
-                            (FSign::NonNeg, _) | (_, FSign::NonNeg) => FSign::NonNeg,
-                            _ => lfs.join(rfs),
-                        }
-                    } else {
-                        lfs.join(rfs)
-                    };
-                    return Ok((ft, None, fsign));
+                    return Ok((ft, None));
                 }
                 let (alo, ahi) = li.unwrap_or((i64::MIN as i128, i64::MAX as i128));
                 let (blo, bhi) = ri.unwrap_or((i64::MIN as i128, i64::MAX as i128));
@@ -3045,7 +2888,7 @@ fn audit_expr(
                 } else {
                     (alo.max(blo), ahi.max(bhi))
                 };
-                Ok((VTy::I64, Some(pair), FSign::Any))
+                Ok((VTy::I64, Some(pair)))
             }
             other => Err(err(line, format!("unsupported builtin call `{other}` in PyVIR"))),
         },
@@ -3059,7 +2902,7 @@ fn bind_bounds(
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
-    let (_, idx_iv, _) = audit_expr(env, index, line, cur)?;
+    let (_, idx_iv) = audit_expr(env, index, line, cur)?;
     let len_node = format!("len_{buf}");
     let (act_len_lo, _) = env.dbm.interval(&len_node);
 
@@ -3348,8 +3191,8 @@ fn bind_bounds_2d_native(
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
-    let (_, row_iv, _) = audit_expr(env, row, line, cur)?;
-    let (_, col_iv, _) = audit_expr(env, col, line, cur)?;
+    let (_, row_iv) = audit_expr(env, row, line, cur)?;
+    let (_, col_iv) = audit_expr(env, col, line, cur)?;
     let rows_node = format!("rows_{buf}");
     let cols_node = format!("cols_{buf}");
 
@@ -3482,9 +3325,9 @@ fn bind_bounds_3d_native(
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
-    let (_, iv0, _) = audit_expr(env, i0, line, cur)?;
-    let (_, iv1, _) = audit_expr(env, i1, line, cur)?;
-    let (_, iv2, _) = audit_expr(env, i2, line, cur)?;
+    let (_, iv0) = audit_expr(env, i0, line, cur)?;
+    let (_, iv1) = audit_expr(env, i1, line, cur)?;
+    let (_, iv2) = audit_expr(env, i2, line, cur)?;
 
     let prove_dim = |expr: &VExpr, iv: Option<(i128, i128)>, dim_node: &str| -> Option<(i128, i128)> {
         let (dim_lo, _) = env.dbm.interval(dim_node);
@@ -3668,20 +3511,25 @@ fn default_velem_int_bounds(ety: VElem) -> Option<(i128, i128)> {
     }
 }
 
-fn velem_read_result(env: &AuditEnv, buf: &str, ety: VElem) -> (VTy, Option<(i128, i128)>, FSign) {
+/// Result type of `exp`, `sqrt` and the like.
+fn math_ty(arg: VTy) -> VTy {
+    if matches!(arg, VTy::F32 | VTy::F16 | VTy::BF16) { VTy::F32 } else { VTy::F64 }
+}
+
+fn velem_read_result(env: &AuditEnv, buf: &str, ety: VElem) -> (VTy, Option<(i128, i128)>) {
     match ety {
-        VElem::F64 => (VTy::F64, None, FSign::Any),
-        VElem::F32 => (VTy::F32, None, FSign::Any),
-        VElem::F16 => (VTy::F16, None, FSign::Any),
-        VElem::BF16 => (VTy::BF16, None, FSign::Any),
-        VElem::Bool => (VTy::Bool, None, FSign::Any),
+        VElem::F64 => (VTy::F64, None),
+        VElem::F32 => (VTy::F32, None),
+        VElem::F16 => (VTy::F16, None),
+        VElem::BF16 => (VTy::BF16, None),
+        VElem::Bool => (VTy::Bool, None),
         VElem::I8 => {
             let b = env.elem_bounds.get(buf).copied().unwrap_or((-128, 127));
-            (VTy::I8, Some((b.0.max(-128), b.1.min(127))), FSign::Any)
+            (VTy::I8, Some((b.0.max(-128), b.1.min(127))))
         }
         VElem::U8 => {
             let b = env.elem_bounds.get(buf).copied().unwrap_or((0, 255));
-            (VTy::U8, Some((b.0.max(0), b.1.min(255))), FSign::Any)
+            (VTy::U8, Some((b.0.max(0), b.1.min(255))))
         }
         VElem::I16 => {
             let b = env
@@ -3689,11 +3537,11 @@ fn velem_read_result(env: &AuditEnv, buf: &str, ety: VElem) -> (VTy, Option<(i12
                 .get(buf)
                 .copied()
                 .unwrap_or((i16::MIN as i128, i16::MAX as i128));
-            (VTy::I16, Some((b.0.max(i16::MIN as i128), b.1.min(i16::MAX as i128))), FSign::Any)
+            (VTy::I16, Some((b.0.max(i16::MIN as i128), b.1.min(i16::MAX as i128))))
         }
         VElem::U16 => {
             let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u16::MAX as i128));
-            (VTy::U16, Some((b.0.max(0), b.1.min(u16::MAX as i128))), FSign::Any)
+            (VTy::U16, Some((b.0.max(0), b.1.min(u16::MAX as i128))))
         }
         VElem::I32 => {
             let b = env
@@ -3701,11 +3549,11 @@ fn velem_read_result(env: &AuditEnv, buf: &str, ety: VElem) -> (VTy, Option<(i12
                 .get(buf)
                 .copied()
                 .unwrap_or((i32::MIN as i128, i32::MAX as i128));
-            (VTy::I32, Some(b), FSign::Any)
+            (VTy::I32, Some(b))
         }
         VElem::U32 => {
             let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u32::MAX as i128));
-            (VTy::U32, Some((b.0.max(0), b.1.min(u32::MAX as i128))), FSign::Any)
+            (VTy::U32, Some((b.0.max(0), b.1.min(u32::MAX as i128))))
         }
         VElem::I64 => {
             let b = env
@@ -3713,11 +3561,11 @@ fn velem_read_result(env: &AuditEnv, buf: &str, ety: VElem) -> (VTy, Option<(i12
                 .get(buf)
                 .copied()
                 .unwrap_or((i64::MIN as i128, i64::MAX as i128));
-            (VTy::I64, Some(b), FSign::Any)
+            (VTy::I64, Some(b))
         }
         VElem::U64 => {
             let b = env.elem_bounds.get(buf).copied().unwrap_or((0, u64::MAX as i128));
-            (VTy::U64, Some((b.0.max(0), b.1.min(u64::MAX as i128))), FSign::Any)
+            (VTy::U64, Some((b.0.max(0), b.1.min(u64::MAX as i128))))
         }
     }
 }
@@ -3729,7 +3577,7 @@ fn bind_ensured_buf_finite(
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
-    let needs_finite = ensures.iter().any(|(ens, _)| {
+    let needs_finite = ensures.iter().flat_map(|(e, _)| conjuncts(e)).any(|ens| {
         matches!(
             ens,
             VExpr::Call { name, args }
@@ -3762,11 +3610,11 @@ fn bind_ensured_buf_finite(
 
 fn bind_ensures(
     ensures: &[(VExpr, usize)],
+    env: &AuditEnv,
+    value: usize,
     target_var: Option<&str>,
     rty: VTy,
     r_iv: Option<(i128, i128)>,
-    r_fs: FSign,
-    non_finite: Option<&str>,
     line: usize,
     cur: &mut RuleCursor<'_>,
 ) -> Result<(), CheckError> {
@@ -3774,7 +3622,9 @@ fn bind_ensures(
         None => v == "result" || v == "ret",
         Some(t) => v == t,
     };
-    for (ens, _) in ensures {
+    let non_finite = env.non_finite(line, value);
+    let posts = &env.fp_ranges.get(&line).ok_or_else(|| err(line, "return statement without a range report"))?.posts;
+    for (clause, ens) in ensures.iter().flat_map(|(e, _)| conjuncts(e)).enumerate() {
         if let VExpr::Call { name, args } = ens {
             if name == "finite"
                 && args.len() == 1
@@ -3802,6 +3652,27 @@ fn bind_ensures(
                 }
                 continue;
             }
+        }
+        if let Some(post) = posts.iter().find(|p| p.clause == clause && p.value == value) {
+            let expected = post.witness.as_ref().map_err(|why| {
+                err(line, format!("WITNESS_FABRICATED: float postcondition at PyVIR line {line} is not proved: {why}"))
+            })?;
+            match cur.pop("POST_F64", line)? {
+                CertRule::PostF64 { witness, .. } if witness == expected => {}
+                CertRule::PostF64 { witness, line: rln } => {
+                    return Err(err(
+                        *rln,
+                        format!("WITNESS_FABRICATED: POST_F64 claims `{witness}` at PyVIR line {line}, but the range analysis gives `{expected}`"),
+                    ));
+                }
+                other => {
+                    return Err(err(
+                        other.line(),
+                        format!("OBLIGATION_OMITTED: expected POST_F64 at PyVIR line {line}, found `{}`", other.kind_name()),
+                    ));
+                }
+            }
+            continue;
         }
         if let VExpr::BinOp { op, lhs, rhs } = ens {
             if matches!(lhs.as_ref(), VExpr::Var(v) if matches_target(v)) {
@@ -3839,39 +3710,6 @@ fn bind_ensures(
                                         other.kind_name()
                                     ),
                                 ));
-                            }
-                        }
-                    }
-                } else if rty.is_float() {
-                    if let Some(fb) = const_float(rhs) {
-                        if fb == 0.0 && matches!(op.as_str(), ">=" | ">") {
-                            let exp_prop = if op == ">=" { "NON_NEG" } else { "STRICT_POS" };
-                            let rule = cur.pop("POST_F64", line)?;
-                            match rule {
-                                CertRule::PostF64 { prop, sign, line: rln } => {
-                                    let sign_ok = match (sign.as_str(), r_fs) {
-                                        ("STRICT_POS", FSign::StrictPos) => true,
-                                        ("NON_NEG", FSign::NonNeg | FSign::StrictPos) => true,
-                                        _ => false,
-                                    };
-                                    if prop != exp_prop || !sign_ok {
-                                        return Err(err(
-                                            *rln,
-                                            format!(
-                                                "WITNESS_FABRICATED: POST_F64 ({prop}, {sign}) does not match PyVIR ensures ({exp_prop}) with derived f64 sign `{r_fs:?}` at line {line}"
-                                            ),
-                                        ));
-                                    }
-                                }
-                                other => {
-                                    return Err(err(
-                                        other.line(),
-                                        format!(
-                                            "OBLIGATION_OMITTED: expected POST_F64 at PyVIR line {line}, found `{}`",
-                                            other.kind_name()
-                                        ),
-                                    ));
-                                }
                             }
                         }
                     }
@@ -3941,32 +3779,9 @@ fn assume_expr(
         VExpr::BinOp { op, lhs, rhs }
             if matches!(op.as_str(), "<" | "<=" | ">" | ">=" | "==" | "!=") =>
         {
-            let float_cmp = match (lhs.as_ref(), rhs.as_ref()) {
-                (VExpr::Var(v), r) if env.types.get(v).map(|t| t.is_float()).unwrap_or(false) => {
-                    const_float(r).map(|fv| (v.clone(), op.as_str(), fv))
-                }
-                (l, VExpr::Var(v)) if env.types.get(v).map(|t| t.is_float()).unwrap_or(false) => {
-                    let flipped = match op.as_str() {
-                        "<" => ">",
-                        "<=" => ">=",
-                        ">" => "<",
-                        ">=" => "<=",
-                        other => other,
-                    };
-                    const_float(l).map(|fv| (v.clone(), flipped, fv))
-                }
-                _ => None,
-            };
-            if let Some((v, fop, fv)) = float_cmp {
-                if fop == ">" && fv >= 0.0 {
-                    env.f64_signs.insert(v, FSign::StrictPos);
-                } else if fop == ">=" && fv > 0.0 {
-                    env.f64_signs.insert(v, FSign::StrictPos);
-                } else if fop == ">=" && fv >= 0.0 {
-                    env.f64_signs.insert(v, FSign::NonNeg);
-                } else if fop == "<" && fv <= 0.0 {
-                    env.f64_signs.insert(v, FSign::StrictNeg);
-                }
+            // Comparisons with floats are left to `fp_range`; as integer facts they would be off by one.
+            let is_float = |e: &VExpr| matches!(e, VExpr::Var(v) if env.types.get(v).is_some_and(|t| t.is_float()));
+            if is_float(lhs) || is_float(rhs) {
                 return Ok(());
             }
             assume_int_cmp(env, op, lhs, rhs, record_preconds);
@@ -4454,69 +4269,24 @@ fn audit_par_expr_reads(
     }
 }
 
-fn detect_pure_f64_sum_loop<'a>(body: &'a [VStmt], outer_env: &AuditEnv) -> Option<&'a VExpr> {
-    let mut found: Option<&'a VExpr> = None;
+/// Line of the only `s += e` in a loop body that does nothing else.
+fn detect_pure_f64_sum_loop(body: &[VStmt], outer_env: &AuditEnv) -> Option<usize> {
+    let mut found = None;
     for s in body {
         match s {
             VStmt::Let { .. } => {}
-            VStmt::AugAssign { name, op, value, .. }
+            VStmt::AugAssign { name, op, line, .. }
                 if op == "+" && outer_env.types.get(name) == Some(&VTy::F64) =>
             {
                 if found.is_some() {
                     return None;
                 }
-                found = Some(value);
+                found = Some(*line);
             }
             _ => return None,
         }
     }
     found
-}
-
-fn infer_f64_sign_readonly(env: &AuditEnv, expr: &VExpr) -> FSign {
-    match expr {
-        VExpr::Float(v) => {
-            if *v > 0.0 {
-                FSign::StrictPos
-            } else if *v == 0.0 {
-                FSign::NonNeg
-            } else if *v < 0.0 {
-                FSign::StrictNeg
-            } else {
-                FSign::Any
-            }
-        }
-        VExpr::Var(n) => env.f64_signs.get(n).copied().unwrap_or(FSign::Any),
-        VExpr::Call { name, .. } if name == "exp" => FSign::StrictPos,
-        VExpr::Call { name, args } if name == "abs" && args.len() == 1 => FSign::NonNeg,
-        VExpr::Call { name, args } if name == "sqrt" && args.len() == 1 => {
-            infer_f64_sign_readonly(env, &args[0])
-        }
-        VExpr::BinOp { op, lhs, rhs } => {
-            let ls = infer_f64_sign_readonly(env, lhs);
-            let rs = infer_f64_sign_readonly(env, rhs);
-            match op.as_str() {
-                "*" if lhs == rhs => FSign::NonNeg,
-                "*" => match (ls, rs) {
-                    (FSign::StrictPos, FSign::StrictPos) | (FSign::StrictNeg, FSign::StrictNeg) => {
-                        FSign::StrictPos
-                    }
-                    (FSign::NonNeg | FSign::StrictPos, FSign::NonNeg | FSign::StrictPos) => {
-                        FSign::NonNeg
-                    }
-                    _ => FSign::Any,
-                },
-                "+" => match (ls, rs) {
-                    (FSign::StrictPos, FSign::NonNeg | FSign::StrictPos)
-                    | (FSign::NonNeg, FSign::StrictPos) => FSign::StrictPos,
-                    (FSign::NonNeg, FSign::NonNeg) => FSign::NonNeg,
-                    _ => FSign::Any,
-                },
-                _ => FSign::Any,
-            }
-        }
-        _ => FSign::Any,
-    }
 }
 
 fn const_int(e: &VExpr) -> Option<i128> {
