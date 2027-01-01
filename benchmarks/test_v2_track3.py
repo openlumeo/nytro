@@ -3,7 +3,7 @@
 1. Multi-Target Verified GPU Compilation (`gpu_ml_kernels.py` -> `.metal`, `.ptx` sm_80,
    `.lean`, `.pyrcert`, macOS `Metal.framework` host binary) + independent `nytro-check`!
 2. Adversarial GPU Data Race Rejection (`bad_gpu_race.py` -> `GPU_WRITE_RACE` rejected cold!).
-3. Verified 2D Matrix-Multiply (`ml_matmul_exo.py` via `BOUNDS_2D`) exactness vs NumPy `@` +
+3. Verified 2D Matrix-Multiply (`ml_matmul_exo.py` via `BOUNDS_REL`) exactness vs NumPy `@` +
    live performance benchmark vs pure Python + `PyVIR` VM differential check + Lean 4 export!
 """
 
@@ -114,7 +114,7 @@ def main():
     assert not os.path.exists(os.path.join(GPU_DIR, "bad_gpu_race.ptx"))
     print(f"  [PASS] Blocked GPU write race before PTX/Metal codegen: {bad.stderr.splitlines()[1]}")
 
-    print("\n=== 3. Verified 2D Cache-Blocked Matrix-Multiply (`ml_matmul_exo.py` via `BOUNDS_2D`) ===")
+    print("\n=== 3. Verified 2D Cache-Blocked Matrix-Multiply (`ml_matmul_exo.py` via `BOUNDS_REL`) ===")
     mm_build = subprocess.run(
         [
             NYTRO_BIN,
@@ -133,8 +133,8 @@ def main():
 
     mm_cert = open(os.path.join(BUILD_DIR, "ml_matmul_exo.pyrcert")).read()
     mm_lean = open(os.path.join(BUILD_DIR, "ml_matmul_exo.lean")).read()
-    assert "RULE BOUNDS_2D a" in mm_cert and "RULE BOUNDS_2D b" in mm_cert and "RULE BOUNDS_2D c" in mm_cert
-    assert "theorem matmul_ikj_bounds2d_a" in mm_lean
+    assert all(f"RULE BOUNDS_REL {buf} " in mm_cert for buf in "abc")
+    assert "theorem matmul_ikj_bounds_a_" in mm_lean
 
     import ml_matmul_exo
 

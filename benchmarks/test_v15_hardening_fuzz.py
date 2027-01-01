@@ -12,12 +12,16 @@ Nytro v0.18.0 (Priority #15) Production Hardening & Differential Soundness Suite
   5. Cross-Platform Linux Simulation (`-DPYR_FORCE_SOFT_F16=1` live binary parity +
      `-x c -U__APPLE__ -Wall` non-macOS syntax check) & Repo/TCB Hygiene (`SECURITY.md`, `LICENSE`).
   6. Random integer kernels with symbolic `ensures(...)`: every proved clause holds when the kernel runs.
+  7. Random kernels that compute indices: no proved kernel leaves a buffer, overflows, or differs from C.
+  8. The C wrapper enforces what the proofs assume: exact preconditions and at most 2**48 elements.
 """
 
 import argparse
+import ast
 import gc
 import importlib.util
 import json
+import math
 import os
 import random
 import subprocess
@@ -26,7 +30,7 @@ import sysconfig
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 import numpy as np
 
@@ -497,6 +501,343 @@ def test_gate6_random_integer_postconditions(tmp: str, kernels: int = 240, runs:
     print(f"  PASS: {len(good)} of {kernels} random kernels proved; no counterexample in {len(good) * runs} runs")
 
 
+class _Fault(Exception):
+    """An access or operation that a certified kernel must never perform."""
+
+
+class _Stop(Exception):
+    """Too many steps, so this run says nothing."""
+
+
+class _CheckedRun:
+    """Runs a kernel as the C backend does, but checks every index, sum, divisor and shift.
+
+    Buffers only hold what was written, so a run can use lengths up to the wrapper's limit of 2**48.
+    """
+
+    def __init__(self, fn: ast.FunctionDef, shapes: Dict[str, Tuple[int, ...]], read: Any, scalars: Dict[str, int], steps: int = 4000) -> None:
+        self.fn, self.shapes, self.read, self.steps = fn, dict(shapes), read, steps
+        self.vars: Dict[str, int] = dict(scalars)
+        self.stored: Dict[Tuple[Any, ...], int] = {}
+        self.narrow = {a.arg: ast.unparse(a.annotation).split("[")[1].rstrip("]") for a in fn.args.args if "[" in ast.unparse(a.annotation)}
+
+    @staticmethod
+    def wrap(value: int, ty: str) -> int:
+        bits = int(ty[1:])
+        value &= (1 << bits) - 1
+        return value - (1 << bits) if ty[0] == "i" and value >> (bits - 1) else value
+
+    def fit(self, value: int, e: ast.AST) -> int:
+        if not -(2**63) <= value < 2**63:
+            raise _Fault(f"overflow in `{ast.unparse(e)}`: {value}")
+        return value
+
+    def place(self, e: ast.Subscript) -> Tuple[Any, ...]:
+        name = ast.unparse(e.value)
+        index = e.slice.elts if isinstance(e.slice, ast.Tuple) else [e.slice]
+        at = [self.eval(i) for i in index]
+        for i, size in zip(at, self.shapes[name]):
+            if not 0 <= i < size:
+                raise _Fault(f"`{ast.unparse(e)}` reads or writes {at} in shape {self.shapes[name]}")
+        return (name, *at)
+
+    def eval(self, e: ast.AST, exact: bool = False) -> int:
+        if isinstance(e, ast.Constant):
+            return int(e.value)
+        if isinstance(e, ast.Name):
+            return self.vars[e.id]
+        if isinstance(e, ast.Subscript):
+            at = self.place(e)
+            return self.stored[at] if at in self.stored else self.read(*at)
+        if isinstance(e, ast.UnaryOp):
+            return self.fit(-self.eval(e.operand, exact), e)
+        if isinstance(e, ast.BoolOp):
+            both = isinstance(e.op, ast.And)
+            return int(all(self.eval(v, exact) for v in e.values) if both else any(self.eval(v, exact) for v in e.values))
+        if isinstance(e, ast.Compare):
+            a, b = self.eval(e.left, exact), self.eval(e.comparators[0], exact)
+            return int({ast.Lt: a < b, ast.LtE: a <= b, ast.Gt: a > b, ast.GtE: a >= b, ast.Eq: a == b, ast.NotEq: a != b}[type(e.ops[0])])
+        if isinstance(e, ast.BinOp):
+            a, b, op = self.eval(e.left, exact), self.eval(e.right, exact), type(e.op)
+            if op in (ast.Add, ast.Sub, ast.Mult):
+                value = a + b if op is ast.Add else a - b if op is ast.Sub else a * b
+                return value if exact else self.fit(value, e)
+            if op in (ast.FloorDiv, ast.Mod):
+                if b == 0:
+                    raise _Fault(f"zero divisor in `{ast.unparse(e)}`")
+                quotient = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+                return self.fit(quotient, e) if op is ast.FloorDiv else a - quotient * b
+            if op in (ast.LShift, ast.RShift):
+                if not 0 <= b < 64:
+                    raise _Fault(f"shift by {b} in `{ast.unparse(e)}`")
+                return a >> b if op is ast.RShift else self.wrap(a << b, "i64")
+            return a & b if op is ast.BitAnd else a | b if op is ast.BitOr else a ^ b
+        assert isinstance(e, ast.Call), ast.dump(e)
+        name = ast.unparse(e.func)
+        if name in ("len", "rows", "cols", "dim0", "dim1", "dim2"):
+            return self.shapes[ast.unparse(e.args[0])][{"cols": 1, "dim1": 1, "dim2": 2}.get(name, 0)]
+        args = [self.eval(a, exact) for a in e.args]
+        return {"min": min, "max": max, "abs": lambda v: self.wrap(abs(v), "i64")}[name](*args) if name in ("min", "max", "abs") else self.wrap(args[0], name)
+
+    def block(self, stmts: List[ast.stmt]) -> Any:
+        """Returns "break", "continue", a one-element tuple with the result, or None."""
+        for s in stmts:
+            self.steps -= 1
+            if self.steps < 0:
+                raise _Stop
+            out = self.stmt(s)
+            if out is not None:
+                return out
+        return None
+
+    def stmt(self, s: ast.stmt) -> Any:
+        if isinstance(s, ast.Expr):
+            return None
+        if isinstance(s, ast.Return):
+            return (self.eval(s.value),)
+        if isinstance(s, (ast.Break, ast.Continue)):
+            return type(s).__name__.lower()
+        if isinstance(s, ast.If):
+            return self.block(s.body if self.eval(s.test) else s.orelse)
+        if isinstance(s, ast.While):
+            while self.eval(s.test):
+                out = self.block(s.body)
+                if out == "break":
+                    break
+                if isinstance(out, tuple):
+                    return out
+            return None
+        if isinstance(s, ast.For):
+            args = [self.eval(a) for a in s.iter.args]
+            i, end, step = args[0], args[1], args[2] if len(args) > 2 else 1
+            outer = self.vars.get(s.target.id)
+            out = None
+            while i < end:
+                self.vars[s.target.id] = i
+                out = self.block(s.body)
+                if out == "break" or isinstance(out, tuple):
+                    break
+                i = self.fit(self.vars[s.target.id] + step, s.iter)
+            self.vars.pop(s.target.id, None)
+            if outer is not None:
+                self.vars[s.target.id] = outer
+            return out if isinstance(out, tuple) else None
+        target = s.targets[0] if isinstance(s, ast.Assign) else s.target
+        if isinstance(s, ast.AugAssign):
+            self.vars[target.id] = self.eval(ast.BinOp(target, s.op, s.value))
+        elif isinstance(s, ast.AnnAssign) and "LocalArray" in ast.unparse(s.annotation):
+            self.shapes[target.id] = (s.value.args[1].value,)
+            self.stored = {k: v for k, v in self.stored.items() if k[0] != target.id}
+            self.stored.update({(target.id, i): 0 for i in range(s.value.args[1].value)})
+        elif isinstance(target, ast.Subscript):
+            value, at = self.eval(s.value), self.place(target)
+            self.stored[at] = self.wrap(value, self.narrow.get(at[0], "i64"))
+        else:
+            self.vars[target.id] = self.eval(s.value)
+        return None
+
+    def accepts(self) -> bool:
+        """Whether the wrapper would let this call through."""
+        specs = [s.value.args[0] for s in self.fn.body if isinstance(s, ast.Expr) and ast.unparse(s.value.func) == "requires"]
+        plain = [r for r in specs if not ast.unparse(r).startswith("all_in")]
+        return all(math.prod(max(d, 1) for d in shape) <= 2**48 for shape in self.shapes.values()) and all(self.eval(r, True) for r in plain)
+
+    def run(self) -> int:
+        return self.block(self.fn.body)[0]
+
+
+def _random_index_kernel(rnd: random.Random, name: str) -> str:
+    """Source of a kernel that computes indices in loops. Most variants are wrong somewhere."""
+    elem, shape = rnd.choice(["i64", "i64", "i32", "u8"]), rnd.choice([1, 1, 2, 3])
+    dims = [["len(x)"], ["rows(x)", "cols(x)"], ["dim0(x)", "dim1(x)", "dim2(x)"]][shape - 1]
+    names, counter = ["c", "d"], [0]
+    lines: List[str] = []
+
+    def expr(depth: int, extra: List[str]) -> str:
+        if depth == 0 or rnd.random() < 0.3:
+            return rnd.choice(names + extra * 3 + ["a", "n", str(rnd.choice([0, 1, 1, 2, 7])), "len(y)"])
+        left, right, k = expr(depth - 1, extra), expr(depth - 1, extra), rnd.choice([1, 2, 3, 8])
+        forms = [f"({left} + {right})", f"({left} - {right})", f"min({left}, {right})", f"max({left}, {right})"]
+        few = [f"({left} // {k})", f"({left} % {rnd.choice([k, 'n', 'len(y)'])})", f"({left} * {rnd.choice([k, 'n', right])})", f"({left} >> 1)", f"(-1 + {left})", f"({left} & 7)", f"i64(i32({left}))"]
+        return rnd.choice(forms * 2 + few)
+
+    def index(size: str, extra: List[str]) -> str:
+        good = [f"({v} + {k})" for v in extra for k in (0, 0, 0, 1)] + [f"min(max({rnd.choice(names)}, 0), {size} - 1)", f"({size} - 1)", "0"] + names
+        return rnd.choice(good * 2 + [expr(1, extra), f"(-1 + {size})"])
+
+    def access(extra: List[str]) -> str:
+        if rnd.random() < 0.4:
+            return f"y[{index('len(y)', extra)}]"
+        if rnd.random() < 0.2:
+            return f"t[{index('8', extra)}]"
+        return f"x[{', '.join(index(d, extra) for d in dims)}]"
+
+    def block(count: int, pad: str, extra: List[str]) -> None:
+        for _ in range(count):
+            v, kind = rnd.choice(names), rnd.random()
+            if kind < 0.3:
+                read = access(extra)
+                store = f"{pad}{v} = i64({read})"
+                if rnd.random() < 0.4:  # Test the index first, which makes the access valid.
+                    at, size = read[2:-1], {"y": "len(y)", "t": "8"}.get(read[0], "len(x)")
+                    if read[0] != "x" or shape == 1:
+                        lines.append(f"{pad}if {at} >= 0 and {at} < {size}:")
+                        store = "    " + store
+                lines.append(store)
+            elif kind < 0.42:
+                lines.append(f"{pad}{rnd.choice([access(extra).replace('x[', 'y[') if shape == 1 else 'y[' + index('len(y)', extra) + ']', 't[' + index('8', extra) + ']'])} = {expr(1, extra)}")
+            elif kind < 0.62:
+                lines.append(f"{pad}{rnd.choice(names + extra[:1])} += {rnd.choice(['1', '1', '2', expr(1, extra)])}")
+            elif kind < 0.74:
+                lines.append(f"{pad}{v} = {expr(2, extra)}")
+            elif kind < 0.9 or len(pad) > 12:
+                lines.append(f"{pad}if {rnd.choice(names + extra)} {rnd.choice(['<', '<=', '>', '>=', '=='])} {expr(1, extra)}:")
+                if extra and rnd.random() < 0.3:
+                    lines.append(f"{pad}    {rnd.choice(['break', f'return {v}'])}")
+                else:
+                    block(1, pad + "    ", extra)
+            else:
+                loop(pad, extra)
+
+    def loop(pad: str, extra: List[str]) -> None:
+        counter[0] += 1
+        i, size = f"i{counter[0]}", rnd.choice(dims + ["len(y)", "n", "a", "8"])
+        if rnd.random() < 0.75:
+            lines.append(f"{pad}for {i} in range({rnd.choice(['0', '0', '0', '1', 'a'])}, {rnd.choice([size, size, size, size + ' - 1'])}{rnd.choice(['', '', '', ', 3'])}):")
+            block(rnd.choice([1, 2]), pad + "    ", [i, *extra])
+        else:
+            lines.extend([f"{pad}{i}: i64 = 0", f"{pad}while {i} < {size}:", f"{pad}    decreases({size} - {i})"])
+            block(1, pad + "    ", [i, *extra])
+            lines.append(f"{pad}    {i} += {rnd.choice(['1', '1', '2'])}")
+
+    for _ in range(rnd.choice([1, 1, 2])):
+        loop("    ", [])
+        if rnd.random() < 0.5:
+            v = rnd.choice(names)
+            lines.append(f"    {v} = {rnd.choice([f'i64({access([])})', f'min(max({v}, 0), len(y) - 1)', expr(2, [])])}")
+    need = [f"{d} >= 1" for d in dims + ["len(y)"] if rnd.random() < 0.85]
+    need += rnd.sample(["a <= 1000000", "len(x) <= 4096", "len(y) <= 4096", "a <= len(y)", "a < len(y)", "len(y) == len(x)", "a + 1 < len(y)"], rnd.choice([1, 2, 3]))
+    need += [f"all_in({b}, 0, 7)" for b in "yyx"[rnd.randrange(3):] if rnd.random() < 0.4]
+    need = list(dict.fromkeys(need)) + (["len(y) >= 8"] if rnd.random() < 0.3 else [])
+    need = [r.replace("len(x)", dims[0]) for r in need]
+    kind = ["Slice", "Slice2D", "Slice3D"][shape - 1]
+    return (
+        f"@verified\ndef {name}(x: {kind}[{elem}], y: MutSlice[i64], a: i64) -> i64:\n    requires(a >= 0)\n"
+        + "".join(f"    requires({r})\n" for r in need)
+        + f"    n: i64 = {rnd.choice(dims)}\n    c: i64 = {rnd.choice(['0', '0', '1', 'a'])}\n    d: i64 = {rnd.choice(['0', 'n', '-1'])}\n    t: LocalArray[i64, 8] = local_array(i64, 8)\n"
+        + "\n".join(line.replace("len(x)", dims[0]) for line in lines)
+        + "\n    return c\n"
+    )
+
+
+def fuzz_index_kernels(tmp: str, seed: int, kernels: int, runs: int, nytro: str = "") -> Tuple[int, int, List[str]]:
+    """Counts the proved kernels and their runs, and lists every fault or difference from the C build."""
+    rnd = random.Random(seed)
+    made = {f"ix{i}": _random_index_kernel(rnd, f"ix{i}") for i in range(kernels)}
+
+    def proved(name: str) -> bool:
+        path = os.path.join(tmp, f"{name}.py")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("from nytro import *\n\n" + made[name])
+        r = subprocess.run([nytro or NYTRO, "verify", path, "--out-dir", tmp], capture_output=True, text=True)
+        assert r.returncode == 0 or "error[" in r.stdout + r.stderr, made[name] + r.stdout + r.stderr
+        assert "self-check" not in r.stderr, made[name] + r.stderr
+        return r.returncode == 0
+
+    with ThreadPoolExecutor(4) as pool:
+        good = [name for name, ok in zip(made, pool.map(proved, made)) if ok]
+    bad: List[str] = []
+    total = 0
+    mod = None
+    if good and not nytro:
+        path = os.path.join(tmp, "index_fuzz.py")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("from nytro import *\n\n" + "\n\n".join(made[name] for name in good))
+        mod = _build_mod(path, "c", os.path.join(tmp, "index_fuzz"))
+    for name in good:
+        fn = ast.parse(made[name]).body[0]
+        ety = ast.unparse(fn.args.args[0].annotation).split("[")[1].rstrip("]")
+        ndim = {"Slice": 1, "Slice2D": 2, "Slice3D": 3}[ast.unparse(fn.args.args[0].annotation).split("[")[0]]
+        small = {b: f"all_in({b}," in made[name] for b in "xy"}
+        for t in range(runs):
+            huge = t % 3 == 2
+            sizes = [0, 1, 2, 3, 2**16, 2**24, 2**40, 2**48 - 1, 2**48] if huge else [0, 1, 1, 2, 3, 5, 7, 8, 9]
+            shapes = {"x": tuple(rnd.choice(sizes) for _ in range(ndim)), "y": (rnd.choice(sizes),)}
+            if rnd.random() < 0.4:
+                shapes["y"] = (shapes["x"][0],)
+            a = rnd.choice([0, 1, 2, 7, shapes["y"][0], max(shapes["y"][0] - 1, 0), max(shapes["y"][0] - 2, 0)] + ([10**6, 2**62, 2**63 - 1] if huge else []))
+            values: Dict[Tuple[Any, ...], int] = {}
+
+            def read(buf: str, *at: int) -> int:
+                top = [2**62, -(2**63), 2**63 - 1] if (ety if buf == "x" else "i64") == "i64" else [255, 128, 100]
+                wild = [0, 1, 7, -1, 8] + top * 2 if not small[buf] else [0, 1, 7]
+                v = values.setdefault((buf, *at), rnd.choice(wild))
+                return _CheckedRun.wrap(v, ety) if buf == "x" else v
+
+            run = _CheckedRun(fn, shapes, read, {"a": a})
+            if not run.accepts():
+                continue
+            total += 1
+            try:
+                result = run.run()
+            except _Stop:
+                continue
+            except _Fault as why:
+                bad.append(f"{made[name]}{why}; shapes={shapes} a={a}")
+                break
+            if mod is not None and not huge:
+                x = np.array([read("x", *at) for at in np.ndindex(*shapes["x"])], dtype=ety.replace("i", "int").replace("u", "uint") if ety[0] == "i" else "uint8").reshape(shapes["x"])
+                y = np.array([read("y", i) for i in range(shapes["y"][0])], dtype=np.int64)
+                got = getattr(mod, name)(x, y, a)
+                if got != result or any(run.stored.get(("y", i), values[("y", i)]) != v for i, v in enumerate(y.tolist())):
+                    bad.append(f"{made[name]}C returns {got}, expected {result}; shapes={shapes} a={a}")
+                    break
+    return len(good), total, bad
+
+
+def test_gate7_random_index_kernels(tmp: str, kernels: int = 400, runs: int = 45) -> None:
+    print("\n=== 7. Random Indexing Kernels: No Out-of-Bounds Access or Overflow ===")
+    good, total, bad = fuzz_index_kernels(tmp, 81, kernels, runs)
+    assert not bad, bad[0]
+    assert good >= kernels // 20, f"only {good} kernels were proved"
+    print(f"  PASS: {good} of {kernels} random kernels proved; no fault in {total} checked runs")
+
+
+def test_gate8_wrapper_shape_limits(tmp: str) -> None:
+    """The proofs assume exact preconditions and at most 2**48 elements, so the wrapper must enforce both."""
+    print("\n=== 8. Wrapper: Shape Limits and Preconditions That Do Not Wrap ===")
+    path = os.path.join(tmp, "limits.py")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(
+            "from nytro import *\n\n"
+            "@verified\ndef product(x: Slice[i64], r: i64, c: i64) -> i64:\n    requires(r >= 0)\n    requires(c >= 0)\n    requires(len(x) == r * c)\n    return len(x)\n\n"
+            "@verified\ndef shaped(x: Slice[i64], r: i64, c: i64) -> i64:\n    requires(shape_2d(x, r, c))\n    return len(x)\n\n"
+            "@verified\ndef size2(x: Slice2D[u8]) -> i64:\n    return cols(x)\n\n"
+            "@verified\ndef size3(x: Slice3D[u8]) -> i64:\n    return dim2(x)\n\n"
+            "@verified\ndef own_step(n: i64) -> i64:\n    for i in range(0, 5):\n        i += 0\n    return n\n"
+        )
+    mod = _build_mod(path, "c", os.path.join(tmp, "limits"))
+    assert mod.own_step(10) == 10, "a loop that adds to its own variable is not a sum"
+    empty, six = np.empty(0, dtype=np.int64), np.arange(6, dtype=np.int64)
+    for fn in (mod.product, mod.shaped):
+        assert fn(six, 2, 3) == 6 and fn(empty, 0, 2**62) == 0
+        for buf, r, c in ((empty, 2**32, 2**32), (empty, 2**63 - 1, 2), (six, 2**61 + 2, 8), (six, 3, 3)):
+            try:
+                fn(buf, r, c)
+            except ValueError:
+                continue
+            raise AssertionError(f"{fn.__name__}({len(buf)} elements, {r}, {c}) was accepted")
+    assert mod.size2(np.empty((0, 2**48), dtype=np.uint8)) == 2**48
+    assert mod.size3(np.empty((0, 2, 2**47), dtype=np.uint8)) == 2**47
+    for fn, shape in ((mod.size2, (0, 2**48 + 1)), (mod.size3, (0, 2, 2**47 + 1)), (mod.size3, (2**40, 0, 2**9))):
+        try:
+            fn(np.empty(shape, dtype=np.uint8))
+        except ValueError:
+            continue
+        raise AssertionError(f"{fn.__name__} accepted the shape {shape}")
+    print("  PASS: wrapped products and shapes beyond 2**48 raise ValueError")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--require-gpu", action="store_true")
@@ -518,8 +859,10 @@ def main() -> None:
         test_gate4_edge_shapes_and_ieee754_floats(mod_c, mod_rs, mod_mtl)
         test_gate5_cross_platform_and_hygiene(tmp, d_c, d_mtl, mod_c)
         test_gate6_random_integer_postconditions(tmp)
+        test_gate7_random_index_kernels(tmp)
+        test_gate8_wrapper_shape_limits(tmp)
 
-    print("ALL 6 PRIORITY #15 HARDENING & SOUNDNESS GATES PASSED!")
+    print("ALL 8 PRIORITY #15 HARDENING & SOUNDNESS GATES PASSED!")
 
 
 if __name__ == "__main__":

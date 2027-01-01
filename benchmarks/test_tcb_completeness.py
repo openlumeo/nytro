@@ -159,8 +159,8 @@ def test_omitted_obligation_attacks():
             fin_pyvir,
         ),
         (
-            "Omit BOUNDS_2D (c[i*n + j] in matmul_ikj)",
-            omit_first_matching_rule(mm_cert, "matmul_ikj", "RULE BOUNDS_2D c"),
+            "Omit BOUNDS_REL (c[i*n + j] in matmul_ikj)",
+            omit_first_matching_rule(mm_cert, "matmul_ikj", "RULE BOUNDS_REL c"),
             mm_pyvir,
         ),
     ]
@@ -230,7 +230,7 @@ def test_external_prover_runners():
         assert "(- 9223372036854775808)" in smt_text
         assert "(- 1)" in smt_text
         expected_vcs = smt_text.count("(check-sat)")
-        assert expected_vcs == 9, f"expected 9 check-sat queries, found {expected_vcs}"
+        assert expected_vcs == 14, f"expected 14 check-sat queries, found {expected_vcs}"
 
         mock_smt_ok = make_exec(
             td_path / "mock_cvc5",
@@ -266,8 +266,8 @@ def test_external_prover_runners():
             "--smt", fin_smt, "--smt-solver", str(mock_smt_trunc),
             "--require-external",
         )
-        assert r_trunc.returncode != 0 and "returned 8 unsat verdict(s)" in r_trunc.stderr
-        print("  [PASS] Truncated SMT output (8/9 unsat) rejected cold")
+        assert r_trunc.returncode != 0 and f"returned {expected_vcs - 1} unsat verdict(s)" in r_trunc.stderr
+        print(f"  [PASS] Truncated SMT output ({expected_vcs - 1}/{expected_vcs} unsat) rejected cold")
 
         mock_lean_ok = make_exec(td_path / "mock_lean_ok", "#!/bin/sh\nexit 0\n")
         r_lok = run_check(
@@ -361,8 +361,9 @@ def test_fabricated_witness_and_swapping_attacks():
         "END_FUNC\n"
     )
 
-    # 5. Tampered real finance_engine.pyrcert: understate OVERFLOW_LOOP MAX_ITERS 1000000 -> 10
-    c5 = fin_cert.replace("MAX_ITERS 1000000", "MAX_ITERS 10", 1)
+    # 5. Tampered real finance_engine.pyrcert: understate the sum in `notional += prices[i] * qtys[i]`
+    c5 = fin_cert.replace("OVERFLOW_INT add A 0 1000000000000000000", "OVERFLOW_INT add A 0 10", 1)
+    assert c5 != fin_cert
 
     # 6. Fabricated DIV_NONZERO_INT on possibly-zero divisor `b`
     p6 = "pyvir v1 module a6\nfn bad_div(a: i64, b: i64) -> i64 {\n  requires (a >= 0);\n  requires (b >= 0);\n  return (a // b);\n}\n"
@@ -444,7 +445,7 @@ def test_fabricated_witness_and_swapping_attacks():
         ("Fabricated BOUNDS_REL on off-by-one `x[i+1]`", p2, c2, "WITNESS_FABRICATED"),
         ("Fabricated BOUNDS_2D without `shape_2d`", p3, c3, "WITNESS_FABRICATED"),
         ("Fabricated narrow OVERFLOW_INT on unbounded `a[0]*b[0]`", p4, c4, "WITNESS_FABRICATED"),
-        ("Tampered finance_engine OVERFLOW_LOOP `MAX_ITERS 1000000 -> 10`", fin_pyvir, c5, "WITNESS_FABRICATED"),
+        ("Tampered finance_engine loop sum `A 0 10**18 -> A 0 10`", fin_pyvir, c5, "WITNESS_FABRICATED"),
         ("Fabricated DIV_NONZERO_INT on possibly-zero `b`", p6, c6, "WITNESS_FABRICATED"),
         ("Fabricated DIV_NONZERO_F64 on unguarded `eps`", p7, c7, "WITNESS_FABRICATED"),
         ("Fabricated POST_INT lying about `ensures (result >= 100)`", p8, c8, "WITNESS_FABRICATED"),

@@ -3,7 +3,7 @@
 
 Verifies:
   Gate 1: Formal proof (102/102 obligations, 42/42 Z3 unsat, RULE FP_FINITE + LOG_DOMAIN_F64
-          + DIV_BOUND + PAR_RACE_FREE), identical PyVIR SHA-256 across C11/Metal/CUDA,
+          + BOUNDS_3D + PAR_RACE_FREE), identical PyVIR SHA-256 across C11/Metal/CUDA,
           8/8 Metal MSL kernels & 5/8 PTX 8.0 kernels (including log -> lg2.approx.f32).
   Gate 2: Exact zero-dep NumPy parity (< 1e-5 vs float64 ref) + extreme RLVR/GRPO/DPO
           NaN-stress test (deltas = +/-500 where naive exp explodes to Inf/NaN).

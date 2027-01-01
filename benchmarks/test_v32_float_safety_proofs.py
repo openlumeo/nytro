@@ -21,7 +21,7 @@ Verifies:
   Gate 4: Quantization kernels (q4_0, int8) produce finite results:
           - Bounded nibble values `[-8, 7]` via bit masking (`&15`)
           - Exponent never overflows (scale + limited values prevent Inf)
-          - Accumulation stays finite via proven `DIV_BOUND` and `PAR_RACE_FREE`
+          - Accumulation stays finite via proven `BOUNDS_3D` and `PAR_RACE_FREE`
 
   Gate 5: Red-team 3 adversarial float-safety attacks all blocked:
           - Missing `ensures(finite(...))` → FP_NON_FINITE compile error

@@ -249,8 +249,9 @@ def main() -> None:
             orig_smt = open(os.path.join(smt_dir, "ml_matmul_exo.smt2"), "r", encoding="utf-8").read()
             bad_smt = os.path.join(tmp, "tampered.smt2")
             open(bad_smt, "w", encoding="utf-8").write(
-                orig_smt.replace("(< _idx len_c)", "(< (+ _idx 1) len_c)", 1)
+                orig_smt.replace("v.len_c))))", "(- v.len_c 1)))))", 1)
             )
+            assert open(bad_smt, encoding="utf-8").read() != orig_smt
             bad_chk = subprocess.run(
                 [
                     checker,

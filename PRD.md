@@ -102,7 +102,7 @@ Nytro serves **5 primary engineering personas**. Every feature in `v3.0.0` maps 
 | Metric | Pure Python | Unchecked NumPy / C | **Nytro (`v1.6.0`)** |
 |---|---|---|---|
 | **Limit Order-Book Matching (`60,014` fills)** | `18.11 ms` | Fast, unproved | **`0.249 ms` (`241.2M fills/s`, `72.8×`)** + `WHILE_TERM` termination proved |
-| **100K-Tick Fixed-Point VWAP** | `8,150 µs` | `48.58 µs` (silent overflow risk) | **`45.61 µs` (`179×` Python, `1.07×` NumPy)** + `i64` `OVERFLOW_LOOP` proved (`50.8 KiB` `.abi3.so`) |
+| **100K-Tick Fixed-Point VWAP** | `8,150 µs` | `48.58 µs` (silent overflow risk) | **`45.61 µs` (`179×` Python, `1.07×` NumPy)** + `i64` `OVERFLOW_INT` proved (`50.8 KiB` `.abi3.so`) |
 | **100K-Row Nullable Factor UDF** | `~13.9 ms` | Copies or custom C++ | **`0.242 ms` (`57.5×`)**, zero-copy Arrow |
 | **1M-Tick Timestamp Binary Search** | `3.38 µs` | Fast, unproved | **`0.38 µs` (`9.0×`)** + termination proved |
 | **`NaN`/`Inf` & Binary Tamper Audit** | Runtime surprises | None | **`RULE FP_FINITE` + C11 `isfinite` traps + `83–443 µs` TCB check + 1-bit tamper detection** |
@@ -226,7 +226,7 @@ flowchart TD
 
 ### 5.2 Control Flow, Parallelism & Builtins
 - **Loops:**
-  - `for i in range(start, end[, step]):` (static bounds + loop-accumulator `OVERFLOW_LOOP` proof)
+  - `for i in range(start, end[, step]):` (static bounds + loop-accumulator `OVERFLOW_INT` proof)
   - `for i in prange(start, end[, step]):` (multi-core POSIX `pthread` pool; requires proved `RULE PAR_RACE_FREE`)
   - `while cond:` with inductive `invariant(...)` and well-founded `decreases(...)` (`RULE WHILE_TERM`)
   - `for tid in gpu_grid(n):` (Metal / CUDA PTX kernel grid; requires proved `RULE GPU_RACE_FREE`)
@@ -242,9 +242,8 @@ flowchart TD
 | `NON_VACUOUS` | Preconditions are satisfiable (prevents `requires(1 == 0)` proof gaming) | TCB + Z3 |
 | `BOUNDS_INT` / `BOUNDS_REL` | 1D slice & `LocalArray[T, N]` access `0 <= idx < len(buf)` | TCB + Z3 |
 | `BOUNDS_2D` / `BOUNDS_3D` | 2D/3D tensor indexing within `[0, rows/cols/dim0..2)` | TCB + Z3 (`QF_NIA`) |
-| `DIV_BOUND` | Floor-div group/quant indexing (`h // kv_groups < dim0(k)`, `k // 32 < cols(scales)`) | TCB + Z3 |
 | `BOUNDS_SMT` | Tier-1 Z3 `QF_NIA` escalation for nonlinear/modulo indices (`VC_SHA256` bound) | TCB + Live Z3 |
-| `OVERFLOW_INT` / `OVERFLOW_LOOP` | Signed `i64` arithmetic & bounded loop accumulators never overflow (exact `i128`) | TCB + Z3 |
+| `OVERFLOW_INT` / `OVERFLOW_REL` | Signed `i64` arithmetic & bounded loop accumulators never overflow (exact `i128`) | TCB + Z3 |
 | `DIV_NONZERO_INT` / `DIV_NONZERO_F64` | Integer and float divisors never zero (a float divisor may be NaN) | TCB + Z3 |
 | `LOG_DOMAIN_F64` / `SQRT_DOMAIN` | `log(x)` only for `x > 0.0`, `sqrt(x)` only for `x >= 0.0`, or NaN | TCB |
 | `FP_FINITE` | Float range analysis: no NaN and no overflow in values covered by `ensures(finite(...))` + C11 `isfinite` guards | TCB + `abi3` |
@@ -268,7 +267,7 @@ flowchart TD
    - `abi3` Seam: NULL-pointer, negative-dimension, and `__builtin_mul_overflow` checks across 1D/2D/3D DLPack & Arrow acquisition; UB-free unsigned negation in `pyr_abs_i64`/`pyr_abs_i32`; pre-`dlopen` `.abi3.so.sha256` verification + `0700` JIT cache dir.
 
 ### 6.2 Transparent Trust Boundary
-- **Proved & Independently Checked:** Memory safety (1D/2D/3D, `LocalArray`, `DIV_BOUND`, `BOUNDS_SMT`), signed integer overflow, shift UB, float domains (`/`/`sqrt`/`log`), `finite(x)`, `while` termination, and CPU/GPU write race freedom on frozen `PyVIR`.
+- **Proved & Independently Checked:** Memory safety (1D/2D/3D, `LocalArray`, `BOUNDS_SMT`), signed integer overflow, shift UB, float domains (`/`/`sqrt`/`log`), `finite(x)`, `while` termination, and CPU/GPU write race freedom on frozen `PyVIR`.
 - **Differentially Fuzzed (Not Translation-Validated):** `PyVIR` → C11 / Rust / Metal / PTX lowering is audited by a 4-way differential fuzzer (`PyVIR VM == C11 == Rust == Metal`) and `clang`/`rustc` zero-warning builds.
 - **Numerical Rounding Note:** `f32` C11 `exp`/`tanh` uses SIMD polynomial approximations (~1–3 ULP) for ML speed; workloads requiring strict IEEE-754 `libm` rounding should use `f64` or fixed-point `i64`.
 

@@ -1,9 +1,9 @@
-"""Track 3 (`T3.2`): Exo-2-Style Verified 2D Matrix-Multiply (`C = A @ B`) via `BOUNDS_2D`.
+"""Track 3 (`T3.2`): Exo-2-Style Verified 2D Matrix-Multiply (`C = A @ B`) via `BOUNDS_REL`.
 
 Uses `shape_2d` contracts + cache-optimal `i-p-j` loop order so the innermost `j`-loop
 streams contiguously over rows of `B` and `C` (emitting NEON/AVX FMA vector loops with
 ZERO bounds checks!). Every `a[i*k + p]`, `b[p*n + j]`, `c[i*n + j]` access is formally
-proved in-bounds via `RULE BOUNDS_2D` and exported to Lean 4.
+proved in-bounds via `RULE BOUNDS_REL` and exported to Lean 4.
 """
 
 

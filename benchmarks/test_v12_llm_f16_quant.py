@@ -141,8 +141,8 @@ def stage1_build_and_audit(require_gpu: bool) -> Tuple[Any, Any, Any, Any, Any]:
 
     cert_txt = open(c_cert, "r", encoding="utf-8").read()
     for rule in (
-        "RULE DIV_BOUND byte_idx NUM_LO 0 DEN_LO 2 NUM_CAP len_x QUOT_CAP cols_w_q4",
-        "RULE DIV_BOUND blk_idx NUM_LO 0 DEN_LO 32 NUM_CAP len_x QUOT_CAP cols_scales",
+        "RULE BOUNDS_2D w_q4 ROW_LO 0 ROW_SLACK 1 COL_LO 0 COL_SLACK 1 STRIDE_MIN 16",
+        "RULE BOUNDS_2D scales ROW_LO 0 ROW_SLACK 1 COL_LO 0 COL_SLACK 1 STRIDE_MIN 1",
         "RULE DIV_NONZERO_F64 SIGN NONZERO",
         "RULE BOUNDS_3D",
         "RULE PAR_RACE_FREE out",

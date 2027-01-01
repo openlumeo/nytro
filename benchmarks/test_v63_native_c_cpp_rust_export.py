@@ -50,7 +50,7 @@ def vwap_fixed(prices: Slice[i64], qtys: Slice[i64]) -> i64:
     requires(len(prices) <= 1000000)
     requires(len(qtys) == len(prices))
     requires(all_in(prices, 1, 100000000))
-    requires(all_in(qtys, 1, 1000000))
+    requires(all_in(qtys, 1, 10000))
     num: i64 = 0
     den: i64 = 0
     n: i64 = len(prices)
@@ -508,7 +508,7 @@ int main() {{
     {{
         qd::SoAAttestedGuard soa_guard;
         assert(soa_guard.add_bounds(prices, 1, 100000000) == NYTRO_OK);
-        assert(soa_guard.add_bounds(qtys, 1, 1000000) == NYTRO_OK);
+        assert(soa_guard.add_bounds(qtys, 1, 10000) == NYTRO_OK);
         assert(soa_guard.add_finite(eq) == NYTRO_OK);
         assert(soa_guard && soa_guard.count() == 3);
 
@@ -1093,7 +1093,7 @@ int main() {{
     {{
         qd::SoAAttestedGuard g64;
         assert(g64.add_bounds(p64, 1, 100000000) == NYTRO_OK);
-        assert(g64.add_bounds(q64, 1, 1000000) == NYTRO_OK);
+        assert(g64.add_bounds(q64, 1, 10000) == NYTRO_OK);
         for (int w = 0; w < 200; w++) assert(qd::rt::vwap_fixed(book64, v64) == NYTRO_OK);
         for (int r = 0; r < 10000; r++) {{
             auto t0 = std::chrono::steady_clock::now();
@@ -1114,7 +1114,7 @@ int main() {{
     {{
         qd::SoAAttestedGuard g100k;
         assert(g100k.add_bounds(prices, 1, 100000000) == NYTRO_OK);
-        assert(g100k.add_bounds(qtys, 1, 1000000) == NYTRO_OK);
+        assert(g100k.add_bounds(qtys, 1, 10000) == NYTRO_OK);
         for (int w = 0; w < 50; w++) assert(qd::rt::vwap_fixed(book100k, v100k) == NYTRO_OK);
         for (int r = 0; r < 1000; r++) {{
             auto t0 = std::chrono::steady_clock::now();

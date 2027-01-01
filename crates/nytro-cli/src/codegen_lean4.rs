@@ -83,20 +83,6 @@ pub fn emit_lean4_theorems(module: &Module, pyvir_sha256: &str, pyrcert_text: &s
                              theorem {cur_fn}_log_domain_{rule_idx} (x : Int) (hx : 0 < x) : x ≠ 0 := by omega\n"
                         );
                     }
-                    "DIV_BOUND" if toks.len() >= 11 => {
-                        let dst = sanitize_lean_id(toks[2]);
-                        let num_cap = sanitize_lean_id(toks[8]);
-                        let quot_cap = sanitize_lean_id(toks[10]);
-                        let _ = writeln!(
-                            &mut out,
-                            "-- Euclidean Floor-Division Group-Index Bound (`0 <= x < {num_cap} <= {quot_cap} * d => x / d < {quot_cap}`)\n\
-                             theorem {cur_fn}_div_bound_{dst}_{rule_idx} (x d N M : Nat)\n\
-                             \x20   (hd : 1 ≤ d) (hx : x < N) (hmul : N ≤ M * d) :\n\
-                             \x20   x / d < M := by\n\
-                             \x20 have h : x < d * M := by nlinarith\n\
-                             \x20 exact Nat.div_lt_of_lt_mul h\n"
-                        );
-                    }
                     "OVERFLOW_INT" if toks.len() >= 12 => {
                         let op = toks[2];
                         let (alo, ahi, blo, bhi) = (toks[4], toks[5], toks[7], toks[8]);

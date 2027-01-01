@@ -3,9 +3,9 @@
 Directly targets modern open-weight MoE & looped local models (e.g., Inkling 2 Mini,
 Qwen3-MoE, Mixtral) on Apple Silicon:
   1. `nvfp4_gemv_f32`:  Native 4-bit NVFP4 (E2M1 16-entry stack LUT + 16-elem microblock scales,
-                        `RULE DIV_BOUND` proving `k // 2` & `k // 16`).
+                        `RULE BOUNDS_2D` proving `k // 2` & `k // 16`).
   2. `mxfp8_gemv_f32`:  Native 8-bit MXFP8 (E4M3 256-entry stack LUT + 32-elem shared scales,
-                        `RULE DIV_BOUND` proving `k // 32`).
+                        `RULE BOUNDS_2D` proving `k // 32`).
   3. `moe_topk_fused_swiglu_f32`: Fused Top-K MoE Gather -> Gate+Up+SiLU -> Weighted Down-Project
                         in 1 single verified kernel (`12x` fewer dispatches per layer vs unfused!).
 """
@@ -41,7 +41,7 @@ def nvfp4_gemv_f32(
     x: Slice[f32],
     out: MutSlice[f32],
 ) -> None:
-    """Native NVFP4 (E2M1, 16-elem microblock) GEMV with stack 16-entry LUT & `RULE DIV_BOUND`."""
+    """Native NVFP4 (E2M1, 16-elem microblock) GEMV with stack 16-entry LUT & `RULE BOUNDS_2D`."""
     requires(rows(w_fp4) >= 1)
     requires(cols(w_fp4) >= 8)
     requires(rows(scales) == rows(w_fp4))
@@ -90,7 +90,7 @@ def mxfp8_gemv_f32(
     x: Slice[f32],
     out: MutSlice[f32],
 ) -> None:
-    """Native MXFP8 (E4M3, 32-elem microblock) GEMV with stack 256-entry LUT & `RULE DIV_BOUND`."""
+    """Native MXFP8 (E4M3, 32-elem microblock) GEMV with stack 256-entry LUT & `RULE BOUNDS_2D`."""
     requires(rows(w_e4m3) >= 1)
     requires(cols(w_e4m3) >= 32)
     requires(rows(scales) == rows(w_e4m3))

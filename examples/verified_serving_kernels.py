@@ -54,7 +54,7 @@ def paged_kv_write_f32(
     """Write `[H_kv, D]` K/V token into paged physical pool `[num_blocks, H_kv * BS, D]`.
 
     Proves `block_table[req_id, pos // block_size] < dim0(k_pool)` and
-    `h * block_size + (pos % block_size) < dim1(k_pool)` via `DIV_BOUND` & `BOUNDS_SMT`!
+    `h * block_size + (pos % block_size) < dim1(k_pool)` via `BOUNDS_3D` & `BOUNDS_SMT`!
     """
     requires(rows(k_in) >= 1)
     requires(rows(k_in) <= 64)

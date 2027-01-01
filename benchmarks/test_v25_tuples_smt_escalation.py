@@ -95,25 +95,40 @@ def main() -> None:
         pyvir_path = c_out / "verified_v11_expressiveness.pyvir"
         smt_path = c_out / "verified_v11_expressiveness.smt2"
         cert_txt = cert_path.read_text()
-        smt_rules = cert_txt.count("RULE BOUNDS_SMT ")
-        b2d_rules = cert_txt.count("RULE BOUNDS_2D ")
         term_rules = cert_txt.count("RULE WHILE_TERM ")
-        # `ring_buffer_sum_smt` escalates modulo wraparound to Tier-1 `BOUNDS_SMT`;
-        # `strided_tile_sum_smt` (`len(buf) == n_rows * stride`, `r * stride + c`) now
-        # discharges in Tier-0 `BOUNDS_2D` (or Tier-1 `BOUNDS_SMT`).
-        assert smt_rules >= 1 and (smt_rules + b2d_rules) == 2, (
-            f"Expected 1+ RULE BOUNDS_SMT and 2 total (ring + strided), got smt={smt_rules} b2d={b2d_rules}"
+        # The built-in analysis proves the modulo in `ring_buffer_sum_smt` and the `r * stride + c` in
+        # `strided_tile_sum_smt`. `i - (i // n) * n` needs Z3.
+        assert "RULE BOUNDS_SMT " not in cert_txt and cert_txt.count("RULE BOUNDS_REL buf ") + cert_txt.count("RULE BOUNDS_REL ring ") == 2, cert_txt
+        smt_src = work / "smt_mod.py"
+        smt_src.write_text(
+            "from nytro import verified, requires, Slice, i64\n"
+            "@verified\n"
+            "def smt_mod(x: Slice[i64], i: i64, n: i64) -> i64:\n"
+            "    requires(n >= 1)\n"
+            "    requires(n <= 1000)\n"
+            "    requires(len(x) == n)\n"
+            "    requires(i >= 0)\n"
+            "    requires(i <= 1000000)\n"
+            "    return x[i - (i // n) * n]\n"
         )
+        r_smt = subprocess.run([str(NYTRO_BIN), "verify", str(smt_src), "--out-dir", str(work)], capture_output=True, text=True)
+        assert r_smt.returncode == 0, r_smt.stdout + r_smt.stderr
+        smt_cert = (work / "smt_mod.pyrcert").read_text()
+        assert smt_cert.count("RULE BOUNDS_SMT x ") == 1, smt_cert
         assert term_rules == 2, f"Expected 2 RULE WHILE_TERM (varint + utf8), got {term_rules}"
 
-        chk = subprocess.run(
-            [str(CHECK_BIN), str(cert_path), "--pyvir", str(pyvir_path), "--smt", str(smt_path), "--smt-solver", z3_bin, "--require-external"],
-            capture_output=True,
-            text=True,
-        )
-        assert chk.returncode == 0, f"nytro-check failed:\n{chk.stdout}\n{chk.stderr}"
+        for c_path, v_path, s_path in (
+            (work / "smt_mod.pyrcert", work / "smt_mod.pyvir", work / "smt_mod.smt2"),
+            (cert_path, pyvir_path, smt_path),
+        ):
+            chk = subprocess.run(
+                [str(CHECK_BIN), str(c_path), "--pyvir", str(v_path), "--smt", str(s_path), "--smt-solver", z3_bin, "--require-external"],
+                capture_output=True,
+                text=True,
+            )
+            assert chk.returncode == 0, f"nytro-check failed:\n{chk.stdout}\n{chk.stderr}"
         print(
-            f"  PASS: {chk.stdout.strip()} ({smt_rules} BOUNDS_SMT + {b2d_rules} BOUNDS_2D + {term_rules} WHILE_TERM rules)"
+            f"  PASS: {chk.stdout.strip()} (1 BOUNDS_SMT + {term_rules} WHILE_TERM rules)"
         )
 
         mod_c = load_so(c_out, "verified_v11_expressiveness")
@@ -223,7 +238,7 @@ def main() -> None:
         # Tamper VC_SHA256 in .pyrcert -> TCB must reject with WITNESS_FABRICATED!
         forged_lines = []
         tampered = False
-        for ln in cert_txt.splitlines():
+        for ln in smt_cert.splitlines():
             if not tampered and ln.startswith("RULE BOUNDS_SMT "):
                 parts = ln.split()
                 parts[-1] = "0" * 64
@@ -234,7 +249,7 @@ def main() -> None:
         assert tampered
         p_forged = work / "forged_smt.pyrcert"
         p_forged.write_text("\n".join(forged_lines) + "\n")
-        r_tcb = subprocess.run([str(CHECK_BIN), str(p_forged), "--pyvir", str(pyvir_path)], capture_output=True, text=True)
+        r_tcb = subprocess.run([str(CHECK_BIN), str(p_forged), "--pyvir", str(work / "smt_mod.pyvir")], capture_output=True, text=True)
         assert r_tcb.returncode != 0 and "WITNESS_FABRICATED" in (r_tcb.stdout + r_tcb.stderr)
         print("  rejected forged BOUNDS_SMT VC_SHA256 in TCB -> [WITNESS_FABRICATED] OK")
 

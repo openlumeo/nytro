@@ -43,12 +43,15 @@ def main() -> None:
     # TCB isolation: `nytro-checker` MUST NEVER depend on `nytro-cli`
     assert "nytro-cli" not in checker_cargo, "TCB VIOLATION: nytro-checker depends on nytro-cli!"
 
-    # Extract every `RULE <NAME>` emitted by verifier.rs (excluding comments/docs)
-    emitted_rules = set(re.findall(r'"RULE ([A-Z0-9_]+)\b', verifier_src))
-    assert len(emitted_rules) >= 15, f"Expected >= 15 rules in verifier.rs, found {emitted_rules}"
+    # Every `RULE <NAME>` that verifier.rs writes itself, and every rule of the range analyses it shares with the checker
+    checker_src = ROOT / "crates" / "nytro-checker" / "src"
+    shared_src = "".join((checker_src / f).read_text(encoding="utf-8") for f in ("int_range.rs", "fp_range.rs"))
+    shared_rules = set(re.findall(r'"((?:BOUNDS|OVERFLOW|DIV_NONZERO|WHILE_TERM|POST)(?:_[A-Z0-9]+)*)\b', shared_src))
+    emitted_rules = set(re.findall(r'"RULE ([A-Z0-9_]+)\b', verifier_src)) | shared_rules
+    assert len(emitted_rules) >= 20, f"Expected >= 20 rules, found {sorted(emitted_rules)}"
     for r in sorted(emitted_rules):
         assert f'"{r}"' in checker_lib, f"LOCKSTEP VIOLATION: RULE `{r}` missing from nytro-checker/src/lib.rs"
-        assert f'"{r}"' in checker_audit, f"LOCKSTEP VIOLATION: RULE `{r}` missing from nytro-checker/src/pyvir_audit.rs"
+        assert r in shared_rules or f'"{r}"' in checker_audit, f"LOCKSTEP VIOLATION: RULE `{r}` missing from nytro-checker/src/pyvir_audit.rs"
         assert r in api_docs, f"LOCKSTEP VIOLATION: RULE `{r}` missing from docs/api_reference.md"
 
     # Every `benchmarks/test_v*.py` file MUST be registered in `scripts/run_ci.py`

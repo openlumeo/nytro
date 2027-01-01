@@ -4,7 +4,7 @@ Nytro v0.19.0 (Priority #16 / Option 2) Verification & Benchmark Suite:
   1. Fused-Dequant `32x32` `simdgroup_float8x8` Metal `q4_0_gemm_f32` Prefill GEMM:
      shader inspection, prime & large prefill shapes (`T=1, 7, 32, 65, 97`), 3-way parity
      (`C11 == Rust == Metal`), and live TFLOP/s benchmark.
-  2. Verified `q8_0_gemv_f32` (`char4`/`float4` Metal shader, `RULE DIV_BOUND` proving
+  2. Verified `q8_0_gemv_f32` (`char4`/`float4` Metal shader, `RULE BOUNDS_2D` proving
      `k // 32 < cols(scales)`): 3-way parity, 20-case VM Oracle differential fuzzing, and
      adversarial scale-OOB red-team rejection.
   3. High-Precision `q8_0` LM-Head + `prefill(last_only=True)` Synthetic GGUF Parity.

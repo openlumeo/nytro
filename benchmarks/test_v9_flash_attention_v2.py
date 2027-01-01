@@ -6,7 +6,7 @@ Proves:
    GQA + KV-Cache Chunked Prefill / Speculative Decode, Pre-Allocated KV-Cache Decode) compile on
    BOTH `--backend c` (4x64 NEON block-tiled FlashAttention-2 + LPT work-stealing) AND
    `--backend rust` (direct un-tiled verified reference), pass independent foundational
-   `nytro-check` (`obligations=51`, `witnesses_bound=true`), and emit `RULE DIV_BOUND` +
+   `nytro-check` (`obligations=51`, `witnesses_bound=true`), and emit `RULE BOUNDS_3D` +
    Lean 4 `Nat.div_lt_of_lt_mul` theorems!
 2. Numerical exactness vs `f64` NumPy reference across LLaMA-3 8B GQA (`32Q/8KV`), MQA (`4Q/1KV`),
    `D=300` (>256 stack fallback), KV-cache chunked prefill (`past_len > 0`, `T_kv > past_len + T_q`),
@@ -19,7 +19,7 @@ Proves:
 5. 7 Adversarial Red-Team Attacks (5 static verifier rejections: missing GQA contract, wrong GQA
    divisor, vacuous GQA spec `5 == 2 * 4`, KV-cache causal off-by-one `past_len + i + 2`, and
    GQA `kv_h` parallel write race `PAR_WRITE_RACE` — plus 2 foundational TCB tamper attacks:
-   omitted `DIV_BOUND` and fabricated `QUOT_CAP`).
+   omitted `BOUNDS_3D` and fabricated slack).
 6. Live 100+ GFLOP/s Apple Silicon Multi-Core FlashAttention-2 benchmarks vs NumPy (LLaMA-3 8B
    GQA `[32/8, 1024, 64]`, Chunked KV-Cache Prefill, and 2048-token Pre-Allocated Decode).
 """
@@ -126,13 +126,13 @@ def test_build_tcb_and_lean4(tmp: Path):
     lean_txt = lean_path.read_text(encoding="utf-8")
     csrc_txt = csrc_path.read_text(encoding="utf-8")
 
-    assert cert_txt.count("RULE DIV_BOUND kv_h NUM_LO 0 DEN_LO 1 NUM_CAP dim0_q QUOT_CAP dim0_k") == 3
+    assert len(re.findall(r"^RULE BOUNDS_3D k D0_LO 0 D0_SLACK 1 ", cert_txt, re.M)) == 6  # `k[h // kv_groups, ...]`
     assert "dim0_q==dim0_k*kv_groups" in cert_txt
     assert "past_len+dim1_q<=dim1_k" in cert_txt
     assert "RULE PAR_RACE_FREE out AXIS d0 VAR h" in cert_txt
-    assert lean_txt.count("Nat.div_lt_of_lt_mul") == 3
+    assert len(re.findall(r"^theorem \w+_bounds3d_k_", lean_txt, re.M)) == 6
     assert csrc_txt.count("Verified Block-Tiled FlashAttention-2") == 3
-    print("  [PASS] All 3 kernels emitted `RULE DIV_BOUND`, Lean 4 `Nat.div_lt_of_lt_mul`, and 4x64 FA2 C11!")
+    print("  [PASS] All 3 kernels proved `k[h // kv_groups, ...]` in bounds (Lean 4 exported) and emitted 4x64 FA2 C11!")
 
     r_dir = tmp / "rust_v9"
     r_cmd = [
@@ -442,7 +442,7 @@ def racy_gqa_write(q: Slice3D[f32], dk: MutSlice3D[f32], kv_groups: i64) -> i64:
         assert expected_code in combined, f"Attack {name}: expected `{expected_code}`, got:\n{combined}"
         print(f"  [PASS] Attack {idx} ({name}): rejected with `{expected_code}`")
 
-    # TCB Tamper Attack 6: Omit RULE DIV_BOUND from valid certificate
+    # TCB Tamper Attack 6: Omit the bounds of `k[h // kv_groups, ...]` from valid certificate
     cert_txt = (BUILD_DIR / "ml_flash_attention_v2.pyrcert").read_text(encoding="utf-8")
     pyvir_path = BUILD_DIR / "ml_flash_attention_v2.pyvir"
 
@@ -452,24 +452,25 @@ def racy_gqa_write(q: Slice3D[f32], dk: MutSlice3D[f32], kv_groups: i64) -> i64:
         cert_txt,
         count=1,
     )
-    tamp1 = tamp1.replace("RULE DIV_BOUND kv_h NUM_LO 0 DEN_LO 1 NUM_CAP dim0_q QUOT_CAP dim0_k\n", "", 1)
-    t1_path = tmp / "tamper_omit_div_bound.pyrcert"
+    tamp1 = tamp1.replace("RULE BOUNDS_3D k D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n", "", 1)
+    t1_path = tmp / "tamper_omit_bounds.pyrcert"
     t1_path.write_text(tamp1, encoding="utf-8")
     r1 = subprocess.run([str(CHECKER), str(t1_path), "--pyvir", str(pyvir_path)], capture_output=True, text=True)
-    assert r1.returncode != 0 and "OBLIGATION_OMITTED" in r1.stderr, r1.stderr
-    print(f"  [PASS] Attack 6 (TCB omit `DIV_BOUND`): rejected -> {r1.stderr.strip().splitlines()[0]}")
+    # The next rule is about `out`, which the checker reports as a mismatch.
+    assert r1.returncode != 0 and "WITNESS_MISMATCH" in r1.stderr, r1.stderr
+    print(f"  [PASS] Attack 6 (TCB omit `BOUNDS_3D k`): rejected -> {r1.stderr.strip().splitlines()[0]}")
 
-    # TCB Tamper Attack 7: Forge QUOT_CAP dim0_q in RULE DIV_BOUND
+    # TCB Tamper Attack 7: Overstate the slack of `k[h // kv_groups, ...]`
     tamp2 = cert_txt.replace(
-        "RULE DIV_BOUND kv_h NUM_LO 0 DEN_LO 1 NUM_CAP dim0_q QUOT_CAP dim0_k\n",
-        "RULE DIV_BOUND kv_h NUM_LO 0 DEN_LO 1 NUM_CAP dim0_q QUOT_CAP dim0_q\n",
+        "RULE BOUNDS_3D k D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n",
+        "RULE BOUNDS_3D k D0_LO 0 D0_SLACK 2 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n",
         1,
     )
-    t2_path = tmp / "tamper_forge_div_bound.pyrcert"
+    t2_path = tmp / "tamper_forge_bounds.pyrcert"
     t2_path.write_text(tamp2, encoding="utf-8")
     r2 = subprocess.run([str(CHECKER), str(t2_path), "--pyvir", str(pyvir_path)], capture_output=True, text=True)
     assert r2.returncode != 0 and "WITNESS_FABRICATED" in r2.stderr, r2.stderr
-    print(f"  [PASS] Attack 7 (TCB forge `DIV_BOUND` QUOT_CAP): rejected -> {r2.stderr.strip().splitlines()[0]}")
+    print(f"  [PASS] Attack 7 (TCB forge `BOUNDS_3D k` slack): rejected -> {r2.stderr.strip().splitlines()[0]}")
 
 
 def test_benchmarks(mc):

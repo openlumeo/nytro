@@ -185,6 +185,7 @@ fn emit_c_abi3_shim_all(
              if (a > 0 && b > INT64_MAX / a) return 1;\n\
              *out = a * b; return 0;\n\
          }}\n\
+         {PRECONDITION_C}\
          #if defined(__AVX512F__) || defined(__AVX2__)\n\
          #include <immintrin.h>\n\
          #elif defined(__aarch64__)\n\
@@ -855,6 +856,10 @@ fn emit_c_abi3_shim_all(
          \x20       }}\n\
          \x20   }}\n\
          \x20   }}\n\
+         \x20   if (!pyr_dims_ok(h->len, 1, 1)) {{\n\
+         \x20       PyErr_Format(PyExc_ValueError, \"%s: `%s` has more than 2**48 elements\", fn_name, arg_name);\n\
+         \x20       return -1;\n\
+         \x20   }}\n\
          \x20   if (nytro_borrow_acquire(h->blo, h->blen, is_mut) != 0) {{\n\
          \x20       PyErr_Format(PyExc_ValueError, \"Nytro Active Borrow Registry conflict: overlapping memory region on `%s` (aliasing UB prevented)\", arg_name);\n\
          \x20       return -1;\n\
@@ -884,6 +889,10 @@ fn emit_c_abi3_shim_all(
          \x20       }}\n\
          \x20       int64_t r = (int64_t)h->view.shape[0];\n\
          \x20       int64_t c = (int64_t)h->view.shape[1];\n\
+         \x20       if (!pyr_dims_ok(r, c, 1)) {{\n\
+         \x20           PyErr_Format(PyExc_ValueError, \"%s: the shape of `%s` is too large (a dimension, or the product of those above 0, exceeds 2**48)\", fn_name, arg_name);\n\
+         \x20           return -1;\n\
+         \x20       }}\n\
          \x20       if ((c > 1 && h->view.strides[1] != itemsize) || (r > 1 && h->view.strides[0] != (Py_ssize_t)c * itemsize)) {{\n\
          \x20           PyErr_Format(PyExc_ValueError, \"%s: 2D argument `%s` must be C-contiguous row-major (transposed/strided view rejected)\", fn_name, arg_name);\n\
          \x20           return -1;\n\
@@ -923,7 +932,7 @@ fn emit_c_abi3_shim_all(
          \x20           int64_t c = mt->dl_tensor.shape[1];\n\
          \x20           int64_t total2 = 0;\n\
          \x20           size_t dl2_blen = 0;\n\
-         \x20           if (r < 0 || c < 0 || pyr_mul_overflow_i64_nonneg(r, c, &total2) || pyr_mul_overflow_size((size_t)total2, (size_t)itemsize, &dl2_blen) || (total2 > 0 && !mt->dl_tensor.data)) {{\n\
+         \x20           if (!pyr_dims_ok(r, c, 1) || pyr_mul_overflow_i64_nonneg(r, c, &total2) || pyr_mul_overflow_size((size_t)total2, (size_t)itemsize, &dl2_blen) || (total2 > 0 && !mt->dl_tensor.data)) {{\n\
          \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack 2D `%s` has invalid shape, overflow, or NULL data\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
@@ -968,6 +977,10 @@ fn emit_c_abi3_shim_all(
          \x20       int64_t d0 = (int64_t)h->view.shape[0];\n\
          \x20       int64_t d1 = (int64_t)h->view.shape[1];\n\
          \x20       int64_t d2 = (int64_t)h->view.shape[2];\n\
+         \x20       if (!pyr_dims_ok(d0, d1, d2)) {{\n\
+         \x20           PyErr_Format(PyExc_ValueError, \"%s: the shape of `%s` is too large (a dimension, or the product of those above 0, exceeds 2**48)\", fn_name, arg_name);\n\
+         \x20           return -1;\n\
+         \x20       }}\n\
          \x20       if ((d2 > 1 && h->view.strides[2] != itemsize) ||\n\
          \x20           (d1 > 1 && h->view.strides[1] != (Py_ssize_t)d2 * itemsize) ||\n\
          \x20           (d0 > 1 && h->view.strides[0] != (Py_ssize_t)(d1 * d2) * itemsize)) {{\n\
@@ -1010,7 +1023,7 @@ fn emit_c_abi3_shim_all(
          \x20           int64_t d2 = mt->dl_tensor.shape[2];\n\
          \x20           int64_t d12 = 0, total3 = 0;\n\
          \x20           size_t dl3_blen = 0;\n\
-         \x20           if (d0 < 0 || d1 < 0 || d2 < 0 || pyr_mul_overflow_i64_nonneg(d1, d2, &d12) || pyr_mul_overflow_i64_nonneg(d0, d12, &total3) || pyr_mul_overflow_size((size_t)total3, (size_t)itemsize, &dl3_blen) || (total3 > 0 && !mt->dl_tensor.data)) {{\n\
+         \x20           if (!pyr_dims_ok(d0, d1, d2) || pyr_mul_overflow_i64_nonneg(d1, d2, &d12) || pyr_mul_overflow_i64_nonneg(d0, d12, &total3) || pyr_mul_overflow_size((size_t)total3, (size_t)itemsize, &dl3_blen) || (total3 > 0 && !mt->dl_tensor.data)) {{\n\
          \x20               PyErr_Format(PyExc_ValueError, \"%s: DLPack 3D `%s` has invalid shape, overflow, or NULL data\", fn_name, arg_name);\n\
          \x20               return -1;\n\
          \x20           }}\n\
@@ -1961,15 +1974,14 @@ fn emit_c_requires_check(
             emit_c_requires_check(out, rhs, slices, params, fn_name);
         }
         Expr::Call { name, args, .. } if name == "shape_2d" && args.len() == 3 => {
-            if let (Expr::Var(buf, _), Expr::Var(r, _), Expr::Var(c, _)) =
-                (&args[0], &args[1], &args[2])
-            {
+            if let Some(check) = emit_c_shape_2d(args, params) {
+                let shown = req.format_canonical();
                 let _ = writeln!(
                     out,
-                    "    if (arg_{r} < 0 || arg_{c} < 0 || (int64_t)len_{buf} != (arg_{r}) * (arg_{c})) {{\n\
-                     \x20       PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: shape_2d({buf}, {r}, {c})\");\n\
+                    "    {check} {{\n\
+                     \x20       PyErr_SetString(PyExc_ValueError, \"Nytro boundary precondition violated: {shown}\");\n\
                      \x20       goto cleanup;\n\
-                     \x20   }}"
+                     \x20   }} }}"
                 );
             }
         }
@@ -2194,58 +2206,138 @@ fn emit_c_requires_check(
             }
         }
         _ => {
-            if let Some(cond_c) = emit_c_pred(req) {
+            if let Some(check) = emit_c_unless(req, params) {
                 let esc = req.format_canonical().replace('"', "\\\"");
                 let _ = writeln!(
                     out,
-                    "    if (!({cond_c})) {{\n\
+                    "    {check} {{\n\
                      \x20       PyErr_SetString(PyExc_ValueError, \"Nytro precondition violated in {fn_name}: {esc}\");\n\
                      \x20       goto cleanup;\n\
-                     \x20   }}"
+                     \x20   }} }}"
                 );
             }
         }
     }
 }
 
-fn emit_c_pred(e: &Expr) -> Option<String> {
+/// C functions for `emit_c_pred` and for shapes. The verifier assumes that preconditions are computed
+/// without wrap-around and that no shape exceeds `nytro_checker::int_range::MAX_DIM`, so a call is rejected if
+/// one of these fails.
+pub(crate) const PRECONDITION_C: &str = r#"#ifndef NYTRO_PRECONDITION_C
+#define NYTRO_PRECONDITION_C
+static inline int pyr_dims_ok(int64_t a, int64_t b, int64_t c) {
+    const int64_t m = (int64_t)1 << 48;
+    if (a < 0 || b < 0 || c < 0 || a > m || b > m || c > m) return 0;
+    a = a ? a : 1; b = b ? b : 1; c = c ? c : 1;
+    return b <= m / a && c <= m / (a * b);
+}
+static inline int64_t pyr_req_add(int64_t a, int64_t b, int *bad) {
+    if (b > 0 ? a > INT64_MAX - b : a < INT64_MIN - b) { *bad = 1; return 0; }
+    return a + b;
+}
+static inline int64_t pyr_req_sub(int64_t a, int64_t b, int *bad) {
+    if (b < 0 ? a > INT64_MAX + b : a < INT64_MIN + b) { *bad = 1; return 0; }
+    return a - b;
+}
+static inline int64_t pyr_req_mul(int64_t a, int64_t b, int *bad) {
+    if (a == 0 || b == 0) return 0;
+    if (a > 0 ? (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a) : (b > 0 ? a < INT64_MIN / b : b < INT64_MAX / a)) { *bad = 1; return 0; }
+    return a * b;
+}
+static inline int64_t pyr_req_i64(uint64_t a, int *bad) {
+    if (a > (uint64_t)INT64_MAX) { *bad = 1; return 0; }
+    return (int64_t)a;
+}
+/* -1, 0 or 1 as `a` is less than, equal to or greater than `b`. */
+static inline int pyr_req_cmp(uint64_t a, int64_t b) {
+    return b < 0 || a > (uint64_t)b ? 1 : a < (uint64_t)b ? -1 : 0;
+}
+#endif
+"#;
+
+/// The C type in which `emit_c_pred` computes a value.
+#[derive(Clone, Copy, PartialEq)]
+enum PredTy {
+    I64,
+    U64,
+    Float,
+}
+
+/// The start of a C block that runs the statement after it unless `e` holds. The caller closes the block.
+pub(crate) fn emit_c_unless(e: &Expr, params: &[crate::pyvir::Param]) -> Option<String> {
+    Some(unless(&emit_c_pred(e, params)?.0))
+}
+
+fn unless(cond: &str) -> String {
+    format!("{{ int _bad = 0; const int _ok = ({cond}) ? 1 : 0; (void)_bad; if (_bad || !_ok)")
+}
+
+/// The same for `shape_2d(buf, rows, cols)`.
+pub(crate) fn emit_c_shape_2d(args: &[Expr], params: &[crate::pyvir::Param]) -> Option<String> {
+    let [Expr::Var(buf, span), r, c] = args else { return None };
+    let bin = |op, l: Expr, r: Expr| Expr::BinOp { op, lhs: Box::new(l), rhs: Box::new(r), span: *span };
+    let not_negative = |e: &Expr| bin(BinOp::Ge, e.clone(), Expr::Int(0, *span));
+    let size = bin(BinOp::Eq, Expr::Len(buf.clone(), *span), bin(BinOp::Mul, r.clone(), c.clone()));
+    emit_c_unless(&bin(BinOp::And, bin(BinOp::And, not_negative(r), not_negative(c)), size), params)
+}
+
+fn emit_c_pred(e: &Expr, params: &[crate::pyvir::Param]) -> Option<(String, PredTy)> {
+    use PredTy::*;
+    let int = |s: String| Some((s, I64));
+    // An operand of checked arithmetic.
+    let signed = |(s, t): (String, PredTy)| if t == U64 { format!("pyr_req_i64({s}, &_bad)") } else { s };
     match e {
-        Expr::Int(v, _) => Some(format!("{v}LL")),
-        Expr::Float(v, _) => Some(format!("{v:.17e}")),
-        Expr::Var(v, _) => Some(format!("arg_{v}")),
-        Expr::Len(buf, _) => Some(format!("len_{buf}")),
-        Expr::Rows(buf, _) => Some(format!("rows_{buf}")),
-        Expr::Cols(buf, _) => Some(format!("cols_{buf}")),
-        Expr::Dim0(buf, _) => Some(format!("dim0_{buf}")),
-        Expr::Dim1(buf, _) => Some(format!("dim1_{buf}")),
-        Expr::Dim2(buf, _) => Some(format!("dim2_{buf}")),
-        Expr::UnaryOp { op: UnaryOp::Neg, expr, .. } => Some(format!("(-({}))", emit_c_pred(expr)?)),
+        Expr::Int(v, _) if *v == i64::MIN => int("INT64_MIN".into()),
+        Expr::Int(v, _) => int(format!("{v}LL")),
+        Expr::Float(v, _) => Some((format!("{v:.17e}"), Float)),
+        Expr::Var(v, _) => match params.iter().find(|p| p.name == *v)?.ty {
+            Ty::U64 => Some((format!("arg_{v}"), U64)),
+            t if t.is_int() || t == Ty::Bool => int(format!("(int64_t)arg_{v}")),
+            _ => Some((format!("arg_{v}"), Float)),
+        },
+        Expr::Len(buf, _) => int(format!("len_{buf}")),
+        Expr::Rows(buf, _) => int(format!("rows_{buf}")),
+        Expr::Cols(buf, _) => int(format!("cols_{buf}")),
+        Expr::Dim0(buf, _) => int(format!("dim0_{buf}")),
+        Expr::Dim1(buf, _) => int(format!("dim1_{buf}")),
+        Expr::Dim2(buf, _) => int(format!("dim2_{buf}")),
+        Expr::UnaryOp { op: UnaryOp::Neg, expr, .. } => match emit_c_pred(expr, params)? {
+            (x, Float) => Some((format!("(-({x}))"), Float)),
+            x => int(format!("pyr_req_sub(0, {}, &_bad)", signed(x))),
+        },
         Expr::Call { name, args, .. }
             if matches!(
                 name.as_str(),
                 "f32" | "f64" | "f16" | "bf16" | "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8"
             ) && args.len() == 1 =>
         {
-            emit_c_pred(&args[0])
+            emit_c_pred(&args[0], params)
         }
         Expr::BinOp { op, lhs, rhs, .. } => {
-            let l = emit_c_pred(lhs)?;
-            let r = emit_c_pred(rhs)?;
-            let s = match op {
-                BinOp::Add => "+",
-                BinOp::Sub => "-",
-                BinOp::Mul => "*",
-                BinOp::Lt => "<",
-                BinOp::Le => "<=",
-                BinOp::Gt => ">",
-                BinOp::Ge => ">=",
-                BinOp::Eq => "==",
-                BinOp::Ne => "!=",
-                BinOp::And => "&&",
-                BinOp::Or => "||",
+            let (l, r) = (emit_c_pred(lhs, params)?, emit_c_pred(rhs, params)?);
+            let float = l.1 == Float || r.1 == Float;
+            let (s, checked) = match op {
+                BinOp::Add => ("+", "pyr_req_add"),
+                BinOp::Sub => ("-", "pyr_req_sub"),
+                BinOp::Mul => ("*", "pyr_req_mul"),
+                BinOp::Lt => ("<", ""),
+                BinOp::Le => ("<=", ""),
+                BinOp::Gt => (">", ""),
+                BinOp::Ge => (">=", ""),
+                BinOp::Eq => ("==", ""),
+                BinOp::Ne => ("!=", ""),
+                BinOp::And => ("&&", ""),
+                BinOp::Or => ("||", ""),
                 _ => return None,
             };
-            Some(format!("(({l}) {s} ({r}))"))
+            if !checked.is_empty() {
+                return if float { Some((format!("(({}) {s} ({}))", l.0, r.0), Float)) } else { int(format!("{checked}({}, {}, &_bad)", signed(l), signed(r))) };
+            }
+            int(match (l.1, r.1) {
+                (U64, I64) if s != "&&" && s != "||" => format!("(pyr_req_cmp({}, {}) {s} 0)", l.0, r.0),
+                (I64, U64) if s != "&&" && s != "||" => format!("(0 {s} pyr_req_cmp({}, {}))", r.0, l.0),
+                _ => format!("(({}) {s} ({}))", l.0, r.0),
+            })
         }
         _ => None,
     }

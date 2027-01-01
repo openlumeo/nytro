@@ -551,6 +551,8 @@ def deflate_decompress_verified(src: Slice[u8], out: MutSlice[u8], mode: i64) ->
             ll_left = (ll_left << 1) - cnt_b
             if ll_left < 0:
                 return -1
+            # At most 1 << 15 after 15 doublings, which the verifier cannot count.
+            ll_left = min(ll_left, 32768)
             ll_code = ((ll_code + (i64(ll_counts[bi - 1]) & 511)) << 1) & 65535
             ll_first_code[bi] = i32(ll_code)
             bl_next[bi] = i32(ll_code)
@@ -597,6 +599,8 @@ def deflate_decompress_verified(src: Slice[u8], out: MutSlice[u8], mode: i64) ->
             d_left = (d_left << 1) - cnt_d
             if d_left < 0:
                 return -1
+            # At most 1 << 15 after 15 doublings, which the verifier cannot count.
+            d_left = min(d_left, 32768)
             d_code = ((d_code + (i64(d_counts[bi - 1]) & 63)) << 1) & 65535
             d_first_code[bi] = i32(d_code)
             bl_next[bi] = i32(d_code)

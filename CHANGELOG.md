@@ -1,6 +1,15 @@
 # Changelog
 
 ## Unreleased
+- **Index bounds and integer overflow are proved with loop invariants (#81).** The prover and `nytro-check` checked a loop body once with the facts from before the loop, so `x[i]` with `i = i + 1` in a `for` loop was certified and read past a short buffer. They also assumed that no length exceeds 1e9, which nothing enforced, and trusted `all_in` after a write to the buffer. Both now use the integer analysis in `int_range.rs`, and the old checks are gone.
+  - **Breaking:** lengths have no default limit below 2^48 elements, which the wrapper now enforces for every buffer. Sums and products of lengths often need `requires(len(x) <= ...)`.
+  - **Breaking:** the new error `NAME_REUSED` rejects a name that is declared with two types in one function, and a `local_array` that hides another array or parameter. C has one variable per name, so such kernels could return wrong values or read out of bounds.
+  - **Breaking:** if the body of a `for` loop changes the loop variable, its range is unknown. Use `while` with `decreases` instead.
+  - **Preconditions** are evaluated without wrap-around at run time. `requires(len(x) == r * c)` accepted an empty buffer with `r = c = 2**32`.
+  - **Float ranges:** a `for` loop that reuses an outer variable's name, or changes its own variable, no longer leaves a wrong range behind.
+  - **C backend:** a `for` loop whose body only adds to its own loop variable was unrolled as a sum and did not compile or returned a wrong result.
+  - **Certificates:** `OVERFLOW_LOOP` and `DIV_BOUND` are gone (21 rules remain), and many witnesses are tighter. Rebuild certificates from earlier versions. Expressions that start with a negative constant, such as `(-1 + m)`, pass the self-check.
+  - **Shipped kernels:** `nytro.cce` limits `cols(hidden)` to 1e9, and its gradient kernels also limit `rows(weight)` to 1e7 or `rows(hidden)` to 1e9. Two finite-output LLM examples limit a dimension to 1e9.
 - **Every `ensures` clause is proved or rejected, including integer clauses such as `ensures(result <= len(x))` (#78).** The prover and `nytro-check` skipped integer clauses unless they compared a result with a constant on the right, so a kernel returning `len(x) + 5` was certified. Constant clauses could be wrong too: facts from before a loop or a `break` were still trusted after it. Both now use one integer analysis in the checker (`int_range.rs`).
   - **Supported:** `==`, `!=`, `<`, `<=`, `>`, `>=` and `and` between linear expressions of results, tuple elements, integer parameters, lengths, `rows` / `cols` / `dim0..2` and constants. A parameter means the value the caller passed.
   - **Breaking:** rejected with `POSTCONDITION`: clauses in any other form (`or`, buffer elements, no result), `ensures` inside a nested block, `finite` on a read-only buffer, and functions that promise a result but can end without `return`. Values that may wrap are unknown, and no default length limit is assumed, so `rows(a) * cols(a)` needs `requires` limits on both.

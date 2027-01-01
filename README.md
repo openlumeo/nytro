@@ -35,8 +35,8 @@ Nytro is an open-source (`Apache-2.0 OR MIT`) compiler, pre-verified standard li
 
 Instead of choosing between slow Python loops and unsafe hand-written C++/CUDA extensions, Nytro enforces **No Proof, No Binary**:
 
-1. **Write typed Python with `@verified` (or drop in `nytro.stdlib`):** Nytro lowers your function to canonical `PyVIR` and proves memory bounds, integer overflow freedom, divide-by-zero safety, finite floating-point math (`FP_FINITE`), loop termination, parallel race freedom, batch invariance, and constant-time crypto using 22 formal rules + live Z3 SMT.
-2. **Independent pre-load audit:** Before any compiled binary loads, the isolated `nytro-check` TCB (`8,437` LOC, zero external crates) verifies its SHA-256-bound proof certificate in `<0.2 ms` and blocks any 1-bit binary tampering before `dlopen`.
+1. **Write typed Python with `@verified` (or drop in `nytro.stdlib`):** Nytro lowers your function to canonical `PyVIR` and proves memory bounds, integer overflow freedom, divide-by-zero safety, finite floating-point math (`FP_FINITE`), loop termination, parallel race freedom, batch invariance, and constant-time crypto using 21 formal rules + live Z3 SMT.
+2. **Independent pre-load audit:** Before any compiled binary loads, the isolated `nytro-check` TCB (`~9,100` LOC, zero external crates) verifies its SHA-256-bound proof certificate in `<0.2 ms` and blocks any 1-bit binary tampering before `dlopen`.
 3. **Run at native C++ / GPU speed with zero heavy toolchain:** Ships self-contained `abi3` wheels (Python `3.9`–`3.14` + free-threaded No-GIL `3.13t`) with **154 prebuilt AOT `nytro.stdlib` kernels** — requiring **no C compiler, no `rustc`, no NumPy, and no CUDA Toolkit** for stdlib usage.
 
 ### Install & Try in 10 Seconds
