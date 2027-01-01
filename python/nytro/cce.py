@@ -7,7 +7,7 @@ the `[N, V]` logits matrix in RAM or VRAM:
   - Memory: O(N) instead of O(N * V) (for Gemma-2 V=256K, N=8192: 64 KiB vs 8.39 GB fwd / 16.78 GB fwd+bwd)
   - Formal Proofs (48/48 obligations, 12/12 Z3 unsat):
       * BOUNDS_2D & BOUNDS_REL (zero out-of-bounds reads even for arbitrary i64 targets)
-      * LOG_DOMAIN_F64 (online LSE accumulator statically proved strictly positive)
+      * LOG_DOMAIN_F64 (online LSE accumulator statically proved strictly positive or NaN)
       * PAR_RACE_FREE (zero data races across forward, d_hidden, and d_weight)
       * FP_FINITE (all 3 kernels proved NaN/Inf-free via bounded exp(x) <= 0 lemma)
   - 3 Verified Backends from 1 Frozen PyVIR SHA-256:
@@ -306,7 +306,7 @@ def cut_cross_entropy_bwd_dw_tgt_kahan_f32(
                     p_exact = neg_loss
                 else:
                     if loss_t < f32(0.7):
-                        lu: f32 = log(u)
+                        lu: f32 = log(max(u, f32(0.4)))  # no-op: exp(-0.7) > 0.4
                         if lu < f32(-1e-8):
                             p_exact = max((u - f32(1.0)) * (neg_loss / lu), f32(-1.0))
                         else:

@@ -1,14 +1,17 @@
-//! Float range analysis behind `RULE FP_FINITE`.
+//! Float range analysis behind `RULE FP_FINITE`, `POST_F64`, `DIV_NONZERO_F64` and `LOG_DOMAIN_F64`.
 //!
-//! "Finite inputs give finite outputs" is false for floats: `x * x` overflows at `x = 1e30f`. This
-//! module walks canonical PyVIR with an interval and a may-be-NaN flag per variable and buffer, and
-//! reports every written or returned value that is not proved finite.
+//! This is the only source of facts about floats: the compiler asks it for proofs and error messages,
+//! and the checker repeats it. It walks canonical PyVIR with an interval and a may-be-NaN flag per
+//! variable and buffer.
 //!
 //! Rules that carry the soundness argument:
 //! - Endpoints are computed in `f64` and rounded to the operation's type. For `+ - * / sqrt` on `f32`
 //!   that equals the directly rounded result, and rounding is monotone, so endpoints bound every value.
 //! - Results within 0.1% of the type's maximum count as overflow unless the exact value cannot exceed
 //!   it. This covers FMA contraction and approximate GPU division.
+//! - A contracted product is used unrounded, so product ranges include the exact value too.
+//! - Operands of `/`, `sqrt` and `log` may be NaN: the result is then NaN, which no postcondition
+//!   accepts. Every other value must lie in the domain.
 //! - A loop invariant is found by joining iterations, then widening whatever still grows. A sum
 //!   `s = s + e` over `n` iterations satisfies `|s| <= |s0| + 2 n |e|`, because rounding to nearest
 //!   never moves `s + e` further than `|e|` (`s` itself is a candidate).
@@ -19,15 +22,40 @@ use std::collections::{HashMap, HashSet};
 use crate::CheckError;
 use crate::pyvir_audit::{VElem, VExpr, VFn, VStmt, VTy, float_binop_vty, parse_pyvir_module};
 
-/// Result for one PyVIR statement. Reports are listed in pre-order, one per statement.
-#[derive(Clone, Debug, Default)]
+/// The weakest sign witness that holds for every operand of one kind in a statement, or the operand
+/// that has none.
+pub type Domain = Result<&'static str, String>;
+
+/// The weakest witnesses for operands of `/`, `sqrt` and `log`.
+const WEAKEST: [&str; 3] = ["NONZERO", "NON_NEG", "STRICT_POS_OR_NAN"];
+
+/// A float postcondition at one `return`.
+#[derive(Clone, Debug)]
+pub struct Post {
+    /// Position among the `and`-separated parts of all `ensures` clauses.
+    pub clause: usize,
+    /// Position in the returned tuple.
+    pub value: usize,
+    /// Operands of `RULE POST_F64`, or why there is no proof.
+    pub witness: Result<String, String>,
+}
+
+/// Result for one PyVIR statement. Reports are listed in pre-order, one per statement. Code that cannot
+/// run has the weakest witnesses and no posts.
+#[derive(Clone, Debug)]
 pub struct StmtReport {
     pub line: usize,
     /// For `if`: the condition may compare a NaN, so its negation proves nothing.
     pub cond_may_be_nan: bool,
-    /// Every `/` in the statement has a divisor that cannot be zero. It may still be NaN, as after
-    /// `if d <= 0.0: return`. Never set for loop headers.
-    pub divisors_nonzero: bool,
+    /// Divisors of `/`: `STRICT_POS`, `STRICT_NEG` or `NONZERO` (which may be NaN).
+    pub divisors: Domain,
+    /// Arguments of `sqrt`: `NON_NEG`, may be NaN.
+    pub sqrt_args: Domain,
+    /// Arguments of `log`: `STRICT_POS`, or `STRICT_POS_OR_NAN`.
+    pub log_args: Domain,
+    /// For `s += e`: `e` is not negative, but may be NaN.
+    pub addend_nonneg: bool,
+    pub posts: Vec<Post>,
     /// Written (`0`) or returned (tuple index) values not proved finite, with the reason.
     pub non_finite: Vec<(usize, String)>,
 }
@@ -39,16 +67,13 @@ pub fn analyze_pyvir(text: &str) -> Result<HashMap<String, Vec<StmtReport>>, Che
 
 pub(crate) fn analyze_fn(f: &VFn) -> Vec<StmtReport> {
     let mut a = Analyzer {
+        func: Some(f),
         types: f.params.iter().cloned().collect(),
-        reports: Vec::new(),
-        ids: HashMap::new(),
-        products: HashSet::new(),
-        origins: HashMap::new(),
         recording: true,
-        frames: Vec::new(),
-        jumps: Vec::new(),
+        ..Default::default()
     };
     a.number(&f.body);
+    while a.find_products(&f.body) {}
     let mut st = State::default();
     for (name, ty) in &f.params {
         st.vars.insert(name.clone(), a.top(ty.elem().map(elem_ty).unwrap_or(*ty)));
@@ -167,7 +192,9 @@ struct Frame {
     deltas: HashMap<String, Delta>,
 }
 
-struct Analyzer {
+#[derive(Default)]
+struct Analyzer<'f> {
+    func: Option<&'f VFn>,
     types: HashMap<String, VTy>,
     reports: Vec<StmtReport>,
     ids: HashMap<*const VStmt, usize>,
@@ -182,14 +209,21 @@ struct Analyzer {
     jumps: Vec<(Option<State>, Option<State>)>,
 }
 
-impl Analyzer {
+impl Analyzer<'_> {
     fn number(&mut self, stmts: &[VStmt]) {
         for s in stmts {
             self.ids.insert(s as *const VStmt, self.reports.len());
-            self.reports.push(StmtReport { line: stmt_line(s), ..Default::default() });
+            self.reports.push(StmtReport {
+                line: stmt_line(s),
+                cond_may_be_nan: false,
+                divisors: Ok(WEAKEST[0]),
+                sqrt_args: Ok(WEAKEST[1]),
+                log_args: Ok(WEAKEST[2]),
+                addend_nonneg: false,
+                posts: Vec::new(),
+                non_finite: Vec::new(),
+            });
             match s {
-                VStmt::Let { name, value, .. } if has_product(value) => drop(self.products.insert(name.clone())),
-                VStmt::AugAssign { name, op, .. } if op == "*" => drop(self.products.insert(name.clone())),
                 VStmt::ForRange { body, .. } | VStmt::While { body, .. } => self.number(body),
                 VStmt::If { then_body, else_body, .. } => {
                     self.number(then_body);
@@ -197,6 +231,32 @@ impl Analyzer {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Adds variables assigned from products or from copies of them. Returns whether any was new.
+    fn find_products(&mut self, stmts: &[VStmt]) -> bool {
+        let mut new = false;
+        for s in stmts {
+            new |= match s {
+                VStmt::Let { name, value, .. } if self.is_product(value) => self.products.insert(name.clone()),
+                VStmt::AugAssign { name, op, .. } if op == "*" => self.products.insert(name.clone()),
+                VStmt::ForRange { body, .. } | VStmt::While { body, .. } => self.find_products(body),
+                VStmt::If { then_body, else_body, .. } => self.find_products(then_body) | self.find_products(else_body),
+                _ => false,
+            };
+        }
+        new
+    }
+
+    /// True if `e` is a product, or passes one through a copy, negation or call.
+    fn is_product(&self, e: &VExpr) -> bool {
+        match e {
+            VExpr::Var(v) => self.products.contains(v),
+            VExpr::BinOp { op, .. } => op == "*",
+            VExpr::UnaryNeg(x) => self.is_product(x),
+            VExpr::Call { args, .. } => args.iter().any(|x| self.is_product(x)),
+            _ => false,
         }
     }
 
@@ -241,10 +301,21 @@ impl Analyzer {
                 // Half a step above the largest finite value rounds to infinity.
                 let over = max * (1.0 + pad / 4.0);
                 let out = |x: f64| if x.abs() >= over { x * f64::INFINITY } else { (x * (1.0 + pad)).clamp(-max, max) };
-                // Moving an endpoint towards zero must not lose values, so pad outwards only.
-                (if r.lo < 0.0 { out(r.lo) } else { r.lo * (1.0 - pad) }, if r.hi > 0.0 { out(r.hi) } else { r.hi * (1.0 - pad) })
+                // Moving an endpoint towards zero must not lose values, so pad outwards only. Values
+                // below the smallest normal number may round to zero.
+                let tiny = if ty == VTy::F16 { 6.2e-5 } else { F32_MIN_NORMAL };
+                let inner = |x: f64| if x.abs() < tiny { 0.0 } else { x * (1.0 - pad) };
+                (if r.lo < 0.0 { out(r.lo) } else { inner(r.lo) }, if r.hi > 0.0 { out(r.hi) } else { inner(r.hi) })
             }
-            _ => (r.lo as f32 as f64, r.hi as f32 as f64),
+            _ => {
+                // Outwards, so that the range also covers a contracted operand before rounding.
+                let out = |x: f64, up: bool| {
+                    let y = x as f32 as f64;
+                    let wide = if y.is_finite() && if up { y < x } else { y > x } { step32(y, up) } else { y };
+                    if wide.is_finite() { wide } else { y }
+                };
+                (out(r.lo, false), out(r.hi, true))
+            }
         };
         R { lo, hi, nan: r.nan }
     }
@@ -287,10 +358,18 @@ impl Analyzer {
                     return (VTy::I64, if fits { r } else { INT_TOP });
                 }
                 let ty = if lt.is_float() || rt.is_float() { float_binop_vty(lt, rt, lhs, rhs) } else { VTy::F64 };
-                let (a, b) = (self.fit(ty, a), self.fit(ty, b));
-                let mut r = self.fit(ty, self.float_op(ty, op, a, b, lhs == rhs));
+                // A product at the largest finite value may be larger before rounding, which a sum can see.
+                let side = |e: &VExpr, r: R| {
+                    let r = self.fit(ty, r);
+                    let max = self.fmax(ty);
+                    if (op != "+" && op != "-") || !self.is_product(e) { r } else {
+                        R { lo: if r.lo <= -max { f64::NEG_INFINITY } else { r.lo }, hi: if r.hi >= max { f64::INFINITY } else { r.hi }, nan: r.nan }
+                    }
+                };
+                let (a, b) = (side(lhs, a), side(rhs, b));
+                let mut r = self.fit(ty, self.float_op(ty, op, a, b, lhs == rhs && (op == "*" || !self.is_product(lhs))));
                 if let (true, VExpr::Var(x), VExpr::Var(m)) = (op == "-", lhs.as_ref(), rhs.as_ref()) {
-                    if x == m || st.le.contains(&(x.clone(), m.clone())) {
+                    if (x == m && !self.products.contains(x)) || st.le.contains(&(x.clone(), m.clone())) {
                         r.hi = r.hi.min(0.0);
                     }
                 }
@@ -315,10 +394,16 @@ impl Analyzer {
             }
             "-" => R { lo: 0.0, hi: 0.0, nan: nan || !a.finite() },
             "*" => {
-                let nan = nan || (a.has_zero() && b.mag().is_infinite()) || (b.has_zero() && a.mag().is_infinite());
-                let mut r = a.corners(b, nan, |x, y| if x == 0.0 || y == 0.0 { 0.0 } else { x * y });
+                let nan = nan || (!same && ((a.has_zero() && b.mag().is_infinite()) || (b.has_zero() && a.mag().is_infinite())));
+                let mul = |x: f64, y: f64, up: bool| {
+                    let p = x * y;
+                    let rest = x.mul_add(y, -p);
+                    if x == 0.0 || y == 0.0 { 0.0 } else if p.is_finite() && if up { rest > 0.0 } else { rest < 0.0 } { step64(p, up) } else { p }
+                };
+                let mut r = R { lo: a.corners(b, nan, |x, y| mul(x, y, false)).lo, ..a.corners(b, nan, |x, y| mul(x, y, true)) };
                 if same {
-                    r.lo = if a.has_zero() { 0.0 } else { a.lo.abs().min(a.hi.abs()).powi(2) };
+                    let m = a.lo.abs().min(a.hi.abs());
+                    r.lo = if a.has_zero() { 0.0 } else { mul(m, m, false) };
                 }
                 if a.mag() <= 1.0 || b.mag() <= 1.0 { r } else { r.guard(max) }
             }
@@ -350,20 +435,26 @@ impl Analyzer {
             "sqrt" => {
                 (ft, self.fit(ft, R { lo: a.lo.max(0.0).sqrt() * 0.999999, hi: a.hi.max(0.0).sqrt() * 1.000001, nan: a.nan || a.lo < 0.0 }))
             }
-            "tanh" => (ft, R { lo: -1.001, hi: 1.001, nan: a.nan }),
+            "tanh" => (ft, R { lo: if a.lo >= 0.0 { 0.0 } else { -1.001 }, hi: if a.hi <= 0.0 { 0.0 } else { 1.001 }, nan: a.nan }),
             "sin" | "cos" => (ft, R { lo: -1.001, hi: 1.001, nan: !a.finite() }),
             "abs" => {
                 let r = R { lo: if a.has_zero() { 0.0 } else { a.lo.abs().min(a.hi.abs()) }, hi: a.mag(), nan: a.nan };
                 if t.is_float() { (if t == VTy::F64 { t } else { VTy::F32 }, r) } else { (VTy::I64, self.fit(VTy::I64, r)) }
             }
-            // Vector and GPU min/max may return either operand when one is NaN, so NaN is kept.
+            // With one NaN operand, scalar min/max return the other one, and vector or GPU code either.
             "min" | "max" if args.len() == 2 => {
                 let (u, b) = self.eval(st, &args[1]);
                 let float = t.is_float() || u.is_float();
                 let ty = if float { float_binop_vty(t, u, &args[0], &args[1]) } else { VTy::I64 };
                 let (a, b) = (self.fit(ty, a), self.fit(ty, b));
                 let nan = a.nan || b.nan;
-                let r = if name == "min" { R { lo: a.lo.min(b.lo), hi: a.hi.min(b.hi), nan } } else { R { lo: a.lo.max(b.lo), hi: a.hi.max(b.hi), nan } };
+                let mut r = if name == "min" { R { lo: a.lo.min(b.lo), hi: a.hi.min(b.hi), nan } } else { R { lo: a.lo.max(b.lo), hi: a.hi.max(b.hi), nan } };
+                if a.nan {
+                    r = r.join(b);
+                }
+                if b.nan {
+                    r = r.join(a);
+                }
                 (ty, r)
             }
             "fp8_e4m3_to_f32" => (VTy::F32, R { lo: -448.0, hi: 448.0, nan: true }),
@@ -378,16 +469,90 @@ impl Analyzer {
         }
     }
 
-    fn divisors_nonzero(&self, st: &State, e: &VExpr) -> bool {
-        match e {
-            VExpr::UnaryNeg(x) | VExpr::UnaryNot(x) => self.divisors_nonzero(st, x),
-            VExpr::BinOp { op, lhs, rhs } => {
-                let d = self.eval(st, rhs).1;
-                (op != "/" || d.lo > 0.0 || d.hi < 0.0) && self.divisors_nonzero(st, lhs) && self.divisors_nonzero(st, rhs)
-            }
-            VExpr::Call { args, .. } => args.iter().all(|x| self.divisors_nonzero(st, x)),
-            _ => true,
+    /// Records the sign witnesses for the operands of `/`, `sqrt` and `log` in `exprs`.
+    fn report_domains(&mut self, s: &VStmt, st: &State, exprs: &[&VExpr]) {
+        if !self.recording {
+            return;
         }
+        let mut found: [Option<Domain>; 3] = [None, None, None];
+        for e in exprs {
+            self.domains(st, e, &mut found);
+        }
+        let [div, sqrt, log] = [0, 1, 2].map(|i| found[i].take().unwrap_or(Ok(WEAKEST[i])));
+        self.report(s, |rep| (rep.divisors, rep.sqrt_args, rep.log_args) = (div, sqrt, log));
+    }
+
+    fn domains(&self, st: &State, e: &VExpr, found: &mut [Option<Domain>; 3]) {
+        for x in children(e) {
+            self.domains(st, x, found);
+        }
+        let (kind, arg, r) = match e {
+            VExpr::BinOp { op, lhs, rhs } if op == "/" => {
+                let ((lt, _), (rt, b)) = (self.eval(st, lhs), self.eval(st, rhs));
+                (0, rhs.as_ref(), self.fit(float_binop_vty(lt, rt, lhs, rhs), b))
+            }
+            VExpr::Call { name, args } if args.len() == 1 && (name == "sqrt" || name == "log") => (if name == "sqrt" { 1 } else { 2 }, &args[0], self.eval(st, &args[0]).1),
+            _ => return,
+        };
+        let weakest = WEAKEST[kind];
+        let sign = match kind {
+            0 | 2 if r.lo > 0.0 => Some(if r.nan { weakest } else { "STRICT_POS" }),
+            0 if r.hi < 0.0 => Some(if r.nan { weakest } else { "STRICT_NEG" }),
+            1 if r.lo >= 0.0 => Some(weakest),
+            _ => None,
+        };
+        found[kind] = Some(match (found[kind].take(), sign) {
+            (Some(Err(why)), _) => Err(why),
+            (_, None) => Err(show_expr(arg)),
+            (None, Some(new)) => Ok(new),
+            (Some(Ok(old)), Some(new)) => Ok(if old == new { new } else { weakest }),
+        });
+    }
+
+    // ---------------------------------------------------------------- postconditions
+
+    /// Checks the `ensures` clauses about floats for the returned `values`.
+    fn posts(&self, st: &State, values: &[(VTy, R)]) -> Vec<Post> {
+        let Some(f) = self.func else { return Vec::new() };
+        let names: Vec<[String; 2]> = if f.ret.len() == 1 {
+            vec![["result".into(), "ret".into()]]
+        } else {
+            (0..values.len()).map(|i| [format!("__pyr_ret_{i}"), String::new()]).collect()
+        };
+        let index = |v: &String| names.iter().position(|n| n.contains(v));
+        // Evaluates a clause with the returned values, lengths and constants only.
+        let (mut spec, mut at) = (Analyzer { types: f.params.iter().cloned().collect(), ..Default::default() }, State::default());
+        at.vars.extend(st.vars.iter().filter(|(k, _)| k.contains(' ')).map(|(k, r)| (k.clone(), *r)));
+        for (n, (ty, r)) in names.iter().flatten().zip(values.iter().flat_map(|v| [v, v])) {
+            spec.types.insert(n.clone(), *ty);
+            at.vars.insert(n.clone(), *r);
+        }
+        let mut out = Vec::new();
+        for (clause, e) in f.ensures.iter().flat_map(|(e, _)| conjuncts(e)).enumerate() {
+            let e = &if matches!(e, VExpr::BinOp { .. }) { name_results(e, names.len()) } else { e.clone() };
+            let mut vars = Vec::new();
+            free_vars(e, &mut vars);
+            let value = vars.iter().filter_map(index).min();
+            let witness = match e {
+                VExpr::Call { name, args } if name == "batch_invariant" || (name == "finite" && matches!(&args[..], [VExpr::Var(v)] if index(v).is_some() || is_buffer(f, v))) => continue,
+                VExpr::BinOp { op, lhs, rhs } if value.is_some() && flip(op).is_some() => {
+                    let (a, b) = (spec.eval(&at, lhs), spec.eval(&at, rhs));
+                    if !a.0.is_float() && !b.0.is_float() {
+                        continue; // Integer postconditions are proved by `POST_INT`.
+                    }
+                    if vars.iter().any(|v| index(v).is_none()) {
+                        Err("only comparisons with constants and lengths are supported".to_string())
+                    } else {
+                        let on_left = { let mut l = Vec::new(); free_vars(lhs, &mut l); !l.is_empty() };
+                        let (op, x, a, b) = if on_left { (op.as_str(), lhs, a.1, b.1) } else { (flip(op).unwrap_or(op), rhs, b.1, a.1) };
+                        compare(op, a, b).ok_or_else(|| format!("`{}` is in {}", show_expr(x), show_range(a)))
+                    }
+                }
+                _ => Err("this form of postcondition is not supported".to_string()),
+            };
+            out.push(Post { clause, value: value.unwrap_or(0), witness });
+        }
+        out
     }
 
     // ---------------------------------------------------------------- conditions
@@ -436,10 +601,9 @@ impl Analyzer {
                     ("==", true) | ("!=", false) => "==",
                     _ => return true,
                 };
-                let flip = match op { "<" => ">", "<=" => ">=", ">" => "<", ">=" => "<=", o => o };
                 // A comparison that came out true had no NaN operand; `==` proved by `!=` being false likewise.
                 let ordered = truth || matches!(c, VExpr::BinOp { op, .. } if op == "!=");
-                self.bound(st, lhs, a.1, op, b, ordered) && self.bound(st, rhs, b.1, flip, a, ordered)
+                self.bound(st, lhs, a.1, op, b, ordered) && self.bound(st, rhs, b.1, flip(op).unwrap_or(op), a, ordered)
             }
             VExpr::Call { name, args } => {
                 let Some(VExpr::Var(v)) = args.first() else { return true };
@@ -469,6 +633,15 @@ impl Analyzer {
         if o.nan && !ordered {
             return true; // The comparison may have failed only because the other side was NaN.
         }
+        // The comparison saw the rounded product, which may be one step off the exact one.
+        // It has the same sign, and `eval` handles a sum that it pushes over the limit.
+        let exact = |x: f64, up: bool| {
+            if !self.products.contains(&key) || !ty.is_float() || x == 0.0 || !x.is_finite() {
+                return x;
+            }
+            let y = if ty == VTy::F64 { step64(x, !up) } else { step32(x, !up) };
+            if y == 0.0 || y.is_infinite() { x } else { y }
+        };
         // The limit on `e` given an endpoint of the other side: one step inside it for strict comparisons.
         let limit = |x: f64, up: bool| -> f64 {
             let strict = op == "<" || op == ">";
@@ -492,10 +665,10 @@ impl Analyzer {
         };
         let mut new = old;
         if matches!(op, "<" | "<=" | "==") {
-            new.hi = new.hi.min(limit(o.hi, false));
+            new.hi = new.hi.min(exact(limit(o.hi, false), false));
         }
         if matches!(op, ">" | ">=" | "==") {
-            new.lo = new.lo.max(limit(o.lo, true));
+            new.lo = new.lo.max(exact(limit(o.lo, true), true));
         }
         new.nan = new.nan && !ordered;
         let feasible = new.lo <= new.hi || new.nan;
@@ -522,15 +695,8 @@ impl Analyzer {
     }
 
     fn stmt(&mut self, s: &VStmt, mut st: State) -> Option<State> {
-        let nonzero = match s {
-            VStmt::Let { value, .. } | VStmt::IndexAssign { value, .. } | VStmt::Index2DAssign { value, .. } | VStmt::Index3DAssign { value, .. } => self.divisors_nonzero(&st, value),
-            VStmt::AugAssign { op, value, .. } => op != "/" && self.divisors_nonzero(&st, value),
-            VStmt::If { cond, .. } => self.divisors_nonzero(&st, cond),
-            VStmt::Return { value, .. } => value.iter().all(|v| self.divisors_nonzero(&st, v)),
-            VStmt::ReturnTuple { values, .. } => values.iter().all(|v| self.divisors_nonzero(&st, v)),
-            _ => false,
-        };
-        self.report(s, |rep| rep.divisors_nonzero = nonzero);
+        // For `while`, this covers a loop that is never entered; `looped` records the general case.
+        self.report_domains(s, &st, &stmt_exprs(s));
         match s {
             VStmt::LocalArray { name, elem, .. } => {
                 self.types.insert(name.clone(), VTy::MutSlice(*elem));
@@ -560,6 +726,8 @@ impl Analyzer {
                 let (ty, r) = self.eval(&st, &full);
                 let ty = self.types.get(name).copied().unwrap_or(ty);
                 let delta = self.added(&st, &target, &full);
+                let nonneg = op == "+" && self.eval(&st, value).1.lo >= 0.0;
+                self.report(s, |rep| rep.addend_nonneg = nonneg);
                 let r = self.fit(ty, r);
                 self.note_origin(&st, name, &full, ty, r, delta.is_some());
                 self.assign(&mut st, name, r, r, delta);
@@ -591,12 +759,12 @@ impl Analyzer {
                 let n = ((b.hi - a.lo) / step.unwrap_or(1) as f64).ceil().max(0.0);
                 self.types.insert(var.clone(), VTy::I64);
                 let own = collect_writes(body).into_iter().filter(|w| touches_own_elements(body, w, var)).collect();
-                return self.looped(st, Some((var, R::of(a.lo, b.hi - 1.0))), None, n, own, body);
+                return self.looped(s, st, Some((var, R::of(a.lo, b.hi - 1.0))), None, n, a.hi < b.lo, own, body);
             }
             VStmt::While { cond, decreases, body, .. } => {
                 // The measure is proved to start non-negative and to drop by at least one per iteration.
                 let n = decreases.as_ref().map(|m| self.eval(&st, m).1.hi + 1.0).unwrap_or(f64::INFINITY);
-                return self.looped(st, None, Some(cond), n.max(0.0), HashSet::new(), body);
+                return self.looped(s, st, None, Some(cond), n.max(0.0), false, HashSet::new(), body);
             }
             VStmt::Break | VStmt::Continue => {
                 if let Some((brk, cont)) = self.jumps.last_mut() {
@@ -618,12 +786,20 @@ impl Analyzer {
     }
 
     fn check_returns(&mut self, s: &VStmt, st: &State, values: &[VExpr]) {
+        let mut returned = Vec::new();
         for (i, v) in values.iter().enumerate() {
-            let (ty, r) = self.eval(st, v);
+            let (ety, r) = self.eval(st, v);
+            let ty = self.func.and_then(|f| f.ret.get(i)).copied().unwrap_or(ety);
+            let r = self.fit(ty, r);
             if ty.is_float() && !r.finite() {
                 let why = self.explain(st, v, ty);
                 self.report(s, |rep| rep.non_finite.push((i, why)));
             }
+            returned.push((ty, r));
+        }
+        if self.recording && !values.is_empty() {
+            let posts = self.posts(st, &returned);
+            self.report(s, |rep| rep.posts = posts);
         }
     }
 
@@ -681,7 +857,9 @@ impl Analyzer {
         (join_opt(end, cont), brk)
     }
 
-    fn looped(&mut self, entry: State, var: Option<(&String, R)>, cond: Option<&VExpr>, n: f64, own: HashSet<String>, body: &[VStmt]) -> Option<State> {
+    /// Runs `s` from `entry` for at most `n` iterations, and at least one if `entered`.
+    #[allow(clippy::too_many_arguments)]
+    fn looped(&mut self, s: &VStmt, entry: State, var: Option<(&String, R)>, cond: Option<&VExpr>, n: f64, entered: bool, own: HashSet<String>, body: &[VStmt]) -> Option<State> {
         if n == 0.0 {
             return Some(entry);
         }
@@ -754,6 +932,9 @@ impl Analyzer {
         // 3. Record results under the final invariant, and feed the sums of the enclosing loops.
         self.frames = outer;
         self.recording = was_recording;
+        if cond.is_some() {
+            self.report_domains(s, &head, &stmt_exprs(s));
+        }
         for f in &mut self.frames {
             f.inner.push((n, own.clone()));
         }
@@ -761,7 +942,12 @@ impl Analyzer {
         for f in &mut self.frames {
             f.inner.pop();
         }
-        let mut exit = end.map(|e| entry.clone().join(&e)).unwrap_or_else(|| entry.clone());
+        let mut exit = match end {
+            Some(e) if entered => e,
+            Some(e) => entry.clone().join(&e),
+            None if entered => return brk,
+            None => entry.clone(),
+        };
         exit.le.retain(|p| head.le.contains(p));
         for (k, s) in &sums {
             if let Some(r) = exit.vars.get_mut(k) {
@@ -821,7 +1007,7 @@ impl Analyzer {
         if let Some(x) = operands.iter().find(|x| bad(x)) {
             return self.explain(st, x, self.eval(st, x).0);
         }
-        let show = |r: R| format!("[{:.3e}, {:.3e}]{}", r.lo, r.hi, if r.nan { " or NaN" } else { "" });
+        let show = show_range;
         let (ty, r) = self.eval(st, e);
         if operands.is_empty() {
             let origin = matches!(e, VExpr::Var(_)).then(|| self.origins.get(&show_expr(e))).flatten();
@@ -833,6 +1019,102 @@ impl Analyzer {
         let ranges: Vec<String> = operands.iter().map(|x| format!("`{}` in {}", show_expr(x), show(self.eval(st, x).1))).collect();
         let what = if r.finite() { format!("does not fit {store:?}") } else { format!("can overflow or be NaN in {ty:?}") };
         format!("`{}` {what}, with {}", show_expr(e), ranges.join(" and "))
+    }
+}
+
+fn show_range(r: R) -> String {
+    format!("[{:.3e}, {:.3e}]{}", r.lo, r.hi, if r.nan { " or NaN" } else { "" })
+}
+
+/// The `POST_F64` witness for `a op b`, if every pair of values satisfies it.
+fn compare(op: &str, a: R, b: R) -> Option<String> {
+    let (name, bound, ok) = match op {
+        ">=" => ("ge", b.hi, a.lo >= b.hi),
+        ">" => ("gt", b.hi, a.lo > b.hi),
+        "<=" => ("le", b.lo, a.hi <= b.lo),
+        "<" => ("lt", b.lo, a.hi < b.lo),
+        "==" => ("eq", b.lo, a.lo == a.hi && b.lo == b.hi && a.lo == b.lo),
+        "!=" if a.hi < b.lo => ("ne", b.lo, true),
+        _ => ("ne", b.hi, a.lo > b.hi),
+    };
+    (ok && !a.nan && !b.nan).then(|| format!("OP {name} BOUND {bound:.17e} RET {:.17e} {:.17e}", a.lo, a.hi))
+}
+
+/// The comparison with its operands swapped; `None` if `op` is not a comparison.
+fn flip(op: &str) -> Option<&'static str> {
+    Some(match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        "==" => "==",
+        "!=" => "!=",
+        _ => return None,
+    })
+}
+
+/// The parts of `a and b and ...`, left to right.
+pub(crate) fn conjuncts(e: &VExpr) -> Vec<&VExpr> {
+    match e {
+        VExpr::BinOp { op, lhs, rhs } if op == "and" => [conjuncts(lhs), conjuncts(rhs)].concat(),
+        _ => vec![e],
+    }
+}
+
+/// Replaces `result[i]` by the name of the returned value.
+fn name_results(e: &VExpr, n: usize) -> VExpr {
+    match e {
+        VExpr::Index { buf, index } if buf == "result" || buf == "ret" => match index.as_ref() {
+            VExpr::Int(i) if n > 1 && (0..n as i128).contains(i) => VExpr::Var(format!("__pyr_ret_{i}")),
+            _ => e.clone(),
+        },
+        VExpr::UnaryNeg(x) => VExpr::UnaryNeg(Box::new(name_results(x, n))),
+        VExpr::BinOp { op, lhs, rhs } => VExpr::BinOp { op: op.clone(), lhs: Box::new(name_results(lhs, n)), rhs: Box::new(name_results(rhs, n)) },
+        VExpr::Call { name, args } => VExpr::Call { name: name.clone(), args: args.iter().map(|a| name_results(a, n)).collect() },
+        _ => e.clone(),
+    }
+}
+
+fn is_buffer(f: &VFn, name: &str) -> bool {
+    f.params.iter().any(|(n, t)| n == name && t.elem().is_some())
+}
+
+/// Variables and buffers read by `e`; lengths do not count.
+fn free_vars(e: &VExpr, out: &mut Vec<String>) {
+    match e {
+        VExpr::Var(v) | VExpr::Index { buf: v, .. } | VExpr::Index2D { buf: v, .. } | VExpr::Index3D { buf: v, .. } => out.push(v.clone()),
+        _ => {}
+    }
+    for x in children(e) {
+        free_vars(x, out);
+    }
+}
+
+fn children(e: &VExpr) -> Vec<&VExpr> {
+    match e {
+        VExpr::Index { index, .. } => vec![index],
+        VExpr::Index2D { row, col, .. } => vec![row, col],
+        VExpr::Index3D { i0, i1, i2, .. } => vec![i0, i1, i2],
+        VExpr::UnaryNeg(x) | VExpr::UnaryNot(x) => vec![x],
+        VExpr::BinOp { lhs, rhs, .. } => vec![lhs, rhs],
+        VExpr::Call { args, .. } => args.iter().collect(),
+        _ => vec![],
+    }
+}
+
+/// The expressions that `s` itself evaluates, without those of nested statements.
+fn stmt_exprs(s: &VStmt) -> Vec<&VExpr> {
+    match s {
+        VStmt::Let { value, .. } | VStmt::AugAssign { value, .. } => vec![value],
+        VStmt::IndexAssign { index, value, .. } => vec![index, value],
+        VStmt::Index2DAssign { row, col, value, .. } => vec![row, col, value],
+        VStmt::Index3DAssign { i0, i1, i2, value, .. } => vec![i0, i1, i2, value],
+        VStmt::ForRange { start, end, .. } => vec![start, end],
+        VStmt::While { cond, invariants, decreases, .. } => std::iter::once(cond).chain(invariants).chain(decreases).collect(),
+        VStmt::If { cond, .. } => vec![cond],
+        VStmt::Return { value, .. } => value.iter().collect(),
+        VStmt::ReturnTuple { values, .. } => values.iter().collect(),
+        VStmt::LocalArray { .. } | VStmt::Break | VStmt::Continue => vec![],
     }
 }
 
@@ -931,16 +1213,6 @@ fn is_entry_predicate(e: &VExpr) -> bool {
     }
 }
 
-/// True if `e` is a product, or passes one through a negation or call.
-fn has_product(e: &VExpr) -> bool {
-    match e {
-        VExpr::BinOp { op, .. } => op == "*",
-        VExpr::UnaryNeg(x) => has_product(x),
-        VExpr::Call { args, .. } => args.iter().any(has_product),
-        _ => false,
-    }
-}
-
 fn stmt_line(s: &VStmt) -> usize {
     match s {
         VStmt::Let { line, .. }
@@ -1007,74 +1279,32 @@ fn touches_own_elements(body: &[VStmt], buf: &str, var: &str) -> bool {
 }
 
 fn stmt_accesses<'a>(s: &'a VStmt, buf: &str, out: &mut Vec<Vec<&'a VExpr>>) {
-    let mut exprs: Vec<&'a VExpr> = Vec::new();
-    let mut blocks: Vec<&'a [VStmt]> = Vec::new();
     match s {
-        VStmt::Let { value, .. } | VStmt::AugAssign { value, .. } => exprs.push(value),
-        VStmt::IndexAssign { buf: b, index, value, .. } => {
-            if b == buf {
-                out.push(vec![index]);
-            }
-            exprs.extend([index, value]);
-        }
-        VStmt::Index2DAssign { buf: b, row, col, value, .. } => {
-            if b == buf {
-                out.push(vec![row, col]);
-            }
-            exprs.extend([row, col, value]);
-        }
-        VStmt::Index3DAssign { buf: b, i0, i1, i2, value, .. } => {
-            if b == buf {
-                out.push(vec![i0, i1, i2]);
-            }
-            exprs.extend([i0, i1, i2, value]);
-        }
-        VStmt::ForRange { start, end, body, .. } => {
-            exprs.extend([start, end]);
-            blocks.push(body);
-        }
-        VStmt::While { cond, body, .. } => {
-            exprs.push(cond);
-            blocks.push(body);
-        }
-        VStmt::If { cond, then_body, else_body, .. } => {
-            exprs.push(cond);
-            blocks.extend([then_body.as_slice(), else_body.as_slice()]);
-        }
-        VStmt::Return { value, .. } => exprs.extend(value),
-        VStmt::ReturnTuple { values, .. } => exprs.extend(values),
-        VStmt::LocalArray { name, .. } => {
-            if name == buf {
-                out.push(vec![]); // Re-created in every iteration: not partitioned.
-            }
-        }
-        VStmt::Break | VStmt::Continue => {}
+        VStmt::IndexAssign { buf: b, index, .. } if b == buf => out.push(vec![index]),
+        VStmt::Index2DAssign { buf: b, row, col, .. } if b == buf => out.push(vec![row, col]),
+        VStmt::Index3DAssign { buf: b, i0, i1, i2, .. } if b == buf => out.push(vec![i0, i1, i2]),
+        VStmt::LocalArray { name, .. } if name == buf => out.push(vec![]), // Re-created in every iteration: not partitioned.
+        _ => {}
     }
-    for e in exprs {
+    for e in stmt_exprs(s) {
         expr_accesses(e, buf, out);
     }
-    for b in blocks {
-        for s in b {
-            stmt_accesses(s, buf, out);
-        }
+    let blocks: [&[VStmt]; 2] = match s {
+        VStmt::ForRange { body, .. } | VStmt::While { body, .. } => [body, &[]],
+        VStmt::If { then_body, else_body, .. } => [then_body, else_body],
+        _ => [&[], &[]],
+    };
+    for s in blocks.into_iter().flatten() {
+        stmt_accesses(s, buf, out);
     }
 }
 
 fn expr_accesses<'a>(e: &'a VExpr, buf: &str, out: &mut Vec<Vec<&'a VExpr>>) {
-    let (b, parts): (Option<&String>, Vec<&'a VExpr>) = match e {
-        VExpr::Index { buf: b, index } => (Some(b), vec![index]),
-        VExpr::Index2D { buf: b, row, col } => (Some(b), vec![row, col]),
-        VExpr::Index3D { buf: b, i0, i1, i2 } => (Some(b), vec![i0, i1, i2]),
-        VExpr::UnaryNeg(x) | VExpr::UnaryNot(x) => (None, vec![x]),
-        VExpr::BinOp { lhs, rhs, .. } => (None, vec![lhs, rhs]),
-        VExpr::Call { args, .. } => (None, args.iter().collect()),
-        _ => (None, vec![]),
-    };
-    for p in &parts {
-        expr_accesses(p, buf, out);
+    for x in children(e) {
+        expr_accesses(x, buf, out);
     }
-    if b.is_some_and(|b| b == buf) {
-        out.push(parts);
+    if matches!(e, VExpr::Index { buf: b, .. } | VExpr::Index2D { buf: b, .. } | VExpr::Index3D { buf: b, .. } if b == buf) {
+        out.push(children(e));
     }
 }
 

@@ -567,7 +567,7 @@ fn check_div_nonzero_int(args: &[&str], line: usize) -> Result<CertRule, CheckEr
     }
 }
 
-/// RULE DIV_NONZERO_F64 SIGN <STRICT_POS|STRICT_NEG|NONZERO> (`NONZERO`: proved by `fp_range`, may be NaN)
+/// RULE DIV_NONZERO_F64 SIGN <STRICT_POS|STRICT_NEG|NONZERO> (`NONZERO` may be NaN)
 fn check_div_nonzero_f64(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     if req_tok(args, 0, line)? != "SIGN" {
         return Err(err(line, "malformed DIV_NONZERO_F64 witness"));
@@ -616,27 +616,28 @@ fn check_post_int(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     }
 }
 
-/// RULE POST_F64 PROP <NON_NEG|STRICT_POS> SIGN <NON_NEG|STRICT_POS>
+/// RULE POST_F64 OP <ge|gt|le|lt|eq|ne> BOUND <f64> RET <lo> <hi>
 fn check_post_f64(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
-    if req_tok(args, 0, line)? != "PROP" || req_tok(args, 2, line)? != "SIGN" {
+    if req_tok(args, 0, line)? != "OP" || req_tok(args, 2, line)? != "BOUND" || req_tok(args, 4, line)? != "RET" {
         return Err(err(line, "malformed POST_F64 witness"));
     }
-    let prop = req_tok(args, 1, line)?;
-    let sign = req_tok(args, 3, line)?;
-    let ok = match (prop, sign) {
-        ("NON_NEG", "NON_NEG" | "STRICT_POS") => true,
-        ("STRICT_POS", "STRICT_POS") => true,
+    let num = |i: usize| -> Result<f64, CheckError> {
+        req_tok(args, i, line)?.parse::<f64>().ok().filter(|v| !v.is_nan()).ok_or_else(|| err(line, "malformed POST_F64 number"))
+    };
+    let (op, bound, lo, hi) = (req_tok(args, 1, line)?, num(3)?, num(5)?, num(6)?);
+    let ok = match op {
+        "ge" => lo >= bound,
+        "gt" => lo > bound,
+        "le" => hi <= bound,
+        "lt" => hi < bound,
+        "eq" => lo == bound && hi == bound,
+        "ne" => lo > bound || hi < bound,
         _ => false,
     };
-    if ok {
-        Ok(CertRule::PostF64 {
-            prop: prop.to_string(),
-            sign: sign.to_string(),
-            line,
-        })
-    } else {
-        Err(err(line, format!("POST_F64 failed: sign {sign} does not entail {prop}")))
+    if !ok || lo > hi {
+        return Err(err(line, format!("POST_F64 failed: [{lo:e}, {hi:e}] does not entail {op} {bound:e}")));
     }
+    Ok(CertRule::PostF64 { witness: args[..7].join(" "), line })
 }
 
 /// RULE FP_FINITE SOURCES <usize>
@@ -848,13 +849,13 @@ fn check_bounds_3d(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     }
 }
 
-/// RULE LOG_DOMAIN_F64 SIGN <STRICT_POS>
+/// RULE LOG_DOMAIN_F64 SIGN <STRICT_POS|STRICT_POS_OR_NAN>
 fn check_log_domain_f64(args: &[&str], line: usize) -> Result<CertRule, CheckError> {
     if req_tok(args, 0, line)? != "SIGN" {
         return Err(err(line, "malformed LOG_DOMAIN_F64 witness"));
     }
     let sign = req_tok(args, 1, line)?;
-    if sign == "STRICT_POS" {
+    if matches!(sign, "STRICT_POS" | "STRICT_POS_OR_NAN") {
         Ok(CertRule::LogDomainF64 {
             sign: sign.to_string(),
             line,
@@ -1503,7 +1504,7 @@ fn log_exp_3d(x: Slice3D[f32], out: MutSlice3D[f32]) -> i64 {
   for h in prange(0, dim0(x)) {
     for i in range(0, dim1(x)) {
       for d in range(0, dim2(x)) {
-        out[h, i, d] = log(exp(x[h, i, d]));
+        out[h, i, d] = log((exp(x[h, i, d]) + 1.00000000000000000e0));
       }
     }
   }
@@ -1517,7 +1518,7 @@ fn log_exp_3d(x: Slice3D[f32], out: MutSlice3D[f32]) -> i64 {
              RULE NON_VACUOUS WITNESS dim0_x=1,dim1_x=1,dim2_x=1,dim0_out=1,dim1_out=1,dim2_out=1 CHECKS dim0_x>=1;dim1_x>=1;dim2_x>=1;dim0_out==dim0_x;dim1_out==dim1_x;dim2_out==dim2_x\n\
              RULE BOUNDS_3D out D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n\
              RULE BOUNDS_3D x D0_LO 0 D0_SLACK 1 D1_LO 0 D1_SLACK 1 D2_LO 0 D2_SLACK 1\n\
-             RULE LOG_DOMAIN_F64 SIGN STRICT_POS\n\
+             RULE LOG_DOMAIN_F64 SIGN STRICT_POS_OR_NAN\n\
              RULE PAR_RACE_FREE out AXIS d0 VAR h\n\
              END_FUNC\n"
         );

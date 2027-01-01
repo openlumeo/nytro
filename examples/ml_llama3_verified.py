@@ -399,7 +399,7 @@ def flash_attn_gqa_kvcache_f32(
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[kv_h, j, d]
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 
@@ -463,7 +463,7 @@ def flash_attn_gqa_decode_f32(
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[kv_h, j, d]
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 
@@ -1086,7 +1086,7 @@ def flash_attn_gqa_tree_kvcache_f32(
                     for d in range(0, head_dim):
                         out[h, i, d] = out[h, i, d] * alpha2 + p2 * v[kv_h, past_len + tj, d]
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 
@@ -1226,7 +1226,7 @@ def flash_attn_gqa_decode_q8_0_f32(
                     vv: f32 = f32(v_q8[kv_h, j, d]) * f32(v_s[kv_h, j, blkv])
                     out[h, i, d] = out[h, i, d] * alpha + p * vv
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
 
@@ -1407,7 +1407,7 @@ def batched_flash_attn_gqa_decode_f32(
                         for d in range(0, head_dim):
                             att_2d[b, base_q + d] = att_2d[b, base_q + d] * alpha + p * v_pool[pool_h, j, d]
 
-                    inv_l: f32 = f32(1.0) / l_i
+                    inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
                     for d in range(0, head_dim):
                         att_2d[b, base_q + d] = att_2d[b, base_q + d] * inv_l
     return b_len

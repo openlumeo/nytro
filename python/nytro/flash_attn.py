@@ -80,7 +80,7 @@ def _build_pair(dtype_tag: str, causal: bool) -> tuple[Any, Any]:
                             for d in range(0, hd):
                                 s3 += f32(q[h, i, d]) * f32(k[h, j, d])
                             acc += exp(s3 * scale - m_i) * f32(v[h, j, t])
-                        out[h, i, t] = bf16(acc / l_i)
+                        out[h, i, t] = bf16(acc / max(l_i, f32(1.0)))
             return heads
 
         @verified(backend="cuda")
@@ -188,7 +188,7 @@ def _build_pair(dtype_tag: str, causal: bool) -> tuple[Any, Any]:
                             for d in range(0, hd):
                                 s3 += f32(q[h, i, d]) * f32(k[h, j, d])
                             acc += exp(s3 * scale - m_i) * f32(v[h, j, t])
-                        out[h, i, t] = bf16(acc / l_i)
+                        out[h, i, t] = bf16(acc / max(l_i, f32(1.0)))
             return heads
 
         @verified(backend="cuda")
@@ -295,7 +295,7 @@ def _build_pair(dtype_tag: str, causal: bool) -> tuple[Any, Any]:
                             for d in range(0, hd):
                                 s3 += f32(q[h, i, d]) * f32(k[h, j, d])
                             acc += exp(s3 * scale - m_i) * f32(v[h, j, t])
-                        out[h, i, t] = f16(acc / l_i)
+                        out[h, i, t] = f16(acc / max(l_i, f32(1.0)))
             return heads
 
         @verified(backend="cuda")
@@ -403,7 +403,7 @@ def _build_pair(dtype_tag: str, causal: bool) -> tuple[Any, Any]:
                             for d in range(0, hd):
                                 s3 += f32(q[h, i, d]) * f32(k[h, j, d])
                             acc += exp(s3 * scale - m_i) * f32(v[h, j, t])
-                        out[h, i, t] = f16(acc / l_i)
+                        out[h, i, t] = f16(acc / max(l_i, f32(1.0)))
             return heads
 
         @verified(backend="cuda")

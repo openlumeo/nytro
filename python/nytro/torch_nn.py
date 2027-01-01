@@ -159,6 +159,8 @@ def log_softmax_2d_f32(x: Slice2D[f32], out: MutSlice2D[f32]) -> i64:
         s = exp(x[i, 0] - mx)
         for j in range(1, c):
             s = s + exp(x[i, j] - mx)
+        if s < f32(1.0):
+            s = f32(1.0)
         lse: f32 = mx + log(s)
         for j in range(0, c):
             out[i, j] = x[i, j] - lse
@@ -226,10 +228,10 @@ def flash_attn_causal_fwd_lse_f32(
                 m_i = m_new
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[h, j, d]
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
-            lse[h, i] = m_i + log(l_i)
+            lse[h, i] = m_i + log(max(l_i, f32(1.0)))
     return heads
 
 @verified

@@ -88,6 +88,7 @@ def row_softmax_2d_f32(x: Slice2D[f32], out: MutSlice2D[f32]) -> f32:
     requires(cols(x) <= 4096)
     requires(rows(out) == rows(x))
     requires(cols(out) == cols(x))
+    requires(finite(x))
     ensures(result > 0.0)
 
     b: i64 = rows(x)
@@ -103,6 +104,8 @@ def row_softmax_2d_f32(x: Slice2D[f32], out: MutSlice2D[f32]) -> f32:
             e: f32 = exp(x[r, c] - max_v)
             out[r, c] = e
             sum_e += e
+        if sum_e < f32(1.0):
+            sum_e = f32(1.0)
         inv_s: f32 = f32(1.0) / sum_e
         for c in range(0, d):
             out[r, c] = out[r, c] * inv_s

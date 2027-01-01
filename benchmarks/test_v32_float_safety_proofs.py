@@ -38,6 +38,10 @@ Verifies:
           - unbounded `x * x`, `x + x`, `x / c` and values carried out of loops are rejected
           - float `all_in(buf, lo, hi)` bounds are enforced at run time, also for attested buffers
           - proofs that need f64 do not run on Metal, which has none
+
+  Gate 8: float postconditions hold for every input (#76):
+          - NaN and signs that a loop changed are rejected; underflow to 0.0 is not "> 0.0"
+          - proved claims hold at run time for subnormal, huge and negative inputs
 """
 
 from __future__ import annotations
@@ -84,7 +88,7 @@ def _find_z3() -> str | None:
 
 def test_gate1_llm_kernels_emit_fp_finite(tmp: Path) -> None:
     """Gate 1: Verify all 6 LLM kernels emit FP_FINITE postconditions."""
-    print("[Gate 1/7] LLM kernels (`ml_llm_quant.py`) emit `RULE FP_FINITE` postconditions...")
+    print("[Gate 1/8] LLM kernels (`ml_llm_quant.py`) emit `RULE FP_FINITE` postconditions...")
 
     cli = nytro._bin_path("nytro")
     checker = nytro._bin_path("nytro-check")
@@ -140,7 +144,7 @@ def test_gate1_llm_kernels_emit_fp_finite(tmp: Path) -> None:
 
 def test_gate2_rmsnorm_sqrt_domain_guards(tmp: Path) -> None:
     """Gate 2: RMSNorm explicit sqrt domain guards prevent NaN."""
-    print("[Gate 2/7] RMSNorm `sqrt` domain guards & division safety...")
+    print("[Gate 2/8] RMSNorm `sqrt` domain guards & division safety...")
 
     # Test 1: Valid RMSNorm with explicit guards
     @verified(cache_dir=str(tmp / "rmsnorm_valid"))
@@ -197,7 +201,7 @@ def test_gate2_rmsnorm_sqrt_domain_guards(tmp: Path) -> None:
 
 def test_gate3_transcendental_domain_guards(tmp: Path) -> None:
     """Gate 3: Transcendental functions (sqrt, log, exp) have explicit domain guards."""
-    print("[Gate 3/7] Transcendental function domain guards (`sqrt`, `log`, `exp`)...")
+    print("[Gate 3/8] Transcendental function domain guards (`sqrt`, `log`, `exp`)...")
 
     # Test 1: sqrt domain guard (x >= 0.0)
     @verified(cache_dir=str(tmp / "sqrt_safe"))
@@ -272,7 +276,7 @@ def test_gate3_transcendental_domain_guards(tmp: Path) -> None:
 
 def test_gate4_quantization_kernels_finite(tmp: Path) -> None:
     """Gate 4: Quantization kernels (q4_0, int8) produce finite results."""
-    print("[Gate 4/7] Quantization kernels (q4_0, int8) finiteness proofs...")
+    print("[Gate 4/8] Quantization kernels (q4_0, int8) finiteness proofs...")
 
     # Simulate q4_0 dequantization safety (single signed nibble, scalar result).
     @verified(cache_dir=str(tmp / "q4_0_dequant_safe"))
@@ -320,7 +324,7 @@ def test_gate5_adversarial_float_safety_attacks(tmp: Path) -> None:
     (weaker) contract and verifies fine. The real attacks are claiming a
     finiteness/safety guarantee that cannot be proved, covered below.
     """
-    print("[Gate 5/7] Red-team adversarial float-safety attacks...")
+    print("[Gate 5/8] Red-team adversarial float-safety attacks...")
 
     # Attack 1 (was "missing ensures(finite)") removed: omitting a postcondition
     # is not a verification failure, so it was a false-premise test.
@@ -357,7 +361,7 @@ def test_gate5_adversarial_float_safety_attacks(tmp: Path) -> None:
 
 def test_gate6_numerical_nonlinear_validation() -> None:
     """Gate 6: Numerical validation on nonlinear float kernels."""
-    print("[Gate 6/7] Numerical validation of nonlinear float kernels...")
+    print("[Gate 6/8] Numerical validation of nonlinear float kernels...")
 
     # Test 1: RMSNorm never produces NaN
     def rmsnorm_ref(x: np.ndarray, eps: float = 1e-6) -> np.ndarray:
@@ -443,7 +447,7 @@ def _raises(call, text: str) -> None:
 
 def test_gate7_overflow_is_not_finite(tmp: Path) -> None:
     """Gate 7 (#66): finite inputs do not make `x * x` finite; enforced bounds do."""
-    print("[Gate 7/7] `ensures(finite(out))` accounts for overflow (#66)...")
+    print("[Gate 7/8] `ensures(finite(out))` accounts for overflow (#66)...")
     head = "@verified\ndef k(x: Slice[f32], out: MutSlice[f32]) -> i64:\n    requires(len(x) >= 1)\n    requires(len(out) == len(x))\n    requires(finite(x))\n    ensures(finite(out))\n"
     loop = "    for i in range(0, len(x)):\n        out[i] = {}\n    return len(x)\n"
     for expr in ("x[i] * x[i]", "x[i] + x[i]", "x[i] / f32(1e-3)", "f32(f64(x[i]) * f64(x[i]))"):
@@ -510,6 +514,56 @@ def test_gate7_overflow_is_not_finite(tmp: Path) -> None:
     print("  PASS: overflow rejected, bounds enforced at run time (also when attested), f64 proofs kept off Metal")
 
 
+def test_gate8_postconditions_hold_for_every_input(tmp: Path) -> None:
+    """Gate 8: `ensures(result >= 0.0)` and the like hold for NaN, signed, subnormal and huge inputs (#76)."""
+    print("[Gate 8/8] Float postconditions hold for every input...")
+
+    def check(name: str, body: str, ens: str = "result >= 0.0", pre: str = "") -> object:
+        src = tmp / f"{name}.py"
+        reqs = "".join(f"    requires({r})\n" for r in ["len(x) >= 1", *filter(None, pre.split(";"))])
+        src.write_text(f"from nytro import *\n\n@verified(cache_dir={str(tmp / name)!r})\ndef {name}(x: Slice[f64]) -> f64:\n{reqs}    ensures({ens})\n{body}", encoding="utf-8")
+        ns: dict = {"__name__": name}
+        exec(compile(src.read_text(encoding="utf-8"), str(src), "exec"), ns)
+        return ns[name]
+
+    fold = "    s: f64 = {0}\n    for i in range(0, len(x)):\n        {1}\n    return s\n".format
+    rejected = {
+        "nan_square": ("    return x[0] * x[0]\n",),
+        "stale_sign": (fold("1.0", "s = -1.0"), "result > 0.0"),
+        "stale_sum": (fold("1.0", "s += x[i]"), "result > 0.0", "finite(x)"),
+        "underflow": ("    return exp(-abs(x[0]))\n", "result > 0.0", "finite(x)"),
+        "upper": ("    return x[0]\n", "result <= 1.0", "finite(x)"),
+        "flipped": ("    return x[0]\n", "0.0 <= result", "finite(x)"),
+    }
+    for name, args in rejected.items():
+        try:
+            check(name, *args)
+        except VerificationError as e:
+            assert "is not proved" in str(e), f"{name}: {e}"
+        else:
+            raise AssertionError(f"{name} must be rejected")
+
+    edge = np.array([0.0, -0.0, 5e-324, -5e-324, 1.0, -1.0, 800.0, -800.0, 1.7e308, -1.7e308])
+    proved = {
+        "square": ("    return x[0] * x[0]\n", "result >= 0.0"),
+        "sum_abs": (fold("0.0", "s += abs(x[i])"), "result >= 0.0"),
+        "grows": (fold("1.0", "s += x[i] * x[i]"), "result > 0.0"),
+        "squash": ("    return 1.0 / (1.0 + exp(-x[0]))\n", "result >= 0.0 and result <= 1.001"),
+    }
+    for name, (body, ens) in proved.items():
+        fn = check(name, body, ens, "finite(x)")
+        for v in edge:
+            for n in (1, 2, 9):
+                assert eval(ens, {"result": fn(np.full(n, v))}), f"{name}({v}, n={n}) breaks `{ens}`"
+        for v in (np.nan, np.inf):
+            try:
+                fn(np.array([v]))
+            except ValueError:
+                continue
+            raise AssertionError(f"{name} must refuse {v}")
+    print(f"  PASS: {len(rejected)} false claims rejected, {len(proved)} proved claims hold on edge inputs")
+
+
 def main() -> None:
     print("=" * 80)
     print("Nytro v32 (Step 4): Float-Safety Proof Gap (`ensures(finite(...))` + Domain Guards)")
@@ -523,6 +577,7 @@ def main() -> None:
         test_gate4_quantization_kernels_finite(tmp)
         test_gate5_adversarial_float_safety_attacks(tmp)
         test_gate7_overflow_is_not_finite(tmp)
+        test_gate8_postconditions_hold_for_every_input(tmp)
 
     test_gate6_numerical_nonlinear_validation()
 

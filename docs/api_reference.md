@@ -225,3 +225,5 @@ the remainder for `forbidden`, then use bounded tail checks.
 
 ## `.pyrcert` Proof Rules (22 Formal Rules)
 `NON_VACUOUS`, `BOUNDS_INT`, `BOUNDS_REL`, `BOUNDS_2D`, `BOUNDS_3D`, `DIV_BOUND`, `BOUNDS_SMT`, `OVERFLOW_INT`, `OVERFLOW_LOOP`, `DIV_NONZERO_INT`, `DIV_NONZERO_F64`, `LOG_DOMAIN_F64`, `FP_FINITE`, `WHILE_TERM`, `PAR_RACE_FREE`, `GPU_RACE_FREE`, `FLOAT_REASSOC_HIGHAM`, `AEGRAPH_REWRITE`, `POST_INT`, `POST_F64`, `BATCH_INVARIANT`, `CONSTANT_TIME`.
+
+`POST_F64` covers comparisons of a float result with constants and lengths (`ensures(result >= 0.0)`, `ensures(result > 0.0 and result <= 1.0)`, `ensures(result[1] != 0.0)`). NaN satisfies none of them, so the inputs usually need `requires(finite(x))`. Other forms, such as `ensures(result >= y)` or `or`, are rejected.

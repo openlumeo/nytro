@@ -99,7 +99,7 @@ def black_scholes_chain_prange_f64(
             sqrt_t: f64 = sqrt(t)
             vol_sqrt_t: f64 = sig * sqrt_t
             if vol_sqrt_t > 0.0:
-                d1: f64 = (log(s / k) + (r + 0.5 * sig * sig) * t) / vol_sqrt_t
+                d1: f64 = (log(max(s / k, 1e-300)) + (r + 0.5 * sig * sig) * t) / vol_sqrt_t
                 d2: f64 = d1 - vol_sqrt_t
                 nd1: f64 = _norm_cdf_approx_f64(d1)
                 nd2: f64 = _norm_cdf_approx_f64(d2)

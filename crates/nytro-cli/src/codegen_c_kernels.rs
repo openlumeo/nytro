@@ -2870,6 +2870,21 @@ fn is_f32_const(e: &Expr, target: f64) -> bool {
     }
 }
 
+/// `l` or `max(l, 1.0)`. A softmax denominator is at least 1, because its largest term is `exp(0)`.
+fn is_denominator(e: &Expr, l: &str) -> bool {
+    let var = |e: &Expr| matches!(e, Expr::Var(v, _) if v == l);
+    var(e) || matches!(e, Expr::Call { name, args, .. } if name == "max" && args.len() == 2 && var(&args[0]) && is_f32_const(&args[1], 1.0))
+}
+
+/// `if s < 1.0: s = 1.0`, which cannot change a softmax denominator `s` (see `is_denominator`).
+fn is_denominator_guard(stmt: &Stmt, s: &str) -> bool {
+    let Stmt::If { cond: Expr::BinOp { op: BinOp::Lt, lhs, rhs, .. }, then_body, else_body, .. } = stmt else { return false };
+    matches!(lhs.as_ref(), Expr::Var(v, _) if v == s)
+        && is_f32_const(rhs, 1.0)
+        && else_body.is_empty()
+        && matches!(&then_body[..], [Stmt::Let { name, value, .. }] if name == s && is_f32_const(value, 1.0))
+}
+
 /// Strictly recognizes a verified online FlashAttention loop over 3D `f32` tensors:
 ///   - MHA Causal Prefill (`kv_groups = 1`, `j in range(1, i + 1)`)
 ///   - GQA Causal Prefill (`kv_h = h // kv_groups`, `j in range(1, i + 1)`)
@@ -3313,7 +3328,7 @@ pub(crate) fn detect_verified_flash_attn_3d(
     else {
         return None;
     };
-    if !is_f32_const(one_e, 1.0) || !matches!(l_div.as_ref(), Expr::Var(v, _) if v == l_var) {
+    if !is_f32_const(one_e, 1.0) || !is_denominator(l_div, l_var) {
         return None;
     }
     // 8. `for d in range(0, head_dim): out[h, i, d] = out[h, i, d] * inv_l`
@@ -3382,7 +3397,7 @@ pub(crate) fn detect_verified_flash_attn_3d(
             || !matches!(
                 lrr.as_ref(),
                 Expr::Call { name, args, .. }
-                    if name == "log" && args.len() == 1 && matches!(&args[0], Expr::Var(v, _) if v == l_var)
+                    if name == "log" && args.len() == 1 && is_denominator(&args[0], l_var)
             )
         {
             return None;
@@ -4372,9 +4387,19 @@ fn try_emit_avx2_row_softmax_2d_f32(
         Stmt::ForRange { var: c1, start: s1, end: e1, step: None, parallel: false, body: b1, .. },
         Stmt::Let { name: se_var, value: se_init, .. },
         Stmt::ForRange { var: c2, start: s2, end: e2, step: None, parallel: false, body: b2, .. },
+        rest @ ..,
+    ] = body
+    else {
+        return false;
+    };
+    let rest = match rest {
+        [guard, tail @ ..] if is_denominator_guard(guard, se_var) => tail,
+        _ => rest,
+    };
+    let [
         Stmt::Let { name: inv_var, value: inv_expr, .. },
         Stmt::ForRange { var: c3, start: s3, end: e3, step: None, parallel: false, body: b3, .. },
-    ] = body
+    ] = rest
     else {
         return false;
     };

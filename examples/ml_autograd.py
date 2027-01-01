@@ -234,10 +234,10 @@ def flash_attn_causal_fwd_lse_f32(
                 for d in range(0, head_dim):
                     out[h, i, d] = out[h, i, d] * alpha + p * v[h, j, d]
 
-            inv_l: f32 = f32(1.0) / l_i
+            inv_l: f32 = f32(1.0) / max(l_i, f32(1.0))
             for d in range(0, head_dim):
                 out[h, i, d] = out[h, i, d] * inv_l
-            lse[h, i] = m_i + log(l_i)
+            lse[h, i] = m_i + log(max(l_i, f32(1.0)))
 
     return heads
 

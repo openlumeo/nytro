@@ -118,6 +118,10 @@ def spec_tv_loss_vec(p_logits: Slice2D[f32], q_logits: Slice2D[f32], out_loss: M
         for c in range(0, v):
             sp = sp + exp(p_logits[r, c] - mp)
             sq = sq + exp(q_logits[r, c] - mq)
+        if sp < f32(1.0):
+            sp = f32(1.0)
+        if sq < f32(1.0):
+            sq = f32(1.0)
         inv_p: f32 = f32(1.0) / sp
         inv_q: f32 = f32(1.0) / sq
         tv: f32 = f32(0.0)
