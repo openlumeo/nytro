@@ -72,6 +72,7 @@ class GraphEdge:
     relation: str  # "defines" | "imports" | "calls"
     via_file: str
     via_lines: Tuple[int, ...] = ()
+    confidence: str = "confirmed"  # "confirmed" | "possible" (for call resolution)
 
 
 @dataclass(frozen=True)
@@ -590,12 +591,17 @@ def build_repo_graph(root_path: str | Path, *, max_files: int = 10000) -> Tuple[
     for rel, tree in parsed_asts.items():
         for owner, cls, fn_node in _functions(rel, tree):
             call_sites: Dict[str, List[int]] = defaultdict(list)
+            call_confirmed: Dict[str, bool] = defaultdict(bool)
             for call, targets in resolver.calls(rel, owner, cls, fn_node):
+                is_confirmed = len(targets) == 1
                 for tgt_nid in targets:
                     if tgt_nid != owner:
                         call_sites[tgt_nid].append(call.lineno)
+                        if is_confirmed:
+                            call_confirmed[tgt_nid] = True
             for tgt_nid, lines in call_sites.items():
-                graph.add_edge(GraphEdge(owner, tgt_nid, "calls", rel, tuple(sorted(set(lines)))))
+                conf = "confirmed" if call_confirmed[tgt_nid] else "possible"
+                graph.add_edge(GraphEdge(owner, tgt_nid, "calls", rel, tuple(sorted(set(lines))), confidence=conf))
 
     return graph, parsed_asts
 
