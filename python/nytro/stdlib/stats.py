@@ -3002,16 +3002,11 @@ def get_group_advantage_norm_f64() -> Any:
         requires(eps >= 1e-15 and eps <= 1.0)
         n: i64 = len(rewards)
         n_groups: i64 = len(group_offsets) - 1
-        # Pre-validate all group offsets so the hot normalization loop can run under `prange`
-        # with zero early exits while preserving shifted `r - r0` numerical stability.
-        for gv in range(0, n_groups):
-            sv: i64 = group_offsets[gv]
-            ev: i64 = group_offsets[gv + 1]
-            if sv < 0 or ev < sv or ev > n:
-                return -1
-        for g in prange(0, n_groups):
+        for g in range(0, n_groups):
             s: i64 = group_offsets[g]
             e: i64 = group_offsets[g + 1]
+            if s < 0 or e < s or e > n:
+                return -1
             cnt: i64 = e - s
             if cnt <= 0 or s >= n:
                 continue
@@ -3039,9 +3034,11 @@ def get_group_advantage_norm_f64() -> Any:
                 for i in range(s, e):
                     d: f64 = (rewards[i] - r0) - delta_mean
                     vsum += d * d
+                if not isfinite(vsum):
+                    return -2
                 var: f64 = vsum / f64(cnt)
                 std: f64 = 0.0
-                if var > 0.0 and isfinite(var):
+                if var > 0.0:
                     std = sqrt(var)
                 denom: f64 = std + eps
                 inv: f64 = 1.0 / denom
