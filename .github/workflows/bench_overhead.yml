@@ -1,0 +1,31 @@
+name: Pinned Overhead Benchmarks
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
+
+jobs:
+  overhead:
+    name: Pinned-Runner Overhead Suite (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build nytro & nytro-check release binaries
+        run: cargo build --release
+      - name: Install Python deps & link binaries
+        run: |
+          python -m pip install --upgrade pip pytest numpy
+          mkdir -p python/nytro/_bin
+          cp target/release/nytro target/release/nytro-check python/nytro/_bin/
+      - name: Run pinned overhead benchmark suite
+        run: PYTHONPATH=python python benchmarks/bench_overhead_pinned.py --json-out overhead-results.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: overhead-results
+          path: overhead-results.json
