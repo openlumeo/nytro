@@ -8506,3 +8506,74 @@ def pcm16_rms_dbfs_u8(pcm_bytes: Any) -> PyTuple[float, float, float]:
     peak = pk / 32768.0
     dbfs = 20.0 * math.log10(rms) if rms > 1e-6 else -120.0
     return rms, peak, dbfs
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_mix_unit_gain_sat_i16() -> Any:
+    """Verified zero-copy `int16` unit-gain saturating mix (`vpaddsw` on AVX2/AVX-512BW)."""
+
+    @verified
+    def stdlib_pcm16_mix_unit_gain_sat_i16(
+        a: Slice[i16],
+        b: Slice[i16],
+        out: MutSlice[i16],
+    ) -> i64:
+        requires(len(a) == len(b))
+        requires(len(out) == len(a))
+        n: i64 = len(a)
+        for i in range(0, n):
+            s: i64 = i64(a[i]) + i64(b[i])
+            if s > 32767:
+                s = 32767
+            elif s < -32768:
+                s = -32768
+            out[i] = i16(s)
+        return n
+
+    return stdlib_pcm16_mix_unit_gain_sat_i16
+
+
+def pcm16_mix_unit_gain_sat_i16(pcm_a: Any, pcm_b: Any, out: Optional[Any] = None) -> Any:
+    """Zero-copy saturating `int16` mix for equal-length PCM16 arrays or raw bytes."""
+    if np is None:
+        raise ImportError("pcm16_mix_unit_gain_sat_i16 requires numpy")
+    a = np.frombuffer(pcm_a, dtype=np.int16) if isinstance(pcm_a, (bytes, bytearray, memoryview)) else np.ascontiguousarray(pcm_a, dtype=np.int16)
+    b = np.frombuffer(pcm_b, dtype=np.int16) if isinstance(pcm_b, (bytes, bytearray, memoryview)) else np.ascontiguousarray(pcm_b, dtype=np.int16)
+    if a.ndim != 1 or b.ndim != 1 or a.shape[0] != b.shape[0]:
+        raise ValueError(f"Expected equal-length 1D int16 inputs, got {a.shape} and {b.shape}")
+    if a.shape[0] == 0:
+        return np.empty(0, dtype=np.int16) if out is None else out[:0]
+    dst = np.empty(a.shape[0], dtype=np.int16) if out is None else out
+    get_pcm16_mix_unit_gain_sat_i16()(a, b, dst)
+    return dst
+
+
+@lru_cache(maxsize=1)
+def get_pcm16_is_silent_i16() -> Any:
+    """Verified zero-copy `int16` early-exit silence check (explicit `-32768` safe)."""
+
+    @verified
+    def stdlib_pcm16_is_silent_i16(a: Slice[i16], threshold: i64) -> i64:
+        requires(threshold >= 0 and threshold <= 32767)
+        n: i64 = len(a)
+        lo: i64 = -threshold
+        for i in range(0, n):
+            v: i64 = i64(a[i])
+            if v < lo or v > threshold:
+                return 0
+        return 1
+
+    return stdlib_pcm16_is_silent_i16
+
+
+def pcm16_is_silent_i16(pcm: Any, threshold: int = 20) -> bool:
+    """Zero-copy early-exit silence check directly on `int16` PCM samples or raw bytes."""
+    if np is None:
+        raise ImportError("pcm16_is_silent_i16 requires numpy")
+    thr = int(threshold)
+    if not (0 <= thr <= 32767):
+        raise ValueError(f"threshold must be in [0, 32767], got {thr}")
+    a = np.frombuffer(pcm, dtype=np.int16) if isinstance(pcm, (bytes, bytearray, memoryview)) else np.ascontiguousarray(pcm, dtype=np.int16)
+    if a.size == 0:
+        return True
+    return bool(get_pcm16_is_silent_i16()(a, thr))

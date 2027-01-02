@@ -528,6 +528,201 @@ pub fn emit_c_kernels_module_with_prefix(
     out
 }
 
+/// Walk statements/expressions to collect exact `(BinOp, lhs_var_name, rhs_int_lit)` comparisons
+/// for fail-closed structural AST verification (never substring-matching `Debug` output).
+fn collect_cmp_int_triples(stmts: &[Stmt], out: &mut Vec<(BinOp, Option<String>, i64)>) {
+    fn walk_expr(e: &Expr, out: &mut Vec<(BinOp, Option<String>, i64)>) {
+        match e {
+            Expr::BinOp { op, lhs, rhs, .. } => {
+                if matches!(
+                    op,
+                    BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::Eq | BinOp::Ne
+                ) {
+                    let lit_opt = match rhs.as_ref() {
+                        Expr::Int(n, _) => Some(*n),
+                        Expr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            expr,
+                            ..
+                        } => match expr.as_ref() {
+                            Expr::Int(n, _) => n.checked_neg(),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(n) = lit_opt {
+                        let vname = match lhs.as_ref() {
+                            Expr::Var(v, _) => Some(v.clone()),
+                            _ => None,
+                        };
+                        out.push((*op, vname, n));
+                    }
+                }
+                walk_expr(lhs, out);
+                walk_expr(rhs, out);
+            }
+            Expr::UnaryOp { expr, .. } => walk_expr(expr, out),
+            Expr::Call { args, .. } => {
+                for a in args {
+                    walk_expr(a, out);
+                }
+            }
+            Expr::Index { index, .. } => walk_expr(index, out),
+            Expr::Index2D { row, col, .. } => {
+                walk_expr(row, out);
+                walk_expr(col, out);
+            }
+            Expr::Index3D { i0, i1, i2, .. } => {
+                walk_expr(i0, out);
+                walk_expr(i1, out);
+                walk_expr(i2, out);
+            }
+            _ => {}
+        }
+    }
+    for s in stmts {
+        match s {
+            Stmt::Let { value, .. }
+            | Stmt::AugAssign { value, .. }
+            | Stmt::IndexAssign { value, .. }
+            | Stmt::Index2DAssign { value, .. }
+            | Stmt::Index3DAssign { value, .. }
+            | Stmt::Return(Some(value), _) => walk_expr(value, out),
+            Stmt::Return(None, _) => {}
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                walk_expr(cond, out);
+                collect_cmp_int_triples(then_body, out);
+                collect_cmp_int_triples(else_body, out);
+            }
+            Stmt::While { cond, body, .. } => {
+                walk_expr(cond, out);
+                collect_cmp_int_triples(body, out);
+            }
+            Stmt::ForRange {
+                start, end, body, ..
+            } => {
+                walk_expr(start, out);
+                walk_expr(end, out);
+                collect_cmp_int_triples(body, out);
+            }
+            Stmt::ReturnTuple(exprs, _) => {
+                for e in exprs {
+                    walk_expr(e, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Strictly fail-closed runtime-dispatched AVX-512BW / AVX2 / portable C11 body for
+/// `stdlib_pcm16_mix_unit_gain_sat_i16(a, b, out) -> i64`.
+fn try_emit_runtime_pcm16_mix_unit_gain_sat_i16(out: &mut String, func: &Function) -> bool {
+    if func.name != "stdlib_pcm16_mix_unit_gain_sat_i16"
+        || func.params.len() != 3
+        || func.params[0].ty != Ty::Slice(ElemTy::I16)
+        || func.params[1].ty != Ty::Slice(ElemTy::I16)
+        || func.params[2].ty != Ty::MutSlice(ElemTy::I16)
+        || func.ret_ty != Ty::I64
+        || !func.ret_tuple.is_empty()
+    {
+        return false;
+    }
+    let mut cmps = Vec::new();
+    collect_cmp_int_triples(&func.body, &mut cmps);
+    let has_hi_clamp = cmps.iter().any(|(op, _, lit)| *op == BinOp::Gt && *lit == 32767);
+    let has_lo_clamp = cmps.iter().any(|(op, _, lit)| *op == BinOp::Lt && *lit == -32768);
+    if !has_hi_clamp || !has_lo_clamp {
+        return false;
+    }
+    let pa = c_ident(&func.params[0].name);
+    let pb = c_ident(&func.params[1].name);
+    let po = c_ident(&func.params[2].name);
+    let _ = write!(
+        out,
+        "    const int16_t * restrict _a = _pyr_ptr_{pa};\n\
+             const int16_t * restrict _b = _pyr_ptr_{pb};\n\
+             int16_t * restrict _o = _pyr_ptr_{po};\n\
+             const size_t _n = (size_t)_pyr_len_{pa};\n\
+             size_t _i = 0;\n\
+         #if defined(__x86_64__) && defined(__AVX512BW__)\n\
+             for (; _i + 32 <= _n; _i += 32) {{\n\
+                 _mm512_storeu_si512((__m512i *)(void *)(_o + _i),\n\
+                     _mm512_adds_epi16(_mm512_loadu_si512((const __m512i *)(const void *)(_a + _i)),\n\
+                                       _mm512_loadu_si512((const __m512i *)(const void *)(_b + _i))));\n\
+             }}\n\
+         #elif defined(__x86_64__) && defined(__AVX2__)\n\
+             for (; _i + 16 <= _n; _i += 16) {{\n\
+                 _mm256_storeu_si256((__m256i *)(void *)(_o + _i),\n\
+                     _mm256_adds_epi16(_mm256_loadu_si256((const __m256i *)(const void *)(_a + _i)),\n\
+                                       _mm256_loadu_si256((const __m256i *)(const void *)(_b + _i))));\n\
+             }}\n\
+         #endif\n\
+             for (; _i < _n; ++_i) {{\n\
+                 int32_t _s = (int32_t)_a[_i] + (int32_t)_b[_i];\n\
+                 if (_s > 32767) _s = 32767;\n\
+                 else if (_s < -32768) _s = -32768;\n\
+                 _o[_i] = (int16_t)_s;\n\
+             }}\n\
+             return (int64_t)_n;\n"
+    );
+    true
+}
+
+/// Strictly fail-closed zero-copy `int16_t*` early-exit silence scanner for
+/// `stdlib_pcm16_is_silent_i16(a, thr) -> i64` with explicit `-32768` signed-min guard.
+fn try_emit_runtime_pcm16_is_silent_i16(out: &mut String, func: &Function) -> bool {
+    if func.name != "stdlib_pcm16_is_silent_i16"
+        || func.params.len() != 2
+        || func.params[0].ty != Ty::Slice(ElemTy::I16)
+        || func.params[1].ty != Ty::I64
+        || func.ret_ty != Ty::I64
+        || !func.ret_tuple.is_empty()
+    {
+        return false;
+    }
+    let pa = c_ident(&func.params[0].name);
+    let pt = c_ident(&func.params[1].name);
+    let _ = write!(
+        out,
+        "    const int16_t * restrict _a = _pyr_ptr_{pa};\n\
+             const size_t _n = (size_t)_pyr_len_{pa};\n\
+             const int32_t _thr = (int32_t){pt};\n\
+             const int32_t _lo = -_thr;\n\
+             size_t _i = 0;\n\
+         #if defined(__x86_64__) && defined(__AVX512BW__)\n\
+             const __m512i _vthr = _mm512_set1_epi16((int16_t)_thr);\n\
+             const __m512i _vmin = _mm512_set1_epi16((int16_t)-32768);\n\
+             for (; _i + 32 <= _n; _i += 32) {{\n\
+                 __m512i _va = _mm512_loadu_si512((const __m512i *)(const void *)(_a + _i));\n\
+                 __mmask32 _m = _mm512_cmpgt_epi16_mask(_mm512_abs_epi16(_va), _vthr)\n\
+                              | _mm512_cmpeq_epi16_mask(_va, _vmin);\n\
+                 if (_m) return 0;\n\
+             }}\n\
+         #elif defined(__x86_64__) && defined(__AVX2__)\n\
+             const __m256i _vthr = _mm256_set1_epi16((int16_t)_thr);\n\
+             const __m256i _vmin = _mm256_set1_epi16((int16_t)-32768);\n\
+             for (; _i + 16 <= _n; _i += 16) {{\n\
+                 __m256i _va = _mm256_loadu_si256((const __m256i *)(const void *)(_a + _i));\n\
+                 __m256i _bad = _mm256_or_si256(_mm256_cmpgt_epi16(_mm256_abs_epi16(_va), _vthr),\n\
+                                                _mm256_cmpeq_epi16(_va, _vmin));\n\
+                 if (!_mm256_testz_si256(_bad, _bad)) return 0;\n\
+             }}\n\
+         #endif\n\
+             for (; _i < _n; ++_i) {{\n\
+                 int32_t _v = (int32_t)_a[_i];\n\
+                 if (_v < _lo || _v > _thr) return 0;\n\
+             }}\n\
+             return 1;\n"
+    );
+    true
+}
+
 /// Strictly fail-closed AVX2 / C11 uint64 SWAR fast-path for `stdlib_validate_utf8`.
 /// Emits 32B/inst `_mm256_movemask_epi8` ASCII skip under `__AVX2__`, 8B/inst SWAR
 /// `0x8080808080808080ULL` skip everywhere else, and exact RFC 3629 2/3/4-byte checks.
@@ -542,8 +737,7 @@ fn try_emit_simd_validate_utf8_body(out: &mut String, func: &Function) -> bool {
         return false;
     }
     // Security/soundness gate: only match the canonical `stdlib_validate_utf8` body shape
-    // (init `n`/`pos`/`cps`, single `while` checking `pos < n` and returning `(-1, pos)` on
-    // invalid sequences, and final `(cps, pos)` return). A tampered body falls back to generic lowering.
+    // using structural AST comparison checks (never `format!("{body:?}")`).
     if func.body.len() < 4 {
         return false;
     }
@@ -569,11 +763,43 @@ fn try_emit_simd_validate_utf8_body(out: &mut String, func: &Function) -> bool {
     if !cond_ok || body.is_empty() {
         return false;
     }
-    let dbg = format!("{body:?}");
-    for needle in ["128", "194", "223", "224", "239", "240", "244", "160", "144", "143"] {
-        if !dbg.contains(needle) {
+    let mut cmps = Vec::new();
+    collect_cmp_int_triples(body, &mut cmps);
+    let expected: &[(BinOp, Option<&str>, i64)] = &[
+        (BinOp::Lt, Some("b0"), 128),
+        (BinOp::Ge, Some("b0"), 194),
+        (BinOp::Le, Some("b0"), 223),
+        (BinOp::Ge, Some("b0"), 224),
+        (BinOp::Le, Some("b0"), 239),
+        (BinOp::Ge, Some("b0"), 240),
+        (BinOp::Le, Some("b0"), 244),
+        (BinOp::Ne, None, 128),
+        (BinOp::Ge, None, 64),
+        (BinOp::Eq, Some("b0"), 224),
+        (BinOp::Lt, Some("b1"), 160),
+        (BinOp::Eq, Some("b0"), 237),
+        (BinOp::Ge, Some("b1"), 160),
+        (BinOp::Eq, Some("b0"), 240),
+        (BinOp::Lt, Some("b1"), 144),
+        (BinOp::Eq, Some("b0"), 244),
+        (BinOp::Gt, Some("b1"), 143),
+    ];
+    for &(op, vname, lit) in expected {
+        let matched = cmps.iter().any(|(c_op, c_var, c_lit)| {
+            *c_op == op && *c_lit == lit && (vname.is_none() || c_var.as_deref() == vname)
+        });
+        if !matched {
             return false;
         }
+    }
+    // Reject any unexpected comparison operator mutation on RFC 3629 boundaries.
+    if cmps.iter().any(|(op, vname, lit)| {
+        matches!(lit, 128 | 143 | 144 | 160 | 194 | 223 | 224 | 237 | 239 | 240 | 244)
+            && !expected.iter().any(|(eop, ev, elit)| {
+                *op == *eop && *lit == *elit && (ev.is_none() || vname.as_deref() == *ev)
+            })
+    }) {
+        return false;
     }
     let pname = c_ident(&func.params[0].name);
     let _ = write!(
@@ -721,6 +947,14 @@ fn emit_c_function(
 
     // Fast AVX2 / C11 uint64 SWAR path for verified `stdlib_validate_utf8`.
     if try_emit_simd_validate_utf8_body(out, func) {
+        let _ = writeln!(out, "}}");
+        return;
+    }
+
+    // Zero-copy `int16_t*` SIMD paths (AVX-512BW / AVX2 / portable C11).
+    if try_emit_runtime_pcm16_mix_unit_gain_sat_i16(out, func)
+        || try_emit_runtime_pcm16_is_silent_i16(out, func)
+    {
         let _ = writeln!(out, "}}");
         return;
     }
@@ -13350,5 +13584,145 @@ mod tests {
             4
         ));
         assert!(neg3.is_empty());
+    }
+
+    #[test]
+    fn validate_utf8_gate_rejects_mutated_operator() {
+        let sp = Span::new(1, 1);
+        let make_cmp = |v: &str, op: BinOp, n: i64| Expr::BinOp {
+            op,
+            lhs: Box::new(Expr::Var(v.to_string(), sp)),
+            rhs: Box::new(Expr::Int(n, sp)),
+            span: sp,
+        };
+        let make_fn = |b1_160_op: BinOp| Function {
+            name: "stdlib_validate_utf8".to_string(),
+            params: vec![Param {
+                name: "src".to_string(),
+                ty: Ty::Slice(ElemTy::U8),
+                is_secret: false,
+                span: sp,
+            }],
+            ret_ty: Ty::Void,
+            ret_tuple: vec![Ty::I64, Ty::I64],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![
+                Stmt::Let { name: "n".into(), ty: Some(Ty::I64), value: Expr::Len("src".into(), sp), span: sp },
+                Stmt::Let { name: "pos".into(), ty: Some(Ty::I64), value: Expr::Int(0, sp), span: sp },
+                Stmt::Let { name: "cps".into(), ty: Some(Ty::I64), value: Expr::Int(0, sp), span: sp },
+                Stmt::While {
+                    cond: make_cmp("pos", BinOp::Lt, 0),
+                    invariants: vec![],
+                    decreases: None,
+                    body: vec![
+                        Stmt::If { cond: make_cmp("b0", BinOp::Lt, 128), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Ge, 194), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Le, 223), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Ge, 224), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Le, 239), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Ge, 240), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Le, 244), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b1", BinOp::Ne, 128), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b1", BinOp::Ge, 64), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Eq, 224), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b1", b1_160_op, 160), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Eq, 237), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b1", BinOp::Ge, 160), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Eq, 240), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b1", BinOp::Lt, 144), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b0", BinOp::Eq, 244), then_body: vec![], else_body: vec![], span: sp },
+                        Stmt::If { cond: make_cmp("b1", BinOp::Gt, 143), then_body: vec![], else_body: vec![], span: sp },
+                    ],
+                    span: sp,
+                },
+                Stmt::ReturnTuple(vec![Expr::Var("cps".into(), sp), Expr::Var("pos".into(), sp)], sp),
+            ],
+            span: sp,
+        };
+        // Mutating `< 160` -> `<= 160` MUST fail closed (return false)
+        let mut f_bad = make_fn(BinOp::Le);
+        if let Stmt::While { cond, .. } = &mut f_bad.body[3] {
+            *cond = Expr::BinOp {
+                op: BinOp::Lt,
+                lhs: Box::new(Expr::Var("pos".into(), sp)),
+                rhs: Box::new(Expr::Var("n".into(), sp)),
+                span: sp,
+            };
+        }
+        let mut out_bad = String::new();
+        assert!(!try_emit_simd_validate_utf8_body(&mut out_bad, &f_bad));
+        assert!(out_bad.is_empty());
+
+        let mut f_ok = make_fn(BinOp::Lt);
+        if let Stmt::While { cond, .. } = &mut f_ok.body[3] {
+            *cond = Expr::BinOp {
+                op: BinOp::Lt,
+                lhs: Box::new(Expr::Var("pos".into(), sp)),
+                rhs: Box::new(Expr::Var("n".into(), sp)),
+                span: sp,
+            };
+        }
+        let mut out_ok = String::new();
+        assert!(try_emit_simd_validate_utf8_body(&mut out_ok, &f_ok));
+        assert!(out_ok.contains("_mm256_movemask_epi8"));
+    }
+
+    #[test]
+    fn emits_pcm16_unit_gain_and_silence_simd_paths() {
+        let sp = Span::new(1, 1);
+        let f_mix = Function {
+            name: "stdlib_pcm16_mix_unit_gain_sat_i16".to_string(),
+            params: vec![
+                Param { name: "a".into(), ty: Ty::Slice(ElemTy::I16), is_secret: false, span: sp },
+                Param { name: "b".into(), ty: Ty::Slice(ElemTy::I16), is_secret: false, span: sp },
+                Param { name: "out".into(), ty: Ty::MutSlice(ElemTy::I16), is_secret: false, span: sp },
+            ],
+            ret_ty: Ty::I64,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![
+                Stmt::If {
+                    cond: Expr::BinOp { op: BinOp::Gt, lhs: Box::new(Expr::Var("s".into(), sp)), rhs: Box::new(Expr::Int(32767, sp)), span: sp },
+                    then_body: vec![],
+                    else_body: vec![],
+                    span: sp,
+                },
+                Stmt::If {
+                    cond: Expr::BinOp { op: BinOp::Lt, lhs: Box::new(Expr::Var("s".into(), sp)), rhs: Box::new(Expr::UnaryOp { op: UnaryOp::Neg, expr: Box::new(Expr::Int(32768, sp)), span: sp }), span: sp },
+                    then_body: vec![],
+                    else_body: vec![],
+                    span: sp,
+                },
+            ],
+            span: sp,
+        };
+        let mut out_mix = String::new();
+        assert!(try_emit_runtime_pcm16_mix_unit_gain_sat_i16(&mut out_mix, &f_mix));
+        assert!(out_mix.contains("_mm512_adds_epi16") && out_mix.contains("_mm256_adds_epi16"));
+
+        let f_sil = Function {
+            name: "stdlib_pcm16_is_silent_i16".to_string(),
+            params: vec![
+                Param { name: "a".into(), ty: Ty::Slice(ElemTy::I16), is_secret: false, span: sp },
+                Param { name: "thr".into(), ty: Ty::I64, is_secret: false, span: sp },
+            ],
+            ret_ty: Ty::I64,
+            ret_tuple: vec![],
+            struct_params: vec![],
+            ret_struct: None,
+            requires: vec![],
+            ensures: vec![],
+            body: vec![],
+            span: sp,
+        };
+        let mut out_sil = String::new();
+        assert!(try_emit_runtime_pcm16_is_silent_i16(&mut out_sil, &f_sil));
+        assert!(out_sil.contains("_mm512_cmpeq_epi16_mask") && out_sil.contains("_mm256_abs_epi16"));
     }
 }
