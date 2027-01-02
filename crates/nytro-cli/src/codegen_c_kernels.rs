@@ -650,17 +650,29 @@ fn try_emit_runtime_pcm16_mix_unit_gain_sat_i16(out: &mut String, func: &Functio
              int16_t * restrict _o = _pyr_ptr_{po};\n\
              const size_t _n = (size_t)_pyr_len_{pa};\n\
              size_t _i = 0;\n\
-         #if defined(__x86_64__) && defined(__AVX512BW__)\n\
-             for (; _i + 32 <= _n; _i += 32) {{\n\
-                 _mm512_storeu_si512((__m512i *)(void *)(_o + _i),\n\
-                     _mm512_adds_epi16(_mm512_loadu_si512((const __m512i *)(const void *)(_a + _i)),\n\
-                                       _mm512_loadu_si512((const __m512i *)(const void *)(_b + _i))));\n\
-             }}\n\
-         #elif defined(__x86_64__) && defined(__AVX2__)\n\
-             for (; _i + 16 <= _n; _i += 16) {{\n\
-                 _mm256_storeu_si256((__m256i *)(void *)(_o + _i),\n\
-                     _mm256_adds_epi16(_mm256_loadu_si256((const __m256i *)(const void *)(_a + _i)),\n\
-                                       _mm256_loadu_si256((const __m256i *)(const void *)(_b + _i))));\n\
+         #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))\n\
+             if (__builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512bw\")) {{\n\
+         #if defined(__AVX512BW__)\n\
+                 for (; _i + 32 <= _n; _i += 32) {{\n\
+                     _mm512_storeu_si512((__m512i *)(void *)(_o + _i),\n\
+                         _mm512_adds_epi16(_mm512_loadu_si512((const __m512i *)(const void *)(_a + _i)),\n\
+                                           _mm512_loadu_si512((const __m512i *)(const void *)(_b + _i))));\n\
+                 }}\n\
+         #elif defined(__AVX2__)\n\
+                 for (; _i + 16 <= _n; _i += 16) {{\n\
+                     _mm256_storeu_si256((__m256i *)(void *)(_o + _i),\n\
+                         _mm256_adds_epi16(_mm256_loadu_si256((const __m256i *)(const void *)(_a + _i)),\n\
+                                           _mm256_loadu_si256((const __m256i *)(const void *)(_b + _i))));\n\
+                 }}\n\
+         #endif\n\
+             }} else if (__builtin_cpu_supports(\"avx2\")) {{\n\
+         #if defined(__AVX2__)\n\
+                 for (; _i + 16 <= _n; _i += 16) {{\n\
+                     _mm256_storeu_si256((__m256i *)(void *)(_o + _i),\n\
+                         _mm256_adds_epi16(_mm256_loadu_si256((const __m256i *)(const void *)(_a + _i)),\n\
+                                           _mm256_loadu_si256((const __m256i *)(const void *)(_b + _i))));\n\
+                 }}\n\
+         #endif\n\
              }}\n\
          #endif\n\
              for (; _i < _n; ++_i) {{\n\
@@ -674,7 +686,7 @@ fn try_emit_runtime_pcm16_mix_unit_gain_sat_i16(out: &mut String, func: &Functio
     true
 }
 
-/// Strictly fail-closed zero-copy `int16_t*` early-exit silence scanner for
+/// Strictly fail-closed zero-copy `int16_t*` runtime-dispatched early-exit silence scanner for
 /// `stdlib_pcm16_is_silent_i16(a, thr) -> i64` with explicit `-32768` signed-min guard.
 fn try_emit_runtime_pcm16_is_silent_i16(out: &mut String, func: &Function) -> bool {
     if func.name != "stdlib_pcm16_is_silent_i16"
@@ -695,23 +707,38 @@ fn try_emit_runtime_pcm16_is_silent_i16(out: &mut String, func: &Function) -> bo
              const int32_t _thr = (int32_t){pt};\n\
              const int32_t _lo = -_thr;\n\
              size_t _i = 0;\n\
-         #if defined(__x86_64__) && defined(__AVX512BW__)\n\
-             const __m512i _vthr = _mm512_set1_epi16((int16_t)_thr);\n\
-             const __m512i _vmin = _mm512_set1_epi16((int16_t)-32768);\n\
-             for (; _i + 32 <= _n; _i += 32) {{\n\
-                 __m512i _va = _mm512_loadu_si512((const __m512i *)(const void *)(_a + _i));\n\
-                 __mmask32 _m = _mm512_cmpgt_epi16_mask(_mm512_abs_epi16(_va), _vthr)\n\
-                              | _mm512_cmpeq_epi16_mask(_va, _vmin);\n\
-                 if (_m) return 0;\n\
-             }}\n\
-         #elif defined(__x86_64__) && defined(__AVX2__)\n\
-             const __m256i _vthr = _mm256_set1_epi16((int16_t)_thr);\n\
-             const __m256i _vmin = _mm256_set1_epi16((int16_t)-32768);\n\
-             for (; _i + 16 <= _n; _i += 16) {{\n\
-                 __m256i _va = _mm256_loadu_si256((const __m256i *)(const void *)(_a + _i));\n\
-                 __m256i _bad = _mm256_or_si256(_mm256_cmpgt_epi16(_mm256_abs_epi16(_va), _vthr),\n\
-                                                _mm256_cmpeq_epi16(_va, _vmin));\n\
-                 if (!_mm256_testz_si256(_bad, _bad)) return 0;\n\
+         #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))\n\
+             if (__builtin_cpu_supports(\"avx512f\") && __builtin_cpu_supports(\"avx512bw\")) {{\n\
+         #if defined(__AVX512BW__)\n\
+                 const __m512i _vthr = _mm512_set1_epi16((int16_t)_thr);\n\
+                 const __m512i _vmin = _mm512_set1_epi16((int16_t)-32768);\n\
+                 for (; _i + 32 <= _n; _i += 32) {{\n\
+                     __m512i _va = _mm512_loadu_si512((const __m512i *)(const void *)(_a + _i));\n\
+                     __mmask32 _m = _mm512_cmpgt_epi16_mask(_mm512_abs_epi16(_va), _vthr)\n\
+                                  | _mm512_cmpeq_epi16_mask(_va, _vmin);\n\
+                     if (_m) return 0;\n\
+                 }}\n\
+         #elif defined(__AVX2__)\n\
+                 const __m256i _vthr = _mm256_set1_epi16((int16_t)_thr);\n\
+                 const __m256i _vmin = _mm256_set1_epi16((int16_t)-32768);\n\
+                 for (; _i + 16 <= _n; _i += 16) {{\n\
+                     __m256i _va = _mm256_loadu_si256((const __m256i *)(const void *)(_a + _i));\n\
+                     __m256i _bad = _mm256_or_si256(_mm256_cmpgt_epi16(_mm256_abs_epi16(_va), _vthr),\n\
+                                                    _mm256_cmpeq_epi16(_va, _vmin));\n\
+                     if (!_mm256_testz_si256(_bad, _bad)) return 0;\n\
+                 }}\n\
+         #endif\n\
+             }} else if (__builtin_cpu_supports(\"avx2\")) {{\n\
+         #if defined(__AVX2__)\n\
+                 const __m256i _vthr = _mm256_set1_epi16((int16_t)_thr);\n\
+                 const __m256i _vmin = _mm256_set1_epi16((int16_t)-32768);\n\
+                 for (; _i + 16 <= _n; _i += 16) {{\n\
+                     __m256i _va = _mm256_loadu_si256((const __m256i *)(const void *)(_a + _i));\n\
+                     __m256i _bad = _mm256_or_si256(_mm256_cmpgt_epi16(_mm256_abs_epi16(_va), _vthr),\n\
+                                                    _mm256_cmpeq_epi16(_va, _vmin));\n\
+                     if (!_mm256_testz_si256(_bad, _bad)) return 0;\n\
+                 }}\n\
+         #endif\n\
              }}\n\
          #endif\n\
              for (; _i < _n; ++_i) {{\n\
@@ -13704,7 +13731,11 @@ mod tests {
         };
         let mut out_mix = String::new();
         assert!(try_emit_runtime_pcm16_mix_unit_gain_sat_i16(&mut out_mix, &f_mix));
-        assert!(out_mix.contains("_mm512_adds_epi16") && out_mix.contains("_mm256_adds_epi16"));
+        assert!(
+            out_mix.contains("__builtin_cpu_supports")
+                && out_mix.contains("_mm512_adds_epi16")
+                && out_mix.contains("_mm256_adds_epi16")
+        );
 
         let f_sil = Function {
             name: "stdlib_pcm16_is_silent_i16".to_string(),
@@ -13723,6 +13754,10 @@ mod tests {
         };
         let mut out_sil = String::new();
         assert!(try_emit_runtime_pcm16_is_silent_i16(&mut out_sil, &f_sil));
-        assert!(out_sil.contains("_mm512_cmpeq_epi16_mask") && out_sil.contains("_mm256_abs_epi16"));
+        assert!(
+            out_sil.contains("__builtin_cpu_supports")
+                && out_sil.contains("_mm512_cmpeq_epi16_mask")
+                && out_sil.contains("_mm256_abs_epi16")
+        );
     }
 }

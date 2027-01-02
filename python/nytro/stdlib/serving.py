@@ -1250,13 +1250,12 @@ def get_radix_match_batch_i64() -> Any:
             if q_len < lim:
                 lim = q_len
             m: i64 = 0
-            done: i64 = 0
-            for j in range(0, lim):
-                if done == 0:
-                    if keys[r, j] == query[j]:
-                        m = j + 1
-                    else:
-                        done = 1
+            if lim > 0 and keys[r, 0] == query[0]:
+                m = 1
+                for j in range(1, lim):
+                    if keys[r, j] != query[j]:
+                        break
+                    m = j + 1
             out_match_lens[r] = i32(m)
         best_r: i64 = 0
         best_m: i64 = -1
