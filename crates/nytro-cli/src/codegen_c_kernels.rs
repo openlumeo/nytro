@@ -620,6 +620,52 @@ fn collect_cmp_int_triples(stmts: &[Stmt], out: &mut Vec<(BinOp, Option<String>,
     }
 }
 
+/// Canonical IR loop-idiom classification used to replace ad-hoc name/string SIMD detectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+enum LoopIdiom {
+    ElementwiseMap,
+    AssociativeReduction,
+    SaturatingInt16,
+    EarlyExitScan,
+    Unknown,
+}
+
+#[allow(dead_code)]
+fn classify_loop_idiom(stmts: &[Stmt]) -> LoopIdiom {
+    let mut cmps = Vec::new();
+    collect_cmp_int_triples(stmts, &mut cmps);
+    let has_hi_sat = cmps.iter().any(|(op, _, lit)| *op == BinOp::Gt && *lit == 32767);
+    let has_lo_sat = cmps.iter().any(|(op, _, lit)| *op == BinOp::Lt && *lit == -32768);
+    if has_hi_sat && has_lo_sat {
+        return LoopIdiom::SaturatingInt16;
+    }
+    let has_early_return = stmts.iter().any(|s| match s {
+        Stmt::If { then_body, else_body, .. } => {
+            then_body.iter().chain(else_body.iter()).any(|inner| {
+                matches!(inner, Stmt::Return(_, _) | Stmt::ReturnTuple(_, _))
+            })
+        }
+        _ => false,
+    });
+    if has_early_return {
+        return LoopIdiom::EarlyExitScan;
+    }
+    let has_aug = stmts
+        .iter()
+        .any(|s| matches!(s, Stmt::AugAssign { op: BinOp::Add | BinOp::Mul, .. }));
+    if has_aug {
+        return LoopIdiom::AssociativeReduction;
+    }
+    let has_store = stmts
+        .iter()
+        .any(|s| matches!(s, Stmt::IndexAssign { .. } | Stmt::Index2DAssign { .. }));
+    if has_store {
+        return LoopIdiom::ElementwiseMap;
+    }
+    LoopIdiom::Unknown
+}
+
 /// Strictly fail-closed runtime-dispatched AVX-512BW / AVX2 / portable C11 body for
 /// `stdlib_pcm16_mix_unit_gain_sat_i16(a, b, out) -> i64`.
 fn try_emit_runtime_pcm16_mix_unit_gain_sat_i16(out: &mut String, func: &Function) -> bool {
@@ -13759,5 +13805,49 @@ mod tests {
                 && out_sil.contains("_mm512_cmpeq_epi16_mask")
                 && out_sil.contains("_mm256_abs_epi16")
         );
+    }
+
+    #[test]
+    fn classifies_canonical_loop_idioms() {
+        let sp = Span::new(1, 1);
+        let sat = vec![
+            Stmt::If {
+                cond: Expr::BinOp { op: BinOp::Gt, lhs: Box::new(Expr::Var("s".into(), sp)), rhs: Box::new(Expr::Int(32767, sp)), span: sp },
+                then_body: vec![],
+                else_body: vec![],
+                span: sp,
+            },
+            Stmt::If {
+                cond: Expr::BinOp { op: BinOp::Lt, lhs: Box::new(Expr::Var("s".into(), sp)), rhs: Box::new(Expr::UnaryOp { op: UnaryOp::Neg, expr: Box::new(Expr::Int(32768, sp)), span: sp }), span: sp },
+                then_body: vec![],
+                else_body: vec![],
+                span: sp,
+            },
+        ];
+        assert_eq!(classify_loop_idiom(&sat), LoopIdiom::SaturatingInt16);
+
+        let early = vec![Stmt::If {
+            cond: Expr::Bool(true, sp),
+            then_body: vec![Stmt::Return(Some(Expr::Int(0, sp)), sp)],
+            else_body: vec![],
+            span: sp,
+        }];
+        assert_eq!(classify_loop_idiom(&early), LoopIdiom::EarlyExitScan);
+
+        let red = vec![Stmt::AugAssign {
+            name: "acc".into(),
+            op: BinOp::Add,
+            value: Expr::Int(1, sp),
+            span: sp,
+        }];
+        assert_eq!(classify_loop_idiom(&red), LoopIdiom::AssociativeReduction);
+
+        let map = vec![Stmt::IndexAssign {
+            buf: "out".into(),
+            index: Expr::Var("i".into(), sp),
+            value: Expr::Var("x".into(), sp),
+            span: sp,
+        }];
+        assert_eq!(classify_loop_idiom(&map), LoopIdiom::ElementwiseMap);
     }
 }
