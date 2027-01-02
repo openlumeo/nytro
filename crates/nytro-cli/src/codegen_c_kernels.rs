@@ -622,7 +622,6 @@ fn collect_cmp_int_triples(stmts: &[Stmt], out: &mut Vec<(BinOp, Option<String>,
 
 /// Canonical IR loop-idiom classification used to replace ad-hoc name/string SIMD detectors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 enum LoopIdiom {
     ElementwiseMap,
     AssociativeReduction,
@@ -631,7 +630,6 @@ enum LoopIdiom {
     Unknown,
 }
 
-#[allow(dead_code)]
 fn classify_loop_idiom(stmts: &[Stmt]) -> LoopIdiom {
     let mut cmps = Vec::new();
     collect_cmp_int_triples(stmts, &mut cmps);
@@ -679,11 +677,7 @@ fn try_emit_runtime_pcm16_mix_unit_gain_sat_i16(out: &mut String, func: &Functio
     {
         return false;
     }
-    let mut cmps = Vec::new();
-    collect_cmp_int_triples(&func.body, &mut cmps);
-    let has_hi_clamp = cmps.iter().any(|(op, _, lit)| *op == BinOp::Gt && *lit == 32767);
-    let has_lo_clamp = cmps.iter().any(|(op, _, lit)| *op == BinOp::Lt && *lit == -32768);
-    if !has_hi_clamp || !has_lo_clamp {
+    if classify_loop_idiom(&func.body) != LoopIdiom::SaturatingInt16 {
         return false;
     }
     let pa = c_ident(&func.params[0].name);
@@ -5949,7 +5943,7 @@ fn try_emit_avx2_cosine_sim_f32_loop(
     var_types: &HashMap<String, Ty>,
     indent: usize,
 ) -> bool {
-    if body.len() != 5 {
+    if classify_loop_idiom(body) != LoopIdiom::AssociativeReduction || body.len() != 5 {
         return false;
     }
     let Stmt::Let {
@@ -6160,6 +6154,9 @@ fn try_emit_avx2_f64_sum_loop(
     var_types: &HashMap<String, Ty>,
     indent: usize,
 ) -> bool {
+    if classify_loop_idiom(body) != LoopIdiom::AssociativeReduction {
+        return false;
+    }
     let [Stmt::AugAssign {
         name: acc_name,
         op: BinOp::Add,
@@ -6252,7 +6249,7 @@ fn try_emit_avx2_f64_sum_sq_diff_loop(
     var_types: &HashMap<String, Ty>,
     indent: usize,
 ) -> bool {
-    if body.len() != 2 {
+    if classify_loop_idiom(body) != LoopIdiom::AssociativeReduction || body.len() != 2 {
         return false;
     }
     let Stmt::Let {
@@ -7071,7 +7068,7 @@ fn try_emit_simd_f32_cosine_l2_loop(
     var_types: &HashMap<String, Ty>,
     indent: usize,
 ) -> bool {
-    if body.len() != 5 {
+    if classify_loop_idiom(body) != LoopIdiom::AssociativeReduction || body.len() != 5 {
         return false;
     }
     let Some((av_name, a_buf)) = match_f32_slice_load(&body[0], loop_var, var_types) else {

@@ -72,6 +72,8 @@ class AdaptiveDispatcher:
         "_execution_errors",
         "_reprobes",
         "_reasons",
+        "_manifest_ok",
+        "_manifest_reason",
     )
 
     def __init__(
@@ -84,6 +86,9 @@ class AdaptiveDispatcher:
         window: int = 16,
         max_fallback_rate: float = 0.5,
         reprobe_every: int = 32,
+        manifest: Optional[Dict[str, Any]] = None,
+        manifest_base_dir: Optional[Any] = None,
+        manifest_signing_key: Optional[bytes] = None,
     ) -> None:
         if window < 1:
             raise ValueError("window must be >= 1")
@@ -110,6 +115,22 @@ class AdaptiveDispatcher:
         self._execution_errors = 0
         self._reprobes = 0
         self._reasons: Dict[str, int] = {}
+        self._manifest_ok = True
+        self._manifest_reason = "unverified"
+        if manifest is not None:
+            if manifest_base_dir is None:
+                self._manifest_ok = False
+                self._manifest_reason = "missing manifest_base_dir"
+            else:
+                from nytro.artifact_manifest import verify_artifact_manifest
+
+                ok, reason = verify_artifact_manifest(
+                    manifest,
+                    manifest_base_dir,
+                    signing_key=manifest_signing_key,
+                )
+                self._manifest_ok = ok
+                self._manifest_reason = reason
 
     def _record_reason(self, reason: str) -> None:
         self._reasons[reason] = self._reasons.get(reason, 0) + 1
@@ -146,6 +167,12 @@ class AdaptiveDispatcher:
         return size < self._min_size
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if not self._manifest_ok:
+            with self._lock:
+                self._early_returns += 1
+                self._record_reason("manifest_rejected")
+            return self._fallback_fn(*args, **kwargs)
+
         # The lock guards only the counters. It is never held while a callback runs. The unlocked reads
         # of `_bypass_remaining` are hints that are checked again with the lock held.
         if self._bypass_remaining > 1:
@@ -240,6 +267,8 @@ class AdaptiveDispatcher:
                 "adaptive_bypasses": self._adaptive_bypasses,
                 "reprobes": self._reprobes,
                 "bypass_active": self._bypass_remaining > 0,
+                "manifest_ok": self._manifest_ok,
+                "manifest_reason": self._manifest_reason,
                 "reasons": dict(self._reasons),
             }
 
